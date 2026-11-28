@@ -73,7 +73,9 @@ cooling only one deployment as a transient rate limit.
 WHEN Runcrate reports 429 `free_allowance_used` without an exact reset
 THEN the credential's workspace quota scope parks until the next Monday
 00:00 UTC; when `error.free_tier.resets_at` is present, that exact provider
-reset is authoritative.
+reset is authoritative. A reset already in the past means the allowance is
+immediately available again; a missing or malformed timestamp falls back to
+the weekly boundary.
 
 #### Scenario: Monthly quota
 

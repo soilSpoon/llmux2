@@ -1073,10 +1073,10 @@ fn free_tier_reset_at(details: &serde_json::Value, now: SystemTime) -> Option<Du
     let value = details.get("free_tier")?.get("resets_at")?.as_str()?;
     let reset =
         time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?;
-    SystemTime::from(reset)
-        .duration_since(now)
-        .ok()
-        .map(|wait| wait.min(MAX_RESET_HINT))
+    match SystemTime::from(reset).duration_since(now) {
+        Ok(wait) => Some(wait.min(MAX_RESET_HINT)),
+        Err(_) => Some(Duration::ZERO),
+    }
 }
 
 /// Runcrate's free allowance resets every Monday at 00:00 UTC. Start from the
@@ -2248,6 +2248,64 @@ mod tests {
                 UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == expected
             ),
             "error.free_tier.resets_at must be honored as the provider-reported reset"
+        );
+    }
+
+    #[test]
+    fn runcrate_free_allowance_treats_a_past_resets_at_as_already_reset() {
+        let now = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::November, 29)
+                .unwrap()
+                .with_hms(10, 30, 0)
+                .unwrap()
+                .assume_utc(),
+        );
+        let body = Bytes::from_static(
+            br#"{"error":{"code":"free_allowance_used","message":"free allowance spent","free_tier":{"resets_at":"2026-11-29T10:29:00Z"}}}"#,
+        );
+        assert!(
+            matches!(
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &HeaderMap::new(),
+                    body,
+                    now,
+                ),
+                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now
+            ),
+            "a past error.free_tier.resets_at means the allowance has already reset"
+        );
+    }
+
+    #[test]
+    fn runcrate_free_allowance_malformed_resets_at_falls_back_to_monday() {
+        let now = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::November, 29)
+                .unwrap()
+                .with_hms(10, 30, 0)
+                .unwrap()
+                .assume_utc(),
+        );
+        let monday = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::November, 30)
+                .unwrap()
+                .midnight()
+                .assume_utc(),
+        );
+        let body = Bytes::from_static(
+            br#"{"error":{"code":"free_allowance_used","message":"free allowance spent","free_tier":{"resets_at":"not-a-timestamp"}}}"#,
+        );
+        assert!(
+            matches!(
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &HeaderMap::new(),
+                    body,
+                    now,
+                ),
+                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+            ),
+            "a malformed error.free_tier.resets_at is not exact quota evidence"
         );
     }
 
