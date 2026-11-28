@@ -97,7 +97,7 @@ parser behavior rather than current provider evidence:
 | Antigravity | 429 RESOURCE_EXHAUSTED | QuotaExhausted (family) | weekly window end |
 | Credit relays | `insufficient_credits` / 402 credits | QuotaExhausted (account) | unknown; park to quota_max |
 | IteraCompute | "capacity temporarily exhausted" | RateLimited | backoff |
-| runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at` or reset hint, else next Monday 00:00 UTC |
+| runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at`, else next Monday 00:00 UTC |
 | Generic | `Retry-After`, `x-ratelimit-remaining{,-requests}: 0` + reset | RateLimited / QuotaExhausted | header |
 | IETF window | `x-ratelimit-{limit,remaining,reset}` (AI Horde) | RateLimited / parked on `remaining: 0` | epoch or delta-seconds header |
 

@@ -955,6 +955,14 @@ fn classify_error_details(
         .or_else(|| {
             header_text(headers, GENERIC_RESET).and_then(|value| parse_reset_value(value, now))
         });
+    // For Runcrate's weekly allowance, only the exact free_tier.resets_at
+    // timestamp is quota evidence. Generic retry hints belong to transient
+    // throttling and must not shorten the weekly boundary.
+    let wait_raw = if free_allowance {
+        free_allowance_reset
+    } else {
+        wait_raw
+    };
     let wait = wait_raw.map(|wait| wait.min(MAX_RETRY));
     let quota = [code, kind].iter().any(|marker| {
         matches!(
@@ -2134,24 +2142,33 @@ mod tests {
     }
 
     #[test]
-    fn a_spent_free_allowance_429_waits_for_the_reported_reset() {
+    fn a_spent_free_allowance_429_ignores_generic_retry_hints() {
         let now = SystemTime::UNIX_EPOCH;
+        let monday = SystemTime::from(
+            time::Date::from_calendar_date(1970, time::Month::January, 5)
+                .unwrap()
+                .midnight()
+                .assume_utc(),
+        );
         let body = Bytes::from_static(
             br#"{"error":{"code":"free_allowance_used","message":"free allowance spent"}}"#,
         );
-        // A reported reset is the wait basis and is not squeezed by the
-        // generic retry cap; the cooldown policy's quota_max bounds it.
-        let mut headers = HeaderMap::new();
-        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2592000"));
-        assert!(matches!(
-            classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, body.clone(), now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(2_592_000)
-        ));
-        // With no hint it derives the documented weekly reset instead of
-        // falling back to an unbounded quota park.
+        // Generic retry hints do not shorten or replace the weekly quota
+        // boundary. Only error.free_tier.resets_at is exact quota evidence.
+        for hint in ["30", "2592000"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static(hint));
+            assert!(
+                matches!(
+                    classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, body.clone(), now),
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+                ),
+                "Retry-After {hint} must not preempt the weekly reset"
+            );
+        }
         assert!(matches!(
             classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), body, now),
-            UpstreamError::QuotaExhausted { reset_at: Some(_) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
         ));
     }
 
@@ -2211,13 +2228,14 @@ mod tests {
                 .assume_utc(),
         );
         let expected = SystemTime::from(
-            time::Date::from_calendar_date(2026, time::Month::November, 30)
+            time::Date::from_calendar_date(2026, time::Month::December, 1)
                 .unwrap()
-                .midnight()
+                .with_hms(15, 0, 0)
+                .unwrap()
                 .assume_utc(),
         );
         let body = Bytes::from_static(
-            br#"{"error":{"code":"free_allowance_used","message":"free allowance spent","free_tier":{"resets_at":"2026-11-30T00:00:00Z"}}}"#,
+            br#"{"error":{"code":"free_allowance_used","message":"free allowance spent","free_tier":{"resets_at":"2026-12-01T15:00:00Z"}}}"#,
         );
         assert!(
             matches!(
