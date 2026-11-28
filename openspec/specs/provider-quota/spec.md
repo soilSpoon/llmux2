@@ -68,6 +68,15 @@ Ultra daily allowance
 THEN the credential's quota scope parks until the next 00:00 UTC instead of
 cooling only one deployment as a transient rate limit.
 
+#### Scenario: Runcrate weekly free allowance
+
+WHEN Runcrate reports 429 `free_allowance_used` without an exact reset
+THEN the credential's workspace quota scope parks until the next Monday
+00:00 UTC; when `error.free_tier.resets_at` is present, that exact provider
+reset is authoritative. A reset already in the past means the allowance is
+immediately available again; a missing or malformed timestamp falls back to
+the weekly boundary.
+
 #### Scenario: Monthly quota
 
 WHEN a provider reports monthly quota exhaustion
@@ -90,7 +99,7 @@ parser behavior rather than current provider evidence:
 | Antigravity | 429 RESOURCE_EXHAUSTED | QuotaExhausted (family) | weekly window end |
 | Credit relays | `insufficient_credits` / 402 credits | QuotaExhausted (account) | unknown; park to quota_max |
 | IteraCompute | "capacity temporarily exhausted" | RateLimited | backoff |
-| runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted | reported reset hint, else derived wait |
+| runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at`, else next Monday 00:00 UTC |
 | Generic | `Retry-After`, `x-ratelimit-remaining{,-requests}: 0` + reset | RateLimited / QuotaExhausted | header |
 | IETF window | `x-ratelimit-{limit,remaining,reset}` (AI Horde) | RateLimited / parked on `remaining: 0` | epoch or delta-seconds header |
 
