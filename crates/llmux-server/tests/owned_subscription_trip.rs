@@ -590,6 +590,14 @@ async fn a_trip_recorded_after_load_closes_the_running_gateway() {
         StatusCode::OK
     );
     assert_eq!(seen(&state), 1);
+    // Once seen, the trip latches: deleting the marker without a reload
+    // does not reopen the running gateway.
+    std::fs::remove_file(trip_file(dir.path())).unwrap();
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), 1);
 }
 
 #[tokio::test]
