@@ -29,7 +29,8 @@ fn run() -> Result<(), String> {
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
     let mut verify_free = None;
-    let mut verify_free_active_probe = false;
+    let mut verify_free_request_log = None;
+    let mut verify_free_probe_budget: Option<u32> = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--openrouter-replacements" {
@@ -46,11 +47,17 @@ fn run() -> Result<(), String> {
             morph_ultra = true;
             continue;
         }
-        if arg == "--verify-free-active-probe" {
-            if verify_free_active_probe {
+        if arg == "--verify-free-probe-budget" {
+            if verify_free_probe_budget.is_some() {
                 return Err("duplicate argument".into());
             }
-            verify_free_active_probe = true;
+            let value = args.next().ok_or("missing argument value")?;
+            verify_free_probe_budget = Some(
+                value
+                    .to_str()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or("--verify-free-probe-budget must be a non-negative integer")?,
+            );
             continue;
         }
         if arg == "--workers-ai-rpm" {
@@ -93,8 +100,9 @@ fn run() -> Result<(), String> {
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
             Some("--verify-free") => &mut verify_free,
+            Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-active-probe]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -107,7 +115,11 @@ fn run() -> Result<(), String> {
         return scan_free_candidates(&provider, scan_page_url, scan_probe_base, scan_key_file);
     }
     if let Some(config) = verify_free {
-        return verify_free_legs(&config, verify_free_active_probe);
+        return verify_free_legs(
+            &config,
+            verify_free_request_log.as_deref(),
+            verify_free_probe_budget.unwrap_or(0),
+        );
     }
     let input = input.ok_or("--input is required")?;
     let output = output.ok_or("--output is required")?;
@@ -211,14 +223,19 @@ fn scan_free_candidates(
     Ok(())
 }
 
-fn verify_free_legs(config: &std::path::Path, active_probe: bool) -> Result<(), String> {
+fn verify_free_legs(
+    config: &std::path::Path,
+    request_log: Option<&std::path::Path>,
+    probe_budget: u32,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     let report = runtime.block_on(llmux_import::verify_free::verify_config(
         config,
-        llmux_import::verify_free::VerifyOptions { active_probe },
+        request_log,
+        llmux_import::verify_free::VerifyOptions { probe_budget },
     ))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");

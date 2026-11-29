@@ -9,7 +9,7 @@
 //! through a free signal.
 
 use bytes::Bytes;
-use http::{Request, StatusCode, Uri};
+use http::{header, request::Builder, HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{http_client, is_https_or_loopback_http, HttpClient};
 use serde_json::{json, Value};
@@ -155,28 +155,57 @@ pub async fn probe_model_with_deadline(
     model: &str,
     timeout: Duration,
 ) -> ProbeVerdict {
-    probe_model_detailed_with_deadline(client, base_url, Some(key), model, timeout)
-        .await
-        .scan_verdict()
+    probe_model_detailed_with_deadline(
+        client,
+        base_url,
+        Some(key),
+        model,
+        &HeaderMap::new(),
+        timeout,
+    )
+    .await
+    .scan_verdict()
+}
+
+/// Build a request with the deployment's configured headers first and the
+/// bearer key last, so a configured header can never replace the key.
+pub(crate) fn with_headers(
+    builder: Builder,
+    headers: &HeaderMap,
+    key: Option<&str>,
+    body: Full<Bytes>,
+) -> Result<Request<Full<Bytes>>, String> {
+    let mut request = builder.body(body).map_err(|e| e.to_string())?;
+    request.headers_mut().extend(headers.clone());
+    if let Some(key) = key {
+        let value =
+            HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| "invalid key bytes")?;
+        request.headers_mut().insert(header::AUTHORIZATION, value);
+    }
+    Ok(request)
 }
 
 /// Detailed one-token probe used by lifecycle verification. `key = None`
 /// probes an explicitly anonymous deployment without an Authorization header.
+/// `headers` are the deployment's configured headers, applied before the
+/// key exactly as the gateway's OpenAI-compatible adapter applies them, so
+/// the probe sees the same account and organization context as buyers.
 pub async fn probe_model_detailed(
     client: &HttpClient,
     base_url: &str,
     key: Option<&str>,
     model: &str,
+    headers: &HeaderMap,
 ) -> ProbeReport {
-    probe_model_detailed_with_deadline(client, base_url, key, model, PROBE_TIMEOUT).await
+    probe_model_detailed_with_deadline(client, base_url, key, model, headers, PROBE_TIMEOUT).await
 }
 
-/// `probe_model_detailed` with an explicit deadline.
-pub async fn probe_model_detailed_with_deadline(
+async fn probe_model_detailed_with_deadline(
     client: &HttpClient,
     base_url: &str,
     key: Option<&str>,
     model: &str,
+    headers: &HeaderMap,
     timeout: Duration,
 ) -> ProbeReport {
     // The key rides the Authorization header: plaintext HTTP to a
@@ -201,11 +230,12 @@ pub async fn probe_model_detailed_with_deadline(
         "max_tokens": 1,
         "stream": false,
     });
-    let mut builder = Request::post(&url).header("content-type", "application/json");
-    if let Some(key) = key {
-        builder = builder.header("authorization", format!("Bearer {key}"));
-    }
-    let request = match builder.body(Full::new(Bytes::from(payload.to_string()))) {
+    let request = match with_headers(
+        Request::post(&url).header("content-type", "application/json"),
+        headers,
+        key,
+        Full::new(Bytes::from(payload.to_string())),
+    ) {
         Ok(request) => request,
         Err(e) => {
             return ProbeReport::new(
@@ -213,7 +243,7 @@ pub async fn probe_model_detailed_with_deadline(
                 None,
                 Some("invalid_probe_request"),
                 None,
-                e.to_string(),
+                e,
             );
         }
     };
