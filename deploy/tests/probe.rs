@@ -1692,8 +1692,9 @@ fn a_billed_lane_buyers_use_never_reaches_the_dead_file() {
     budgeted(&home, &gateway, &["--models", "delta"]);
     age_ledger(&home, 7);
     budgeted(&home, &gateway, &["--models", "delta"]);
-    // ...then it recovered and served a buyer.
-    write_request_log(&home, &[routed("delta", now_ms())]);
+    // ...then, an hour later, it recovered and served a buyer.
+    age_ledger(&home, 1);
+    write_request_log(&home, &[routed("delta", now_ms() - 60_000)]);
     let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
     assert_eq!(check(&summary(&output), "chat:delta")["skipped"], "billed");
     assert_eq!(gateway.chat_models(), ["delta", "delta", "alpha"]);
@@ -1832,5 +1833,34 @@ fn a_stale_streak_on_a_lane_buyers_use_is_not_reported_dead() {
     // This run never visits delta, but buyers just proved it serves.
     let output = budgeted(&home, &gateway, &["--models", "alpha"]);
     assert_eq!(summary(&output)["dead"], json!([]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_recovery_another_unit_saw_clears_a_lane_the_sweep_skips_as_billed() {
+    let home = Home::new();
+    // The sweep holds an old streak for delta, which has since become billed;
+    // the routine unit has just seen it serve again.
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"next": 0, "failures": {"delta": {"count": 2, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    seed_budget(
+        &home,
+        json!({"delta": {"observed_ms": now_ms() - 60_000, "not_found": 0}}),
+    );
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","billing":"free"},
+            {"id":"delta","billing":"billed"}
+        ]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog, ok_chat()]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(check(&summary(&output), "chat:delta")["skipped"], "billed");
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    assert_eq!(dead_file(&home), json!([]));
     stop.send(()).unwrap();
 }

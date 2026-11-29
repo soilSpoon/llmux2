@@ -872,6 +872,25 @@ fn run(options: &Options) -> Result<bool> {
         }
     }
     let mut observed = state["observed"].as_object().cloned().unwrap_or_default();
+    // Another unit's newer evidence supersedes this unit's streak for every
+    // lane, before any gate: a lane this run skips (billed, scarce, budget)
+    // still follows recoveries and 404s observed elsewhere.
+    for (lane, shared) in &budget {
+        let Some(at) = shared["observed_ms"].as_u64() else {
+            continue;
+        };
+        if observed
+            .get(lane)
+            .and_then(Value::as_u64)
+            .is_none_or(|seen| seen < at)
+        {
+            match shared["not_found"].as_u64().unwrap_or(0) {
+                0 => failures.remove(lane),
+                count => failures.insert(lane.clone(), json!({"count": count, "status": 404})),
+            };
+            observed.insert(lane.clone(), json!(at));
+        }
+    }
     let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
     if !options.recent_success.is_zero() {
         let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
@@ -914,22 +933,7 @@ fn run(options: &Options) -> Result<bool> {
         }
         let now = now_ms();
         let lane = lane_of(model);
-        // Another unit's newer evidence supersedes this unit's streak, so a
-        // budget skip still sees recoveries and 404s observed elsewhere.
         let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
-        if let Some(at) = shared["observed_ms"].as_u64() {
-            if observed
-                .get(&lane)
-                .and_then(Value::as_u64)
-                .is_none_or(|seen| seen < at)
-            {
-                match shared["not_found"].as_u64().unwrap_or(0) {
-                    0 => failures.remove(&lane),
-                    count => failures.insert(lane.clone(), json!({"count": count, "status": 404})),
-                };
-                observed.insert(lane.clone(), json!(at));
-            }
-        }
         if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now) {
             if skip["skipped"] == "recent_success" {
                 // Live buyer traffic proves the route exists.
