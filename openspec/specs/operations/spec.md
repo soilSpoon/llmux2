@@ -578,7 +578,9 @@ is explicitly disabled. For an ACP agent that identity includes the command,
 args, environment, working directory, home directory, and authentication
 method: `home` selects the CLI config/credential directory, `env` can carry
 credential references, and `args`, `cwd`, and `auth_method` affect what
-authenticates and how. A disable-only overlay row MAY be completed from the
+authenticates and how. Identity comparison SHALL use runtime defaults:
+omitted empty `args`/`env` equal explicit empty collections, and omitted `cwd`
+uses the row's `home`. A disable-only overlay row MAY be completed from the
 trusted credential without clearing that stop. Trusted model key restrictions
 SHALL be preserved whenever the regenerated config contains the model, even
 when every trusted free route is explicitly stopped, or the import SHALL fail

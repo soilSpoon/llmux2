@@ -1116,6 +1116,82 @@ fn assert_acp_identity_mutation_fails_closed(overlay_text: String) {
     assert!(!output_path.exists());
 }
 
+fn acp_defaults_credential(explicit_defaults: bool) -> String {
+    let defaults = if explicit_defaults {
+        "args = []\nenv = {}\ncwd = \"/tmp/default-agent-home\"\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"id = "agent-free"
+kind = "acp_agent"
+provider = "acp_agent"
+command = "/usr/bin/env"
+{defaults}home = "/tmp/default-agent-home"
+"#
+    )
+}
+
+fn trusted_acp_defaults_config(explicit_defaults: bool) -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+{}
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "agent-claude-haiku-5-5"
+credential = "agent-free"
+upstream_model = "claude-haiku-5-5"
+billing = "free"
+priority = 0
+"#,
+        acp_defaults_credential(explicit_defaults)
+    )
+}
+
+fn assert_equivalent_acp_defaults_are_reused(trusted_explicit: bool, overlay_explicit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        &trusted_acp_defaults_config(trusted_explicit),
+    );
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &format!(
+            "[[credentials]]\n{}",
+            acp_defaults_credential(overlay_explicit)
+        ),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_acp(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("agent-claude-haiku-5-5"));
+}
+
+#[test]
+fn explicit_empty_acp_defaults_match_omitted_overlay_defaults() {
+    assert_equivalent_acp_defaults_are_reused(true, false);
+}
+
+#[test]
+fn omitted_acp_defaults_match_explicit_empty_overlay_defaults() {
+    assert_equivalent_acp_defaults_are_reused(false, true);
+}
+
 #[test]
 fn unchanged_acp_authentication_identity_is_reused() {
     let dir = tempfile::tempdir().unwrap();

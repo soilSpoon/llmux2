@@ -231,6 +231,33 @@ fn merge_aliases(model: &mut Value, aliases: &[String]) {
     }
 }
 
+fn absent_or_empty_array(value: Option<&Value>) -> bool {
+    value.is_none() || value.and_then(Value::as_array).is_some_and(Vec::is_empty)
+}
+
+fn absent_or_empty_object(value: Option<&Value>) -> bool {
+    value.is_none()
+        || value
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+}
+
+fn defaulted_array_identity_matches(current: &Value, trusted: &Value, field: &str) -> bool {
+    let current = current.get(field);
+    let trusted = trusted.get(field);
+    current == trusted || (absent_or_empty_array(current) && absent_or_empty_array(trusted))
+}
+
+fn defaulted_object_identity_matches(current: &Value, trusted: &Value, field: &str) -> bool {
+    let current = current.get(field);
+    let trusted = trusted.get(field);
+    current == trusted || (absent_or_empty_object(current) && absent_or_empty_object(trusted))
+}
+
+fn effective_acp_cwd(row: &Value) -> Option<&Value> {
+    row.get("cwd").or_else(|| row.get("home"))
+}
+
 fn credential_identity_matches(current: &Value, trusted: &Value) -> bool {
     [
         "kind",
@@ -244,9 +271,6 @@ fn credential_identity_matches(current: &Value, trusted: &Value) -> bool {
         "fingerprint",
         "base_url",
         "command",
-        "args",
-        "env",
-        "cwd",
         "home",
         "auth_method",
         "scopes",
@@ -256,6 +280,9 @@ fn credential_identity_matches(current: &Value, trusted: &Value) -> bool {
     ]
     .iter()
     .all(|field| current[*field] == trusted[*field])
+        && defaulted_array_identity_matches(current, trusted, "args")
+        && defaulted_object_identity_matches(current, trusted, "env")
+        && effective_acp_cwd(current) == effective_acp_cwd(trusted)
 }
 
 fn structural_credential_fields(kind: &str) -> &'static [&'static str] {
