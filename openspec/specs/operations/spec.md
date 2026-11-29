@@ -531,7 +531,7 @@ upstreams, not providers.
 
 WHEN running `copy-census`
 THEN the harness SHALL use in-process loopback servers and a process-wide
-benchmark allocator, take no options, and report gross allocator requests and
+benchmark allocator, reject any option, and report gross allocator requests and
 bytes for paired direct and via-gateway batches plus isolated admission-parse
 and provider-build cases. Allocator bytes SHALL NOT be reported as memcpy
 counts.

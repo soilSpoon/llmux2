@@ -549,7 +549,10 @@ const CASES: [EndToEndCase; 5] = [
     },
 ];
 
-pub async fn run(_args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        return Err("copy-census takes no options; see `llmux-bench copy-census --help`".into());
+    }
     print!("{}", census(&CASES, PAIRS).await?);
     Ok(())
 }
@@ -603,6 +606,14 @@ async fn census(cases: &[EndToEndCase], pairs: usize) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn options_are_rejected() {
+        let error = run(&["--requests".to_string(), "5".to_string()])
+            .await
+            .expect_err("copy-census takes no options");
+        assert!(error.to_string().contains("copy-census takes no options"));
+    }
 
     #[test]
     fn padded_chat_body_is_valid_json_at_target_size() {
