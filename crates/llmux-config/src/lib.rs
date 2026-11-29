@@ -174,19 +174,26 @@ impl RuntimeConfig {
     }
 
     /// Whether the requested `name` (canonical or alias; never the
-    /// catch-all) has a free, non-fallback leg that config keeps eligible at
-    /// `now`: its credential does not start disabled and it has not expired.
-    /// Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
-    /// credential) does not change the answer, so a parked model stays
-    /// offered and recovers without a config change.
-    pub fn has_structural_free_leg(&self, name: &str, now: SystemTime) -> bool {
+    /// catch-all) has a free, non-fallback leg that has not expired at `now`
+    /// and whose credential is not disabled in config — unless
+    /// `live_enabled` reports an override re-enabling it until the next
+    /// reload. Runtime parking (cooldown, quota, not-provisioned, a credential
+    /// disabled at runtime) does not change the answer, so a parked model
+    /// stays offered and recovers without a config change.
+    pub fn has_structural_free_leg(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+    ) -> bool {
         self.model_names.get(name).is_some_and(|&index| {
             Some(index) != self.catch_all
                 && self.models[index].deployments.iter().any(|idx| {
                     let dep = &self.deployments[idx.0 as usize];
                     !dep.fallback
                         && dep.billing == Billing::Free
-                        && !self.credential_disabled.contains(&dep.credential)
+                        && (!self.credential_disabled.contains(&dep.credential)
+                            || live_enabled(&dep.credential))
                         && dep.expires_at.is_none_or(|end| now < end)
                 })
         })
@@ -1511,12 +1518,17 @@ billing = "free"
             ("unknown", false),
         ] {
             assert_eq!(
-                config.has_structural_free_leg(name, before),
+                config.has_structural_free_leg(name, before, |_| false),
                 expected,
                 "{name}"
             );
         }
-        assert!(!config.has_structural_free_leg("dated", after), "expired");
+        assert!(
+            !config.has_structural_free_leg("dated", after, |_| false),
+            "expired"
+        );
+        // An override re-enabling a config-disabled credential counts.
+        assert!(config.has_structural_free_leg("off-cred", before, |id| id == "off"));
     }
 
     use super::*;

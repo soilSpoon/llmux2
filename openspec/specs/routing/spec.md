@@ -396,8 +396,9 @@ configured name their policy allows.
 
 Requests from such a key SHALL be admitted only for a requested name
 (canonical or alias, never the catch-all) with at least one free,
-non-fallback deployment that config keeps eligible — its credential does not
-start disabled and it has not expired. Any other name, including one that
+non-fallback deployment that config keeps eligible — it has not expired, and
+its credential does not start disabled unless an admin override has
+re-enabled it until the next reload. Any other name, including one that
 would only reach the catch-all, SHALL get the unknown-model 404
 `model_not_found` before any upstream call, so the requestable set matches
 what `/v1/models` can ever advertise and recomputes on every config load.

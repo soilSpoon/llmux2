@@ -675,7 +675,9 @@ async fn route_request(
     if key_policy.is_some_and(|p| p.free_only)
         && !active
             .config
-            .has_structural_free_leg(&model, SystemTime::now())
+            .has_structural_free_leg(&model, SystemTime::now(), |id| {
+                active.executor.credential_disabled(id) == Some(false)
+            })
     {
         let error = GatewayError::UnknownModel;
         active

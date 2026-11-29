@@ -1386,6 +1386,21 @@ async fn free_only_key_is_offered_exactly_the_models_with_free_capacity() {
     let (status, body) = chat(&gateway, "ci-key", "free-parked").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
+    // A credential disabled in config is a standing decision, but an admin
+    // override that re-enables it until the next reload re-offers the model.
+    set_disabled(&gateway, "off-cred", false).await;
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        [
+            "free-alias",
+            "free-off-cred",
+            "free-parked",
+            "free-servable"
+        ]
+    );
+    let (status, body) = chat(&gateway, "ci-key", "free-off-cred").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     // Keys without the flag keep routing billed and catch-all names.
     for model in ["billed-only", "unlisted/model"] {
         let (status, body) = chat(&gateway, "owner-key", model).await;
