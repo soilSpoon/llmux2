@@ -201,6 +201,7 @@ fn deployment(config: &ProbeConfig) -> Deployment {
         shared_quota: None,
         timeout: config.total_timeout,
         max_context: None,
+        nonstream_max_output_tokens: None,
         expires_at: None,
         priority_boost: None,
         priority_boost_until: None,
