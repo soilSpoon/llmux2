@@ -295,11 +295,15 @@ struct UsageKey {
     scope_id: String,
     start_ms: u64,
     end_ms: u64,
+    cutoff_ms: u64,
 }
 
 struct ScopeUsage {
     start_ms: u64,
     end_ms: u64,
+    /// The window's unshifted start: coverage needs a send at or before it,
+    /// even though a sliding window counts only from the next millisecond.
+    cutoff_ms: u64,
     used: u64,
     /// Earliest leg send by any deployment drawing on the scope: the log
     /// covers the window for this scope only when it predates the start.
@@ -325,6 +329,7 @@ impl UsagePlan {
                 plan.counters.push(ScopeUsage {
                     start_ms: key.start_ms,
                     end_ms: key.end_ms,
+                    cutoff_ms: key.cutoff_ms,
                     used: 0,
                     first_ts: None,
                 });
@@ -1274,7 +1279,7 @@ fn fill_window_usage(window: &mut QuotaWindowOut, log: Option<&LogData>, now: Of
     };
     window.used_units = Some(usage.used);
     window.usage_source = Some("request_log");
-    let full_coverage = usage.first_ts.is_some_and(|first| first <= usage.start_ms);
+    let full_coverage = usage.first_ts.is_some_and(|first| first <= usage.cutoff_ms);
     if full_coverage {
         window.remaining_units = Some(window.max.saturating_sub(usage.used));
         window.confidence = "configured_limit; request-unit usage reconstructed from a full window of request_log, assuming no writer drops".into();
@@ -1294,6 +1299,7 @@ fn usage_key(window: &QuotaWindowOut, now: OffsetDateTime) -> Option<UsageKey> {
         scope_id: window.scope_id.clone(),
         start_ms: unix_ms(start).saturating_add(shift),
         end_ms: unix_ms(end).saturating_add(shift),
+        cutoff_ms: unix_ms(start),
     })
 }
 

@@ -1217,6 +1217,15 @@ quota = {{ rpm = 10 }}
     let window = &row(&rows, "edge-model")["quotaWindows"][0];
     assert_eq!(window["usedUnits"], 1);
     assert_eq!(window["remainingUnits"], 9);
+
+    // The scope's only send is the window's first included millisecond
+    // (now - span + 1 ms): it counts, but nothing shows the log reached back
+    // to the window start, so remaining stays unknown.
+    let partial = "{\"ts_ms\":1795694340001,\"model\":\"edge-model\",\"attempts\":1,\"legs\":[{\"deployment\":\"edge-leg\",\"outcome\":\"routed\"}],\"latency_ms\":0,\"outcome\":\"routed\"}\n";
+    let rows = export_rows(&config, Some(partial), None, "2026-11-26T12:00:00Z");
+    let window = &row(&rows, "edge-model")["quotaWindows"][0];
+    assert_eq!(window["usedUnits"], 1);
+    assert_eq!(window["remainingUnits"], Value::Null);
 }
 
 #[test]
