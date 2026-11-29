@@ -1145,3 +1145,209 @@ shared_quota = "daily-free"
     );
     assert!(!stderr.contains("LLMUX_TEST_UPSTREAM_KEY"));
 }
+
+#[test]
+fn export_upstream_quota_bounds_fingerprint_buckets() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "busy-model"
+
+[[models.deployments]]
+id = "busy-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "busy-upstream"
+"#
+    );
+    // 64 + 10 distinct valid fingerprints, in first-seen order.
+    let log: String = (0..74u64)
+        .map(|i| {
+            format!(
+                "{{\"ts_ms\":{},\"client_key\":\"key_{i:016x}\",\"model\":\"busy-model\",\"attempts\":0,\"legs\":[],\"latency_ms\":1,\"outcome\":\"error\",\"error_kind\":\"all_candidates_exhausted\"}}\n",
+                1_795_690_800_000 + i
+            )
+        })
+        .collect();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let busy = row(&rows, "busy-model");
+    let buckets = busy["trafficBreakdown"].as_array().unwrap();
+    assert!(buckets.len() <= 65, "{} fingerprint buckets", buckets.len());
+    let total: u64 = buckets
+        .iter()
+        .map(|bucket| bucket["attemptedUnits24h"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 74);
+    assert_eq!(busy["attemptedUnits24h"], 74);
+    let other = buckets
+        .iter()
+        .find(|bucket| bucket["clientKeyFingerprint"] == "other")
+        .expect("overflow bucket");
+    assert_eq!(other["attemptedUnits24h"], 10);
+    // First-seen fingerprints keep their own buckets.
+    assert!(buckets
+        .iter()
+        .any(|bucket| bucket["clientKeyFingerprint"] == "key_0000000000000000"));
+    assert!(!buckets
+        .iter()
+        .any(|bucket| bucket["clientKeyFingerprint"] == "key_0000000000000040"));
+}
+
+#[test]
+fn export_upstream_quota_sliding_window_includes_a_send_at_now() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "edge-model"
+
+[[models.deployments]]
+id = "edge-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "edge-upstream"
+quota = {{ rpm = 10 }}
+"#
+    );
+    let log = [
+        leg_send(1_795_694_339_000, "edge-model", "edge-leg"),
+        "{\"ts_ms\":1795694400000,\"model\":\"edge-model\",\"attempts\":1,\"legs\":[{\"deployment\":\"edge-leg\",\"outcome\":\"routed\"}],\"latency_ms\":0,\"outcome\":\"routed\"}\n".into(),
+    ]
+    .concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let window = &row(&rows, "edge-model")["quotaWindows"][0];
+    assert_eq!(window["usedUnits"], 1);
+    assert_eq!(window["remainingUnits"], 9);
+}
+
+#[test]
+fn export_upstream_quota_never_echoes_hostile_input() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "hostile-model"
+
+[[models.deployments]]
+id = "hostile-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "hostile-upstream"
+"#
+    );
+    let markers = [
+        "example-client-secret-plaintext",
+        "example-error-kind-secret",
+        "example-ts-secret",
+        "example-traffic-secret",
+        "example-runtime-secret",
+    ];
+    let assert_clean = |out: &Output| {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for marker in markers {
+            assert!(!text.contains(marker), "{marker} leaked: {text}");
+        }
+    };
+
+    let log = "{\"ts_ms\":1795690800000,\"client_key\":\"example-client-secret-plaintext\",\"model\":\"hostile-model\",\"attempts\":0,\"legs\":[],\"latency_ms\":1,\"outcome\":\"error\",\"error_kind\":\"example-error-kind-secret\"}\n";
+    let out = export_upstream(&config, Some(log), None, "2026-11-26T12:00:00Z");
+    assert_clean(&out);
+    assert!(out.status.success());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hostile = row(body["rows"].as_array().unwrap(), "hostile-model");
+    assert_eq!(hostile["lastErrorKind"], "unknown");
+    assert_eq!(
+        hostile["trafficBreakdown"][0]["clientKeyFingerprint"],
+        "invalid"
+    );
+
+    // Typed-field errors must not quote the offending value.
+    let bad_line = "{\"ts_ms\":\"example-ts-secret\",\"model\":\"hostile-model\"}\n";
+    let out = export_upstream(&config, Some(bad_line), None, "2026-11-26T12:00:00Z");
+    assert_clean(&out);
+    assert!(!out.status.success());
+    let out = export_upstream(
+        &config,
+        None,
+        Some(r#"{"deployments":[{"id":"hostile-leg","disabled":"example-runtime-secret"}]}"#),
+        "2026-11-26T12:00:00Z",
+    );
+    assert_clean(&out);
+    assert!(!out.status.success());
+
+    let dir = tempfile::tempdir().unwrap();
+    for mapping in [
+        r#"{"example-traffic-secret":{"source":"x"}}"#,
+        r#"{"example-traffic-secret":"internal"}"#,
+        r#"{"key_5f6cfe5187aeea01":7,"example-traffic-secret":7}"#,
+    ] {
+        let path = dir.path().join("traffic.json");
+        std::fs::write(&path, mapping).unwrap();
+        let out = export_upstream_with(
+            &config,
+            None,
+            None,
+            "2026-11-26T12:00:00Z",
+            &["--traffic-classes", path.to_str().unwrap()],
+        );
+        assert_clean(&out);
+        assert!(!out.status.success(), "{mapping} was accepted");
+    }
+}
+
+#[test]
+fn export_upstream_quota_requires_base_url_without_a_provider_default() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "urlless-model"
+
+[[models.deployments]]
+id = "urlless-leg"
+credential = "cred"
+upstream_model = "urlless-upstream"
+"#
+    );
+    let out = export_upstream(&config, None, None, "2026-11-26T12:00:00Z");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "missing base_url was accepted");
+    assert!(
+        stderr.contains("deployment requires base_url"),
+        "unexpected error: {stderr}"
+    );
+}
+
+#[test]
+fn export_upstream_quota_floors_fixed_windows_before_their_anchor() {
+    // The anchor is a day ahead of `--now`; the covering window is two spans
+    // back (floored), not one (truncated toward zero).
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[shared_quotas]]
+name = "future-anchor"
+fixed = [ {{ unit = "requests", max = 5, span_secs = 86400, anchor = "2026-11-27T00:00:00.500Z" }} ]
+
+[[models]]
+name = "early-model"
+
+[[models.deployments]]
+id = "early-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "early-upstream"
+shared_quota = "future-anchor"
+"#
+    );
+    let log = [
+        leg_send(1_795_561_200_000, "early-model", "early-leg"),
+        leg_send(1_795_608_000_000, "early-model", "early-leg"),
+    ]
+    .concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T00:00:00.250Z");
+    let window = &row(&rows, "early-model")["quotaWindows"][0];
+    assert_eq!(window["resetAt"], "2026-11-26T00:00:00.5Z");
+    assert_eq!(window["usedUnits"], 1);
+    assert_eq!(window["remainingUnits"], 4);
+}
