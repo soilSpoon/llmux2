@@ -282,11 +282,15 @@ async fn owned_subscription_legs_serve_only_opted_in_free_only_keys() {
     );
 
     // Neither a free-only probe key nor the per-request free-only header can
-    // reach an owned leg: both fail without any upstream call.
+    // reach an owned leg: both fail without any upstream call. The probe key
+    // has no leg this request may use, so the model is unknown to it (404),
+    // the same answer `/v1/models` gives by omitting it.
     assert_eq!(
         chat(&gateway, "probe-key", "claude-opus-5.5", false).await,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::NOT_FOUND
     );
+    // The plain owner key is not a free-only policy, so the header only closes
+    // owned legs at routing time: the refusal stays the executor's 429.
     assert_eq!(
         chat(&gateway, "owner-key", "claude-opus-5.5", true).await,
         StatusCode::TOO_MANY_REQUESTS
@@ -294,10 +298,11 @@ async fn owned_subscription_legs_serve_only_opted_in_free_only_keys() {
     assert!(seen(&state).is_empty(), "no upstream call");
 
     // The exception never crosses model identity: an owned 5.5 leg does not
-    // serve a request for sonnet 5, whose only leg is billed.
+    // serve a request for sonnet 5, whose only leg is billed. That model is
+    // not offered to this key at all, so it is unknown rather than exhausted.
     assert_eq!(
         chat(&gateway, "ci-key", "claude-sonnet-5", false).await,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::NOT_FOUND
     );
     assert!(seen(&state).is_empty(), "no upstream call");
 
@@ -306,6 +311,15 @@ async fn owned_subscription_legs_serve_only_opted_in_free_only_keys() {
         StatusCode::OK
     );
     assert_eq!(seen(&state), ["claude-opus-5-5-low"]);
+
+    // A plain key may spend the owner's own subscription without an opt-in: an
+    // owned leg is not free capacity, and a plain key may already use billed
+    // legs. The opt-in exists to widen a *free-only* key, not to gate the
+    // owner's own key.
+    assert_eq!(
+        chat(&gateway, "owner-key", "claude-opus-5.5", false).await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -446,14 +460,16 @@ async fn an_explicit_free_only_header_overrides_the_keys_owned_subscription_opt_
         names(listed_with(&gateway, "owner-key", Some("true")).await),
         Vec::<String>::new()
     );
-    // ...and never reaches the subscription upstream.
+    // ...and never reaches the subscription upstream. With owned legs closed,
+    // the opted-in key has no leg these models may use, so they are unknown to
+    // it (404) rather than a retryable 429.
     assert_eq!(
         send(&gateway, "ci-key", "claude-opus-5.5", Some("true"), false).await,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
         send(&gateway, "ci-key", "claude-sonnet-4.6", Some("true"), true).await,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::NOT_FOUND
     );
     assert!(seen(&state).is_empty(), "no upstream call");
 

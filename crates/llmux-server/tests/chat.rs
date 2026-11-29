@@ -818,8 +818,10 @@ async fn model_discovery_lists_exact_routable_ids_and_requires_authentication() 
     assert_eq!(
         list,
         json!({"object": "list", "data": [
-            {"id":"alias","object":"model","created":0,"owned_by":"llmux2","billing":"billed"},
-            {"id":"shared","object":"model","created":0,"owned_by":"llmux2","billing":"billed"}
+            // `root` names the canonical model an alias routes to, so clients
+            // (the synthetic probe's budget) can tell spellings of one route apart.
+            {"id":"alias","object":"model","created":0,"owned_by":"llmux2","billing":"billed","root":"shared"},
+            {"id":"shared","object":"model","created":0,"owned_by":"llmux2","billing":"billed","root":"shared"}
         ]})
     );
     assert_eq!(fixture.counts(), [0, 0]);

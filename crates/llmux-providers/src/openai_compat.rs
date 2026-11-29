@@ -661,7 +661,7 @@ impl ProviderAdapter for OpenAiCompat {
             ))
         } else {
             let body = collect(body).await?;
-            if let Some(error) = embedded_error(&body, &parts.headers, SystemTime::now()) {
+            if let Some(error) = embedded_error(&body, &parts.headers, SystemTime::now(), None) {
                 return Err(error);
             }
             let body = match req.format {
@@ -821,7 +821,24 @@ pub(crate) fn classify_error(
     now: SystemTime,
 ) -> UpstreamError {
     let details = error_details(&body);
-    classify_error_details(status, headers, body, now, &details)
+    classify_error_details(status, headers, body, now, &details, None)
+}
+
+/// Classify an error frame that arrived after the response headers.
+///
+/// `received` is when those headers arrived. Header hints (`Retry-After`,
+/// `retry-after-ms`, `x-ratelimit-reset*`) are stated against that instant, so
+/// they are measured from it; hints the body carries are measured from the
+/// frame. Either way the resolved wait is what is left at `now`.
+pub(crate) fn classify_stream_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: Bytes,
+    now: SystemTime,
+    received: SystemTime,
+) -> UpstreamError {
+    let details = error_details(&body);
+    classify_error_details(status, headers, body, now, &details, Some(received))
 }
 
 fn gemini_quota(details: &serde_json::Value) -> (bool, Option<Duration>) {
@@ -886,7 +903,33 @@ fn classify_error_details(
     body: Bytes,
     now: SystemTime,
     details: &serde_json::Value,
+    late: Option<SystemTime>,
 ) -> UpstreamError {
+    // A late frame's header hints count from when the headers arrived.
+    let hint_now = late.unwrap_or(now);
+    let elapsed = now.duration_since(hint_now).unwrap_or_default();
+    // An absolute value parsed against `hint_now` names the same instant, so
+    // subtracting the elapsed time leaves the true remainder. A family whose
+    // window already ended is skipped in favour of a later one that still
+    // runs, and leaves zero only when no family has anything left: zero means
+    // free to retry now, while no hint at all would start a fresh backoff.
+    let header_hint = |waits: [Option<Duration>; 4]| {
+        // A direct error keeps the original precedence, zero included: an
+        // explicit `Retry-After: 0` means retry now, not "look at another
+        // header". Only a late frame treats zero as an expired window.
+        if late.is_none() {
+            return waits.into_iter().flatten().next();
+        }
+        let mut expired = false;
+        for wait in waits.into_iter().flatten() {
+            let left = wait.saturating_sub(elapsed);
+            if !left.is_zero() {
+                return Some(left);
+            }
+            expired = true;
+        }
+        expired.then_some(Duration::ZERO)
+    };
     let code = details
         .get("code")
         .and_then(serde_json::Value::as_str)
@@ -939,24 +982,24 @@ fn classify_error_details(
     } else {
         None
     };
-    let wait_raw = free_allowance_reset
-        .or(gemini_wait)
-        .or_else(|| retry_after_cap(headers, now))
-        .or_else(|| {
-            header_text(headers, "retry-after-ms")?
-                .parse::<f64>()
-                .ok()
+    let wait_raw = free_allowance_reset.or(gemini_wait).or_else(|| {
+        header_hint([
+            retry_after_cap(headers, hint_now),
+            header_text(headers, "retry-after-ms")
+                .and_then(|value| value.parse::<f64>().ok())
                 .filter(|n| n.is_finite() && *n >= 0.0)
-                .map(|n| Duration::from_secs_f64((n / 1000.0).min(MAX_RESET_HINT.as_secs_f64())))
-        })
-        .or_else(|| match scope {
-            Scope::Requests => header_text(headers, LIMIT_RESET_REQUESTS).and_then(parse_duration),
-            Scope::Tokens => header_text(headers, LIMIT_RESET_TOKENS).and_then(parse_duration),
-            Scope::Unknown => None,
-        })
-        .or_else(|| {
-            header_text(headers, GENERIC_RESET).and_then(|value| parse_reset_value(value, now))
-        });
+                .map(|n| Duration::from_secs_f64((n / 1000.0).min(MAX_RESET_HINT.as_secs_f64()))),
+            match scope {
+                Scope::Requests => {
+                    header_text(headers, LIMIT_RESET_REQUESTS).and_then(parse_duration)
+                }
+                Scope::Tokens => header_text(headers, LIMIT_RESET_TOKENS).and_then(parse_duration),
+                Scope::Unknown => None,
+            },
+            header_text(headers, GENERIC_RESET)
+                .and_then(|value| parse_reset_value(value, hint_now)),
+        ])
+    });
     // For Runcrate's weekly allowance, only the exact free_tier.resets_at
     // timestamp is quota evidence. Generic retry hints belong to transient
     // throttling and must not shorten the weekly boundary.
@@ -1174,7 +1217,12 @@ struct ResponseEnvelope<'a> {
     choices: Option<&'a RawValue>,
 }
 
-fn embedded_error(body: &Bytes, headers: &HeaderMap, now: SystemTime) -> Option<UpstreamError> {
+fn embedded_error(
+    body: &Bytes,
+    headers: &HeaderMap,
+    now: SystemTime,
+    received: Option<SystemTime>,
+) -> Option<UpstreamError> {
     // Normal completions only pay for a byte scan; suspect envelopes borrow raw fields.
     if memchr::memmem::find(body, b"\"error\"").is_none() && !body.contains(&b'\\') {
         return None;
@@ -1219,19 +1267,30 @@ fn embedded_error(body: &Bytes, headers: &HeaderMap, now: SystemTime) -> Option<
             }
         });
     Some(classify_error_details(
-        status, headers, bounded, now, &details,
+        status, headers, bounded, now, &details, received,
     ))
 }
 
 fn without_stream_errors(
     headers: HeaderMap,
+    stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
+    without_stream_errors_at(headers, stream, SystemTime::now())
+}
+
+/// `without_stream_errors` with the instant the response headers arrived,
+/// which the retry hints are measured from.
+fn without_stream_errors_at(
+    headers: HeaderMap,
     mut stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    received: SystemTime,
 ) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
     Box::pin(async_stream::try_stream! {
-        let now = SystemTime::now();
         while let Some(event) = stream.next().await {
             let event = event?;
-            if let Some(error) = stream_frame_error(&event.data, &headers, now) {
+            let now = SystemTime::now();
+            // The headers arrived at `received`; hint headers count from then.
+            if let Some(error) = stream_frame_error(&event.data, &headers, now, Some(received)) {
                 Err(error)?;
             }
             yield event;
@@ -1246,7 +1305,12 @@ fn without_stream_errors(
 /// is quota exhausted, and an explicit client status stays terminal. A frame
 /// with no classifiable client status is a server error so the attempt can
 /// fail over instead of committing an empty 200.
-fn stream_frame_error(data: &str, headers: &HeaderMap, now: SystemTime) -> Option<UpstreamError> {
+fn stream_frame_error(
+    data: &str,
+    headers: &HeaderMap,
+    now: SystemTime,
+    received: Option<SystemTime>,
+) -> Option<UpstreamError> {
     if data == sse::DONE {
         return None;
     }
@@ -1267,7 +1331,7 @@ fn stream_frame_error(data: &str, headers: &HeaderMap, now: SystemTime) -> Optio
         return None;
     }
     let body = Bytes::from(serde_json::to_vec(&serde_json::json!({"error": error})).ok()?);
-    let classified = embedded_error(&body, headers, now).unwrap_or_else(bad_gateway);
+    let classified = embedded_error(&body, headers, now, received).unwrap_or_else(bad_gateway);
     Some(match classified {
         UpstreamError::BadRequest { status, .. }
             if status == StatusCode::BAD_REQUEST && explicit_error_status(error).is_none() =>
@@ -2500,7 +2564,7 @@ mod tests {
                 r#"{{"error":{{"padding":"{}",{details}}}}}"#,
                 "x".repeat(MAX_ERROR_BYTES)
             ));
-            let error = embedded_error(&body, &headers, now).unwrap();
+            let error = embedded_error(&body, &headers, now, None).unwrap();
             assert_eq!(error.kind(), expected);
             if let UpstreamError::BadRequest { body: stored, .. } = error {
                 assert_eq!(stored.len(), MAX_ERROR_BYTES);
@@ -2518,6 +2582,7 @@ mod tests {
             r#"{"id":"chatcmpl-keepalive","choices":[],"error":{"message":"rate limit - [429]: RESOURCE_EXHAUSTED","type":"rate_limit_error","code":429}}"#,
             &headers,
             now,
+            None,
         )
         .unwrap();
         assert!(
@@ -2528,6 +2593,7 @@ mod tests {
                 r#"{"error":{"message":"quota exhausted","type":"insufficient_quota"}}"#,
                 &HeaderMap::new(),
                 now,
+                None,
             )
             .unwrap(),
             UpstreamError::QuotaExhausted { .. }
@@ -2537,6 +2603,7 @@ mod tests {
                 r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#,
                 &HeaderMap::new(),
                 now,
+                None,
             )
             .unwrap(),
             UpstreamError::Server {
@@ -2548,6 +2615,7 @@ mod tests {
                 r#"{"error":{"status":400,"message":"bad input","type":"invalid_request_error"}}"#,
                 &HeaderMap::new(),
                 now,
+                None,
             )
             .unwrap(),
             UpstreamError::BadRequest {
@@ -2562,10 +2630,229 @@ mod tests {
             r#"{"id":"chunk-1"}"#,
         ] {
             assert!(
-                stream_frame_error(raw, &HeaderMap::new(), now).is_none(),
+                stream_frame_error(raw, &HeaderMap::new(), now, None).is_none(),
                 "{raw}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_retry_after_date_is_measured_when_the_error_arrives() {
+        use futures_util::StreamExt;
+
+        // An HTTP-date `Retry-After` is an absolute deadline. A stream that
+        // runs for a while before its 429 must park only for what is left of
+        // the window, not for the window measured at stream start.
+        let reset = SystemTime::now() + Duration::from_secs(6);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&httpdate::fmt_http_date(reset)).unwrap(),
+        );
+        let mut stream = without_stream_errors(
+            headers,
+            Box::pin(async_stream::stream! {
+                yield Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[{"delta":{"content":"hi"}}]}"#.to_owned(),
+                });
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                yield Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[],"error":{"message":"rate limit","type":"rate_limit_error","code":429}}"#.to_owned(),
+                });
+            }),
+        );
+        let mut seen = 0;
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(_)) => seen += 1,
+                Some(Err(error)) => break error,
+                None => panic!("stream ended without the error frame"),
+            }
+        };
+        assert_eq!(seen, 1, "the committed chunk must still reach the client");
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected the provider's hint, got {error:?}");
+        };
+        assert!(
+            wait < Duration::from_secs(5),
+            "parked {wait:?}: the date was measured at stream start, not when the 429 arrived"
+        );
+    }
+
+    /// The error a late frame produces, with the headers read at `received`.
+    async fn late_error(
+        headers: HeaderMap,
+        received: SystemTime,
+        data: &'static str,
+    ) -> UpstreamError {
+        use futures_util::StreamExt;
+        let stream: BoxStream<'static, Result<SseEvent, UpstreamError>> =
+            Box::pin(futures_util::stream::iter([Ok(SseEvent {
+                event: None,
+                data: data.to_owned(),
+            })]));
+        let mut stream = without_stream_errors_at(headers, stream, received);
+        while let Some(item) = stream.next().await {
+            if let Err(error) = item {
+                return error;
+            }
+        }
+        panic!("the frame was not classified as an error");
+    }
+
+    const RATE_LIMIT_FRAME: &str =
+        r#"{"choices":[],"error":{"message":"rate limit","type":"rate_limit_error","code":429}}"#;
+
+    async fn late_error_wait(headers: HeaderMap, received: SystemTime) -> Option<Duration> {
+        match late_error(headers, received, RATE_LIMIT_FRAME).await {
+            UpstreamError::RateLimited { retry_after } => retry_after,
+            other => panic!("expected a rate limit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_stream_hint_keeps_valid_delta_and_generic_windows() {
+        let now = SystemTime::now();
+        // `retry-after-ms` is a delta from receipt and still valid.
+        let mut millis = HeaderMap::new();
+        millis.insert("retry-after-ms", HeaderValue::from_static("5000"));
+        let wait = late_error_wait(millis, now).await.unwrap();
+        assert!(
+            wait >= Duration::from_secs(4) && wait <= Duration::from_secs(5),
+            "retry-after-ms hint lost: {wait:?}"
+        );
+        // A unix-timestamp `x-ratelimit-reset` stays valid until its instant.
+        let epoch = (now + Duration::from_secs(30))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut generic = HeaderMap::new();
+        generic.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_str(&epoch.to_string()).unwrap(),
+        );
+        let wait = late_error_wait(generic, now).await.unwrap();
+        assert!(
+            wait >= Duration::from_secs(28) && wait <= Duration::from_secs(30),
+            "absolute reset hint lost: {wait:?}"
+        );
+        // A window that already ended is not restarted and does not become a
+        // fresh strike backoff: nothing is left to wait for.
+        let mut expired = HeaderMap::new();
+        expired.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        assert_eq!(
+            late_error_wait(expired, now - Duration::from_secs(65)).await,
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn an_immediate_retry_hint_wins_over_a_later_reset() {
+        let now = SystemTime::now();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("0"));
+        headers.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("40s"),
+        );
+        let error = classify_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Bytes::from_static(
+                br#"{"error":{"message":"requests per minute exceeded","type":"rate_limit_error"}}"#,
+            ),
+            now,
+        );
+        assert!(
+            matches!(error, UpstreamError::RateLimited { retry_after: Some(wait) } if wait.is_zero()),
+            "an immediate retry hint became a cooldown: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_hint_does_not_mask_a_live_one() {
+        let now = SystemTime::now();
+        // `Retry-After` has run out, but the scoped request window has not:
+        // the live reset must still park the account.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+        headers.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("40s"),
+        );
+        // The body names the requests scope, which is what selects the scoped
+        // reset header.
+        let error = late_error(
+            headers,
+            now - Duration::from_secs(30),
+            r#"{"choices":[],"error":{"message":"requests per minute exceeded","type":"rate_limit_error","code":429}}"#,
+        )
+        .await;
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected the live reset, got {error:?}");
+        };
+        assert!(
+            wait >= Duration::from_secs(8) && wait <= Duration::from_secs(10),
+            "a live reset was masked by an expired hint: {wait:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_quota_error_parks_only_for_the_rest_of_the_window() {
+        let now = SystemTime::now();
+        // The headers asked for 60 s and the quota frame arrives 30 s later: the
+        // account may park only for the 30 s that are left.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        let error = late_error(
+            headers,
+            now - Duration::from_secs(30),
+            r#"{"choices":[],"error":{"message":"quota exhausted","type":"insufficient_quota","code":429}}"#,
+        )
+        .await;
+        let UpstreamError::QuotaExhausted {
+            reset_at: Some(reset),
+        } = error
+        else {
+            panic!("expected a quota error with its reset, got {error:?}");
+        };
+        let wait = reset.duration_since(now).unwrap_or_default();
+        assert!(
+            wait <= Duration::from_secs(31),
+            "quota reset restarted the window: {wait:?} left"
+        );
+        assert!(wait >= Duration::from_secs(28), "reset too early: {wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_body_retry_delay_is_measured_from_the_frame() {
+        let now = SystemTime::now();
+        // Gemini's `RetryInfo.retryDelay` lives in the error body, so it counts
+        // from the frame and must not be shortened by the time before it.
+        let error = late_error(
+            HeaderMap::new(),
+            now - Duration::from_secs(30),
+            r#"{"choices":[],"error":{"message":"rate limit","type":"rate_limit_error","code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"45s"}]}}"#,
+        )
+        .await;
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected the body's delay, got {error:?}");
+        };
+        assert!(
+            wait >= Duration::from_secs(44) && wait <= Duration::from_secs(45),
+            "body delay was shortened: {wait:?}"
+        );
     }
 
     #[test]
@@ -2581,7 +2868,8 @@ mod tests {
             r#"{"message":"error"}"#,
         ] {
             assert!(
-                embedded_error(&Bytes::copy_from_slice(raw.as_bytes()), &headers, now).is_none()
+                embedded_error(&Bytes::copy_from_slice(raw.as_bytes()), &headers, now, None)
+                    .is_none()
             );
         }
         for (raw, kind) in [
@@ -2608,7 +2896,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                embedded_error(&Bytes::copy_from_slice(raw.as_bytes()), &headers, now)
+                embedded_error(&Bytes::copy_from_slice(raw.as_bytes()), &headers, now, None)
                     .unwrap()
                     .kind(),
                 kind,

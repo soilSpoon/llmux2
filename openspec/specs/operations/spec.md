@@ -150,7 +150,7 @@ SHALL distinguish pre-send policy skips (`free_only_billed` and
 and the exact admission
 limit when one is known (`rpm_limited`, `rph_limited`, `rpd_limited`, `tpm_limited`,
 `tpd_limited`, `fixed_request_quota`, `fixed_token_quota`,
-`concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
+`observed_quota`, `concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
 with one entry per upstream send, in send order — including each body
 repaired and resent to the same deployment — naming that leg's
 deployment ID and provider and its outcome — `routed` when the leg served
@@ -169,11 +169,32 @@ authenticated key (`ci_buyer_shaped`, `synthetic_probe`, `internal`, or
 `unknown`; unclassified authenticated keys are `unknown`), the count of image inputs in the inbound
 request, and — when the upstream supplies one — the provider-side request ID
 (such as an Anthropic `msg_`/`req_` ID) so a provider flag can be matched by
-ID rather than timestamp alone. Optional fields SHALL be omitted rather than
+ID rather than timestamp alone. When the selected upstream response supplies
+token accounting, the record SHALL carry a `usage` object with the counters
+that are actually present: `input_tokens`, `output_tokens`,
+`cached_input_tokens`, and `cache_creation_input_tokens`. OpenAI-compatible
+`prompt_tokens`/`completion_tokens` and `prompt_tokens_details.cached_tokens`
+SHALL normalize onto those names, as SHALL Anthropic `input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, and
+`cache_creation_input_tokens`. `input_tokens` SHALL mean total input,
+cache reads and cache writes included (the OpenAI `prompt_tokens` meaning), so
+an Anthropic usage object's `input_tokens` SHALL have its cache counters added
+and the same upstream usage logs the same counters whichever client format
+the response was converted to. Missing counters SHALL be omitted rather than
+invented as zero. Known gap: the counters are read from the response as the
+client receives it. Where a provider wire-format conversion withholds usage
+(a Chat Completions stream without `stream_options.include_usage`), drops cache
+details (OpenAI-compatible usage served as Messages or Responses), or fills in
+compatibility zeros (Messages envelopes), the record shows that converted
+usage. Closing the gap needs provider-reported usage carried as adapter
+metadata before conversion. For a streaming response, usage is only knowable after the
+upstream stream is consumed, so the gateway SHALL defer that request record
+until end-of-stream, the first upstream stream error, or cancellation, while
+leaving the response bytes unchanged. Optional fields SHALL be omitted rather than
 written as null, and the file SHALL be
 created on startup, failing startup when it cannot be opened. Records SHALL
-contain no credentials or request bodies. When `server.request_log` is
-unset, no file is written.
+contain no credentials, request bodies, prompts, or response bodies. When
+`server.request_log` is unset, no file is written.
 
 #### Scenario: Failed request still recorded
 - WHEN a request exhausts every candidate
@@ -186,6 +207,18 @@ unset, no file is written.
 #### Scenario: Provider flag traced by upstream ID
 - WHEN an upstream response carries `anthropic-request-id`, `x-request-id` or `request-id`, or a provider-owned body carries `id` or `request_id` (including in an error body)
 - THEN the record includes it as `upstream_request_id`, on success and on failure, preferring the header id when both differ.
+
+#### Scenario: Completion usage recorded without response content
+- WHEN a successful non-streaming response carries OpenAI-compatible usage with cached-token details
+- THEN the record includes normalized numeric token counters and no prompt or response content.
+
+#### Scenario: Anthropic input counted the same for every client format
+- WHEN one Anthropic upstream usage reaches the record as a native Messages usage object and as its Chat Completions conversion
+- THEN both records carry the same `input_tokens` (input plus cache reads and writes), `cached_input_tokens`, and `cache_creation_input_tokens`.
+
+#### Scenario: Stream usage recorded after consumption
+- WHEN a successful stream emits usage in a final usage event and the client consumes or drops the stream
+- THEN the record is written when the stream ends, errors, or is dropped, merging partial Anthropic usage events and omitting counters the upstream never supplied.
 
 #### Scenario: No attempts made
 - WHEN every candidate is cooling or limited before any attempt
@@ -389,11 +422,18 @@ WHEN healthz, the models route, or a probed model returns a non-2xx answer
 THEN the run exits 1 and the JSON report names the failing check with its
 status, so the failed unit is visible in the journal.
 
-The state file SHALL also accumulate a consecutive-failure streak per probed
-model; a success clears it, and a key-restricted model leaves no evidence
-either way. A model whose streak reaches `--dead-after` (default 2) of status
-404 — a deterministic upstream refusal — SHALL be listed under `dead` in the
-report, and `--dead-file PATH` SHALL write those names as a JSON array for
+Each unit's state file SHALL also accumulate a consecutive-failure streak
+per lane (canonical `root`); a success or recent buyer success clears it, and
+a key-restricted model leaves no evidence either way. Every probe also
+publishes the lane's latest observation (time and resulting 404 count) to the
+shared budget ledger (below), and a unit SHALL adopt an observation newer than
+the last one it folded in, so evidence another unit gathered — a recovery or
+a 404 — reaches a unit whose budget skipped the lane. A streak kept under a
+name the current catalog routes to a different root SHALL be dropped, not
+moved to that root, because it described a route that no longer exists. A lane whose streak
+reaches `--dead-after` (default 2) of status 404 — a deterministic upstream
+refusal — and that buyers have not just used SHALL be listed by its canonical
+name under `dead` in the report, and `--dead-file PATH` SHALL write those names as a JSON array for
 `llmux-import --exclude-models`. Transient statuses such as 429 cooldowns or
 502 upstream errors SHALL never count toward dead.
 
@@ -403,6 +443,61 @@ WHEN a model's last `--dead-after` probes all returned 404
 THEN it appears in the report's `dead` list and in `--dead-file`, so the next
 import drops it rather than advertising it in `/v1/models`.
 
+Synthetic inference SHALL be the last resort for liveness evidence, because
+each probe spends the same scarce free quota buyers use. Before each chat
+probe the run SHALL consult, in order: (1) passive buyer evidence — a
+`routed` record for that model in the gateway request log (`--request-log`,
+default `$HOME/llmux2/logs/requests.jsonl`, tail only) within
+`--recent-success-minutes` (default 60; 0 disables), excluding records that
+fall inside the probe's own recorded request windows; (2) a park the gateway
+announced — a 429 with `Retry-After` recorded as `parked_until_ms` in the
+state file; (3) a per-lane budget of `--daily-cap` probes (default 4; 0
+disables) in any rolling 24 hours, spaced 24h/cap apart with five minutes of
+timer slack. A lane is the catalog's canonical `root` (the advertised id when
+`root` is absent), so aliases of one route share its budget and buyer
+evidence. Budgets SHALL live in one ledger (`--budget-file`, default
+`probe-budget.json` beside `--state-file`) held under an exclusive lock for
+the run, so the hourly probe and the sweep share one allowance and neither
+counts the other's requests as buyer evidence. A skipped lane SHALL be reported `ok` with `skipped` set to
+`recent_success`, `parked`, or `daily_cap` and the evidence that decided it
+(`last_success_ms`, `parked_until_ms`, or `probes_24h`/`next_allowed_ms`),
+and SHALL send no request. Recent buyer success SHALL also clear the lane's
+404 streak. The defaults apply without unit changes, so a deployed binary
+honours the budget under the existing timer.
+
+#### Scenario: A lane buyers just used is not probed
+
+WHEN the request log holds a routed buyer request for a pinned model from
+ten minutes ago
+THEN the run sends no chat probe for it and reports
+`skipped = "recent_success"` with that request's timestamp.
+
+#### Scenario: The hourly timer spends at most the daily cap
+
+WHEN the hourly unit probes an idle lane under the default cap of 4
+THEN the next run within six hours reports `skipped = "daily_cap"` instead of
+probing, and the lane is probed at most four times in any 24 hours.
+
+#### Scenario: The sweep cannot spend what the hourly probe already spent
+
+WHEN the hourly probe spent a lane's slot and the sweep runs with its own
+state file in the same directory
+THEN the sweep reports `skipped = "daily_cap"` for that lane and does not
+treat the hourly probe's logged request as buyer evidence.
+
+#### Scenario: A dead alias marks its canonical route dead
+
+WHEN an alias that sorts before its canonical id returns 404 on two sweeps
+and the canonical id is skipped by the shared budget each time
+THEN the dead list names the canonical id, so the importer drops the route
+and its aliases.
+
+#### Scenario: A parked lane waits for its reset
+
+WHEN a probe receives 429 with `Retry-After: 3600`
+THEN later runs report `skipped = "parked"` with the reset time and send no
+request until that time has passed.
+
 A dedicated low-rate sweep SHALL cover the whole catalog: `--sweep` SHALL
 probe every listed model once in a single run without moving the rotation
 cursor, and SHALL be rejected in combination with `--models`. The sweep
@@ -411,11 +506,20 @@ importer SHALL mark each emitted deployment `billing = "free"` or
 `"billed"` (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
 entry may also name one upstream `model` id, marking only that leg free on a
-mixed node — and commercial, quota-capped, and OmniRoute fallback legs are
-billed —
+mixed node; a builtin commercial provider's legs are free only when a
+`kind = "connection"` entry names that key's export connection id (a free
+plan is account state, so provider ids and hosts never vouch for it), and
+Workers AI legs only when a `kind = "workers-account"` entry names the
+Cloudflare account id in the leg's endpoint, since only that account's
+Workers Free plan rules out paid overage; entries without `kind` name
+provider-node ids or hosts, each kind matches only its own identity type, and
+an unknown kind aborts the import — and commercial,
+quota-capped, and OmniRoute fallback legs are otherwise billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
-`free` only when every non-fallback leg is free. Within each emitted model
+`free` only when every non-fallback leg is free. Each `/v1/models` entry
+SHALL also carry `root`, the canonical model name its id (canonical or alias)
+routes to. Within each emitted model
 the importer SHALL order `billing = "free"` legs ahead of billed legs,
 preserving each group's relative order; reviewed placement passes (Morph
 logprobs order, XPLabs free-route placement, Devin paid-last, and reviewed
@@ -493,6 +597,198 @@ WHEN `--scan-free` runs without `--scan-key-file`
 THEN candidates are reported with `verdict=unverified` and no upstream
 request is made.
 
+### Requirement: Free-leg lifecycle verification
+
+`llmux-import --verify-free CONFIG` SHALL re-verify every deployment the
+config explicitly marks `billing = "free"` and SHALL print one JSON report.
+Free is the explicit marker only: quota or expiry metadata without that marker
+SHALL NOT admit a leg into verification, matching free-only routing, and the
+verifier SHALL send no request for a billed or unmarked deployment. Each row
+SHALL identify the deployment (`leg_id`, `canonical_model`, provider kind) and
+its `capacity_ref` (`base_url_host`, `upstream_model`, `credential_scope` —
+the credential id, or `anonymous`), and SHALL report `classification`,
+`tombstone_candidate`, `evidence_source`, `probed`, normalized evidence
+(`cost`, `error_class`, `http_status`, `observed_at`, `probed_at`),
+`expires_at` when present, and a machine-operable `reason` for an
+inconclusive or skipped check. Credential values and configured header values
+SHALL never appear in the report.
+
+Lifecycle evidence SHALL be judged once per exact upstream capacity ref, not
+per canonical row: rows that share host, upstream model, credential scope,
+base path (ignoring a trailing slash), and configured headers SHALL share one
+verdict and at most one metadata read and
+one probe, while the same model under another credential is separate
+capacity. A wildcard deployment (`upstream_model = "*"`) has no fixed upstream
+model, so it SHALL be `unknown` with a reason and no upstream request.
+
+Verification SHALL prefer cheaper evidence in this order, because checking
+must not spend the scarce free quota it protects: passive buyer observations,
+then free provider metadata, then an active chat probe. Passive evidence is
+read from the gateway request log given by `--verify-free-request-log PATH`
+(tail only). The newest attempt-leg outcome for any leg on the capacity ref
+within the last 24 hours, from a record whose `traffic_class` is not
+`synthetic_probe`, decides the verdict. Records older than the config file's
+modification time SHALL be ignored, because the importer assigns leg ids by
+position and an earlier record may describe other capacity under the same id.
+Once a leg's `expires_at` has passed, records from before that expiry SHALL be
+ignored for its capacity ref. Otherwise: `routed` is `still_free`, and
+`rate_limited` or `quota_exhausted` is `quota_drained`. Other outcomes
+(network, 5xx, timeout, auth, not-found) and older records are not lifecycle
+evidence and fall through. When passive evidence decides a capacity ref, the
+verifier SHALL send no metadata or chat request for it. Provider metadata such
+as a model catalog or quota endpoint is the next source. A catalog listing
+SHALL NOT by itself classify a leg `still_free`, because listing does not
+prove servability. Catalog absence MAY classify `promo_ended` only for a
+reviewed metadata adapter whose catalog is known to be complete for the free
+ids. Experiential's catalog is not such evidence for free ids because it omits
+`:free` ids. Providers without a reviewed metadata adapter SHALL remain
+inconclusive rather than using absence as removal evidence.
+
+An active one-token chat probe SHALL run only within the per-run budget the
+operator grants with `--verify-free-probe-budget N`, counted per capacity
+ref. The default budget is 0 and SHALL make no chat-completion request; a
+capacity ref left without budget SHALL be `unknown` with a reason. The budget
+is for capacity the operator considers important and sparse in buyer
+traffic, because request-capped free tiers count even tiny probes against the
+same quota as buyer traffic. The verifier SHALL NOT blind-probe even within a
+budget. A capacity ref probes only when its host is in the reviewed probe-safe
+table and the deployment can use the OpenAI chat-completions probe shape with either a static API-key credential or
+explicit anonymous access. Every other leg SHALL be `unknown` with
+`probed = false` and a reason; no chat request SHALL be made for it. A host
+joins the table only with per-account evidence that a probe cannot spend
+money. Failing closed for a zero-balance account is not enough, because a
+funded account is charged the moment a discount ends and the verifier cannot
+see the balance. The table currently holds loopback test fixtures only, so
+production verification relies on passive and metadata evidence. Metadata
+reads and probes SHALL carry the deployment's configured headers before the
+bearer key, as the gateway adapter does, so they see the buyer's account and
+organization context.
+
+A probe that returns `usage.cost == 0` (or less) SHALL classify the leg
+`still_free`. Positive cost, a billing class answer (`insufficient_credits`,
+402, or payment/credit failure), or provider termination (`model_not_allowed`,
+`model_not_granted`, or 404/not-found) SHALL classify it `promo_ended`. A 429,
+cooldown, quota, or rate-limit class answer, with any status, SHALL classify
+it `quota_drained`, even when the error text also contains billing words. A
+5xx SHALL be `unknown` with `error_class = "server_error"` even when its text
+names billing ("billing service unavailable"), because it is the upstream
+failing rather than an answer about the offer. Any other result, including
+network errors and timeouts, SHALL be `unknown` with normalized evidence. When the config row's `expires_at` has already
+passed but passive or probe evidence says it still serves free, the
+classification SHALL be `promo_extended`, signalling either an extended
+promotion or stale expiry metadata rather than an end.
+
+Only `promo_ended` SHALL set `tombstone_candidate = true`. A tombstone
+suppresses publication — routing, `/v1/models` advertising, and config
+regeneration — and SHALL NOT delete the config or recovery-source row; a later
+`still_free` or `promo_extended` verdict for the same capacity ref is the
+recovery signal that lifts it. `quota_drained` and `unknown` SHALL never set
+it: quota exhaustion, cooldowns, transport failures, and missing traffic park
+capacity and recover automatically, they are not removal evidence.
+
+Lifecycle probes SHALL use the same minimal one-token chat request and safety
+bounds as discovery probes: https or loopback-http base URLs only, a 20-second
+deadline, and a 64 KiB response-body cap. Metadata reads SHALL use the same
+transport policy and deadline, with a 1 MiB catalog cap.
+
+#### Scenario: Default verification does not spend a probe
+
+WHEN a configured free leg has no passive buyer observation and its metadata
+is missing or inconclusive, and no probe budget is granted
+THEN its row reports `classification = "unknown"`, `probed = false`, and the
+reason, and the verifier makes no chat-completion request.
+
+#### Scenario: Buyer traffic decides without an upstream request
+
+WHEN the request log holds a buyer `routed` attempt on a free leg from an hour
+ago, and a later buyer `rate_limited` 429 attempt on another free leg
+THEN the first row reports `still_free` and the second `quota_drained` with
+`evidence_source = "passive_buyer"`, `tombstone_candidate = false`, and the
+observation time, and the verifier sends no request for either.
+
+#### Scenario: Probe, stale, pre-config, and pre-expiry traffic are not buyer evidence
+
+WHEN the only request-log records for a free leg are a `synthetic_probe`
+record, a buyer record older than 24 hours, a buyer record older than the
+config file, or, for a leg whose `expires_at` has passed, a buyer record from
+before that expiry
+THEN the verifier falls through to metadata and the probe budget for it.
+
+#### Scenario: One verdict per exact capacity ref
+
+WHEN two canonical rows route to the same upstream host, upstream model, and
+credential, and a third uses the same model under another credential
+THEN the first two rows share one `capacity_ref` and one probe, and the third
+is judged separately.
+
+#### Scenario: The probe budget caps chat requests per run
+
+WHEN three free capacity refs need a probe and `--verify-free-probe-budget 1`
+is passed
+THEN exactly one chat request is sent and the other two rows are `unknown`
+with a reason naming the exhausted budget.
+
+#### Scenario: Billed and unmarked deployments are never touched
+
+WHEN a config holds an explicitly free, an explicitly billed, and an unmarked
+deployment and a probe budget is granted
+THEN only the free deployment appears in the report and receives requests.
+
+#### Scenario: Metadata absence ends a promo without a probe
+
+WHEN a reviewed metadata catalog no longer lists a configured free model
+THEN its row reports `classification = "promo_ended"`,
+`evidence_source = "free_metadata"`, `tombstone_candidate = true`, and
+`probed = false`.
+
+#### Scenario: Metadata presence is not free evidence
+
+WHEN a reviewed metadata catalog still lists a configured free model but no
+passive or probe evidence is available
+THEN its row reports `classification = "unknown"` rather than `still_free`,
+because a catalog listing does not prove servability.
+
+#### Scenario: Cost-positive free leg becomes a tombstone candidate
+
+WHEN a probe budget is granted and a configured free leg probes successfully
+with `usage.cost > 0`
+THEN its row reports `classification = "promo_ended"`,
+`tombstone_candidate = true`, the observed cost, and the probe time.
+
+#### Scenario: Quota exhaustion and cooldown park, never tombstone
+
+WHEN a probe returns 429 with a quota error, or 403 with a cooldown error
+whose text also mentions billing
+THEN its row reports `classification = "quota_drained"` and
+`tombstone_candidate = false`.
+
+#### Scenario: A billing-worded 5xx is not a promo end
+
+WHEN a probe returns 503 with "billing service unavailable"
+THEN its row reports `classification = "unknown"`,
+`error_class = "server_error"`, and `tombstone_candidate = false`.
+
+#### Scenario: Unknown probe policy makes no upstream call
+
+WHEN a probe budget is granted for a configured free leg whose host is not in
+the reviewed probe-safe table (today, any non-loopback host, Experiential
+included)
+THEN the row reports `classification = "unknown"`, `probed = false`, and the
+reason, and the verifier makes no upstream request for that leg.
+
+#### Scenario: Wildcard deployment is not verified
+
+WHEN a free catch-all deployment has `upstream_model = "*"`
+THEN its row reports `unknown` with a wildcard reason and the verifier sends
+no request for it.
+
+#### Scenario: Expired promo still free signals extension
+
+WHEN a configured free leg with an `expires_at` in the past is still served
+free by buyer traffic or a budgeted probe
+THEN its row reports `classification = "promo_extended"` rather than
+`still_free`, so stale expiry metadata or a real extension can be reviewed.
+
 ### Requirement: Reviewed free-tier conditions
 
 The importer SHALL keep a reviewed table of provider-documented free-tier
@@ -521,6 +817,27 @@ free
 THEN its deployment carries the documented `quota` fields — or a
 `shared_quota` binding when the row's cap is one account allowance — so the
 gateway throttles the leg instead of learning the cap from a 429.
+
+#### Scenario: Free-plan evidence binds to one account
+
+WHEN `--free-providers` has a `kind = "connection"` entry naming a builtin
+key's export connection id with `model = "gemini-3.1-flash-lite"`, or a
+`kind = "workers-account"` entry naming a Cloudflare account id with a
+Workers AI model
+THEN only those legs on that key or account emit `billing = "free"`; other
+models, other keys of the same provider or host, other Cloudflare accounts,
+provider-id or host rows, and a node id claiming the Cloudflare prefix stay
+billed.
+
+#### Scenario: Free-plan evidence kinds never cross
+
+WHEN a `--free-providers` entry without `kind` names a string that equals a
+builtin key's export connection id or a Cloudflare account id, or a
+`connection` or `workers-account` entry names a string that equals a custom
+provider-node id
+THEN that leg stays `billing = "billed"`; and an entry with an unknown `kind`
+or a `workers-account` value that is not a 32-hex account id aborts the
+import.
 
 #### Scenario: Free variant marks itself
 
@@ -564,6 +881,36 @@ the reviewed Morph Ultra scope.
 WHEN the same export imports without `--morph-ultra`
 THEN existing Morph deployments keep their prior behavior, because not every
 Morph key is an Ultra-plan key.
+
+### Requirement: Build commit is observable
+
+`llmux-server` SHALL embed the commit it was built from: an explicit
+`LLMUX_BUILD_SHA` build environment value, otherwise `git rev-parse HEAD` of
+the checkout, otherwise `unknown`. An explicit value SHALL be at most 64
+characters of `[0-9A-Za-z._+-]`; any other value, including one that is not
+UTF-8 (which SHALL NOT read as unset), SHALL fail the build, since
+the commit is sent as a header and an invalid header byte would turn every
+health check into a 500. It SHALL expose that value as the
+`x-llmux-build` header on `/healthz` (the body stays exactly `ok`), as
+`commit` in `GET /admin/status`, and through `llmux-server --version` (or
+`-V`), which prints `llmux-server <version> (<commit>)` and exits 0 without
+loading a config. The build script SHALL watch only git paths that exist (a
+packed-only branch through its nearest existing ref directory, so the next
+commit's loose ref is noticed) and SHALL NOT include a dirty marker, so builds
+stay cached between commits yet never report a stale commit.
+
+#### Scenario: A non-UTF-8 override fails the build
+
+WHEN `LLMUX_BUILD_SHA` holds bytes that are not UTF-8
+THEN the build script fails with a message naming `LLMUX_BUILD_SHA` and
+UTF-8, instead of falling back to git or `unknown`.
+
+#### Scenario: Merged but not deployed is mechanical
+
+WHEN an operator compares `curl -sI http://127.0.0.1:8090/healthz` header
+`x-llmux-build` against `origin/main`
+THEN a merged commit that is not an ancestor of the running commit is known
+to be undeployed, without reading binary names or logs.
 
 ### Requirement: Simple and extensible
 

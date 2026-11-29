@@ -16,6 +16,92 @@ configured deployment with its own credential source.
 WHEN two deployments use OAuth (refreshable) and static API keys respectively
 THEN both are usable through the same gateway configuration.
 
+### Requirement: Dahl account-key rotation
+
+A `dahl` credential SHALL authenticate inference with the current account API
+key from its local state file and SHALL refresh that key when upstream rejects
+it as invalid. Refresh SHALL sign in with the configured fingerprint, inspect
+the account pool and owned key allocation, create a replacement key, allocate
+an explicit token budget, persist the replacement state atomically before use,
+and only then make the replacement current. Rotation SHALL NOT create quota;
+it moves tokens from Dahl's shared account pool. The operator SHALL choose the
+budget with `allocation_tokens` or explicitly opt into `allocate_entire_pool`.
+
+The state file SHALL distinguish keys created by llmux (`owned`) from imported
+or user-managed keys. Rotation SHALL revoke only an owned previous key, because
+Dahl returns its remaining allocation to the shared pool. It SHALL leave
+user-managed keys untouched. Fingerprints, API keys, and session cookies SHALL
+NOT appear in errors or logs.
+
+#### Scenario: Invalid Dahl key rotates and retries
+
+WHEN Dahl rejects the current key as invalid
+THEN the gateway signs in with the fingerprint, creates and allocates a
+replacement key, atomically persists it, revokes only the owned previous key,
+and retries the same deployment with the new bearer token.
+
+#### Scenario: Empty account pool
+
+WHEN the Dahl account pool and the owned previous key have no tokens available
+THEN refresh fails without switching credentials or treating rotation as new
+quota.
+
+#### Scenario: Caller cancelled during rotation
+
+WHEN the request that triggered a Dahl refresh is cancelled or hits its
+deadline while rotation is in progress
+THEN the rotation SHALL continue independently of that request, bounded by
+`request_timeout` per account API call, so an allocated replacement is still
+persisted and made current. For any credential source, a refresh cut off by
+the request deadline SHALL fail that request as a timeout and SHALL NOT
+disable the credential; only a refresh that returns failure does.
+
+#### Scenario: Replacement cannot be persisted
+
+WHEN allocation to the replacement fails or does not complete, or the
+replacement state cannot be persisted
+THEN refresh SHALL revoke the replacement so its allocation returns to the
+shared pool, and SHALL fail without switching credentials. A save error after
+the state file was already replaced (for example a failed directory fsync)
+SHALL count as persisted, so the key the file names is never revoked.
+
+#### Scenario: Crash or shutdown during rotation
+
+WHEN a process stops after creating a replacement but before making it current
+THEN the state file SHALL already name it as `pending_key_id` (written before
+allocation), and the next rotation SHALL revoke that pending key first so its
+allocation returns to the pool. If that revoke fails, refresh SHALL fail
+without creating or funding another key, keeping the record for a later retry.
+
+#### Scenario: Gateways sharing one state file
+
+WHEN two gateways or a hot-reloaded source use the same `state_file`
+THEN rotations SHALL serialize on an exclusive `<state_file>.lock` file lock and
+re-read the state under it; a source whose key is older than the file SHALL
+adopt the file's key instead of funding another replacement. If the lock cannot
+be taken, refresh SHALL fail before creating or funding any key.
+
+#### Scenario: Late rejection of the previous key
+
+WHEN a 401 for a request sent with the previous key arrives after this source
+installed a replacement less than `request_timeout` ago
+THEN refresh SHALL keep the fresh replacement, without creating a key, when
+Dahl's account key list still shows it active with tokens, or when that
+check cannot complete (sign-in or key-list failure); only a successful check
+that no longer shows the key SHALL rotate.
+
+#### Scenario: Corrupted state file
+
+WHEN the state file exists but is malformed or names no usable key
+THEN the source SHALL fail to start rather than replace a key that may still
+hold an owned allocation.
+
+#### Scenario: Old-key cleanup stalls
+
+WHEN revoking the owned previous key stalls or fails after the replacement is
+persisted and current
+THEN refresh SHALL still succeed; cleanup runs separately and best effort.
+
 ### Requirement: Free and usage-limited providers
 
 The gateway SHALL support providers that are free or carry usage limits
@@ -565,6 +651,23 @@ THEN the request carries `x-xai-token-auth: xai-grok-cli`,
 `x-grok-client-identifier: grok-shell`, and `x-grok-client-version: 1.0.46`
 unless the deployment's `headers` already set the same header, and no other
 host receives those identity headers.
+
+#### Scenario: xAI subscription proxy 403
+
+WHEN an xAI deployment whose base URL host is `cli-chat-proxy.grok.com`
+answers 403
+THEN an HTML body keeps the shared transient (WAF) classification; a body
+naming an account action (`suspend`, `banned`, `terminated`, `deactivated`)
+is a fatal auth failure that disables the credential; otherwise a body naming
+a spent allowance (`limit`, `quota`, `credit`, `usage`, `exceeded`) is
+`QuotaExhausted` without a reset hint even if it also names an auth word; a
+body naming only a token
+rejection (`invalid token`, `token expired`, `session expired`,
+`unauthenticated`, `unauthorized`, …) is a refreshable auth failure (refresh
+once, then fatal); any other 403 is a spent weekly/credit plan allowance
+(`QuotaExhausted` without a reset hint), so the credential is parked and
+recovers without operator action. Other statuses and other hosts keep the
+shared classification.
 
 #### Scenario: Nous Portal subscription deployment
 

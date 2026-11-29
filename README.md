@@ -170,6 +170,12 @@ llmux enable spare-key       # resume it
 llmux reload                 # hot-reload the config file
 ```
 
+`llmux export-upstream-quota --config llmux.toml` is the one offline command: it
+reads the config, the request log, and optionally a saved `llmux deployments`
+snapshot (`--runtime-deployments`, `--snapshot-at`), and prints a
+credential-free JSON inventory of upstream supply and quota without contacting
+the gateway. The contract is `openspec/specs/upstream-export/spec.md`.
+
 `llmux-mcp` serves the same operations over stdio as MCP tools
 (`llmux_status`, `llmux_deployments`, `llmux_credentials`, `llmux_models`,
 `llmux_set_disabled`, `llmux_reload`) for agents and editors, reading the

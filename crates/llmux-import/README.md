@@ -612,3 +612,30 @@ nonempty record of how the operator confirmed the provider is free (a plan
 or pricing page, or the account usage API). An entry missing either field
 aborts the import. Unlisted custom legs stay billed, so the sweep never
 spends on an unconfirmed credential.
+
+The same file can record a free plan on a builtin commercial provider. A free
+tier is account state, so the entry sets `"kind": "connection"` and its
+`provider` is the export connection id of that key (for example a Gemini API
+key on the free tier); provider ids and hosts never vouch for a builtin key,
+because one provider can mix free and paid keys. Add `"model"` to scope the
+entry to the upstream model ids the free tier serves; other models on the
+same key stay billed. Workers AI legs bill unless an entry sets
+`"kind": "workers-account"` and its `provider` is the 32-hex Cloudflare
+account id in the Workers endpoint — evidence that the account is on Workers
+Free, which stops at the daily allocation instead of billing overage.
+
+Each `kind` is its own namespace: an entry without `kind` (or with
+`"kind": "provider"`) only matches a custom provider-node id or host, a
+`connection` entry only a builtin key, and a `workers-account` entry only a
+Workers endpoint, even when the strings are equal. An unknown `kind` or a
+malformed account id aborts the import.
+
+```json
+[
+  {"provider": "node-abc", "evidence": "pricing page shows $0"},
+  {"provider": "<export connection id>", "kind": "connection",
+   "model": "gemini-3.1-flash-lite", "evidence": "AI Studio: Free tier, no billing"},
+  {"provider": "<32-hex account id>", "kind": "workers-account",
+   "evidence": "dashboard: Workers Free plan"}
+]
+```

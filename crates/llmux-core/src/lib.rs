@@ -1,5 +1,6 @@
 //! Priority routing, deployment limits, and HTTP execution.
 
+pub mod budget_guard;
 mod limits;
 mod machine;
 mod request_log;
@@ -17,8 +18,8 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{DeploymentLimits, Gate, Permit, Window};
-use llmux_config::RuntimeConfig;
+use limits::{DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
+use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
     DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
@@ -33,10 +34,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 pub use trip::TripRecovery;
@@ -127,7 +128,13 @@ struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
     disabled: Arc<AtomicBool>,
+    /// End of a budget-guard park as nanoseconds since the Unix epoch; 0 is
+    /// none. The park lapses by itself once the wall clock reaches it. Shared
+    /// so a test seam can land a park at an exact point in the request.
+    budget_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
+    /// The upstream route's provider-reported request budget.
+    observed: ObservedSlot,
     /// Other routes on the same credential, cooled together when its quota runs out.
     key_peers: Arc<[Arc<DeploymentLimits>]>,
     /// Account-safety trips when the credential is an owned subscription.
@@ -136,10 +143,53 @@ struct Binding {
 }
 
 impl Binding {
+    /// When this binding can take another send: the later of the provider
+    /// limits, the observed upstream budget, and a budget-guard park. All
+    /// three have to be carried into every wait, or the retry hint silently
+    /// loses one of them.
+    fn available_at(&self, now: Instant, tokens: u64) -> Instant {
+        let ready = self.limits.available_at(now, tokens);
+        let ready = self
+            .observed
+            .spent_until(now)
+            .map_or(ready, |reset| ready.max(reset));
+        let wall = SystemTime::now();
+        match self.budget_parked_until(wall) {
+            Some(until) => ready.max(now + until.duration_since(wall).unwrap_or_default()),
+            None => ready,
+        }
+    }
+
+    fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
+        self.observed
+            .admit(|| self.limits.admit_with_reason(tokens))
+    }
+
+    /// A repaired resend is another upstream send on the route, so it passes
+    /// the same budget-park check as a first send. Without it, a park that
+    /// lands after the rejection still gets up to `MAX_REPAIRS` sends.
+    fn admit_repair(&self, tokens: u64) -> bool {
+        self.budget_parked_until(SystemTime::now()).is_none()
+            && self
+                .observed
+                .admit(|| {
+                    self.limits
+                        .admit_repair(tokens)
+                        .then_some(())
+                        .ok_or(limits::AdmissionDenial::Cooldown)
+                })
+                .is_ok()
+    }
+
     fn record_skip(&self, reason: SkipReason) {
         if let Some(stats) = &self.stats {
             stats.record_skip(reason);
         }
+    }
+
+    fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
+        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
     /// Disabled by config or the admin API, or closed by an account trip.
@@ -157,6 +207,8 @@ impl Binding {
     ) -> Option<SkipReason> {
         if self.closed() {
             Some(SkipReason::Disabled)
+        } else if self.budget_parked_until(SystemTime::now()).is_some() {
+            Some(SkipReason::BudgetParked)
         } else if self.limits.not_provisioned() {
             Some(SkipReason::NotProvisioned)
         } else if support == Support::No {
@@ -206,12 +258,15 @@ pub struct Executor {
     bindings: Box<[Binding]>,
     orders: Box<[ModelOrder]>,
     credentials: HashMap<Arc<str>, Arc<AtomicBool>>,
+    /// Credentials an admin explicitly re-enabled since this executor was
+    /// built. Kept apart from the routing flag, which auth failures also set.
+    admin_enabled: HashMap<Arc<str>, AtomicBool>,
     /// Account trips of owned subscriptions, by credential id.
     trips: HashMap<Arc<str>, Arc<trip::AccountTrip>>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
-    request_log: Option<RequestLog>,
+    request_log: Option<Arc<RequestLog>>,
 }
 
 /// An owned subscription's shared request windows and concurrency gate.
@@ -367,6 +422,31 @@ impl Executor {
         limits
     }
 
+    /// The provider reports its budget per upstream account and model, so
+    /// config variants of a route (quota, shared_quota) draw on one observed
+    /// window. Static headers join the identity: they can select the account
+    /// (`Authorization` without a credential) or a budget under one
+    /// (`OpenAI-Organization`). Splitting too finely only costs a 429 the
+    /// gateway then parks on; sharing too broadly blocks an account.
+    fn observed_slot<'a>(
+        slots: &mut Vec<(&'a Deployment, ObservedSlot)>,
+        dep: &'a Deployment,
+    ) -> ObservedSlot {
+        let same_upstream_route = |other: &&Deployment| {
+            other.provider == dep.provider
+                && other.credential == dep.credential
+                && other.headers == dep.headers
+                && other.base_url == dep.base_url
+                && other.upstream_model == dep.upstream_model
+        };
+        if let Some((_, slot)) = slots.iter().find(|(other, _)| same_upstream_route(other)) {
+            return slot.clone();
+        }
+        let slot = ObservedSlot::default();
+        slots.push((dep, slot.clone()));
+        slot
+    }
+
     /// `request_log` must already be open: the server opens it before starting
     /// credential sources so a bad path fails the build before they can rotate
     /// refresh tokens.
@@ -384,6 +464,7 @@ impl Executor {
         let mut shared_caps = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
         // Route-local quota windows are shared across bindings on one route.
         let mut local_windows = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
+        let mut observed_slots = Vec::new();
         // A credential's quota is one set of windows shared by all of its deployments.
         let key_windows: HashMap<Arc<str>, Vec<Arc<Window>>> = cfg
             .credential_quotas
@@ -452,6 +533,7 @@ impl Executor {
                     adapter,
                     auth,
                     disabled,
+                    budget_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -461,6 +543,7 @@ impl Executor {
                         &guards,
                         dep,
                     ),
+                    observed: Self::observed_slot(&mut observed_slots, dep),
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
@@ -535,11 +618,15 @@ impl Executor {
             cfg,
             bindings,
             orders,
+            admin_enabled: disabled
+                .keys()
+                .map(|id| (id.clone(), AtomicBool::new(false)))
+                .collect(),
             credentials: disabled,
             trips,
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
-            request_log,
+            request_log: request_log.map(Arc::new),
         })
     }
 
@@ -572,6 +659,7 @@ impl Executor {
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
         if binding.closed()
+            || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
             || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -581,7 +669,34 @@ impl Executor {
             return false;
         }
         let now = Instant::now();
-        binding.limits.available_at(now, needed) == now
+        binding.available_at(now, needed) == now
+    }
+
+    /// Park every deployment on the guard's credential plus its listed extra
+    /// deployments until `until`. Returns how many deployments the call
+    /// covers. A later reset never shortens an existing park; a park lapses on
+    /// its own once `until` passes, so recovery needs no further call.
+    pub fn park_budget_guard(&self, guard: &BudgetGuard, until: SystemTime) -> usize {
+        let until = epoch_nanos(until);
+        let mut parked = 0;
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if dep.credential == guard.credential || guard.deployments.contains(&dep.id) {
+                binding
+                    .budget_parked_until
+                    .fetch_max(until, Ordering::Relaxed);
+                parked += 1;
+            }
+        }
+        parked
+    }
+
+    /// When the deployment's budget park ends, if one is active at `now`.
+    pub fn budget_parked_until(&self, deployment: &str, now: SystemTime) -> Option<SystemTime> {
+        self.cfg
+            .deployments
+            .iter()
+            .position(|dep| dep.id.as_ref() == deployment)
+            .and_then(|idx| self.bindings[idx].budget_parked_until(now))
     }
 
     /// Whether the credential is disabled in routing; `None` for unknown ids.
@@ -589,6 +704,14 @@ impl Executor {
         self.credentials
             .get(id)
             .map(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Whether the admin API re-enabled this credential since load and has
+    /// not disabled it again; a later auth-failure park does not clear it.
+    pub fn credential_admin_enabled(&self, id: &str) -> bool {
+        self.admin_enabled
+            .get(id)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// React to an answer from an owned subscription that speaks about the
@@ -630,6 +753,9 @@ impl Executor {
         match self.credentials.get(id) {
             Some(flag) => {
                 flag.store(disabled, Ordering::Relaxed);
+                if let Some(admin) = self.admin_enabled.get(id) {
+                    admin.store(!disabled, Ordering::Relaxed);
+                }
                 true
             }
             None => false,
@@ -686,6 +812,32 @@ impl Executor {
         self.execute_attributed_with_replay(req, None).await
     }
 
+    /// Logs a request the server refused before routing, so the request log
+    /// keeps demand for names a key is not offered.
+    pub fn record_refusal(&self, req: &GatewayRequest, error: &GatewayError) {
+        if let Some(log) = &self.request_log {
+            log.record(&RequestRecord {
+                ts_ms: request_log::now_ms(),
+                request_id: &req.request_id.0,
+                model: &req.model,
+                deployment: None,
+                provider: None,
+                client_key: req.client_key.as_deref(),
+                image_count: req.image_count,
+                upstream_request_id: None,
+                attempts: 0,
+                legs: Vec::new(),
+                latency_ms: 0,
+                outcome: "error",
+                error_kind: Some(request_log::error_kind(error)),
+                last_upstream_error_kind: None,
+                candidate_selection: None,
+                quota_remaining: None,
+                usage: None,
+            });
+        }
+    }
+
     /// Executes a request whose canonical ingress body may live in a spool.
     /// Each deployment candidate receives a freshly materialized copy; the
     /// copy is dropped when that candidate is done so retry memory is not cumulative.
@@ -701,7 +853,7 @@ impl Executor {
         let client_key = req.client_key.clone();
         let image_count = req.image_count;
         let free_only = req.free_only;
-        let result = self.route(req, replay, &mut trace).await;
+        let mut result = self.route(req, replay, &mut trace).await;
         // A middle-out context rejection is a probe: the server truncates and
         // retries under the same request ID, so logging it would double-count
         // one client request.
@@ -714,27 +866,14 @@ impl Executor {
         );
         if let Some(log) = self.request_log.as_ref().filter(|_| !preliminary) {
             let dep = trace.last_attempted.map(|idx| &self.cfg.deployments[idx]);
-            log.record(&RequestRecord {
-                ts_ms: request_log::now_ms(),
-                request_id: &request_id,
-                model: &model,
-                deployment: dep.map(|dep| dep.id.as_ref()),
-                provider: dep.map(|dep| dep.provider.0.as_ref()),
-                client_key: client_key.as_deref(),
-                image_count,
-                upstream_request_id: trace.upstream_request_id.as_deref(),
-                attempts: trace.attempts,
-                legs: trace.legs,
-                latency_ms: started.elapsed().as_millis() as u64,
-                outcome: if result.is_ok() { "routed" } else { "error" },
-                error_kind: result.as_ref().err().map(request_log::error_kind),
-                last_upstream_error_kind: if result.is_err() {
-                    trace.last_upstream_error_kind
-                } else {
-                    None
-                },
-                candidate_selection: trace.candidates_total.map(|total| {
-                    request_log::CandidateSelection {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let quota_remaining = trace
+                .last_attempted
+                .map(|idx| self.bindings[idx].limits.remaining(Instant::now()));
+            let candidate_selection =
+                trace
+                    .candidates_total
+                    .map(|total| request_log::CandidateSelection {
                         total,
                         considered: trace.candidates_considered,
                         max_attempts: self.cfg.routing.max_attempts,
@@ -743,12 +882,64 @@ impl Executor {
                             .candidate_retry_after
                             .map(|wait| wait.as_millis() as u64),
                         skip_reasons: trace.candidate_skip_reasons,
-                    }
-                }),
-                quota_remaining: trace
-                    .last_attempted
-                    .map(|idx| self.bindings[idx].limits.remaining(Instant::now())),
-            });
+                    });
+            if let Ok(RoutedResponse {
+                response: GatewayResponse::Stream(events),
+                ..
+            }) = &mut result
+            {
+                // A stream's usage arrives in its events, so its record is
+                // written at end-of-stream, first upstream error, or drop.
+                let pending = request_log::PendingStreamRecord {
+                    log: Arc::clone(log),
+                    ts_ms: request_log::now_ms(),
+                    request_id: request_id.as_ref().into(),
+                    model: model.as_ref().into(),
+                    deployment: dep.map(|dep| dep.id.as_ref().into()),
+                    provider: dep.map(|dep| dep.provider.0.as_ref().into()),
+                    client_key: client_key.as_deref().map(Into::into),
+                    image_count,
+                    upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
+                    attempts: trace.attempts,
+                    legs: trace.legs,
+                    latency_ms,
+                    candidate_selection,
+                    quota_remaining,
+                };
+                let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                *events = Box::pin(request_log::UsageCaptureStream::new(inner, pending));
+            } else {
+                let usage = match &result {
+                    Ok(RoutedResponse {
+                        response: GatewayResponse::Complete { body, .. },
+                        ..
+                    }) => request_log::usage_from_body(body),
+                    _ => None,
+                };
+                log.record(&RequestRecord {
+                    ts_ms: request_log::now_ms(),
+                    request_id: &request_id,
+                    model: &model,
+                    deployment: dep.map(|dep| dep.id.as_ref()),
+                    provider: dep.map(|dep| dep.provider.0.as_ref()),
+                    client_key: client_key.as_deref(),
+                    image_count,
+                    upstream_request_id: trace.upstream_request_id.as_deref(),
+                    attempts: trace.attempts,
+                    legs: trace.legs,
+                    latency_ms,
+                    outcome: if result.is_ok() { "routed" } else { "error" },
+                    error_kind: result.as_ref().err().map(request_log::error_kind),
+                    last_upstream_error_kind: if result.is_err() {
+                        trace.last_upstream_error_kind
+                    } else {
+                        None
+                    },
+                    candidate_selection,
+                    quota_remaining,
+                    usage: usage.as_ref(),
+                });
+            }
         }
         result.map_err(|error| RoutedError {
             deployment: trace
@@ -800,7 +991,12 @@ impl Executor {
             for &idx in &model.deployments {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
+                // Legs routing can never use for this request do not define
+                // its context limit: a parked leg, or a billed leg under
+                // free-only (truncating would not make either usable).
                 if binding.closed()
+                    || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || (req.free_only && dep.billing == Billing::Billed)
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -985,7 +1181,7 @@ impl Executor {
                             permit = if support == Support::Convert {
                                 None
                             } else {
-                                match binding.limits.admit_with_reason(needed) {
+                                match binding.admit(needed) {
                                     Ok(permit) => Some(permit),
                                     Err(denial) => {
                                         skip_reason = Some(deny_reason(denial));
@@ -1026,7 +1222,14 @@ impl Executor {
                             break;
                         }
                         Effect::Admit => {
-                            if binding.limits.cooldown_until(Instant::now()).is_some() {
+                            if binding.budget_parked_until(SystemTime::now()).is_some() {
+                                // A budget park that landed while the body was
+                                // read or the request built also recalls the
+                                // permit: a parked leg is never sent traffic.
+                                permit = None;
+                                skip_reason = Some(SkipReason::BudgetParked);
+                                skip_log_key = Some("budget_parked");
+                            } else if binding.limits.cooldown_until(Instant::now()).is_some() {
                                 // A cooldown that landed during the build
                                 // recalls even a permit granted before it, so
                                 // a cooling deployment is never sent traffic.
@@ -1036,7 +1239,7 @@ impl Executor {
                             } else if permit.is_none() {
                                 // Convert deployments admit here, after a
                                 // successful conversion build.
-                                permit = match binding.limits.admit_with_reason(needed) {
+                                permit = match binding.admit(needed) {
                                     Ok(permit) => Some(permit),
                                     Err(denial) => {
                                         skip_reason = Some(deny_reason(denial));
@@ -1193,10 +1396,20 @@ impl Executor {
                         Effect::Refresh => {
                             drop(permit.take());
                             let refreshed = match binding.auth.as_ref() {
-                                Some(source) => matches!(
-                                    timeout_at(deadline, source.refresh()).await,
-                                    Ok(Ok(()))
-                                ),
+                                Some(source) => {
+                                    match timeout_at(deadline, source.refresh()).await {
+                                        Ok(result) => result.is_ok(),
+                                        // The request ran out of time, not the credential:
+                                        // a refresh cut off here may still finish (Dahl
+                                        // rotation runs detached), so do not latch the
+                                        // credential disabled.
+                                        Err(_) => {
+                                            return Err(GatewayError::Client(
+                                                UpstreamError::Timeout,
+                                            ))
+                                        }
+                                    }
+                                }
                                 None => false,
                             };
                             event = Event::Refreshed(refreshed);
@@ -1244,6 +1457,7 @@ impl Executor {
                                 ) => {
                                     cool_credential(
                                         &binding.limits,
+                                        &binding.observed,
                                         &binding.key_peers,
                                         reset_at,
                                         self.cfg.cooldown.default,
@@ -1301,7 +1515,7 @@ impl Executor {
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|binding| binding.limits.available_at(now, needed))
+            .map(|binding| binding.available_at(now, needed))
             .min();
         let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;
@@ -1376,6 +1590,11 @@ impl Executor {
                         binding
                             .limits
                             .observe(observed, self.cfg.cooldown.quota_max);
+                        if dep.upstream_model.as_ref() != "*" {
+                            binding
+                                .observed
+                                .observe(observed, self.cfg.cooldown.quota_max);
+                        }
                     }
                     let upstream_status = response.status().as_u16();
                     trace.current_leg_status = Some(upstream_status);
@@ -1392,7 +1611,7 @@ impl Executor {
                             else {
                                 return Err(GatewayError::Client(error));
                             };
-                            if !binding.limits.admit_repair(needed) {
+                            if !binding.admit_repair(needed) {
                                 return Err(GatewayError::Client(error));
                             }
                             // The rejected send already reached upstream; the
@@ -1453,6 +1672,7 @@ impl Executor {
                         events,
                         binding.stats.clone(),
                         binding.limits.clone(),
+                        binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
                         binding
@@ -1461,7 +1681,8 @@ impl Executor {
                             .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, key_peers, mut idle, trip) = state?;
+                        let (mut events, stats, limits, observed, key_peers, mut idle, trip) =
+                            state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
                         idle.as_mut().reset(Instant::now() + idle_timeout);
@@ -1470,7 +1691,7 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, key_peers, idle, trip)),
+                                        Some((events, stats, limits, observed, key_peers, idle, trip)),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1492,8 +1713,8 @@ impl Executor {
                             }
                             UpstreamError::QuotaExhausted { reset_at } => {
                                 cool_credential(
-                                    &limits, &key_peers, *reset_at, cooldown.0, cooldown.1,
-                                    cooldown.2,
+                                    &limits, &observed, &key_peers, *reset_at, cooldown.0,
+                                    cooldown.1, cooldown.2,
                                 );
                             }
                             UpstreamError::NotProvisioned => {
@@ -1537,7 +1758,15 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::Expired => "expired",
         SkipReason::NotProvisioned => "not_provisioned",
         SkipReason::OutputTokenLimit => "output_token_limit",
+        SkipReason::BudgetParked => "budget_parked",
     }
+}
+
+/// Nanoseconds since the Unix epoch, saturating; pre-epoch times are 0.
+fn epoch_nanos(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    })
 }
 
 /// A refused admission is a cooldown when the deployment is cooling — even
@@ -1580,6 +1809,7 @@ fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
 
 fn cool_credential(
     limits: &DeploymentLimits,
+    observed: &ObservedSlot,
     peers: &[Arc<DeploymentLimits>],
     reset_at: Option<SystemTime>,
     default: Duration,
@@ -1587,9 +1817,16 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    park_credential(limits, peers, hint, default, max, quota_max);
+    let until = park_credential(limits, peers, hint, default, max, quota_max);
+    if hint.is_some() {
+        // An explicit reset is a known, empty window; an unhinted backoff is
+        // only an estimate and records none.
+        observed.record(0, until, WindowSource::QuotaError);
+    }
 }
 
+/// Parks `limits` and cools every peer on the same credential; returns when
+/// `limits` reopens.
 fn park_credential(
     limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
@@ -1597,7 +1834,7 @@ fn park_credential(
     default: Duration,
     max: Duration,
     quota_max: Duration,
-) {
+) -> Instant {
     let until = limits.quota_limited(hint, default, max, quota_max);
     for peer in peers {
         match hint {
@@ -1611,6 +1848,7 @@ fn park_credential(
             }
         }
     }
+    until
 }
 
 fn hold_permit(response: GatewayResponse, permit: Permit) -> GatewayResponse {

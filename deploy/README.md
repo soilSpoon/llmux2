@@ -19,6 +19,13 @@ install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
 
+The server embeds its build commit from the git checkout; when building from a
+source tarball without `.git`, set `LLMUX_BUILD_SHA=<full sha>` for the build
+(otherwise it reports `unknown`). After a deploy,
+`curl -sI http://127.0.0.1:8090/healthz | grep -i x-llmux-build` (or
+`llmux-server --version`) names the running commit, so a merged change that is
+not yet deployed is a mechanical check against `origin/main`.
+
 The host administrator should persist `net.ipv4.tcp_migrate_req=1` in sysctl
 configuration. With SO_REUSEPORT, connections queued on a closing listener
 otherwise risk resets instead of migrating to the other slot. Use a Linux
@@ -142,10 +149,12 @@ model. `--all-formats` additionally probes `/v1/responses` and `/v1/messages`
 once each with the first model, covering the other inbound wire formats.
 `--models a,b` pins an explicit set instead of rotating.
 
-The state file also accumulates each probed model's consecutive failure
-streak. A model whose last `--dead-after` probes (default 2) all returned
-404 — a deterministic "the upstream cannot serve this" — is listed under
-`dead` in the report, and `--dead-file PATH` writes those names as a JSON
+The state file also accumulates each lane's consecutive failure streak, and
+each probe publishes its latest observation to the shared budget ledger so a
+unit whose budget skips a lane still follows recoveries and 404s the other
+unit saw. A lane whose last `--dead-after` probes (default 2) all returned
+404 — a deterministic "the upstream cannot serve this" — is listed by its
+canonical name under `dead` in the report, and `--dead-file PATH` writes those names as a JSON
 list that `llmux-import --exclude-models` consumes so the next import drops
 them instead of advertising them. Transient failures (429 cooldowns, 502
 upstream errors) never count toward dead.
@@ -164,7 +173,11 @@ marks `billing = "free"` — models with any paid or quota-capped leg
 skipped, derived from each emitted deployment's `billing` marker rather
 than a hand-kept list, so it can never spend on billed routes. Custom
 provider legs bill by default; `--free-providers` marks a provider id or
-host free when the file records evidence for it. OmniRoute
+host free when the file records evidence for it; a free plan on a builtin
+provider key (Gemini API free tier) needs a `"kind": "connection"` entry with
+that key's export connection id, and Workers AI legs need a
+`"kind": "workers-account"` entry with the Cloudflare account id (Workers Free
+account); kinds never match each other's identities. OmniRoute
 fallback legs are billed (they forward to billed upstreams) but exempt
 from a model's `free` flag; sweep probes send `x-llmux-free-only`, under
 which billed legs are never candidates. Only an upstream's own
@@ -225,6 +238,17 @@ journalctl --user -u llmux2-probe.service
 Tune cadence with a timer drop-in and breadth with `--per-run`/`--models` in a
 service drop-in. Probes send real provider traffic (one token per model), so
 keep the total request rate well under the lowest provider RPM limit.
+Each chat probe is budgeted so it does not spend free quota buyers need: a
+lane with a routed buyer request in `logs/requests.jsonl` within the last
+`--recent-success-minutes` (60) is skipped as `recent_success`, a lane the
+gateway answered with 429 + `Retry-After` is skipped as `parked` until that
+reset, and `--daily-cap` (4) limits each lane to that many probes per rolling
+24 hours, spaced 24h/cap apart (`daily_cap`). Lanes are the catalog's
+canonical `root`, so aliases share one allowance, and the ledger
+(`probe-budget.json` beside the state file) is shared under a lock by the
+hourly probe and the sweep. Skips report `ok` with their
+reason in the JSON. Pass `--daily-cap 0` or `--recent-success-minutes 0` to
+turn a gate off for a deliberate verification run.
 Claude-family models are scarce by policy and are catalog-only by default: the
 probe records catalog-present `scarce_claude` evidence without inference; a
 pinned Claude model absent from the authenticated catalog fails instead of
