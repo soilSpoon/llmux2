@@ -2210,11 +2210,13 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
 #[test]
 fn observed_budget_is_not_shared_across_static_auth_accounts() {
     let deps = [
+        // Header-only differences: every other route field, quota included,
+        // is identical, so nothing but the headers can keep budgets apart.
         route_leg(0, "", "Bearer account-one", 10),
-        route_leg(1, "", "Bearer account-two", 20),
+        route_leg(1, "", "Bearer account-two", 10),
         route_leg(2, "", "Bearer account-one", 30),
         route_leg(3, "named", "org-one", 10),
-        route_leg(4, "named", "org-two", 20),
+        route_leg(4, "named", "org-two", 10),
         route_leg(5, "named", "org-one", 30),
     ];
     let (mut shared, mut caps, mut local, mut slots) =

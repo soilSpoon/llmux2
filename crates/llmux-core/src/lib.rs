@@ -243,9 +243,13 @@ impl Executor {
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
+        // Whole-object reuse must not merge legs the observed window keeps
+        // apart, so it includes the static headers too; configured local
+        // windows below are still shared without them.
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
+                && other.headers == dep.headers
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
