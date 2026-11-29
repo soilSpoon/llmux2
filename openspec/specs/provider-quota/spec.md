@@ -253,7 +253,9 @@ stop all traffic to it. On any deployment whose credential has a
   `type`, `reason` and `error_description` strings (a non-JSON body as a
   whole), without spans quoted in `"…"`, `` `…` ``, or `'…'` (an apostrophe
   inside a word does not quote), so a request value the upstream quotes back
-  cannot trip the account. The credential SHALL be disabled at
+  cannot trip the account. A transient HTML firewall/WAF 403 page SHALL NOT
+  count as the upstream's own account-warning evidence, even when its markup
+  contains warning-shaped words. The credential SHALL be disabled at
   once, and when the guard names a `trip_file` the gateway SHALL write it
   with the credential id, a fixed reason label, and a timestamp, never
   upstream text or credential material; the label SHALL be `auth_failure` or
@@ -299,6 +301,12 @@ THEN the credential stays enabled and no trip file is written.
 
 WHEN an owned-subscription leg returns 400 with
 `Unsupported parameter: 'banned_tools'`
+THEN the credential stays enabled and no trip file is written.
+
+#### Scenario: Firewall markup is not an account warning
+
+WHEN an owned-subscription leg returns a transient HTML firewall/WAF 403
+page whose markup mentions a rule violation or terms of service
 THEN the credential stays enabled and no trip file is written.
 
 #### Scenario: A trip without a trip file
