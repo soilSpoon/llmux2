@@ -3286,3 +3286,38 @@ async fn passthrough_deployment_cooled_during_build_is_recalled_at_the_gate() {
     let result = executor.execute(request()).await.unwrap();
     assert_eq!(result.deployment.as_ref(), "dep2");
 }
+
+struct HangingCredential;
+
+#[async_trait]
+impl CredentialSource for HangingCredential {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(AuthMaterial::Bearer("0".into()))
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn refresh_cut_off_by_request_deadline_does_not_disable_credential() {
+    let (mut executor, _adapter, _credential, _server) =
+        fixture(vec![UpstreamError::Auth { refreshable: true }], false).await;
+    Arc::get_mut(&mut executor.cfg)
+        .expect("fixture owns its config")
+        .server
+        .request_timeout = Duration::from_millis(300);
+    executor.bindings[0].auth = Some(Arc::new(HangingCredential));
+
+    let result = executor.execute(request()).await;
+
+    assert!(
+        matches!(result, Err(GatewayError::Client(UpstreamError::Timeout))),
+        "deadline, not a rejected refresh"
+    );
+    assert!(
+        !executor.bindings[0].disabled.load(Ordering::Relaxed),
+        "a refresh still running when the request deadline passes is not proof the credential is dead"
+    );
+}

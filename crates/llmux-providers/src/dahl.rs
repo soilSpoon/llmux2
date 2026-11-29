@@ -19,7 +19,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
@@ -32,15 +32,25 @@ pub struct DahlConfig {
     pub request_timeout: Duration,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+/// The local state file. `key_id`/`token`/`owned` describe the current key
+/// (absent, written as 0/""/false, before the first key exists).
+/// `pending_key_id` is a write-ahead record of a replacement that may already
+/// hold allocated tokens but is not current yet; the next rotation revokes it,
+/// returning those tokens to the pool after a crash or shutdown.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct DahlState {
+    #[serde(default)]
     key_id: u64,
+    #[serde(default)]
     token: String,
+    #[serde(default)]
     owned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_key_id: Option<u64>,
 }
 
 impl DahlState {
-    fn load(path: &PathBuf) -> io::Result<Option<Self>> {
+    fn load(path: &Path) -> io::Result<Option<Self>> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -48,13 +58,21 @@ impl DahlState {
         };
         let state: Self = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Dahl state file"))?;
-        if state.key_id == 0 || state.token.is_empty() {
+        let no_key = state.key_id == 0 && state.token.is_empty();
+        let usable = state.key_id != 0 && !state.token.is_empty();
+        if !usable && !(no_key && state.pending_key_id.is_some()) {
+            // Fail closed: a damaged record may name an owned, funded key, and
+            // replacing it automatically would strand that allocation.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Dahl state file has no usable key",
             ));
         }
         Ok(Some(state))
+    }
+
+    fn current(&self) -> Option<(u64, bool)> {
+        (self.key_id != 0).then_some((self.key_id, self.owned))
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
@@ -68,6 +86,9 @@ struct Token {
     key_id: u64,
     owned: bool,
     auth: AuthMaterial,
+    /// When this source installed the key by rotation or adoption; `None` for
+    /// a key loaded at startup.
+    installed_at: Option<Instant>,
 }
 
 struct Inner {
@@ -98,7 +119,8 @@ impl DahlCredentialSource {
         }
         let state = DahlState::load(&config.state_path).map_err(|_| AuthError::Unavailable)?;
         let initial = state
-            .map(|state| make_token(state.key_id, state.owned, &state.token))
+            .filter(|state| state.current().is_some())
+            .map(|state| make_token(state.key_id, state.owned, &state.token, None))
             .transpose()?;
         let inner = Arc::new(Inner {
             config,
@@ -137,7 +159,34 @@ impl CredentialSource for DahlCredentialSource {
             if current_key(&inner) != before {
                 return Ok(());
             }
-            rotate(&inner, before).await
+            // Another gateway (slot canary, hot reload) may share this state
+            // file. The file lock serializes rotations across processes, and
+            // the state is re-read under it.
+            let lock = lock_state(&inner.config.state_path).await?;
+            let path = inner.config.state_path.clone();
+            let disk = tokio::task::spawn_blocking(move || DahlState::load(&path))
+                .await
+                .map_err(|_| AuthError::RefreshFailed)?
+                .map_err(|_| AuthError::Unavailable)?
+                .unwrap_or_default();
+            if disk.current().is_some() && disk.current() != before {
+                let token = make_token(disk.key_id, disk.owned, &disk.token, Some(Instant::now()))?;
+                inner.token.store(Some(Arc::new(token)));
+                return Ok(());
+            }
+            // The executor cannot say which key a 401 rejected. A key this
+            // source just installed is not rotated again: the rejection most
+            // likely belongs to a request sent with the previous key.
+            if inner.token.load().as_ref().is_some_and(|token| {
+                token
+                    .installed_at
+                    .is_some_and(|at| at.elapsed() < inner.config.request_timeout)
+            }) {
+                return Ok(());
+            }
+            let rotated = rotate(&inner, before, disk).await;
+            drop(lock);
+            rotated
         })
         .await
         .map_err(|_| AuthError::RefreshFailed)?
@@ -152,7 +201,42 @@ fn current_key(inner: &Inner) -> Option<(u64, bool)> {
         .map(|token| (token.key_id, token.owned))
 }
 
-fn make_token(key_id: u64, owned: bool, key: &str) -> Result<Token, AuthError> {
+async fn lock_state(state_path: &Path) -> Result<fs::File, AuthError> {
+    let mut path = state_path.as_os_str().to_owned();
+    path.push(".lock");
+    tokio::task::spawn_blocking(move || {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(PathBuf::from(path))?;
+        file.lock()?;
+        Ok::<_, io::Error>(file)
+    })
+    .await
+    .map_err(|_| AuthError::RefreshFailed)?
+    .map_err(|_| AuthError::RefreshFailed)
+}
+
+/// Saves `state`; a failure after the file was already replaced (for example
+/// a failed directory fsync) still counts, so a key the file names is never
+/// revoked.
+async fn persist(inner: &Inner, state: DahlState) -> bool {
+    let path = inner.config.state_path.clone();
+    tokio::task::spawn_blocking(move || {
+        state.save(&path).is_ok()
+            || DahlState::load(&path).is_ok_and(|saved| saved.as_ref() == Some(&state))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn make_token(
+    key_id: u64,
+    owned: bool,
+    key: &str,
+    installed_at: Option<Instant>,
+) -> Result<Token, AuthError> {
     let mut value =
         HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| AuthError::RefreshFailed)?;
     value.set_sensitive(true);
@@ -163,6 +247,7 @@ fn make_token(key_id: u64, owned: bool, key: &str) -> Result<Token, AuthError> {
             name: header::AUTHORIZATION,
             value,
         },
+        installed_at,
     })
 }
 
@@ -195,8 +280,17 @@ struct CreatedKey {
     token: String,
 }
 
-async fn rotate(inner: &Arc<Inner>, previous_key: Option<(u64, bool)>) -> Result<(), AuthError> {
+async fn rotate(
+    inner: &Arc<Inner>,
+    previous_key: Option<(u64, bool)>,
+    disk: DahlState,
+) -> Result<(), AuthError> {
     let cookie = signin(inner).await?;
+    if let Some(pending) = disk.pending_key_id {
+        // A replacement an earlier process created but never made current;
+        // revoking it returns whatever was allocated to it.
+        revoke(inner, pending, &cookie).await;
+    }
     let (status, body, _) =
         request(inner, Method::GET, "/v1/account/keys", None, Some(&cookie)).await?;
     if status != StatusCode::OK {
@@ -261,10 +355,20 @@ async fn rotate(inner: &Arc<Inner>, previous_key: Option<(u64, bool)>) -> Result
         return Err(AuthError::RefreshFailed);
     }
 
+    // Record the replacement before funding it, so a crash or shutdown from
+    // here on leaves a state file that names it for the next rotation.
+    let write_ahead = DahlState {
+        pending_key_id: Some(created.key.id),
+        ..disk
+    };
+    if !persist(inner, write_ahead).await {
+        revoke(inner, created.key.id, &cookie).await;
+        return Err(AuthError::RefreshFailed);
+    }
+
     // From here on the replacement may hold allocated tokens. Any failure
     // before it is persisted and current revokes it, which returns its
-    // allocation to the shared pool instead of stranding it on a key no state
-    // file remembers.
+    // allocation to the shared pool instead of stranding it.
     let allocate_body = json!({"key_id": created.key.id, "amount": amount});
     let allocated = request(
         inner,
@@ -279,7 +383,12 @@ async fn rotate(inner: &Arc<Inner>, previous_key: Option<(u64, bool)>) -> Result
         revoke(inner, created.key.id, &cookie).await;
         return Err(AuthError::RefreshFailed);
     }
-    let Ok(token) = make_token(created.key.id, true, &created.key.token) else {
+    let Ok(token) = make_token(
+        created.key.id,
+        true,
+        &created.key.token,
+        Some(Instant::now()),
+    ) else {
         revoke(inner, created.key.id, &cookie).await;
         return Err(AuthError::RefreshFailed);
     };
@@ -288,10 +397,11 @@ async fn rotate(inner: &Arc<Inner>, previous_key: Option<(u64, bool)>) -> Result
         key_id: created.key.id,
         token: created.key.token,
         owned: true,
+        pending_key_id: None,
     };
-    let path = inner.config.state_path.clone();
-    let saved = tokio::task::spawn_blocking(move || state.save(&path)).await;
-    if !matches!(saved, Ok(Ok(()))) {
+    if !persist(inner, state).await {
+        // The file still names the replacement as pending, so a repeat
+        // revoke at the next rotation is harmless.
         revoke(inner, created.key.id, &cookie).await;
         return Err(AuthError::RefreshFailed);
     }
@@ -493,6 +603,10 @@ mod tests {
         .unwrap()
     }
 
+    async fn server_with(fake: Fake) -> TestServer {
+        server(fake).await
+    }
+
     fn config(server: &TestServer, state_path: PathBuf, timeout: Duration) -> DahlConfig {
         DahlConfig {
             base_url: server.url().to_string(),
@@ -510,6 +624,16 @@ mod tests {
             format!(r#"{{"key_id":7,"token":"{OLD_KEY}","owned":true}}"#),
         )
         .unwrap();
+    }
+
+    async fn wait_for_call(fake: &Fake, call: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fake.calls().iter().any(|seen| seen == call) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {call}: {:?}", fake.calls()));
     }
 
     fn bearer(source: &DahlCredentialSource) -> String {
@@ -566,7 +690,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persist_failure_revokes_allocated_replacement() {
+    async fn unwritable_state_location_fails_before_any_allocation() {
         let fake = Fake::default();
         let server = server(fake.clone()).await;
         let dir = tempfile::tempdir().unwrap();
@@ -580,16 +704,8 @@ mod tests {
         assert!(started.is_err());
         assert_eq!(
             fake.calls(),
-            [
-                "signin",
-                "keys",
-                "account",
-                "create",
-                "allocate:500000",
-                "delete:42"
-            ]
-            .map(str::to_string),
-            "an unpersisted replacement must be revoked to return its allocation"
+            Vec::<String>::new(),
+            "nothing is created or funded when the state cannot be locked"
         );
     }
 
@@ -740,5 +856,186 @@ mod tests {
                 Err(AuthError::Unavailable)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn late_rejection_of_previous_key_does_not_rotate_fresh_replacement() {
+        let fake = Fake::default();
+        let (first, source, _dir, _server) = refresh_old_owned_key(fake.clone(), false).await;
+        assert!(first.is_ok());
+        wait_for_call(&fake, "delete:7").await;
+        let calls = fake.calls().len();
+
+        // A request sent with the old key gets its 401 after the switch.
+        let late = source.refresh().await;
+
+        assert!(late.is_ok());
+        assert_eq!(bearer(&source), format!("Bearer {NEW_KEY}"));
+        assert_eq!(fake.calls().len(), calls, "{:?}", fake.calls());
+    }
+
+    #[tokio::test]
+    async fn second_source_adopts_key_rotated_by_another_gateway() {
+        let fake = Fake::default();
+        let server = server(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("dahl-state.json");
+        write_old_state(&state);
+        let live =
+            DahlCredentialSource::start(config(&server, state.clone(), Duration::from_secs(5)))
+                .await
+                .unwrap();
+        let candidate =
+            DahlCredentialSource::start(config(&server, state.clone(), Duration::from_secs(5)))
+                .await
+                .unwrap();
+        live.refresh().await.unwrap();
+        wait_for_call(&fake, "delete:7").await;
+        let calls = fake.calls().len();
+
+        let adopted = candidate.refresh().await;
+
+        assert!(adopted.is_ok());
+        assert_eq!(bearer(&candidate), format!("Bearer {NEW_KEY}"));
+        assert_eq!(
+            fake.calls().len(),
+            calls,
+            "the second gateway must not fund another replacement: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_is_recorded_before_allocation_and_recovered_after_a_crash() {
+        let gate = Arc::new(Semaphore::new(0));
+        let fake = Fake {
+            allocate_gate: Some(gate.clone()),
+            ..Fake::default()
+        };
+        let server = server(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("dahl-state.json");
+        write_old_state(&state);
+        let source =
+            DahlCredentialSource::start(config(&server, state.clone(), Duration::from_secs(5)))
+                .await
+                .unwrap();
+        let refresh = tokio::spawn(async move { source.refresh().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fake
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("allocate:"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // While Dahl may be funding the replacement, the state file already
+        // names it, so a process that dies here can return its tokens later.
+        let during: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert_eq!(during["key_id"], 7);
+        assert_eq!(during["pending_key_id"], 42);
+
+        // Simulate that crash: a new gateway starts from this exact file.
+        let crashed = dir.path().join("crashed-state.json");
+        fs::copy(&state, &crashed).unwrap();
+        let recovered_fake = Fake::default();
+        let recovered_server = server_with(recovered_fake.clone()).await;
+        let recovered = DahlCredentialSource::start(config(
+            &recovered_server,
+            crashed.clone(),
+            Duration::from_secs(5),
+        ))
+        .await
+        .unwrap();
+        recovered.refresh().await.unwrap();
+
+        assert_eq!(
+            recovered_fake.calls()[..2],
+            ["signin".to_string(), "delete:42".to_string()],
+            "the stranded pending replacement is revoked first"
+        );
+        let after: Value = serde_json::from_slice(&fs::read(&crashed).unwrap()).unwrap();
+        assert!(after.get("pending_key_id").is_none(), "{after}");
+        gate.add_permits(1);
+        refresh.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_state_file_is_kept_when_only_directory_sync_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::default();
+        let server = server(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let state = state_dir.join("dahl-state.json");
+        write_old_state(&state);
+        let source =
+            DahlCredentialSource::start(config(&server, state.clone(), Duration::from_secs(5)))
+                .await
+                .unwrap();
+        // Write and search but no read: rename succeeds, directory fsync fails.
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o300)).unwrap();
+
+        let refreshed = source.refresh().await;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(refreshed.is_ok());
+        assert_eq!(bearer(&source), format!("Bearer {NEW_KEY}"));
+        assert!(
+            !fake.calls().contains(&"delete:42".to_string()),
+            "{:?}",
+            fake.calls()
+        );
+        assert!(fs::read_to_string(&state).unwrap().contains(NEW_KEY));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn final_save_failure_revokes_replacement_and_keeps_old_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let gate = Arc::new(Semaphore::new(0));
+        let fake = Fake {
+            allocate_gate: Some(gate.clone()),
+            ..Fake::default()
+        };
+        let server = server(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let state = state_dir.join("dahl-state.json");
+        write_old_state(&state);
+        let source = Arc::new(
+            DahlCredentialSource::start(config(&server, state.clone(), Duration::from_secs(5)))
+                .await
+                .unwrap(),
+        );
+        let refreshing = source.clone();
+        let refresh = tokio::spawn(async move { refreshing.refresh().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fake
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("allocate:"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        gate.add_permits(1);
+
+        let refreshed = refresh.await.unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(refreshed.is_err());
+        assert_eq!(bearer(&source), format!("Bearer {OLD_KEY}"));
+        assert_eq!(fake.calls().last().map(String::as_str), Some("delete:42"));
     }
 }

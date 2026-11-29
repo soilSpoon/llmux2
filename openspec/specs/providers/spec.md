@@ -52,14 +52,45 @@ WHEN the request that triggered a Dahl refresh is cancelled or hits its
 deadline while rotation is in progress
 THEN the rotation SHALL continue independently of that request, bounded by
 `request_timeout` per account API call, so an allocated replacement is still
-persisted and made current.
+persisted and made current. For any credential source, a refresh cut off by
+the request deadline SHALL fail that request as a timeout and SHALL NOT
+disable the credential; only a refresh that returns failure does.
 
 #### Scenario: Replacement cannot be persisted
 
 WHEN allocation to the replacement fails or does not complete, or the
 replacement state cannot be persisted
 THEN refresh SHALL revoke the replacement so its allocation returns to the
-shared pool, and SHALL fail without switching credentials.
+shared pool, and SHALL fail without switching credentials. A save error after
+the state file was already replaced (for example a failed directory fsync)
+SHALL count as persisted, so the key the file names is never revoked.
+
+#### Scenario: Crash or shutdown during rotation
+
+WHEN a process stops after creating a replacement but before making it current
+THEN the state file SHALL already name it as `pending_key_id` (written before
+allocation), and the next rotation SHALL revoke that pending key first so its
+allocation returns to the pool.
+
+#### Scenario: Gateways sharing one state file
+
+WHEN two gateways or a hot-reloaded source use the same `state_file`
+THEN rotations SHALL serialize on an exclusive `<state_file>.lock` file lock and
+re-read the state under it; a source whose key is older than the file SHALL
+adopt the file's key instead of funding another replacement. If the lock cannot
+be taken, refresh SHALL fail before creating or funding any key.
+
+#### Scenario: Late rejection of the previous key
+
+WHEN a 401 for a request sent with the previous key arrives after this source
+installed a replacement less than `request_timeout` ago
+THEN refresh SHALL succeed without rotating the fresh replacement.
+
+#### Scenario: Corrupted state file
+
+WHEN the state file exists but is malformed or names no usable key
+THEN the source SHALL fail to start rather than replace a key that may still
+hold an owned allocation.
 
 #### Scenario: Old-key cleanup stalls
 
