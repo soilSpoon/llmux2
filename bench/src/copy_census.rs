@@ -506,54 +506,59 @@ async fn adapter_census() -> Result<String> {
     Ok(rows)
 }
 
-pub async fn run(_args: &[String]) -> Result<()> {
-    let cases = [
-        EndToEndCase {
-            name: "small JSON, memory body",
-            target_bytes: 256,
-            stream: false,
-            memory_bytes: 1024 * 1024,
-            retry: false,
-            requests: 100,
-        },
-        EndToEndCase {
-            name: "64 KiB JSON, memory body",
-            target_bytes: 64 * 1024,
-            stream: false,
-            memory_bytes: 1024 * 1024,
-            retry: false,
-            requests: 50,
-        },
-        EndToEndCase {
-            name: "64 KiB JSON, spooled body",
-            target_bytes: 64 * 1024,
-            stream: false,
-            memory_bytes: 1024,
-            retry: false,
-            requests: 50,
-        },
-        EndToEndCase {
-            name: "64 KiB JSON, spooled body + retry",
-            target_bytes: 64 * 1024,
-            stream: false,
-            memory_bytes: 1024,
-            retry: true,
-            requests: 40,
-        },
-        EndToEndCase {
-            name: "small SSE stream",
-            target_bytes: 256,
-            stream: true,
-            memory_bytes: 1024 * 1024,
-            retry: false,
-            requests: 40,
-        },
-    ];
+const CASES: [EndToEndCase; 5] = [
+    EndToEndCase {
+        name: "small JSON, memory body",
+        target_bytes: 256,
+        stream: false,
+        memory_bytes: 1024 * 1024,
+        retry: false,
+        requests: 100,
+    },
+    EndToEndCase {
+        name: "64 KiB JSON, memory body",
+        target_bytes: 64 * 1024,
+        stream: false,
+        memory_bytes: 1024 * 1024,
+        retry: false,
+        requests: 50,
+    },
+    EndToEndCase {
+        name: "64 KiB JSON, spooled body",
+        target_bytes: 64 * 1024,
+        stream: false,
+        memory_bytes: 1024,
+        retry: false,
+        requests: 50,
+    },
+    EndToEndCase {
+        name: "64 KiB JSON, spooled body + retry",
+        target_bytes: 64 * 1024,
+        stream: false,
+        memory_bytes: 1024,
+        retry: true,
+        requests: 40,
+    },
+    EndToEndCase {
+        name: "small SSE stream",
+        target_bytes: 256,
+        stream: true,
+        memory_bytes: 1024 * 1024,
+        retry: false,
+        requests: 40,
+    },
+];
 
+pub async fn run(_args: &[String]) -> Result<()> {
+    print!("{}", census(&CASES, PAIRS).await?);
+    Ok(())
+}
+
+async fn census(cases: &[EndToEndCase], pairs: usize) -> Result<String> {
     let mut end_to_end_rows = String::new();
     let mut spread_rows = String::new();
-    for case in cases {
-        let (row, spread_row) = end_to_end_case(case, PAIRS).await?;
+    for &case in cases {
+        let (row, spread_row) = end_to_end_case(case, pairs).await?;
         end_to_end_rows.push_str(&row);
         spread_rows.push_str(&spread_row);
     }
@@ -563,7 +568,7 @@ pub async fn run(_args: &[String]) -> Result<()> {
     let mut output = String::new();
     writeln!(
         output,
-        "copy/allocation census: in-process loopback, sequential requests, {PAIRS} paired batches; allocator counts are gross allocation requests, not memcpy counts."
+        "copy/allocation census: in-process loopback, sequential requests, {pairs} paired batches; allocator counts are gross allocation requests, not memcpy counts."
     )
     .expect("string write");
     writeln!(
@@ -591,8 +596,7 @@ pub async fn run(_args: &[String]) -> Result<()> {
         "\nValidation: every request returned 2xx; every retry-case batch required `x-llmux-attempts: 2` on every response. The direct leg uses the same mock upstream and final backend model, so subtraction isolates gateway work in steady state."
     )
     .expect("string write");
-    print!("{output}");
-    Ok(())
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -642,30 +646,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spooled_retry_census_and_isolated_parser_measurements_smoke() {
-        let (row, spread_row) = end_to_end_case(
-            EndToEndCase {
-                name: "test spooled retry",
-                target_bytes: 2048,
-                stream: false,
-                memory_bytes: 128,
-                retry: true,
-                requests: 2,
-            },
+    async fn census_report_covers_retry_stream_and_isolated_measurements() {
+        let report = census(
+            &[
+                EndToEndCase {
+                    name: "test spooled retry",
+                    target_bytes: 2048,
+                    stream: false,
+                    memory_bytes: 128,
+                    retry: true,
+                    requests: 2,
+                },
+                EndToEndCase {
+                    name: "test small stream",
+                    target_bytes: 256,
+                    stream: true,
+                    memory_bytes: 1024 * 1024,
+                    retry: false,
+                    requests: 2,
+                },
+            ],
             1,
         )
         .await
         .unwrap();
-        assert!(row.contains("test spooled retry"));
-        assert!(row.contains("| 2 |"));
-        assert!(spread_row.contains("test spooled retry"));
 
-        let build_rows = adapter_census().await.unwrap();
-        assert!(build_rows.contains("OpenAI Responses → chat conversion"));
-        assert!(build_rows.contains("Anthropic Messages → chat conversion"));
-
-        let admission_rows = admission_parse_census();
-        assert!(admission_rows.contains("RequestMetadata::parse"));
-        assert!(admission_rows.contains("serde_json::Value full-body parse"));
+        assert!(report.contains("1 paired batches"), "{report}");
+        let retry_row = report
+            .lines()
+            .find(|line| line.starts_with("| test spooled retry | 2048 |"))
+            .expect("retry row");
+        assert!(retry_row.contains("| 2 |"), "{retry_row}");
+        assert!(report.contains("| test small stream | 256 |"), "{report}");
+        assert_eq!(report.matches("| test spooled retry |").count(), 2);
+        for section in [
+            "### End-to-end routed allocation census",
+            "### Provider `build_request` allocation census",
+            "### Admission parse allocation census",
+            "OpenAI Responses → chat conversion",
+            "Anthropic Messages → chat conversion",
+            "RequestMetadata::parse",
+            "serde_json::Value full-body parse",
+        ] {
+            assert!(report.contains(section), "missing {section}");
+        }
+        assert!(!report.contains("NaN"), "{report}");
     }
 }
