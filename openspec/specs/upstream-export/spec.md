@@ -42,6 +42,12 @@ WHEN the input config contains `env:` or `file:` credential references
 THEN the export uses only non-secret inventory metadata and does not echo those
 references.
 
+#### Scenario: Credentials in a base URL
+
+WHEN a deployment `base_url` carries userinfo, a query, or a fragment
+THEN the export fails with the same validation error as the gateway's config
+loader and writes neither the URL nor its credentials to stdout or stderr.
+
 ### Requirement: Unknown values are explicit
 
 A value that cannot be derived from the supplied inputs SHALL be `null` (or an
@@ -49,6 +55,12 @@ empty array only when the input proves there were no events), and the row SHALL
 explain the reason in `availability`. The exporter SHALL NOT estimate unobserved
 provider capacity, invent paid marginal costs, or report zero as a free/membership
 opportunity cost when the next-best use of the same quota is unknown.
+
+#### Scenario: Runtime state supplied
+
+WHEN a runtime deployment snapshot reports `disabled` for a leg
+THEN that value supersedes the config `disabled` default, and a reported
+`cooldown_ms` contributes its expiry to both the leg's and the row's `resetAt`.
 
 #### Scenario: Runtime state absent
 
@@ -59,10 +71,19 @@ THEN runtime-only parking and cooldown facts are `null` or listed as partial in
 ### Requirement: Quota usage reconstruction is coverage-bound
 
 Request-denominated quota usage SHALL be reconstructed by counting upstream leg
-sends in the request log inside each configured sliding or fixed window.
-`remainingUnits` for a window SHALL be emitted only when the log's first record
-predates the window start; otherwise the window exposes observed usage but null
-remaining units. Token-denominated windows SHALL expose configured capacity but
+sends in the request log inside each configured sliding or fixed window. A
+window's sends SHALL include every deployment that draws on the same executor
+window: route-equivalent deployments (same provider, credential, base URL,
+upstream model and quota) for route-local windows, the credential for
+credential windows, and the shared-quota scope for shared windows. Records
+newer than the export timestamp SHALL be ignored by every aggregation. Fixed
+window boundaries SHALL be computed at sub-second precision from the anchor, and
+fixed windows that differ only in anchor SHALL be reported separately.
+`remainingUnits` for a window SHALL be emitted only when a leg send by a
+deployment in that window's scope predates the window start; records of other
+deployments do not establish coverage. Otherwise the window exposes observed
+usage but null remaining units. The exporter SHALL keep memory bounded by the
+configured windows rather than by the log's history. Token-denominated windows SHALL expose configured capacity but
 null remaining units because the request-log contract does not preserve the
 admission-time token estimate.
 

@@ -2,7 +2,7 @@ use llmux_config::{ConfigInventory, DeploymentInventory, ModelInventory};
 use llmux_types::{Billing, FixedUnit, QuotaSpec};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -54,7 +54,12 @@ pub fn run(options: ExportOptions) -> Result<String, String> {
         None => HashMap::new(),
     };
     let log = match log_path {
-        Some(path) => Some(read_request_log(&path, unix_ms(now), &traffic_classes)?),
+        Some(path) => Some(read_request_log(
+            &path,
+            unix_ms(now),
+            &traffic_classes,
+            UsagePlan::new(&inventory, now),
+        )?),
         None => None,
     };
     let runtime_input = options.runtime_deployments.as_ref().map(input_provenance);
@@ -232,11 +237,86 @@ struct LogLeg {
     outcome: String,
 }
 
-#[derive(Default)]
 struct LogData {
     models: HashMap<String, ModelLog>,
-    deployment_requests: HashMap<String, Vec<u64>>,
+    usage: UsagePlan,
+}
+
+/// Request-unit quota windows the log can reconstruct, fixed before the log
+/// is read so each leg send only bumps counters: memory scales with the
+/// configured windows, not with the log's history.
+#[derive(Default)]
+struct UsagePlan {
+    slots: HashMap<UsageKey, usize>,
+    counters: Vec<ScopeUsage>,
+    by_deployment: HashMap<String, Vec<usize>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct UsageKey {
+    scope: String,
+    scope_id: String,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+struct ScopeUsage {
+    start_ms: u64,
+    end_ms: u64,
+    used: u64,
+    /// Earliest leg send by any deployment drawing on the scope: the log
+    /// covers the window for this scope only when it predates the start.
     first_ts: Option<u64>,
+}
+
+impl UsagePlan {
+    fn new(inventory: &ConfigInventory, now: OffsetDateTime) -> Self {
+        let mut plan = Self::default();
+        let deployments = inventory.models.iter().flat_map(|model| &model.deployments);
+        for deployment in deployments {
+            for window in effective_windows(inventory, deployment) {
+                if window.unit != "requests" {
+                    continue;
+                }
+                let Some(key) = usage_key(&window, now) else {
+                    continue;
+                };
+                if plan.slots.contains_key(&key) {
+                    continue;
+                }
+                let slot = plan.counters.len();
+                plan.counters.push(ScopeUsage {
+                    start_ms: key.start_ms,
+                    end_ms: key.end_ms,
+                    used: 0,
+                    first_ts: None,
+                });
+                for id in scope_members(inventory, &window.scope, &window.scope_id) {
+                    plan.by_deployment.entry(id).or_default().push(slot);
+                }
+                plan.slots.insert(key, slot);
+            }
+        }
+        plan
+    }
+
+    fn record(&mut self, deployment: &str, ts_ms: u64) {
+        let Some(slots) = self.by_deployment.get(deployment) else {
+            return;
+        };
+        for &slot in slots {
+            let usage = &mut self.counters[slot];
+            usage.first_ts = Some(usage.first_ts.map_or(ts_ms, |first| first.min(ts_ms)));
+            if (usage.start_ms..usage.end_ms).contains(&ts_ms) {
+                usage.used += 1;
+            }
+        }
+    }
+
+    fn get(&self, window: &QuotaWindowOut, now: OffsetDateTime) -> Option<&ScopeUsage> {
+        let slot = self.slots.get(&usage_key(window, now)?)?;
+        self.counters.get(*slot)
+    }
 }
 
 #[derive(Default)]
@@ -338,10 +418,14 @@ fn read_request_log(
     path: &PathBuf,
     now_ms: u64,
     traffic_classes: &HashMap<String, TrafficClassRule>,
+    usage: UsagePlan,
 ) -> Result<LogData, String> {
     let file = File::open(path)
         .map_err(|err| format!("reading request log {} failed: {err}", path.display()))?;
-    let mut data = LogData::default();
+    let mut data = LogData {
+        models: HashMap::new(),
+        usage,
+    };
     for (line_no, line) in BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|err| {
             format!(
@@ -360,21 +444,16 @@ fn read_request_log(
                 line_no + 1
             )
         })?;
-        data.first_ts = Some(
-            data.first_ts
-                .map_or(record.ts_ms, |first| first.min(record.ts_ms)),
-        );
+        // A historical `--now` describes that instant: later records must not
+        // reach demand, failure or quota-window totals.
+        if record.ts_ms > now_ms {
+            continue;
+        }
         let model = data.models.entry(record.model.clone()).or_default();
         model.ingest(&record, now_ms, traffic_classes);
-        for leg in record.legs {
-            data.deployment_requests
-                .entry(leg.deployment)
-                .or_default()
-                .push(record.ts_ms);
+        for leg in &record.legs {
+            data.usage.record(&leg.deployment, record.ts_ms);
         }
-    }
-    for timestamps in data.deployment_requests.values_mut() {
-        timestamps.sort_unstable();
     }
     Ok(data)
 }
@@ -471,7 +550,6 @@ fn build_export(
     now: OffsetDateTime,
     inputs: ExportInputs,
 ) -> UpstreamExport {
-    let now_ms = unix_ms(now);
     let runtime_by_id: HashMap<&str, &RuntimeDeployment> = runtime
         .map(|runtime| {
             runtime
@@ -485,7 +563,7 @@ fn build_export(
         .models
         .iter()
         .filter(|model| model.name.as_ref() != "*")
-        .map(|model| build_row(inventory, model, log, &runtime_by_id, now, now_ms))
+        .map(|model| build_row(inventory, model, log, &runtime_by_id, now))
         .collect();
     UpstreamExport {
         generated_at: format_time(system_time(now)),
@@ -501,12 +579,11 @@ fn build_row(
     log: Option<&LogData>,
     runtime_by_id: &HashMap<&str, &RuntimeDeployment>,
     now: OffsetDateTime,
-    now_ms: u64,
 ) -> UpstreamRow {
     let mut built_legs = Vec::new();
     let mut all_windows = Vec::new();
     for deployment in &model.deployments {
-        let built = build_leg(inventory, deployment, log, runtime_by_id, now, now_ms);
+        let built = build_leg(inventory, deployment, log, runtime_by_id, now);
         all_windows.extend(built.windows.clone());
         built_legs.push(built);
     }
@@ -547,9 +624,16 @@ fn build_row(
 
     let mut deduped = BTreeMap::new();
     for window in all_windows {
-        let key = format!(
-            "{}:{}:{}:{}:{}:{}",
-            window.scope, window.scope_id, window.unit, window.max, window.span_secs, window.kind
+        // Fixed windows differing only in anchor phase are enforced
+        // separately by the executor, so the anchor is part of the identity.
+        let key = (
+            window.scope.clone(),
+            window.scope_id.clone(),
+            window.unit,
+            window.max,
+            window.span_secs,
+            window.kind,
+            window.anchor.clone(),
         );
         deduped.entry(key).or_insert(window);
     }
@@ -566,10 +650,13 @@ fn build_row(
         }
     }
 
-    let reset_at = quota_windows
-        .iter()
-        .filter_map(|window| window.reset_at.clone())
-        .min();
+    // Leg resets carry runtime cooldown expiry as well as their windows.
+    let reset_at = earliest(
+        quota_windows
+            .iter()
+            .map(|window| &window.reset_at)
+            .chain(legs.iter().map(|leg| &leg.reset_at)),
+    );
     let classes: Vec<_> = legs.iter().map(|leg| leg.free_or_membership).collect();
     let free_or_membership = if classes.is_empty() || classes.iter().any(Option::is_none) {
         None
@@ -725,28 +812,32 @@ fn build_leg(
     log: Option<&LogData>,
     runtime_by_id: &HashMap<&str, &RuntimeDeployment>,
     now: OffsetDateTime,
-    now_ms: u64,
 ) -> BuiltLeg {
     let runtime = runtime_by_id.get(deployment.id.as_ref()).copied();
     let mut windows = effective_windows(inventory, deployment);
     for window in &mut windows {
-        fill_window_usage(window, inventory, deployment, log, now, now_ms);
+        fill_window_usage(window, log, now);
     }
     let expired = deployment
         .expires_at
         .is_some_and(|end| system_time(now) >= end)
         || runtime.and_then(|state| state.expired).unwrap_or(false);
     let mut reasons = Vec::new();
-    if deployment
-        .credential
-        .as_ref()
-        .and_then(|id| inventory.credentials.get(id))
-        .is_some_and(|credential| credential.disabled)
-    {
-        reasons.push("credential_disabled_in_config");
-    }
-    if runtime.and_then(|state| state.disabled).unwrap_or(false) {
-        reasons.push("disabled_at_runtime");
+    // The admin API replaces the routing flag, so a snapshot's `disabled`
+    // supersedes the config default it was initialised from.
+    match runtime.and_then(|state| state.disabled) {
+        Some(true) => reasons.push("disabled_at_runtime"),
+        Some(false) => {}
+        None => {
+            if deployment
+                .credential
+                .as_ref()
+                .and_then(|id| inventory.credentials.get(id))
+                .is_some_and(|credential| credential.disabled)
+            {
+                reasons.push("credential_disabled_in_config");
+            }
+        }
     }
     if runtime
         .and_then(|state| state.not_provisioned)
@@ -770,11 +861,12 @@ fn build_leg(
     let runtime_reset = runtime
         .and_then(|state| state.cooldown_ms)
         .map(|ms| format_time(system_time(now) + Duration::from_millis(ms)));
-    let fixed_reset = windows
-        .iter()
-        .filter_map(|window| window.reset_at.clone())
-        .min();
-    let reset_at = [runtime_reset, fixed_reset].into_iter().flatten().min();
+    let reset_at = earliest(
+        windows
+            .iter()
+            .map(|window| &window.reset_at)
+            .chain([&runtime_reset]),
+    );
     let has_token_window = windows.iter().any(|window| window.unit == "tokens");
     let has_windows = !windows.is_empty();
     let remaining = if has_windows && !has_token_window {
@@ -883,19 +975,38 @@ fn effective_windows(
         }
     }
     if let Some(shared_name) = &deployment.shared_quota {
-        if let Some(spec) = inventory.shared_quotas.get(shared_name) {
-            let scope_id = match (&deployment.credential, &deployment.base_url) {
-                (Some(credential), _) => format!("credential:{credential}:{shared_name}"),
-                (None, base_url) => format!(
-                    "anonymous:{}:{}:{shared_name}",
-                    deployment.provider.0,
-                    base_url.as_deref().unwrap_or("default")
-                ),
-            };
+        if let (Some(spec), Some(scope_id)) = (
+            inventory.shared_quotas.get(shared_name),
+            shared_scope_id(deployment),
+        ) {
             push_spec_windows(&mut windows, spec.clone(), "shared_quota", scope_id);
         }
     }
     windows
+}
+
+/// The executor's shared-quota scope: the credential, or provider plus base
+/// URL for anonymous legs.
+fn shared_scope_id(deployment: &DeploymentInventory) -> Option<String> {
+    let name = deployment.shared_quota.as_ref()?;
+    Some(match &deployment.credential {
+        Some(credential) => format!("credential:{credential}:{name}"),
+        None => format!(
+            "anonymous:{}:{}:{name}",
+            deployment.provider.0,
+            deployment.base_url.as_deref().unwrap_or("default")
+        ),
+    })
+}
+
+/// The executor's route-local equivalence (`same_local_route` in
+/// `llmux-core`): such deployments draw on one route-local window set.
+fn same_local_route(a: &DeploymentInventory, b: &DeploymentInventory) -> bool {
+    a.provider == b.provider
+        && a.credential == b.credential
+        && a.base_url == b.base_url
+        && a.upstream_model == b.upstream_model
+        && a.quota == b.quota
 }
 
 fn push_spec_windows(
@@ -956,20 +1067,10 @@ fn window_out(key: WindowKey) -> QuotaWindowOut {
     }
 }
 
-fn fill_window_usage(
-    window: &mut QuotaWindowOut,
-    inventory: &ConfigInventory,
-    _deployment: &DeploymentInventory,
-    log: Option<&LogData>,
-    now: OffsetDateTime,
-    now_ms: u64,
-) {
+fn fill_window_usage(window: &mut QuotaWindowOut, log: Option<&LogData>, now: OffsetDateTime) {
     if window.kind == "fixed" {
-        if let Some(anchor) = &window.anchor {
-            if let Ok(anchor_time) = OffsetDateTime::parse(anchor, &Rfc3339) {
-                let (_, end) = fixed_bounds(anchor_time, window.span_secs, now);
-                window.reset_at = Some(format_time(system_time(end)));
-            }
+        if let Some((_, end)) = window_bounds(window, now) {
+            window.reset_at = Some(format_time(system_time(end)));
         }
     }
     if window.unit == "tokens" {
@@ -982,86 +1083,76 @@ fn fill_window_usage(
         window.confidence = "configured_limit; request_log not provided".into();
         return;
     };
-    let Some((start_ms, end_ms)) = window_bounds_ms(window, now, now_ms) else {
+    let Some(usage) = log.usage.get(window, now) else {
         return;
     };
-    let deployment_ids = deployment_ids_for_scope(inventory, &window.scope, &window.scope_id);
-    let used: u64 = deployment_ids
-        .iter()
-        .filter_map(|id| log.deployment_requests.get(id))
-        .map(|timestamps| {
-            let start = timestamps.partition_point(|ts| *ts < start_ms);
-            let end = timestamps.partition_point(|ts| *ts < end_ms);
-            (end - start) as u64
-        })
-        .sum();
-    window.used_units = Some(used);
+    window.used_units = Some(usage.used);
     window.usage_source = Some("request_log");
-    let full_coverage = log.first_ts.is_some_and(|first| first <= start_ms);
+    let full_coverage = usage.first_ts.is_some_and(|first| first <= usage.start_ms);
     if full_coverage {
-        window.remaining_units = Some(window.max.saturating_sub(used));
+        window.remaining_units = Some(window.max.saturating_sub(usage.used));
         window.confidence = "configured_limit; request-unit usage reconstructed from a full window of request_log, assuming no writer drops".into();
     } else {
-        window.confidence = "configured_limit; request_log starts inside the window, so remainingUnits is unknown rather than overestimated".into();
+        window.confidence = "configured_limit; request_log has no send for this scope before the window start, so remainingUnits is unknown rather than overestimated".into();
     }
 }
 
-fn window_bounds_ms(
+fn usage_key(window: &QuotaWindowOut, now: OffsetDateTime) -> Option<UsageKey> {
+    let (start, end) = window_bounds(window, now)?;
+    Some(UsageKey {
+        scope: window.scope.clone(),
+        scope_id: window.scope_id.clone(),
+        start_ms: unix_ms(start),
+        end_ms: unix_ms(end),
+    })
+}
+
+fn window_bounds(
     window: &QuotaWindowOut,
     now: OffsetDateTime,
-    now_ms: u64,
-) -> Option<(u64, u64)> {
+) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let span = time::Duration::seconds(i64::try_from(window.span_secs).ok()?);
     if window.kind == "sliding" {
-        let span_ms = window.span_secs.saturating_mul(1000);
-        return Some((now_ms.saturating_sub(span_ms), now_ms));
+        return Some((now.checked_sub(span)?, now));
     }
-    let anchor = window.anchor.as_deref()?;
-    let anchor = OffsetDateTime::parse(anchor, &Rfc3339).ok()?;
-    let (start, end) = fixed_bounds(anchor, window.span_secs, now);
-    Some((unix_ms(start), unix_ms(end)))
+    let anchor = OffsetDateTime::parse(window.anchor.as_deref()?, &Rfc3339).ok()?;
+    fixed_bounds(anchor, window.span_secs, now)
 }
 
+/// Mirrors `Window::fixed_index` in `llmux-core`: the signed offset from the
+/// anchor at nanosecond precision, floored by Euclidean division, so a
+/// fractional-second anchor rolls over exactly at its boundary.
 fn fixed_bounds(
     anchor: OffsetDateTime,
     span_secs: u64,
     now: OffsetDateTime,
-) -> (OffsetDateTime, OffsetDateTime) {
-    let span = span_secs.max(1) as i64;
-    let index = (now.unix_timestamp() - anchor.unix_timestamp()).div_euclid(span);
-    let start = anchor + time::Duration::seconds(index * span);
-    (start, start + time::Duration::seconds(span))
+) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let span_secs = i64::try_from(span_secs.max(1)).ok()?;
+    let span_nanos = i128::from(span_secs) * 1_000_000_000;
+    let index = i64::try_from((now - anchor).whole_nanoseconds().div_euclid(span_nanos)).ok()?;
+    let start = anchor.checked_add(time::Duration::seconds(index.checked_mul(span_secs)?))?;
+    Some((
+        start,
+        start.checked_add(time::Duration::seconds(span_secs))?,
+    ))
 }
 
-fn deployment_ids_for_scope(
-    inventory: &ConfigInventory,
-    scope: &str,
-    scope_id: &str,
-) -> Vec<String> {
-    let mut ids = HashSet::new();
-    for model in &inventory.models {
-        for deployment in &model.deployments {
-            let matches = match scope {
-                "deployment" => deployment.id.as_ref() == scope_id,
-                "credential" => deployment.credential.as_deref() == Some(scope_id),
-                "shared_quota" => deployment.shared_quota.as_ref().is_some_and(|name| {
-                    let expected = match (&deployment.credential, &deployment.base_url) {
-                        (Some(credential), _) => format!("credential:{credential}:{name}"),
-                        (None, base_url) => format!(
-                            "anonymous:{}:{}:{name}",
-                            deployment.provider.0,
-                            base_url.as_deref().unwrap_or("default")
-                        ),
-                    };
-                    expected == scope_id
-                }),
-                _ => false,
-            };
-            if matches {
-                ids.insert(deployment.id.to_string());
-            }
-        }
-    }
-    ids.into_iter().collect()
+/// Inventory deployments that draw on a window scope, matching how the
+/// executor shares windows: route-local windows across route-equivalent
+/// deployments, credential windows per credential, and shared-quota windows
+/// per shared scope.
+fn scope_members(inventory: &ConfigInventory, scope: &str, scope_id: &str) -> BTreeSet<String> {
+    let deployments = || inventory.models.iter().flat_map(|model| &model.deployments);
+    let owner = deployments().find(|deployment| deployment.id.as_ref() == scope_id);
+    deployments()
+        .filter(|deployment| match scope {
+            "deployment" => owner.is_some_and(|owner| same_local_route(owner, deployment)),
+            "credential" => deployment.credential.as_deref() == Some(scope_id),
+            "shared_quota" => shared_scope_id(deployment).as_deref() == Some(scope_id),
+            _ => false,
+        })
+        .map(|deployment| deployment.id.to_string())
+        .collect()
 }
 
 #[derive(Default)]
@@ -1169,6 +1260,17 @@ fn unix_ms(time: OffsetDateTime) -> u64 {
 fn system_time(time: OffsetDateTime) -> SystemTime {
     SystemTime::UNIX_EPOCH
         + Duration::from_nanos(u64::try_from(time.unix_timestamp_nanos()).unwrap_or(0))
+}
+
+/// The earliest of RFC 3339 instants, compared as times: lexical order
+/// misplaces fractional seconds (`...00.5Z` sorts before `...00Z`).
+fn earliest<'a>(times: impl IntoIterator<Item = &'a Option<String>>) -> Option<String> {
+    times
+        .into_iter()
+        .flatten()
+        .filter_map(|text| Some((OffsetDateTime::parse(text, &Rfc3339).ok()?, text)))
+        .min_by_key(|(time, _)| *time)
+        .map(|(_, text)| text.clone())
 }
 
 fn format_time(time: SystemTime) -> String {

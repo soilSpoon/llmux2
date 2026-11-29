@@ -270,7 +270,11 @@ priority = 0
             "{\"ts_ms\":1795694370000,\"request_id\":\"r2\",\"client_key\":\"key_1d0d1a8a5278c8ca\",\"model\":\"test-alias\",\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"outcome\":\"rate_limited\"}],\"latency_ms\":20,\"outcome\":\"error\",\"error_kind\":\"rate_limited\"}\n",
             "{\"ts_ms\":1795694380000,\"request_id\":\"r3\",\"client_key\":\"key_1d0d1a8a5278c8ca\",\"model\":\"test-model\",\"attempts\":0,\"legs\":[],\"latency_ms\":0,\"outcome\":\"error\",\"error_kind\":\"all_candidates_exhausted\"}\n",
             "{\"ts_ms\":1795611600000,\"request_id\":\"old\",\"client_key\":\"key_5f6cfe5187aeea01\",\"model\":\"test-model\",\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"outcome\":\"routed\"}],\"latency_ms\":90,\"outcome\":\"routed\"}\n",
-            "{\"ts_ms\":1795603200000,\"request_id\":\"ancient-coverage\",\"model\":\"unrelated\",\"attempts\":0,\"legs\":[],\"latency_ms\":0,\"outcome\":\"error\",\"error_kind\":\"all_candidates_exhausted\"}\n"
+            "{\"ts_ms\":1795603200000,\"request_id\":\"ancient-coverage\",\"model\":\"unrelated\",\"attempts\":0,\"legs\":[],\"latency_ms\":0,\"outcome\":\"error\",\"error_kind\":\"all_candidates_exhausted\"}\n",
+            // The free leg's own record predating every configured window.
+            "{\"ts_ms\":1795604400000,\"request_id\":\"scope-coverage\",\"model\":\"test-model\",\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"outcome\":\"routed\"}],\"latency_ms\":90,\"outcome\":\"routed\"}\n",
+            // Written after `--now`: must not reach demand, failures or quota usage.
+            "{\"ts_ms\":1795698000000,\"request_id\":\"future\",\"client_key\":\"key_5f6cfe5187aeea01\",\"model\":\"test-model\",\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{\"deployment\":\"free-leg\",\"provider\":\"openai_compat\",\"outcome\":\"rate_limited\"}],\"latency_ms\":30,\"outcome\":\"error\",\"error_kind\":\"rate_limited\"}\n"
         ),
     )
     .unwrap();
@@ -411,4 +415,293 @@ priority = 0
     assert_eq!(offline_row["recent429"], Value::Null);
     assert_eq!(offline_row["attemptedUnits24h"], Value::Null);
     assert_eq!(offline_row["remainingUnits"], Value::Null);
+}
+
+/// Runs `export-upstream-quota` against a written config, an optional request
+/// log (else `--no-request-log`) and an optional `/admin/deployments` snapshot.
+fn export_upstream(config: &str, log: Option<&str>, runtime: Option<&str>, now: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("llmux.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let mut args = vec![
+        "export-upstream-quota".to_string(),
+        "--config".into(),
+        config_path.display().to_string(),
+        "--now".into(),
+        now.into(),
+    ];
+    match log {
+        Some(log) => {
+            let path = dir.path().join("requests.jsonl");
+            std::fs::write(&path, log).unwrap();
+            args.extend(["--request-log".into(), path.display().to_string()]);
+        }
+        None => args.push("--no-request-log".into()),
+    }
+    if let Some(runtime) = runtime {
+        let path = dir.path().join("deployments.json");
+        std::fs::write(&path, runtime).unwrap();
+        args.extend(["--runtime-deployments".into(), path.display().to_string()]);
+    }
+    run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn export_rows(config: &str, log: Option<&str>, runtime: Option<&str>, now: &str) -> Vec<Value> {
+    let out = export_upstream(config, log, runtime, now);
+    assert!(
+        out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    body["rows"].as_array().unwrap().clone()
+}
+
+fn row<'a>(rows: &'a [Value], model: &str) -> &'a Value {
+    rows.iter().find(|row| row["model"] == model).unwrap()
+}
+
+/// One routed request whose single upstream leg went to `deployment`.
+fn leg_send(ts_ms: u64, model: &str, deployment: &str) -> String {
+    format!(
+        "{{\"ts_ms\":{ts_ms},\"model\":\"{model}\",\"attempts\":1,\"legs\":[{{\"deployment\":\"{deployment}\",\"outcome\":\"routed\"}}],\"latency_ms\":10,\"outcome\":\"routed\"}}\n"
+    )
+}
+
+const EXPORT_CREDENTIAL: &str = r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[credentials]]
+id = "cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_UPSTREAM_KEY"
+"#;
+
+#[test]
+fn export_upstream_quota_rejects_url_credentials_without_echoing_them() {
+    let config = r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[shared_quotas]]
+name = "anon-daily"
+rpd = 100
+
+[[models]]
+name = "anon-model"
+
+[[models.deployments]]
+id = "anon-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://user:wo308-url-secret@example.com/v1"
+upstream_model = "anon-upstream"
+shared_quota = "anon-daily"
+"#;
+    let out = export_upstream(config, None, None, "2026-11-26T12:00:00Z");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("wo308-url-secret") && !stderr.contains("wo308-url-secret"),
+        "URL credential leaked: stdout={stdout} stderr={stderr}"
+    );
+    assert!(!out.status.success(), "userinfo URL was accepted: {stdout}");
+    assert!(stderr.contains("base_url"), "unexpected error: {stderr}");
+}
+
+#[test]
+fn export_upstream_quota_counts_route_equivalent_deployments() {
+    // Two ids on one route (provider, credential, base URL, upstream model and
+    // quota) share the executor's route-local windows.
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "model-a"
+
+[[models.deployments]]
+id = "leg-a"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "same-upstream"
+quota = {{ rpm = 10 }}
+
+[[models]]
+name = "model-b"
+
+[[models.deployments]]
+id = "leg-b"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "same-upstream"
+quota = {{ rpm = 10 }}
+"#
+    );
+    let log = [
+        leg_send(1_795_694_280_000, "model-a", "leg-a"),
+        leg_send(1_795_694_370_000, "model-a", "leg-a"),
+        leg_send(1_795_694_371_000, "model-a", "leg-a"),
+        leg_send(1_795_694_372_000, "model-a", "leg-a"),
+    ]
+    .concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let b = row(&rows, "model-b");
+    let window = &b["quotaWindows"][0];
+    assert_eq!(window["scope"], "deployment");
+    assert_eq!(window["usedUnits"], 3);
+    assert_eq!(window["remainingUnits"], 7);
+    assert_eq!(b["remainingUnits"], 7);
+}
+
+#[test]
+fn export_upstream_quota_coverage_is_per_scope_not_log_wide() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "scoped-model"
+
+[[models.deployments]]
+id = "scoped-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "scoped-upstream"
+quota = {{ rpd = 100 }}
+"#
+    );
+    // An unrelated record two days old says nothing about the scoped leg.
+    let log = [
+        "{\"ts_ms\":1795521600000,\"model\":\"unrelated\",\"attempts\":0,\"legs\":[],\"latency_ms\":0,\"outcome\":\"error\",\"error_kind\":\"all_candidates_exhausted\"}\n".to_string(),
+        leg_send(1_795_690_800_000, "scoped-model", "scoped-leg"),
+    ]
+    .concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let scoped = row(&rows, "scoped-model");
+    assert_eq!(scoped["quotaWindows"][0]["usedUnits"], 1);
+    assert_eq!(scoped["quotaWindows"][0]["remainingUnits"], Value::Null);
+    assert_eq!(scoped["remainingUnits"], Value::Null);
+}
+
+#[test]
+fn export_upstream_quota_keeps_fractional_fixed_window_until_its_boundary() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[shared_quotas]]
+name = "daily"
+fixed = [ {{ unit = "requests", max = 5, span_secs = 86400, anchor = "2026-11-25T00:00:00.500Z" }} ]
+
+[[models]]
+name = "fixed-model"
+
+[[models.deployments]]
+id = "fixed-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "fixed-upstream"
+shared_quota = "daily"
+"#
+    );
+    let log = [
+        leg_send(1_795_561_200_000, "fixed-model", "fixed-leg"),
+        leg_send(1_795_608_000_000, "fixed-model", "fixed-leg"),
+    ]
+    .concat();
+    // 250 ms before the window that opened at 2026-11-25T00:00:00.5Z resets.
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T00:00:00.250Z");
+    let fixed = row(&rows, "fixed-model");
+    let window = &fixed["quotaWindows"][0];
+    assert_eq!(window["resetAt"], "2026-11-26T00:00:00.5Z");
+    assert_eq!(window["usedUnits"], 1);
+    assert_eq!(window["remainingUnits"], 4);
+    assert_eq!(fixed["resetAt"], "2026-11-26T00:00:00.5Z");
+}
+
+#[test]
+fn export_upstream_quota_keeps_fixed_windows_with_distinct_anchors() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[shared_quotas]]
+name = "twice-daily"
+fixed = [
+  {{ unit = "requests", max = 100, span_secs = 86400, anchor = "2026-11-25T00:00:00Z" }},
+  {{ unit = "requests", max = 100, span_secs = 86400, anchor = "2026-11-25T12:00:00Z" }},
+]
+
+[[models]]
+name = "anchored-model"
+
+[[models.deployments]]
+id = "anchored-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "anchored-upstream"
+shared_quota = "twice-daily"
+"#
+    );
+    let rows = export_rows(&config, None, None, "2026-11-26T06:00:00Z");
+    let anchored = row(&rows, "anchored-model");
+    let resets: Vec<_> = anchored["quotaWindows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|window| window["resetAt"].clone())
+        .collect();
+    assert_eq!(
+        resets.len(),
+        2,
+        "distinct anchors collapsed: {}",
+        anchored["quotaWindows"]
+    );
+    assert!(resets.contains(&json!("2026-11-26T12:00:00Z")));
+    assert!(resets.contains(&json!("2026-11-27T00:00:00Z")));
+    assert_eq!(anchored["resetAt"], "2026-11-26T12:00:00Z");
+}
+
+#[test]
+fn export_upstream_quota_prefers_runtime_state_and_reports_cooldown_reset() {
+    let config = r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[credentials]]
+id = "cred-reenabled"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_UPSTREAM_KEY"
+disabled = true
+
+[[credentials]]
+id = "cred-cooling"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_OTHER_KEY"
+
+[[models]]
+name = "reenabled-model"
+
+[[models.deployments]]
+id = "reenabled-leg"
+credential = "cred-reenabled"
+base_url = "https://example.com/v1"
+upstream_model = "reenabled-upstream"
+
+[[models]]
+name = "cooling-model"
+
+[[models.deployments]]
+id = "cooling-leg"
+credential = "cred-cooling"
+base_url = "https://example.com/v1"
+upstream_model = "cooling-upstream"
+"#;
+    // The credential was re-enabled through the admin API after startup.
+    let runtime = r#"{"deployments":[
+      {"id":"reenabled-leg","disabled":false,"not_provisioned":false,"expired":false,"cooldown_ms":null},
+      {"id":"cooling-leg","disabled":false,"not_provisioned":false,"expired":false,"cooldown_ms":30000}
+    ]}"#;
+    let rows = export_rows(config, None, Some(runtime), "2026-11-26T12:00:00Z");
+    let reenabled = row(&rows, "reenabled-model");
+    assert_eq!(reenabled["parked"], false);
+    assert_eq!(reenabled["legs"][0]["parkReasons"], json!([]));
+    let cooling = row(&rows, "cooling-model");
+    assert_eq!(cooling["parked"], true);
+    assert_eq!(cooling["legs"][0]["resetAt"], "2026-11-26T12:00:30Z");
+    assert_eq!(cooling["resetAt"], "2026-11-26T12:00:30Z");
 }

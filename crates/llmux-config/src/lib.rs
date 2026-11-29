@@ -607,6 +607,12 @@ impl RawConfig {
                     }
                 };
                 let id: Arc<str> = deployment.id.as_str().into();
+                // Same check as the runtime path: a URL with userinfo, a query
+                // or a fragment can carry a secret into the exported host and
+                // anonymous shared-quota scope ids.
+                if let Some(base_url) = deployment.base_url.as_deref() {
+                    upstream_uri(base_url)?;
+                }
                 let expires_at = deployment
                     .expires_at
                     .map(|stamp| expiry(&id, stamp))
