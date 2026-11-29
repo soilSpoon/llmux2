@@ -1209,10 +1209,12 @@ fn without_stream_errors(
     mut stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
 ) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
     Box::pin(async_stream::try_stream! {
-        let now = SystemTime::now();
         while let Some(event) = stream.next().await {
             let event = event?;
-            if let Some(error) = stream_frame_error(&event.data, &headers, now) {
+            // An HTTP-date `Retry-After` is an absolute deadline: measure it
+            // when the frame arrives, not when the stream started, so a long
+            // stream cannot park the account past the provider's reset.
+            if let Some(error) = stream_frame_error(&event.data, &headers, SystemTime::now()) {
                 Err(error)?;
             }
             yield event;
@@ -2516,6 +2518,54 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_retry_after_date_is_measured_when_the_error_arrives() {
+        use futures_util::StreamExt;
+
+        // An HTTP-date `Retry-After` is an absolute deadline. A stream that
+        // runs for a while before its 429 must park only for what is left of
+        // the window, not for the window measured at stream start.
+        let reset = SystemTime::now() + Duration::from_secs(6);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&httpdate::fmt_http_date(reset)).unwrap(),
+        );
+        let mut stream = without_stream_errors(
+            headers,
+            Box::pin(async_stream::stream! {
+                yield Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[{"delta":{"content":"hi"}}]}"#.to_owned(),
+                });
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                yield Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[],"error":{"message":"rate limit","type":"rate_limit_error","code":429}}"#.to_owned(),
+                });
+            }),
+        );
+        let mut seen = 0;
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(_)) => seen += 1,
+                Some(Err(error)) => break error,
+                None => panic!("stream ended without the error frame"),
+            }
+        };
+        assert_eq!(seen, 1, "the committed chunk must still reach the client");
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected the provider's hint, got {error:?}");
+        };
+        assert!(
+            wait < Duration::from_secs(5),
+            "parked {wait:?}: the date was measured at stream start, not when the 429 arrived"
+        );
     }
 
     #[test]

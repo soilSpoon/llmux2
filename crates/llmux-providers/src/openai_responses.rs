@@ -87,7 +87,7 @@ impl ProviderAdapter for OpenAiResponses {
         {
             return Err(bad_gateway());
         }
-        let stream = validated(sse::decode(body));
+        let stream = validated(sse::decode(body), parts.headers.clone());
         if req.stream {
             return Ok(GatewayResponse::Stream(
                 if req.format == InboundFormat::AnthropicMessages {
@@ -344,7 +344,7 @@ fn usage(response: &Value) -> Option<Usage> {
     })
 }
 
-fn stream_error(value: &Value) -> UpstreamError {
+fn stream_error(value: &Value, headers: &HeaderMap) -> UpstreamError {
     let error = value
         .get("response")
         .and_then(|v| v.get("error"))
@@ -364,7 +364,7 @@ fn stream_error(value: &Value) -> UpstreamError {
     };
     classify_error(
         status,
-        &HeaderMap::new(),
+        headers,
         Bytes::from(json!({"error":error}).to_string()),
         SystemTime::now(),
     )
@@ -372,13 +372,14 @@ fn stream_error(value: &Value) -> UpstreamError {
 
 fn validated(
     mut upstream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    headers: HeaderMap,
 ) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
     Box::pin(async_stream::try_stream! {
         while let Some(event) = upstream.next().await {
             let event = event?;
             let value: Value = serde_json::from_str(&event.data).map_err(|_| bad_gateway())?;
             let kind = value["type"].as_str().ok_or_else(bad_gateway)?;
-            if matches!(kind, "response.failed" | "error") { Err(stream_error(&value))?; }
+            if matches!(kind, "response.failed" | "error") { Err(stream_error(&value, &headers))?; }
             if kind == "response.incomplete" { Err(bad_gateway())?; }
             let done = kind == "response.completed";
             if done && (!value["response"].is_object() || value["response"]["status"] != "completed") { Err(bad_gateway())?; }
@@ -709,22 +710,26 @@ mod tests {
 
     #[test]
     fn stream_errors_keep_quota_and_rate_limit_classification() {
+        let no_headers = HeaderMap::new();
         for code in [
             "subscription_sharing_usage_limit_exceeded",
             "subscription_sharing_usage_unavailable",
             "insufficient_quota",
         ] {
             assert!(matches!(
-                stream_error(&json!({"response":{"error":{"code":code}}})),
+                stream_error(&json!({"response":{"error":{"code":code}}}), &no_headers),
                 UpstreamError::QuotaExhausted { .. }
             ));
         }
         assert!(matches!(
-            stream_error(&json!({"error":{"code":"rate_limit_exceeded"}})),
-            UpstreamError::RateLimited { .. }
+            stream_error(
+                &json!({"error":{"code":"rate_limit_exceeded"}}),
+                &no_headers
+            ),
+            UpstreamError::RateLimited { retry_after: None }
         ));
         assert!(matches!(
-            stream_error(&json!({"code":"server_error"})),
+            stream_error(&json!({"code":"server_error"}), &no_headers),
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY
             }
@@ -827,5 +832,45 @@ mod tests {
             }
         }
         assert!(chat_request(&json!({"messages":[{"role":"assistant","refusal":42}]})).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_responses_stream_error_keeps_the_providers_retry_hint() {
+        use futures_util::StreamExt;
+
+        // The native Responses adapter has the upstream headers. A committed
+        // stream that then reports a rate limit must park the account for the
+        // provider's window, not for the local first-strike backoff.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, http::HeaderValue::from_static("120"));
+        let events: Vec<Result<SseEvent, UpstreamError>> = vec![
+            Ok(SseEvent {
+                event: None,
+                data: r#"{"type":"response.output_text.delta","delta":"hi"}"#.to_owned(),
+            }),
+            Ok(SseEvent {
+                event: None,
+                data: r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}"#.to_owned(),
+            }),
+        ];
+        let mut stream = validated(Box::pin(futures_util::stream::iter(events)), headers);
+        let mut seen = 0;
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(_)) => seen += 1,
+                Some(Err(error)) => break error,
+                None => panic!("stream ended without the failure event"),
+            }
+        };
+        assert_eq!(seen, 1, "the committed delta must still reach the client");
+        assert!(
+            matches!(
+                error,
+                UpstreamError::RateLimited {
+                    retry_after: Some(wait)
+                } if wait == Duration::from_secs(120)
+            ),
+            "the provider's hint was dropped: {error:?}"
+        );
     }
 }
