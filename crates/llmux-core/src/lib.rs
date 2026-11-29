@@ -139,8 +139,6 @@ struct Binding {
 }
 
 impl Binding {
-    /// When the leg can take a request of `tokens`: its limits, and the
-    /// observed budget's reset when that budget is spent.
     /// When this binding can take another send: the later of the provider
     /// limits, the observed upstream budget, and a budget-guard park. All
     /// three have to be carried into every wait, or the retry hint silently
