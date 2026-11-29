@@ -1,7 +1,7 @@
 use crate::{atomic_write, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     fs,
@@ -30,10 +30,13 @@ struct Options {
     dead_file: Option<PathBuf>,
     sweep: bool,
     probe_scarce: bool,
+    request_log: PathBuf,
+    recent_success: Duration,
+    daily_cap: u64,
 }
 
 fn usage() -> &'static str {
-    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce]"
+    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--recent-success-minutes N] [--daily-cap N]"
 }
 fn display_args(args: &[OsString]) -> String {
     args.iter()
@@ -44,7 +47,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -65,6 +68,9 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         dead_file: None,
         sweep: false,
         probe_scarce: false,
+        request_log: root.join("logs").join("requests.jsonl"),
+        recent_success: Duration::from_secs(60 * 60),
+        daily_cap: 4,
     };
     let mut index = 0;
     while index < args.len() {
@@ -150,6 +156,18 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                     ));
                 }
                 options.probe_scarce = true;
+            }
+            "--request-log" => options.request_log = take(&mut index, flag)?.into(),
+            "--recent-success-minutes" => {
+                let minutes: u64 = take(&mut index, flag)?
+                    .parse()
+                    .map_err(|_| "argument --recent-success-minutes: invalid value".to_string())?;
+                options.recent_success = Duration::from_secs(minutes.saturating_mul(60));
+            }
+            "--daily-cap" => {
+                options.daily_cap = take(&mut index, flag)?
+                    .parse()
+                    .map_err(|_| "argument --daily-cap: invalid value".to_string())?
             }
             _ => {
                 return Err(format!(
@@ -454,6 +472,146 @@ fn record(name: &str, start: Instant, result: Result<Response>, ok: bool) -> Val
     }
 }
 
+const DAY_MS: u64 = 86_400_000;
+/// Timer jitter tolerated when spacing a lane's probes 24h/cap apart.
+const SPACING_SLACK_MS: u64 = 300_000;
+/// How much of the request log's end is read for buyer evidence.
+const LOG_TAIL_BYTES: u64 = 16 << 20;
+/// Log lines this close to one of the probe's own request windows are the
+/// probe's own traffic.
+const SELF_MARGIN_MS: u64 = 1_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |span| span.as_millis() as u64)
+}
+
+/// Timestamps of routed requests per model at or after `since_ms`, read from
+/// the tail of the gateway request log. An unreadable log is no evidence.
+fn routed_since(path: &std::path::Path, since_ms: u64) -> HashMap<String, Vec<u64>> {
+    use std::io::{Seek, SeekFrom};
+    let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
+    let Ok(mut file) = fs::File::open(path) else {
+        return routed;
+    };
+    let offset = file
+        .metadata()
+        .map_or(0, |meta| meta.len().saturating_sub(LOG_TAIL_BYTES));
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_to_end(&mut tail).is_err() {
+        return routed;
+    }
+    let mut lines = tail.split(|byte| *byte == b'\n');
+    if offset > 0 {
+        // The first line starts mid-record.
+        lines.next();
+    }
+    for line in lines {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let (Some(ts), Some(model)) = (record["ts_ms"].as_u64(), record["model"].as_str()) else {
+            continue;
+        };
+        if record["outcome"] == "routed" && ts >= since_ms {
+            routed.entry(model.to_string()).or_default().push(ts);
+        }
+    }
+    routed
+}
+
+/// Why a lane is left alone this run, if it is.
+fn budget_skip(
+    options: &Options,
+    lane: &Value,
+    routed: Option<&Vec<u64>>,
+    now: u64,
+) -> Option<Value> {
+    let own: Vec<(u64, u64)> = lane["probes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|window| Some((window[0].as_u64()?, window[1].as_u64()?)))
+        .collect();
+    let last_success = routed
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|ts| {
+            !own.iter().any(|(start, end)| {
+                *ts + SELF_MARGIN_MS >= *start && *ts <= end.saturating_add(SELF_MARGIN_MS)
+            })
+        })
+        .max();
+    if let Some(ts) = last_success {
+        return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
+    }
+    if let Some(until) = lane["parked_until_ms"]
+        .as_u64()
+        .filter(|until| *until > now)
+    {
+        return Some(json!({"skipped": "parked", "parked_until_ms": until}));
+    }
+    if let Some(spacing) = DAY_MS.checked_div(options.daily_cap) {
+        let recent: Vec<u64> = own
+            .iter()
+            .map(|(start, _)| *start)
+            .filter(|start| start + DAY_MS > now)
+            .collect();
+        let spacing = spacing.saturating_sub(SPACING_SLACK_MS);
+        let next_allowed = recent
+            .iter()
+            .max()
+            .map(|last| last + spacing)
+            .into_iter()
+            .chain(
+                (recent.len() as u64 >= options.daily_cap)
+                    .then(|| recent.iter().min().map(|first| first + DAY_MS))
+                    .flatten(),
+            )
+            .max()
+            .filter(|next| *next > now);
+        if let Some(next) = next_allowed {
+            return Some(json!({
+                "skipped": "daily_cap",
+                "probes_24h": recent.len(),
+                "next_allowed_ms": next,
+            }));
+        }
+    }
+    None
+}
+
+/// The lane's budget entry after a probe ran from `start` to `end`: keeps the
+/// last 24 hours of request windows and the gateway's park deadline.
+fn spend(lane: Option<&Value>, start: u64, end: u64, retry_after: Option<u64>) -> Value {
+    let mut probes: Vec<Value> = lane
+        .and_then(|lane| lane["probes"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|window| window[0].as_u64().is_some_and(|s| s + DAY_MS > end))
+        .cloned()
+        .collect();
+    probes.push(json!([start, end]));
+    let mut lane = json!({"probes": probes});
+    if let Some(seconds) = retry_after {
+        lane["parked_until_ms"] = json!(end.saturating_add(seconds.saturating_mul(1000)));
+    }
+    lane
+}
+
+fn retry_after(response: &Response) -> Option<u64> {
+    if response.status != 429 {
+        return None;
+    }
+    response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse().ok())
+}
+
 fn scarce_claude(model: &str) -> bool {
     model.to_ascii_lowercase().contains("claude")
 }
@@ -630,6 +788,15 @@ fn run(options: &Options) -> Result<bool> {
         }
     };
     let mut failures = state["failures"].as_object().cloned().unwrap_or_default();
+    let mut budget = state["budget"].as_object().cloned().unwrap_or_default();
+    let routed = if options.recent_success.is_zero() {
+        HashMap::new()
+    } else {
+        routed_since(
+            &options.request_log,
+            now_ms().saturating_sub(options.recent_success.as_millis() as u64),
+        )
+    };
     for model in &selected {
         let name = format!("chat:{model}");
         if options.sweep && !free.contains(model) {
@@ -663,6 +830,25 @@ fn run(options: &Options) -> Result<bool> {
             }
             continue;
         }
+        let now = now_ms();
+        if let Some(skip) = budget_skip(
+            options,
+            budget.get(model).unwrap_or(&Value::Null),
+            routed.get(model),
+            now,
+        ) {
+            if skip["skipped"] == "recent_success" {
+                // Live buyer traffic proves the route exists.
+                failures.remove(model);
+            }
+            let mut check = json!({"name": name, "ok": true, "latency_ms": 0});
+            check
+                .as_object_mut()
+                .unwrap()
+                .extend(skip.as_object().unwrap().clone());
+            checks.push(check);
+            continue;
+        }
         let start = Instant::now();
         let result = probe(
             options,
@@ -684,6 +870,13 @@ fn run(options: &Options) -> Result<bool> {
             .as_ref()
             .map(|r| (200..300).contains(&r.status) && usable("chat", &r.body))
             .unwrap_or(false);
+        let lane = spend(
+            budget.get(model),
+            now,
+            now_ms(),
+            result.as_ref().ok().and_then(retry_after),
+        );
+        budget.insert(model.clone(), lane);
         let entry = entry(&name, start, result, ok, "chat", !explicit);
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
@@ -789,6 +982,24 @@ fn run(options: &Options) -> Result<bool> {
         state["next"] =
             json!(pending_next.unwrap_or_else(|| { state["next"].as_u64().unwrap_or(0) as usize }));
         state["failures"] = Value::Object(failures);
+        // Lanes with no probe in the last day and no pending park carry no
+        // budget, so the state file stays bounded by the catalog.
+        let horizon = now_ms();
+        budget.retain(|_, lane| {
+            lane["parked_until_ms"]
+                .as_u64()
+                .is_some_and(|until| until > horizon)
+                || lane["probes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|window| {
+                        window[0]
+                            .as_u64()
+                            .is_some_and(|start| start + DAY_MS > horizon)
+                    })
+        });
+        state["budget"] = Value::Object(budget);
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(

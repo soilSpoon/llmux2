@@ -276,7 +276,16 @@ fn models_reply() -> Reply {
         ]}),
     )
 }
+/// Probe-mechanics tests rerun the same lane back to back; they switch the
+/// per-lane daily budget off. Budget tests call `budgeted` instead.
 fn listen_flag(home: &Home, gateway: &Gateway, extra: &[&str]) -> Output {
+    let mut args = extra.to_vec();
+    if !args.contains(&"--daily-cap") {
+        args.extend(["--daily-cap", "0"]);
+    }
+    budgeted(home, gateway, &args)
+}
+fn budgeted(home: &Home, gateway: &Gateway, extra: &[&str]) -> Output {
     let mut args = vec![
         "--listen".into(),
         gateway.listen.clone(),
@@ -1126,4 +1135,271 @@ fn unsavable_rotation_cursor_still_reports_probe_results() {
     assert_eq!(checks[3]["ok"], false);
     assert_eq!(checks[2]["ok"], true);
     stop.send(()).unwrap();
+}
+
+// --- WO-310: synthetic probes must not spend scarce free quota ---
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+const HOUR_MS: u64 = 3_600_000;
+fn ok_chat() -> Reply {
+    Reply::json(200, json!({"choices":[{"message":{"content":"ok"}}]}))
+}
+fn write_request_log(home: &Home, records: &[Value]) -> PathBuf {
+    let dir = home.0.join("llmux2").join("logs");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("requests.jsonl");
+    let mut text = String::from("{\"truncated\": partial line from a rotated tail\n");
+    for record in records {
+        text += &record.to_string();
+        text.push('\n');
+    }
+    fs::write(&path, text).unwrap();
+    path
+}
+fn routed(model: &str, ts_ms: u64) -> Value {
+    json!({"ts_ms": ts_ms, "request_id": "r", "model": model, "client_key": "key_buyer",
+           "image_count": 0, "attempts": 1, "legs": [], "latency_ms": 5, "outcome": "routed"})
+}
+fn seed_budget(home: &Home, budget: Value) {
+    fs::write(
+        home.state(),
+        json!({"next": 0, "budget": budget}).to_string(),
+    )
+    .unwrap();
+}
+fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} check in {report}"))
+}
+
+#[test]
+fn recent_buyer_success_in_the_default_request_log_skips_the_probe() {
+    let home = Home::new();
+    let now = now_ms();
+    // The default path is the production request log, so a deployed binary
+    // needs no unit change to see buyer traffic.
+    write_request_log(
+        &home,
+        &[
+            routed("alpha", now - 10 * 60_000),
+            json!({"ts_ms": now - 60_000, "model": "beta", "outcome": "error",
+                   "error_kind": "all_candidates_exhausted"}),
+            routed("gamma", now - 3 * HOUR_MS),
+        ],
+    );
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha,beta,gamma"]);
+    assert_eq!(output.status.code(), Some(0));
+    // A failed buyer request and a success older than the window are not
+    // evidence; only alpha's 10-minute-old success is.
+    assert_eq!(gateway.chat_models(), ["beta", "gamma"]);
+    let report = summary(&output);
+    let alpha = check(&report, "chat:alpha");
+    assert_eq!(alpha["ok"], true);
+    assert_eq!(alpha["skipped"], "recent_success");
+    assert_eq!(alpha["last_success_ms"], now - 10 * 60_000);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn recent_success_window_is_configurable_and_zero_disables_it() {
+    let home = Home::new();
+    let now = now_ms();
+    let log = write_request_log(&home, &[routed("alpha", now - 90 * 60_000)]);
+    let log = log.to_string_lossy().into_owned();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+    ]);
+    let args = [
+        "--models",
+        "alpha",
+        "--request-log",
+        &log,
+        "--daily-cap",
+        "0",
+    ];
+    let wide = [&args[..], &["--recent-success-minutes", "120"]].concat();
+    let output = budgeted(&home, &gateway, &wide);
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "recent_success"
+    );
+    assert!(gateway.chat_models().is_empty());
+    let off = [&args[..], &["--recent-success-minutes", "0"]].concat();
+    let output = budgeted(&home, &gateway, &off);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn the_probes_own_requests_are_not_buyer_evidence() {
+    let home = Home::new();
+    let now = now_ms();
+    // The log line written by this probe's previous call falls inside the
+    // window the probe recorded for itself, so it cannot vouch for the lane.
+    write_request_log(&home, &[routed("alpha", now - 30 * 60_000)]);
+    seed_budget(
+        &home,
+        json!({"alpha": {"probes": [[now - 30 * 60_000 - 800, now - 30 * 60_000 + 50]]}}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha", "--daily-cap", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_parked_lane_is_not_probed_until_its_reset() {
+    let home = Home::new();
+    let mut parked = Reply::json(429, json!({"error":{"message":"quota exhausted"}}));
+    parked.headers.push(("retry-after".into(), "3600".into()));
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        parked,
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let args = ["--models", "alpha", "--daily-cap", "0"];
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(output.status.code(), Some(1));
+    let before = now_ms();
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        gateway.chat_models(),
+        ["alpha"],
+        "the parked lane was re-probed"
+    );
+    let alpha = summary(&output);
+    let alpha = check(&alpha, "chat:alpha");
+    assert_eq!(alpha["skipped"], "parked");
+    let until = alpha["parked_until_ms"].as_u64().unwrap();
+    assert!(
+        until > before + 3_500_000 && until <= before + 3_600_000,
+        "{until}"
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn an_expired_park_probes_again() {
+    let home = Home::new();
+    seed_budget(
+        &home,
+        json!({"alpha": {"parked_until_ms": now_ms() - 1_000}}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha", "--daily-cap", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn the_default_daily_cap_spaces_probes_across_the_day() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    // The default cap of 4 per day allows one probe per lane every ~6 hours,
+    // so the hourly timer's next run leaves the lane alone.
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    let report = summary(&output);
+    let alpha = check(&report, "chat:alpha");
+    assert_eq!(alpha["skipped"], "daily_cap");
+    assert_eq!(alpha["probes_24h"], 1);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn the_daily_cap_counts_probes_in_the_last_24_hours() {
+    let home = Home::new();
+    let now = now_ms();
+    let window =
+        |hours_ago: u64| json!([now - hours_ago * HOUR_MS, now - hours_ago * HOUR_MS + 900]);
+    // Four probes 6+ hours apart: spacing alone would allow a fifth.
+    seed_budget(
+        &home,
+        json!({
+            "alpha": {"probes": [window(23), window(17), window(11), window(7)]},
+            "beta": {"probes": [window(25), window(17), window(11), window(7)]},
+        }),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha,beta"]);
+    assert_eq!(output.status.code(), Some(0));
+    // beta's oldest probe aged out of the 24-hour window.
+    assert_eq!(gateway.chat_models(), ["beta"]);
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
+    assert_eq!(check(&report, "chat:alpha")["probes_24h"], 4);
+    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
+    assert_eq!(
+        state["budget"]["beta"]["probes"].as_array().unwrap().len(),
+        4
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_recent_success_clears_the_dead_streak_without_a_probe() {
+    let home = Home::new();
+    let dead = || Reply::json(404, json!({"error":{"code":"model_not_found"}}));
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        dead(),
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let args = ["--models", "alpha", "--daily-cap", "0", "--dead-after", "2"];
+    assert_eq!(budgeted(&home, &gateway, &args).status.code(), Some(1));
+    // A buyer success from before this run's own probe window.
+    write_request_log(&home, &[routed("alpha", now_ms() - 5 * 60_000)]);
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(output.status.code(), Some(0));
+    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
+    assert!(state["failures"].get("alpha").is_none(), "{state}");
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn budget_flags_reject_bad_values() {
+    let home = Home::new();
+    for args in [
+        vec!["--daily-cap", "-1"],
+        vec!["--daily-cap", "x"],
+        vec!["--recent-success-minutes", "soon"],
+    ] {
+        assert_eq!(home.run(&args).status.code(), Some(2), "{args:?}");
+    }
 }

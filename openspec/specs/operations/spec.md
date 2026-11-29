@@ -403,6 +403,42 @@ WHEN a model's last `--dead-after` probes all returned 404
 THEN it appears in the report's `dead` list and in `--dead-file`, so the next
 import drops it rather than advertising it in `/v1/models`.
 
+Synthetic inference SHALL be the last resort for liveness evidence, because
+each probe spends the same scarce free quota buyers use. Before each chat
+probe the run SHALL consult, in order: (1) passive buyer evidence — a
+`routed` record for that model in the gateway request log (`--request-log`,
+default `$HOME/llmux2/logs/requests.jsonl`, tail only) within
+`--recent-success-minutes` (default 60; 0 disables), excluding records that
+fall inside the probe's own recorded request windows; (2) a park the gateway
+announced — a 429 with `Retry-After` recorded as `parked_until_ms` in the
+state file; (3) a per-lane budget of `--daily-cap` probes (default 4; 0
+disables) in any rolling 24 hours, spaced 24h/cap apart with five minutes of
+timer slack. A skipped lane SHALL be reported `ok` with `skipped` set to
+`recent_success`, `parked`, or `daily_cap` and the evidence that decided it
+(`last_success_ms`, `parked_until_ms`, or `probes_24h`/`next_allowed_ms`),
+and SHALL send no request. Recent buyer success SHALL also clear the lane's
+404 streak. The defaults apply without unit changes, so a deployed binary
+honours the budget under the existing timer.
+
+#### Scenario: A lane buyers just used is not probed
+
+WHEN the request log holds a routed buyer request for a pinned model from
+ten minutes ago
+THEN the run sends no chat probe for it and reports
+`skipped = "recent_success"` with that request's timestamp.
+
+#### Scenario: The hourly timer spends at most the daily cap
+
+WHEN the hourly unit probes an idle lane under the default cap of 4
+THEN the next run within six hours reports `skipped = "daily_cap"` instead of
+probing, and the lane is probed at most four times in any 24 hours.
+
+#### Scenario: A parked lane waits for its reset
+
+WHEN a probe receives 429 with `Retry-After: 3600`
+THEN later runs report `skipped = "parked"` with the reset time and send no
+request until that time has passed.
+
 A dedicated low-rate sweep SHALL cover the whole catalog: `--sweep` SHALL
 probe every listed model once in a single run without moving the rotation
 cursor, and SHALL be rejected in combination with `--models`. The sweep
