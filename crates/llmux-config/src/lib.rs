@@ -112,6 +112,48 @@ pub struct CredentialMeta {
     pub oauth: bool,
 }
 
+/// USD list price per one million tokens for one usage row.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    /// Uncached input tokens.
+    pub input: f64,
+    /// Cache-read input tokens (reported as a subset of input tokens).
+    pub cached_input: f64,
+    pub output: f64,
+}
+
+/// Account-level response body format of a budget guard's usage endpoint.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageFormat {
+    /// `GET <usage_url>?start=YYYY-MM-DD&end=YYYY-MM-DD` returning
+    /// `days[].models[]` token counts (Morph account usage).
+    #[default]
+    Morph,
+}
+
+/// Daily internal-spend guard on one account credential. The account's daily
+/// allowance is shared with traffic that never passes through this gateway;
+/// usage rows named in `external_models` are attributed to that outside
+/// traffic, every other row is internal. When the internal list-price spend for
+/// the current UTC day reaches `internal_budget_usd`, every deployment on
+/// `credential` plus the extra `deployments` is parked until the next 00:00 UTC.
+#[derive(Clone, Debug)]
+pub struct BudgetGuard {
+    pub id: Arc<str>,
+    pub credential: Arc<str>,
+    /// Extra exact deployment ids parked with the credential's deployments
+    /// (for example fallback legs that reach the same account indirectly).
+    pub deployments: Box<[Arc<str>]>,
+    pub usage_url: Uri,
+    pub usage_format: UsageFormat,
+    pub internal_budget_usd: f64,
+    pub external_models: Box<[String]>,
+    pub prices: HashMap<String, ModelPrice>,
+    pub poll_interval: Duration,
+}
+
 pub struct RuntimeConfig {
     pub server: ServerConfig,
     pub routing: RoutingConfig,
@@ -139,6 +181,8 @@ pub struct RuntimeConfig {
     pub model_allowed_keys: HashMap<usize, Box<[Arc<str>]>>,
     pub models: Box<[CanonicalModel]>,
     pub deployments: Box<[Deployment]>,
+    /// `[[budget_guards]]`: daily internal-spend guards, in config order.
+    pub budget_guards: Box<[BudgetGuard]>,
 }
 
 pub struct ConfigInventory {
@@ -275,6 +319,33 @@ struct RawConfig {
     #[serde(default)]
     shared_quotas: Vec<RawSharedQuota>,
     models: Vec<RawModel>,
+    #[serde(default)]
+    budget_guards: Vec<RawBudgetGuard>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudgetGuard {
+    id: String,
+    credential: String,
+    #[serde(default)]
+    deployments: Vec<String>,
+    usage_url: String,
+    #[serde(default)]
+    usage_format: UsageFormat,
+    internal_budget_usd: f64,
+    #[serde(default)]
+    external_models: Vec<String>,
+    #[serde(default)]
+    prices: HashMap<String, ModelPrice>,
+    #[serde(default = "default_budget_poll_secs")]
+    poll_interval_secs: u64,
+}
+
+const MIN_BUDGET_POLL_SECS: u64 = 60;
+
+fn default_budget_poll_secs() -> u64 {
+    600
 }
 
 #[derive(Deserialize)]
@@ -709,6 +780,7 @@ impl RawConfig {
             credentials,
             shared_quotas: raw_shared_quotas,
             models,
+            budget_guards: raw_budget_guards,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
         if server.max_request_bytes == 0 {
@@ -1372,7 +1444,10 @@ impl RawConfig {
             });
         }
 
+        let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
+
         Ok(RuntimeConfig {
+            budget_guards,
             shared_quotas,
             credential_quotas,
             credential_disabled,
@@ -1420,6 +1495,83 @@ impl RawConfig {
             deployments: deployments.into_boxed_slice(),
         })
     }
+}
+
+fn budget_guards(
+    raw: Vec<RawBudgetGuard>,
+    api_keys: &HashMap<Arc<str>, ApiKey>,
+    deployments: &[Deployment],
+) -> Result<Box<[BudgetGuard]>, ConfigError> {
+    let mut ids = HashSet::new();
+    raw.into_iter()
+        .map(|guard| {
+            if guard.id.is_empty() || !ids.insert(guard.id.clone()) {
+                return Err(invalid("budget guard ids must be nonempty and unique"));
+            }
+            let id = &guard.id;
+            if !api_keys.contains_key(guard.credential.as_str()) {
+                return Err(invalid(&format!(
+                    "budget guard {id} credential must name an api_key credential"
+                )));
+            }
+            let mut extra = HashSet::new();
+            for dep in &guard.deployments {
+                if !deployments.iter().any(|known| known.id.as_ref() == dep) || !extra.insert(dep)
+                {
+                    return Err(invalid(&format!(
+                        "budget guard {id} deployments must be unique known deployment ids"
+                    )));
+                }
+            }
+            if !guard.internal_budget_usd.is_finite() || guard.internal_budget_usd <= 0.0 {
+                return Err(invalid(&format!(
+                    "budget guard {id} internal_budget_usd must be positive and finite"
+                )));
+            }
+            if guard.external_models.iter().any(String::is_empty) {
+                return Err(invalid(&format!(
+                    "budget guard {id} external_models entries must be nonempty"
+                )));
+            }
+            if guard.prices.iter().any(|(model, price)| {
+                model.is_empty()
+                    || [price.input, price.cached_input, price.output]
+                        .iter()
+                        .any(|usd| !usd.is_finite() || *usd < 0.0)
+            }) {
+                return Err(invalid(&format!(
+                    "budget guard {id} prices must name a model and be finite and non-negative"
+                )));
+            }
+            if guard.poll_interval_secs < MIN_BUDGET_POLL_SECS
+                || guard.poll_interval_secs > MAX_TIMEOUT_MS / 1000
+            {
+                return Err(invalid(&format!(
+                    "budget guard {id} poll_interval_secs must be between 60 and 86400"
+                )));
+            }
+            let usage_url = upstream_uri(&guard.usage_url).map_err(|_| {
+                invalid(&format!(
+                    "budget guard {id} usage_url must be HTTPS (HTTP only for loopback) with no credentials, query or fragment"
+                ))
+            })?;
+            Ok(BudgetGuard {
+                id: guard.id.as_str().into(),
+                credential: guard.credential.as_str().into(),
+                deployments: guard
+                    .deployments
+                    .iter()
+                    .map(|dep| Arc::from(dep.as_str()))
+                    .collect(),
+                usage_url,
+                usage_format: guard.usage_format,
+                internal_budget_usd: guard.internal_budget_usd,
+                external_models: guard.external_models.into_boxed_slice(),
+                prices: guard.prices,
+                poll_interval: Duration::from_secs(guard.poll_interval_secs),
+            })
+        })
+        .collect()
 }
 
 fn invalid(message: &str) -> ConfigError {
@@ -3026,5 +3178,128 @@ upstream_model = "upstream"
         .map(|_| ())
         .unwrap_err();
         assert!(!err.to_string().contains("LLMUX_CONFIG_MISSING_ACP_SECRET"));
+    }
+
+    fn budget_guard_config(guard: &str) -> String {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_BUDGET_TEST_SECRET", "test-secret"));
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_BUDGET_TEST_SECRET"]
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_BUDGET_TEST_SECRET"
+[[credentials]]
+id = "oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "https://example.com/token"
+client_id = "client"
+refresh_token = "env:LLMUX_CONFIG_BUDGET_TEST_SECRET"
+[[models]]
+name = "model"
+[[models.deployments]]
+id = "morph-leg"
+credential = "morph"
+base_url = "https://example.com/v1"
+upstream_model = "upstream"
+[[models.deployments]]
+id = "relay-leg"
+credential = "oauth"
+base_url = "https://example.com/v1"
+upstream_model = "upstream"
+{guard}
+"#
+        )
+    }
+
+    const GUARD: &str = r#"[[budget_guards]]
+id = "morph-internal"
+credential = "morph"
+deployments = ["relay-leg"]
+usage_url = "https://api.example.com/api/v1/account/usage"
+internal_budget_usd = 10.0
+external_models = ["DeepSeek V4.1 Flash"]
+[budget_guards.prices]
+"Kimi K3.1 Pro" = { input = 2.5, cached_input = 0.29, output = 14.0 }"#;
+
+    #[test]
+    fn budget_guard_parses_with_defaults() {
+        let parsed = RuntimeConfig::parse(&budget_guard_config(GUARD)).unwrap();
+        let [guard] = &*parsed.budget_guards else {
+            panic!("expected one guard")
+        };
+        assert_eq!(guard.id.as_ref(), "morph-internal");
+        assert_eq!(guard.credential.as_ref(), "morph");
+        assert_eq!(&*guard.deployments, [Arc::from("relay-leg")]);
+        assert_eq!(guard.usage_format, UsageFormat::Morph);
+        assert_eq!(guard.internal_budget_usd, 10.0);
+        assert_eq!(&*guard.external_models, ["DeepSeek V4.1 Flash".to_owned()]);
+        assert_eq!(
+            guard.prices["Kimi K3.1 Pro"],
+            ModelPrice {
+                input: 2.5,
+                cached_input: 0.29,
+                output: 14.0
+            }
+        );
+        assert_eq!(guard.poll_interval, Duration::from_secs(600));
+        assert!(RuntimeConfig::parse(&budget_guard_config(""))
+            .unwrap()
+            .budget_guards
+            .is_empty());
+    }
+
+    #[test]
+    fn budget_guard_rejects_unsafe_or_unknown_inputs() {
+        for (from, to) in [
+            (
+                "credential = \"morph\"\ndeployments",
+                "credential = \"oauth\"\ndeployments",
+            ),
+            (
+                "credential = \"morph\"\ndeployments",
+                "credential = \"missing\"\ndeployments",
+            ),
+            ("[\"relay-leg\"]", "[\"no-such-leg\"]"),
+            ("[\"relay-leg\"]", "[\"relay-leg\", \"relay-leg\"]"),
+            ("internal_budget_usd = 10.0", "internal_budget_usd = 0.0"),
+            ("internal_budget_usd = 10.0", "internal_budget_usd = nan"),
+            ("internal_budget_usd = 10.0", "internal_budget_usd = inf"),
+            ("output = 14.0", "output = -1.0"),
+            ("\"Kimi K3.1 Pro\" =", "\"\" ="),
+            ("[\"DeepSeek V4.1 Flash\"]", "[\"\"]"),
+            (
+                "external_models",
+                "poll_interval_secs = 59\nexternal_models",
+            ),
+            (
+                "external_models",
+                "poll_interval_secs = 86401\nexternal_models",
+            ),
+            ("https://api.example.com", "http://api.example.com"),
+            ("account/usage\"", "account/usage?start=x\""),
+            ("id = \"morph-internal\"", "id = \"\""),
+            (
+                "external_models",
+                "usage_format = \"other\"\nexternal_models",
+            ),
+            ("external_models", "unknown_field = 1\nexternal_models"),
+        ] {
+            let input = budget_guard_config(&GUARD.replace(from, to));
+            assert_ne!(
+                input,
+                budget_guard_config(GUARD),
+                "fixture did not change: {from}"
+            );
+            assert!(RuntimeConfig::parse(&input).is_err(), "accepted {to}");
+        }
+        let duplicate = budget_guard_config(&format!("{GUARD}\n{GUARD}"));
+        assert!(RuntimeConfig::parse(&duplicate).is_err());
+        let loopback = GUARD.replace("https://api.example.com", "http://127.0.0.1:9");
+        assert!(RuntimeConfig::parse(&budget_guard_config(&loopback)).is_ok());
     }
 }

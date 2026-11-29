@@ -2,6 +2,7 @@
 
 mod admin;
 mod body_spool;
+mod budget_guard;
 mod catalog;
 mod dashboard;
 mod lifecycle;
@@ -65,9 +66,14 @@ const MAX_MESSAGES_ERROR_BYTES: usize = 16 * 1024 * 1024;
 const ANTHROPIC_KEY_HEADER: HeaderName = HeaderName::from_static(provider::ANTHROPIC_KEY_HEADER);
 const DEEPAI_KEY_HEADER: HeaderName = HeaderName::from_static(provider::DEEPAI_KEY_HEADER);
 
+/// Credential sources of `[[budget_guards]]` credentials, by credential id.
+type GuardAuth = std::collections::HashMap<Arc<str>, Arc<dyn CredentialSource>>;
+
 struct Active {
     config: Arc<RuntimeConfig>,
     executor: Arc<Executor>,
+    /// Auth for each budget guard's usage endpoint (its credential's key).
+    guard_auth: GuardAuth,
 }
 
 struct AppState {
@@ -77,6 +83,8 @@ struct AppState {
     config_path: Option<std::path::PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
     catalog: Arc<catalog::Catalog>,
+    /// Wakes the budget-guard poller after a reload so changed guards apply now.
+    budget_wake: Arc<tokio::sync::Notify>,
 }
 
 fn provider_registry(
@@ -162,7 +170,14 @@ async fn app_with(
     config_path: Option<std::path::PathBuf>,
     devin: DevinAcpConfig,
 ) -> Result<Router, Box<dyn Error + Send + Sync>> {
-    Ok(app_with_state(config, config_path, devin).await?.0)
+    let (router, state) = app_with_state(config, config_path, devin).await?;
+    // Always running, so guards added later by `/admin/reload` are polled
+    // too; with no guards configured it only waits for the reload wake-up.
+    budget_guard::spawn(
+        Arc::downgrade(&state),
+        Arc::new(budget_guard::HttpUsageSource::new()),
+    );
+    Ok(router)
 }
 
 async fn app_with_state(
@@ -175,7 +190,7 @@ async fn app_with_state(
         &config.server.request_body_spool_dir,
         config.server.request_body_spool_budget_bytes,
     )?;
-    let (config, executor) = build(config, devin, catalog.live()).await?;
+    let (config, executor, guard_auth) = build(config, devin, catalog.live()).await?;
     let dashboard = config
         .server
         .dashboard_key
@@ -185,12 +200,14 @@ async fn app_with_state(
         active: arc_swap::ArcSwap::from_pointee(Active {
             config,
             executor: Arc::new(executor),
+            guard_auth,
         }),
         spool,
         dashboard,
         config_path,
         reload_lock: tokio::sync::Mutex::new(()),
         catalog,
+        budget_wake: Arc::default(),
     });
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the
@@ -214,7 +231,7 @@ async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
     live: Arc<LiveModels>,
-) -> Result<(Arc<RuntimeConfig>, Executor), Box<dyn Error + Send + Sync>> {
+) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
     let mut sources = static_sources(&mut config)?;
     // Validate before starting OAuth sources: a rejected build must not
@@ -288,10 +305,18 @@ async fn build(
         sources.insert(id.clone(), Arc::new(NoAuthSource));
     }
 
+    let guard_auth = config
+        .budget_guards
+        .iter()
+        .filter_map(|guard| {
+            let source = sources.get(&guard.credential)?;
+            Some((guard.credential.clone(), Arc::clone(source)))
+        })
+        .collect();
     let config = Arc::new(config);
     let mut executor = Executor::new(config.clone(), &registry, &sources, request_log)?;
     executor.set_devin_catalog(live);
-    Ok((config, executor))
+    Ok((config, executor, guard_auth))
 }
 
 async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

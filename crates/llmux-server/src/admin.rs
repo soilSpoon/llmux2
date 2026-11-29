@@ -174,7 +174,7 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     let devin = llmux_providers::DevinAcpConfig::from_env();
     state.catalog.set_config(devin.clone());
     match build(config, devin, state.catalog.live()).await {
-        Ok((config, executor)) => {
+        Ok((config, executor, guard_auth)) => {
             state
                 .spool
                 .set_budget(config.server.request_body_spool_budget_bytes);
@@ -211,7 +211,9 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             state.active.store(Arc::new(Active {
                 config,
                 executor: Arc::new(executor),
+                guard_auth,
             }));
+            state.budget_wake.notify_one();
             no_store(
                 Json(json!({"reloaded": true, "models": models, "warnings": warnings}))
                     .into_response(),

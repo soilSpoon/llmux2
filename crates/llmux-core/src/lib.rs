@@ -1,5 +1,6 @@
 //! Priority routing, deployment limits, and HTTP execution.
 
+pub mod budget_guard;
 mod limits;
 mod machine;
 mod request_log;
@@ -17,7 +18,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use limits::{DeploymentLimits, ObservedSlot, Permit, Window, WindowSource};
-use llmux_config::RuntimeConfig;
+use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
     DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
@@ -32,10 +33,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -125,6 +126,10 @@ struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
     disabled: Arc<AtomicBool>,
+    /// End of a budget-guard park as nanoseconds since the Unix epoch; 0 is
+    /// none. The park lapses by itself once the wall clock reaches it. Shared
+    /// so a test seam can land a park at an exact point in the request.
+    budget_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -134,13 +139,21 @@ struct Binding {
 }
 
 impl Binding {
-    /// When the leg can take a request of `tokens`: its limits, and the
-    /// observed budget's reset when that budget is spent.
+    /// When this binding can take another send: the later of the provider
+    /// limits, the observed upstream budget, and a budget-guard park. All
+    /// three have to be carried into every wait, or the retry hint silently
+    /// loses one of them.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
         let ready = self.limits.available_at(now, tokens);
-        self.observed
+        let ready = self
+            .observed
             .spent_until(now)
-            .map_or(ready, |reset| ready.max(reset))
+            .map_or(ready, |reset| ready.max(reset));
+        let wall = SystemTime::now();
+        match self.budget_parked_until(wall) {
+            Some(until) => ready.max(now + until.duration_since(wall).unwrap_or_default()),
+            None => ready,
+        }
     }
 
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
@@ -148,22 +161,31 @@ impl Binding {
             .admit(|| self.limits.admit_with_reason(tokens))
     }
 
-    /// A repaired resend is another upstream send on the route.
+    /// A repaired resend is another upstream send on the route, so it passes
+    /// the same budget-park check as a first send. Without it, a park that
+    /// lands after the rejection still gets up to `MAX_REPAIRS` sends.
     fn admit_repair(&self, tokens: u64) -> bool {
-        self.observed
-            .admit(|| {
-                self.limits
-                    .admit_repair(tokens)
-                    .then_some(())
-                    .ok_or(limits::AdmissionDenial::Cooldown)
-            })
-            .is_ok()
+        self.budget_parked_until(SystemTime::now()).is_none()
+            && self
+                .observed
+                .admit(|| {
+                    self.limits
+                        .admit_repair(tokens)
+                        .then_some(())
+                        .ok_or(limits::AdmissionDenial::Cooldown)
+                })
+                .is_ok()
     }
 
     fn record_skip(&self, reason: SkipReason) {
         if let Some(stats) = &self.stats {
             stats.record_skip(reason);
         }
+    }
+
+    fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
+        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
     fn skip_reason(
@@ -175,6 +197,8 @@ impl Binding {
     ) -> Option<SkipReason> {
         if self.disabled.load(Ordering::Relaxed) {
             Some(SkipReason::Disabled)
+        } else if self.budget_parked_until(SystemTime::now()).is_some() {
+            Some(SkipReason::BudgetParked)
         } else if self.limits.not_provisioned() {
             Some(SkipReason::NotProvisioned)
         } else if support == Support::No {
@@ -456,6 +480,7 @@ impl Executor {
                     adapter,
                     auth,
                     disabled,
+                    budget_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -578,6 +603,7 @@ impl Executor {
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
         if binding.disabled.load(Ordering::Relaxed)
+            || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
             || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -588,6 +614,33 @@ impl Executor {
         }
         let now = Instant::now();
         binding.available_at(now, needed) == now
+    }
+
+    /// Park every deployment on the guard's credential plus its listed extra
+    /// deployments until `until`. Returns how many deployments the call
+    /// covers. A later reset never shortens an existing park; a park lapses on
+    /// its own once `until` passes, so recovery needs no further call.
+    pub fn park_budget_guard(&self, guard: &BudgetGuard, until: SystemTime) -> usize {
+        let until = epoch_nanos(until);
+        let mut parked = 0;
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if dep.credential == guard.credential || guard.deployments.contains(&dep.id) {
+                binding
+                    .budget_parked_until
+                    .fetch_max(until, Ordering::Relaxed);
+                parked += 1;
+            }
+        }
+        parked
+    }
+
+    /// When the deployment's budget park ends, if one is active at `now`.
+    pub fn budget_parked_until(&self, deployment: &str, now: SystemTime) -> Option<SystemTime> {
+        self.cfg
+            .deployments
+            .iter()
+            .position(|dep| dep.id.as_ref() == deployment)
+            .and_then(|idx| self.bindings[idx].budget_parked_until(now))
     }
 
     /// Whether the credential is disabled in routing; `None` for unknown ids.
@@ -849,7 +902,12 @@ impl Executor {
             for &idx in &model.deployments {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
+                // Legs routing can never use for this request do not define
+                // its context limit: a parked leg, or a billed leg under
+                // free-only (truncating would not make either usable).
                 if binding.disabled.load(Ordering::Relaxed)
+                    || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || (req.free_only && dep.billing == Billing::Billed)
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -1074,7 +1132,14 @@ impl Executor {
                             break;
                         }
                         Effect::Admit => {
-                            if binding.limits.cooldown_until(Instant::now()).is_some() {
+                            if binding.budget_parked_until(SystemTime::now()).is_some() {
+                                // A budget park that landed while the body was
+                                // read or the request built also recalls the
+                                // permit: a parked leg is never sent traffic.
+                                permit = None;
+                                skip_reason = Some(SkipReason::BudgetParked);
+                                skip_log_key = Some("budget_parked");
+                            } else if binding.limits.cooldown_until(Instant::now()).is_some() {
                                 // A cooldown that landed during the build
                                 // recalls even a permit granted before it, so
                                 // a cooling deployment is never sent traffic.
@@ -1572,7 +1637,15 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::Expired => "expired",
         SkipReason::NotProvisioned => "not_provisioned",
         SkipReason::OutputTokenLimit => "output_token_limit",
+        SkipReason::BudgetParked => "budget_parked",
     }
+}
+
+/// Nanoseconds since the Unix epoch, saturating; pre-epoch times are 0.
+fn epoch_nanos(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    })
 }
 
 /// A refused admission is a cooldown when the deployment is cooling — even
