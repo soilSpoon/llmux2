@@ -107,3 +107,25 @@ fn is_token_byte(byte: u8) -> bool {
         || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/')
         || byte == b'='
 }
+
+#[cfg(test)]
+mod tests {
+    use super::redact_text;
+
+    #[test]
+    fn bearer_tokens_are_redacted_without_exact_secret_match_across_ascii_case() {
+        let redacted = redact_text(
+            "capital Bearer synthetic-redaction-token-capital\nmixed bEaReR synthetic-redaction-token-mixed\nlower bearer synthetic-redaction-token-lower",
+            &[],
+        );
+
+        assert!(
+            !redacted.contains("synthetic-redaction-token"),
+            "unlisted bearer token leaked: {redacted}"
+        );
+        assert_eq!(
+            redacted.matches("Bearer <redacted:authorization>").count(),
+            3
+        );
+    }
+}
