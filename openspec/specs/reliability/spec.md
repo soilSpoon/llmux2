@@ -202,13 +202,17 @@ THEN new requests are routed elsewhere before a 429 occurs.
 #### Scenario: Observed request budget is spent locally
 
 WHEN a successful response reports `remaining` requests together with a reset
-THEN the gateway records that window for the route (credential × upstream
-model), counts each later upstream send it admits on that route against it,
+THEN the gateway records that window for the upstream route (provider,
+credential, base URL and upstream model — shared by deployments that differ
+only in configured quota bindings), counts each later upstream send it admits
+on that route against it,
 and skips the deployment with skip reason `observed_quota` once the
 admissions reach the reported remaining count, until the reported reset
 AND the next report replaces the local count, an observation without a reset
 is not treated as a window, and the window is learned only from buyer
 responses — never from a request sent to measure quota.
+AND a catch-all deployment (upstream model `*`) records no such window,
+because it forwards many upstream models with separate budgets.
 
 #### Scenario: Quota exhaustion with a reset is an empty observed window
 

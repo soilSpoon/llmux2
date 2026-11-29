@@ -2113,6 +2113,86 @@ async fn observed_remaining_budget_skips_the_leg_before_the_provider_429s() {
     );
 }
 
+fn observe_one_remaining(adapter: &Adapter) {
+    *adapter.observed.lock().unwrap() = Some(LimitObservation {
+        remaining_requests: Some(1),
+        reset_requests: Some(Duration::from_secs(60)),
+        ..LimitObservation::default()
+    });
+}
+
+fn call_order(adapter: &Adapter) -> Vec<String> {
+    adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect()
+}
+
+/// The provider's budget belongs to the upstream route, not to one config
+/// variant of it: a sibling that differs only in its configured quota
+/// binding must not keep sending after the route's reported budget is spent.
+#[tokio::test]
+async fn observed_budget_is_shared_by_siblings_on_one_upstream_route() {
+    let (executor, adapter, _, _server) = fixture_shared_group(
+        &[("a", &[0, 1, 2])],
+        &[(
+            "fam",
+            llmux_types::QuotaSpec {
+                rpm: Some(100),
+                ..Default::default()
+            },
+        )],
+        [Some("fam"), None, None],
+        ["first", "first", "second"],
+        ["upstream", "upstream", "upstream"],
+        std::array::from_fn(|_| Default::default()),
+        None,
+    )
+    .await;
+    observe_one_remaining(&adapter);
+    for _ in 0..3 {
+        executor
+            .execute(GatewayRequest {
+                model: "a".into(),
+                ..request()
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep2"]);
+}
+
+/// A catch-all leg forwards whatever model the client named, and each
+/// upstream model can have its own budget: one model's reported budget must
+/// not block the others on the same leg.
+#[tokio::test]
+async fn catch_all_legs_do_not_share_one_observed_budget_across_models() {
+    let (executor, adapter, _, _server) = fixture_shared_group(
+        &[("a", &[0, 2])],
+        &[],
+        [None, None, None],
+        ["first", "first", "second"],
+        ["*", "upstream", "upstream"],
+        std::array::from_fn(|_| Default::default()),
+        None,
+    )
+    .await;
+    observe_one_remaining(&adapter);
+    for _ in 0..3 {
+        executor
+            .execute(GatewayRequest {
+                model: "a".into(),
+                ..request()
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep0"]);
+}
+
 #[tokio::test]
 async fn rate_limit_headers_on_error_responses_do_not_cool_down() {
     let (executor, adapter, _, _server) = fixture(Vec::new(), false).await;

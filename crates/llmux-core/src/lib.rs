@@ -238,6 +238,7 @@ impl Executor {
         shared: &mut Vec<(&'a Deployment, Arc<DeploymentLimits>)>,
         shared_caps: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
         local_windows: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
+        observed_slots: &mut Vec<(&'a Deployment, limits::ObservedSlot)>,
         group_specs: &HashMap<Arc<str>, QuotaSpec>,
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
         dep: &'a Deployment,
@@ -331,6 +332,25 @@ impl Executor {
         if let Some(family) = shared_group {
             windows.extend(family);
         }
+        // The provider reports its budget per upstream route; config
+        // variants of the route (quota, shared_quota) draw on one window.
+        let same_upstream_route = |other: &&Deployment| {
+            other.provider == dep.provider
+                && other.credential == dep.credential
+                && other.base_url == dep.base_url
+                && other.upstream_model == dep.upstream_model
+        };
+        let observed = match observed_slots
+            .iter()
+            .find(|(other, _)| same_upstream_route(other))
+        {
+            Some((_, slot)) => slot.clone(),
+            None => {
+                let slot = limits::ObservedSlot::default();
+                observed_slots.push((dep, slot.clone()));
+                slot
+            }
+        };
         // `with_shared` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
         let limits = Arc::new(DeploymentLimits::with_shared(
@@ -339,6 +359,7 @@ impl Executor {
                 ..Default::default()
             },
             &windows,
+            observed,
         ));
         shared.push((dep, limits.clone()));
         limits
@@ -361,6 +382,7 @@ impl Executor {
         let mut shared_caps = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
         // Route-local quota windows are shared across bindings on one route.
         let mut local_windows = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
+        let mut observed_slots = Vec::new();
         // A credential's quota is one set of windows shared by all of its deployments.
         let key_windows: HashMap<Arc<str>, Vec<Arc<Window>>> = cfg
             .credential_quotas
@@ -403,6 +425,7 @@ impl Executor {
                         &mut shared_limits,
                         &mut shared_caps,
                         &mut local_windows,
+                        &mut observed_slots,
                         &cfg.shared_quotas,
                         &key_windows,
                         dep,
@@ -1272,6 +1295,11 @@ impl Executor {
                         binding
                             .limits
                             .observe(observed, self.cfg.cooldown.quota_max);
+                        if dep.upstream_model.as_ref() != "*" {
+                            binding
+                                .limits
+                                .observe_window(observed, self.cfg.cooldown.quota_max);
+                        }
                     }
                     let upstream_status = response.status().as_u16();
                     trace.current_leg_status = Some(upstream_status);
