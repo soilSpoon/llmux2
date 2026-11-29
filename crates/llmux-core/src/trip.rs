@@ -75,11 +75,19 @@ impl AccountTrip {
     /// or the trip file exists, whoever wrote it (an executor replaced by a
     /// reload, an earlier process, an operator).
     pub fn is_tripped(&self) -> bool {
-        self.tripped.load(Ordering::Relaxed)
-            || self
-                .file
-                .as_deref()
-                .is_some_and(|path| Path::new(path).exists())
+        if self.tripped.load(Ordering::Relaxed) {
+            return true;
+        }
+        // A marker seen once latches like a trip of this executor: removing
+        // it reopens the account only through a reload or restart.
+        let seen = self
+            .file
+            .as_deref()
+            .is_some_and(|path| Path::new(path).exists());
+        if seen {
+            self.tripped.store(true, Ordering::Relaxed);
+        }
+        seen
     }
 
     /// React to an upstream error from the account, inside or outside a

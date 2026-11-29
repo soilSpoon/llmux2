@@ -214,8 +214,8 @@ stop all traffic to it. On any deployment whose credential has a
   `account_warning`. While that file exists the credential SHALL start
   disabled on every config load, so a reload, restart, or slot swap does not
   reopen it. Reopening SHALL take both steps: remove the file, then reload or
-  restart. A trip seen by an executor (at load or at runtime) SHALL hold for
-  that executor's lifetime, because startup builds no usable credential source
+  restart. A trip seen by an executor (at load, at runtime, or as a marker
+  that appeared after load) SHALL hold for that executor's lifetime, because startup builds no usable credential source
   for an account tripped at load.
 - A soft trip SHALL follow the guard's `trip_429s`-th (default 3, positive)
   rate-limit or quota answer within a sliding day: every deployment on the
