@@ -1091,7 +1091,10 @@ fn classify_error_details(
                 reset_at: quota_reset(now, false, false, wait_raw),
             }
         }
-        403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server { status, body },
+        403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
+            status,
+            body: Bytes::new(),
+        },
         403 => UpstreamError::Auth { refreshable: false },
         408 => UpstreamError::Timeout,
         400 if message.contains("pass a valid api key")
