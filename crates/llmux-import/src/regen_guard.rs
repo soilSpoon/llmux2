@@ -418,16 +418,30 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
     if trusted_headers.is_empty() {
         return Ok(());
     }
-    if !current.get("headers").is_some_and(Value::is_object) {
+    if let Some(existing) = current.get("headers") {
+        if !existing.is_object() {
+            return Err(format!(
+                "trusted free route {id} has malformed regenerated headers; refusing to replace operator input"
+            ));
+        }
+    } else {
         current["headers"] = Value::Object(serde_json::Map::new());
     }
     let current_headers = current["headers"].as_object_mut().unwrap();
     for (name, value) in trusted_headers {
-        match current_headers.get(name) {
-            Some(existing) if existing == value => {}
-            Some(_) => {
+        let existing_key = current_headers
+            .keys()
+            .find(|current_name| current_name.eq_ignore_ascii_case(name))
+            .cloned();
+        match existing_key.and_then(|key| {
+            current_headers
+                .get(&key)
+                .map(|existing| (key, existing.clone()))
+        }) {
+            Some((_, existing)) if existing == *value => {}
+            Some((key, _)) => {
                 return Err(format!(
-                    "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
+                    "trusted free route {id} header {key} conflicts with regenerated route; refusing to write regressed config"
                 ));
             }
             None => {
@@ -444,13 +458,32 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
     Ok(())
 }
 
+fn regenerated_route_stopped(
+    current: &Value,
+    disabled_credentials: &HashSet<String>,
+    now: SystemTime,
+) -> bool {
+    current["credential"]
+        .as_str()
+        .is_some_and(|id| disabled_credentials.contains(id))
+        || !unexpired(current["expires_at"].as_str(), now)
+}
+
 fn merge_routes(
     config: &mut Value,
     raw_model: &Value,
     name: &str,
     aliases: &[String],
     routes: &[Value],
+    now: SystemTime,
 ) -> Result<(), String> {
+    let disabled_credentials: HashSet<String> = config["credentials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["disabled"].as_bool() == Some(true))
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
     let models = config["models"]
         .as_array_mut()
         .ok_or_else(|| "generated config models must be an array".to_owned())?;
@@ -474,7 +507,9 @@ fn merge_routes(
                         "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
                     ));
                 }
-                merge_trusted_headers(&mut deployments[index], route, id)?;
+                if !regenerated_route_stopped(&deployments[index], &disabled_credentials, now) {
+                    merge_trusted_headers(&mut deployments[index], route, id)?;
+                }
             } else {
                 ensure_header_references(route)?;
                 deployments.push(route.clone());
@@ -602,6 +637,7 @@ pub(super) fn restore_free_routes(
             &name,
             &aliases,
             &routes,
+            now,
         )?;
         warnings.push(format!(
             "model {name}: restored {} trusted same-version free route(s)",

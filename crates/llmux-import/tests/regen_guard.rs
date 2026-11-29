@@ -688,6 +688,81 @@ headers = { x-client = "gateway" }
 }
 
 #[test]
+fn explicit_credential_stop_skips_missing_literal_header_restoration() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-api-key = \"literal-test-token\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &retained_route_overlay("").replace(
+            "key = \"env:TRUSTED_DEEPAI_KEY\"",
+            "key = \"env:TRUSTED_DEEPAI_KEY\"\ndisabled = true",
+        ),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(inventory.credentials["deepai-free"].disabled);
+}
+
+#[test]
+fn reference_header_names_match_case_insensitively_on_retained_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-tenant = \"env:TRUSTED_TENANT_HEADER\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &retained_route_overlay("headers = { X-Tenant = \"env:TRUSTED_TENANT_HEADER\" }"),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+}
+
+#[test]
+fn malformed_overlay_headers_fail_instead_of_being_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-tenant = \"env:TRUSTED_TENANT_HEADER\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &retained_route_overlay("headers = \"env:TRUSTED_TENANT_HEADER\""),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert!(!output.status.success());
+    assert!(!output_path.exists());
+}
+
+#[test]
 fn catalog_combos_that_collapse_to_no_deployments_still_restore_trusted_shells() {
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", trusted_config());
