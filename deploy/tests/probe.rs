@@ -1397,8 +1397,8 @@ fn a_recent_success_clears_the_dead_streak_without_a_probe() {
     write_request_log(&home, &[routed("alpha", now_ms() - 5 * 60_000)]);
     let output = budgeted(&home, &gateway, &args);
     assert_eq!(output.status.code(), Some(0));
-    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
-    assert!(state["failures"].get("alpha").is_none(), "{state}");
+    let lanes = read_ledger(&home);
+    assert!(lanes["alpha"].get("not_found").is_none(), "{lanes}");
     stop.send(()).unwrap();
 }
 
@@ -1499,5 +1499,144 @@ fn aliases_of_one_route_share_its_budget_and_evidence() {
         "recent_success"
     );
     assert!(read_ledger(&home).get("alpha-alias").is_none());
+    stop.send(()).unwrap();
+}
+
+/// Moves every recorded probe window `hours` into the past, as if the units
+/// had run that long ago; streak evidence is untouched.
+fn age_ledger(home: &Home, hours: u64) {
+    let mut lanes = read_ledger(home);
+    for lane in lanes.as_object_mut().unwrap().values_mut() {
+        for window in lane["probes"].as_array_mut().into_iter().flatten() {
+            for edge in window.as_array_mut().unwrap() {
+                *edge = json!(edge.as_u64().unwrap() - hours * HOUR_MS);
+            }
+        }
+    }
+    fs::write(ledger(home), lanes.to_string()).unwrap();
+}
+fn not_found() -> Reply {
+    Reply::json(404, json!({"error":{"code":"model_not_found"}}))
+}
+
+#[test]
+fn a_dead_alias_marks_its_canonical_route_dead() {
+    let home = Home::new();
+    // `alpha` is an alias of `zeta` and sorts first, so it spends the lane's
+    // slot each sweep; its 404s are the route's 404s.
+    let catalog = || {
+        Reply::json(
+            200,
+            json!({"object":"list","data":[
+                {"id":"alpha","billing":"free","root":"zeta"},
+                {"id":"zeta","billing":"free","root":"zeta"}
+            ]}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        catalog(),
+        not_found(),
+        Reply::text(200, "ok"),
+        catalog(),
+        not_found(),
+    ]);
+    let dead_file = home.0.join("dead-models.json");
+    let dead_arg = dead_file.to_string_lossy().into_owned();
+    let args = ["--sweep", "--dead-file", dead_arg.as_str()];
+    budgeted(&home, &gateway, &args);
+    age_ledger(&home, 7);
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha"]);
+    // The importer drops a model by its own name and its aliases by target,
+    // so the dead list names the canonical route.
+    assert_eq!(summary(&output)["dead"], json!(["zeta"]));
+    let written: Value = serde_json::from_str(&fs::read_to_string(&dead_file).unwrap()).unwrap();
+    assert_eq!(written, json!(["zeta"]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn hourly_404s_reach_the_sweep_dead_file_even_when_the_sweep_skips_the_lane() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    budgeted(&home, &gateway, &["--models", "alpha"]);
+    age_ledger(&home, 7);
+    budgeted(&home, &gateway, &["--models", "alpha"]);
+    // The sweep runs within alpha's spacing window, so it may not probe it,
+    // but the hourly unit's deterministic 404s still count.
+    let dead_file = home.0.join("dead-models.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llmux2-probe"))
+        .args([
+            "--listen",
+            &gateway.listen,
+            "--key-file",
+            &home.key().to_string_lossy(),
+            "--state-file",
+            &home.0.join("probe-sweep-state.json").to_string_lossy(),
+            "--sweep",
+            "--dead-file",
+            &dead_file.to_string_lossy(),
+        ])
+        .env("HOME", &home.0)
+        .output()
+        .unwrap();
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha", "beta", "gamma"]);
+    let written: Value = serde_json::from_str(&fs::read_to_string(&dead_file).unwrap()).unwrap();
+    assert_eq!(written, json!(["alpha"]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_streak_from_an_older_state_file_carries_into_the_ledger() {
+    let home = Home::new();
+    // Older binaries kept the streak in each unit's state file.
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {"count": 1, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), not_found()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(summary(&output)["dead"], json!(["alpha"]));
+    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
+    assert!(state.get("failures").is_none(), "{state}");
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_streak_outlives_the_24_hour_budget_window() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+    ]);
+    budgeted(&home, &gateway, &["--models", "alpha"]);
+    // A week later (the sweep's cadence) an unrelated run prunes spent windows
+    // but must keep alpha's pending 404 evidence.
+    age_ledger(&home, 7 * 24);
+    budgeted(&home, &gateway, &["--models", "beta", "--daily-cap", "0"]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(summary(&output)["dead"], json!(["alpha"]));
     stop.send(()).unwrap();
 }

@@ -389,10 +389,14 @@ WHEN healthz, the models route, or a probed model returns a non-2xx answer
 THEN the run exits 1 and the JSON report names the failing check with its
 status, so the failed unit is visible in the journal.
 
-The state file SHALL also accumulate a consecutive-failure streak per probed
-model; a success clears it, and a key-restricted model leaves no evidence
-either way. A model whose streak reaches `--dead-after` (default 2) of status
-404 — a deterministic upstream refusal — SHALL be listed under `dead` in the
+The budget ledger (below) SHALL also accumulate a consecutive-failure streak
+per lane (canonical `root`), shared by every unit on the ledger and kept
+until it is cleared, so the hourly probe's 404s reach the sweep's dead list
+and an alias's 404s count for its route; a success or recent buyer success
+clears it, and a key-restricted model leaves no evidence either way. Streaks
+from older per-unit state files SHALL carry into the ledger. A lane whose
+streak reaches `--dead-after` (default 2) of status 404 — a deterministic
+upstream refusal — SHALL be listed by its canonical name under `dead` in the
 report, and `--dead-file PATH` SHALL write those names as a JSON array for
 `llmux-import --exclude-models`. Transient statuses such as 429 cooldowns or
 502 upstream errors SHALL never count toward dead.
@@ -444,6 +448,13 @@ WHEN the hourly probe spent a lane's slot and the sweep runs with its own
 state file in the same directory
 THEN the sweep reports `skipped = "daily_cap"` for that lane and does not
 treat the hourly probe's logged request as buyer evidence.
+
+#### Scenario: A dead alias marks its canonical route dead
+
+WHEN an alias that sorts before its canonical id returns 404 on two sweeps
+and the canonical id is skipped by the shared budget each time
+THEN the dead list names the canonical id, so the importer drops the route
+and its aliases.
 
 #### Scenario: A parked lane waits for its reset
 
