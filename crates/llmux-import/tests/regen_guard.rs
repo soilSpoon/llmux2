@@ -456,6 +456,40 @@ disabled = true
 }
 
 #[test]
+fn persistent_disable_only_overlay_remains_valid_on_repeated_regeneration() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+disabled = true
+"#,
+    );
+    let first_path = dir.path().join("first.toml");
+    let first = run_import(
+        dir.path(),
+        &trusted,
+        &first_path,
+        &[PathBuf::from("--overlay"), overlay.clone()],
+    );
+    assert_success(&first);
+
+    let second_path = dir.path().join("second.toml");
+    let second = run_import(
+        dir.path(),
+        &first_path,
+        &second_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&second);
+    let inventory = ConfigInventory::load(&second_path).unwrap();
+    let credential = &inventory.credentials["deepai-free"];
+    assert!(credential.disabled);
+}
+
+#[test]
 fn restored_free_routes_are_prioritized_before_billed_routes() {
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));

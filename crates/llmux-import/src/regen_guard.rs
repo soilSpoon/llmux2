@@ -253,6 +253,38 @@ fn credential_identity_matches(current: &Value, trusted: &Value) -> bool {
     .all(|field| current[*field] == trusted[*field])
 }
 
+fn complete_disabled_credential_row(current: &mut Value, trusted_row: &Value) {
+    let compatible_kind = current.get("kind").is_none() || current["kind"] == trusted_row["kind"];
+    if !compatible_kind {
+        return;
+    }
+    if let (Some(current), Some(base)) = (current.as_object_mut(), trusted_row.as_object()) {
+        for (key, value) in base {
+            if key != "disabled" && !current.contains_key(key) {
+                current.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+fn complete_disabled_overlay_credentials(config: &mut Value, trusted: &TrustedConfig) {
+    let trusted_credentials = credential_rows(&trusted.raw);
+    let Some(credentials) = config["credentials"].as_array_mut() else {
+        return;
+    };
+    for current in credentials.iter_mut() {
+        if current["disabled"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(id) = current["id"].as_str() else {
+            continue;
+        };
+        if let Some(trusted_row) = trusted_credentials.get(id) {
+            complete_disabled_credential_row(current, trusted_row);
+        }
+    }
+}
+
 fn copy_missing_credentials(
     config: &mut Value,
     trusted: &TrustedConfig,
@@ -274,19 +306,7 @@ fn copy_missing_credentials(
             .find(|row| row["id"].as_str() == Some(id))
         {
             if current["disabled"].as_bool() == Some(true) {
-                let compatible_kind =
-                    current.get("kind").is_none() || current["kind"] == trusted_row["kind"];
-                if compatible_kind {
-                    if let (Some(current), Some(base)) =
-                        (current.as_object_mut(), trusted_row.as_object())
-                    {
-                        for (key, value) in base {
-                            if key != "disabled" && !current.contains_key(key) {
-                                current.insert(key.clone(), value.clone());
-                            }
-                        }
-                    }
-                }
+                complete_disabled_credential_row(current, trusted_row);
             } else if !credential_identity_matches(current, trusted_row) {
                 return Err(format!(
                     "trusted free route credential {id} authentication identity changed; refusing to write regressed config"
@@ -546,6 +566,7 @@ pub(super) fn restore_free_routes(
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let now = SystemTime::now();
+    complete_disabled_overlay_credentials(config, trusted);
     let mut required = Vec::new();
     for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
         let name = inventory_model.name.to_string();
