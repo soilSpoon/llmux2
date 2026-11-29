@@ -164,7 +164,9 @@ pub struct DeploymentInventory {
     pub id: Arc<str>,
     pub credential: Option<Arc<str>>,
     pub provider: ProviderKind,
-    pub base_url: Option<String>,
+    /// Validated and URI-normalised, an omitted URL resolved to the
+    /// provider default as the runtime loader does.
+    pub base_url: String,
     pub upstream_model: Arc<str>,
     pub priority: i32,
     pub quota: QuotaSpec,
@@ -624,8 +626,9 @@ impl RawConfig {
                     .base_url
                     .as_deref()
                     .or_else(|| default_base_url(&provider))
-                    .map(|url| upstream_uri(url).map(|uri| uri.to_string()))
-                    .transpose()?;
+                    .ok_or_else(|| invalid("deployment requires base_url"))
+                    .and_then(upstream_uri)?
+                    .to_string();
                 if deployment
                     .shared_quota
                     .as_deref()

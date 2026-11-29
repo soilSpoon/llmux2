@@ -34,7 +34,14 @@ that model's demand totals.
 The export SHALL contain deployment ids, credential ids, provider names,
 upstream model ids, priorities, billing classes, quota metadata, demand counts,
 and availability explanations. It SHALL NOT contain credential values, secret
-references, request bodies, client keys, or provider error bodies.
+references, request bodies, client keys, or provider error bodies. Request-log
+and input-file text outside the documented contract SHALL NOT be echoed: a
+`client_key` that is not `key_<16 lowercase hex>` is exported as `invalid`, an
+`error_kind` outside the request log's vocabulary as `unknown`, and JSON and
+traffic-class mapping errors name only the file, position, and error category,
+never the offending value or mapping key. Config validation matches the gateway
+loader for base URLs: a deployment whose provider has no default endpoint SHALL
+have a `base_url`.
 
 #### Scenario: Secret-bearing config
 
@@ -93,7 +100,9 @@ sends in the request log inside each configured sliding or fixed window. A send
 is attributed to its request's admission time, `ts_ms - latency_ms` (the log
 writes `ts_ms` when routing finishes); the log has no per-leg send time, so a
 failover leg admitted later in the same request is attributed to that start. A
-window's sends SHALL include every deployment that draws on the same executor
+sliding window ending at the export timestamp covers `(now - span, now]`, so a
+send admitted exactly at the export timestamp counts; a fixed window covers
+`[start, reset)`. A window's sends SHALL include every deployment that draws on the same executor
 window: route-equivalent deployments (same provider, credential, base URL —
 an omitted URL resolved to the provider default as the gateway does —
 upstream model and quota) for route-local windows, the credential for
@@ -110,7 +119,10 @@ configured windows and models rather than by the log's history: records for
 names that are neither a configured model nor an alias are not retained, and
 `medianFailureLatencyMs` comes from a log-linear histogram with 1 ms buckets
 through 255 ms (so a median below 128 ms is exact), otherwise within 1/128 of
-the observed median. Token-denominated windows SHALL expose configured capacity but
+the observed median. Per configured model name or alias and traffic class, at
+most 64 distinct fingerprints keep their own `trafficBreakdown` bucket, chosen
+first-seen in log order; later new fingerprints are folded into one bucket with
+`clientKeyFingerprint: "other"`, so counts are conserved. Token-denominated windows SHALL expose configured capacity but
 null remaining units because the request-log contract does not preserve the
 admission-time token estimate.
 
@@ -154,7 +166,7 @@ THEN the row is counted as served and the leg limit still appears in
 
 ### Requirement: Traffic classes stay separated
 
-When request-log input is available, demand counts SHALL be emitted both as all-key totals and per `(trafficClass, clientKeyFingerprint)` buckets. Fingerprints SHALL use the gateway's non-secret `key_<16 hex>` form. Classification SHALL come from an explicit `--traffic-classes` mapping; unmapped or missing keys SHALL be `unknown`, not inferred by the exporter. Buyer-shaped, synthetic-probe, internal, and unknown traffic SHALL NOT be collapsed into one buyer-demand count.
+When request-log input is available, demand counts SHALL be emitted both as all-key totals and per `(trafficClass, clientKeyFingerprint)` buckets. Fingerprints SHALL use the gateway's non-secret `key_<16 hex>` form. Classification SHALL come from an explicit `--traffic-classes` mapping whose keys are such fingerprints and whose classes are `ci_buyer_shaped`, `synthetic_probe`, `internal`, or `unknown` (any other mapping is rejected); unmapped, missing, or invalid keys SHALL be `unknown`, not inferred by the exporter. Buyer-shaped, synthetic-probe, internal, and unknown traffic SHALL NOT be collapsed into one buyer-demand count.
 
 #### Scenario: Probe traffic separated
 

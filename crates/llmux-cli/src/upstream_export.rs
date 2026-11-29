@@ -228,7 +228,7 @@ struct TrafficBreakdownOut {
 
 #[derive(Clone)]
 struct TrafficClassRule {
-    traffic_class: String,
+    traffic_class: &'static str,
     source: Option<String>,
     confidence: Option<String>,
 }
@@ -366,14 +366,94 @@ struct ModelLog {
     zero1h: u64,
     zero24h: u64,
     failure_latencies24h: LatencyHistogram,
-    last_error24h: Option<(u64, String)>,
+    last_error24h: Option<(u64, &'static str)>,
     recent429: BTreeMap<String, (u64, u64)>,
+    /// Fingerprint buckets per traffic class, capped at `FINGERPRINT_BUCKETS`.
+    keyed_buckets: HashMap<&'static str, usize>,
 }
+
+/// Distinct fingerprints kept per model name and traffic class; later new
+/// fingerprints fold into one `other` bucket so memory and output stay
+/// bounded however many keys the log holds. First-seen in log order wins.
+const FINGERPRINT_BUCKETS: usize = 64;
+
+/// Classes a traffic-class mapping may assign; anything else is rejected.
+const TRAFFIC_CLASSES: [&str; 4] = ["ci_buyer_shaped", "synthetic_probe", "internal", "unknown"];
+
+/// The request log's `error_kind` vocabulary (`error_kind` and
+/// `upstream_error_kind` in `llmux-core`'s request log). Any other value is
+/// exported as `unknown`, so out-of-contract log text never reaches output.
+const LOG_ERROR_KINDS: [&str; 16] = [
+    "unknown_model",
+    "unsupported_stream",
+    "invalid_request",
+    "context_length_exceeded",
+    "all_candidates_exhausted",
+    "internal",
+    "rate_limited",
+    "quota_exhausted",
+    "not_provisioned",
+    "auth",
+    "bad_request",
+    "context_length",
+    "server_error",
+    "timeout",
+    "connect_error",
+    "stream_broken",
+];
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TrafficKey {
-    traffic_class: String,
-    fingerprint: Option<String>,
+    traffic_class: &'static str,
+    fingerprint: Fingerprint,
+}
+
+/// A log `client_key` as exported. Only the gateway's `key_<16 lowercase
+/// hex>` form is echoed; anything else is redacted to `invalid`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Fingerprint {
+    Absent,
+    Key(String),
+    Invalid,
+    Other,
+}
+
+impl Fingerprint {
+    fn parse(client_key: Option<&str>) -> Self {
+        match client_key {
+            None => Self::Absent,
+            Some(key) if is_fingerprint(key) => Self::Key(key.to_string()),
+            Some(_) => Self::Invalid,
+        }
+    }
+
+    fn exported(&self) -> Option<String> {
+        match self {
+            Self::Absent => None,
+            Self::Key(key) => Some(key.clone()),
+            Self::Invalid => Some("invalid".into()),
+            Self::Other => Some("other".into()),
+        }
+    }
+}
+
+fn is_fingerprint(key: &str) -> bool {
+    key.strip_prefix("key_").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// A JSON error without serde's message, which can quote the offending value.
+fn json_error(err: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        err.classify(),
+        err.line(),
+        err.column()
+    )
 }
 
 #[derive(Default)]
@@ -417,36 +497,50 @@ fn input_provenance(path: &PathBuf) -> InputProvenance {
 fn read_traffic_classes(path: &PathBuf) -> Result<HashMap<String, TrafficClassRule>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("reading traffic classes {} failed: {err}", path.display()))?;
-    let raw: HashMap<String, serde_json::Value> = serde_json::from_str(&text)
-        .map_err(|err| format!("traffic classes {} is invalid JSON: {err}", path.display()))?;
+    let raw: HashMap<String, serde_json::Value> = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "traffic classes {} is invalid JSON: {}",
+            path.display(),
+            json_error(&err)
+        )
+    })?;
+    // Mapping keys and values are never echoed: a malformed key may be key
+    // material rather than a fingerprint.
     let mut rules = HashMap::new();
     for (fingerprint, value) in raw {
-        let rule = match value {
-            serde_json::Value::String(class) => TrafficClassRule {
-                traffic_class: class,
-                source: None,
-                confidence: None,
-            },
+        if !is_fingerprint(&fingerprint) {
+            return Err(
+                "a traffic class mapping key is not a key_<16 lowercase hex> fingerprint".into(),
+            );
+        }
+        let (class, source, confidence) = match value {
+            serde_json::Value::String(class) => (class, None, None),
             serde_json::Value::Object(object) => {
                 let get = |keys: &[&str]| {
                     keys.iter()
                         .find_map(|key| object.get(*key)?.as_str().map(str::to_string))
                 };
-                TrafficClassRule {
-                    traffic_class: get(&["trafficClass", "traffic_class", "class"]).ok_or_else(
-                        || format!("traffic class for {fingerprint} is missing trafficClass"),
-                    )?,
-                    source: get(&["source", "classificationSource"]),
-                    confidence: get(&["confidence", "classificationConfidence"]),
-                }
+                (
+                    get(&["trafficClass", "traffic_class", "class"])
+                        .ok_or("a traffic class mapping entry is missing trafficClass")?,
+                    get(&["source", "classificationSource"]),
+                    get(&["confidence", "classificationConfidence"]),
+                )
             }
-            _ => {
-                return Err(format!(
-                    "traffic class for {fingerprint} must be a string or object"
-                ))
-            }
+            _ => return Err("a traffic class mapping entry must be a string or object".into()),
         };
-        rules.insert(fingerprint, rule);
+        let traffic_class = TRAFFIC_CLASSES
+            .into_iter()
+            .find(|known| *known == class)
+            .ok_or("a traffic class mapping entry names an unknown trafficClass")?;
+        rules.insert(
+            fingerprint,
+            TrafficClassRule {
+                traffic_class,
+                source,
+                confidence,
+            },
+        );
     }
     Ok(rules)
 }
@@ -478,9 +572,10 @@ fn read_request_log(
         }
         let record: LogRecord = serde_json::from_str(&line).map_err(|err| {
             format!(
-                "request log {} line {} is invalid JSON: {err}",
+                "request log {} line {} is invalid JSON: {}",
                 path.display(),
-                line_no + 1
+                line_no + 1,
+                json_error(&err)
             )
         })?;
         // `ts_ms` is written when routing finishes and `latency_ms` measures
@@ -518,13 +613,26 @@ impl ModelLog {
     ) {
         let hour_start = now_ms.saturating_sub(3_600_000);
         let in_hour = record.ts_ms >= hour_start;
-        let fingerprint = record.client_key.clone();
-        let rule = fingerprint
-            .as_ref()
-            .and_then(|fingerprint| traffic_classes.get(fingerprint));
-        let traffic_class = rule
-            .map(|rule| rule.traffic_class.clone())
-            .unwrap_or_else(|| "unknown".into());
+        let mut fingerprint = Fingerprint::parse(record.client_key.as_deref());
+        let rule = match &fingerprint {
+            Fingerprint::Key(key) => traffic_classes.get(key),
+            _ => None,
+        };
+        let traffic_class = rule.map_or("unknown", |rule| rule.traffic_class);
+        if let Fingerprint::Key(_) = fingerprint {
+            let known = self.traffic.contains_key(&TrafficKey {
+                traffic_class,
+                fingerprint: fingerprint.clone(),
+            });
+            let keyed = self.keyed_buckets.entry(traffic_class).or_default();
+            if !known {
+                if *keyed < FINGERPRINT_BUCKETS {
+                    *keyed += 1;
+                } else {
+                    fingerprint = Fingerprint::Other;
+                }
+            }
+        }
         let bucket = self
             .traffic
             .entry(TrafficKey {
@@ -548,9 +656,13 @@ impl ModelLog {
         if record.outcome == "error" {
             self.failure_latencies24h.record(record.latency_ms);
             if let Some(kind) = &record.error_kind {
+                let kind = LOG_ERROR_KINDS
+                    .into_iter()
+                    .find(|known| known == kind)
+                    .unwrap_or("unknown");
                 match self.last_error24h {
                     Some((at, _)) if at > record.ts_ms => {}
-                    _ => self.last_error24h = Some((record.ts_ms, kind.clone())),
+                    _ => self.last_error24h = Some((record.ts_ms, kind)),
                 }
             }
         }
@@ -584,8 +696,9 @@ fn read_runtime_deployments(path: &PathBuf) -> Result<RuntimeDeployments, String
     })?;
     serde_json::from_str(&text).map_err(|err| {
         format!(
-            "runtime deployments {} is invalid JSON: {err}",
-            path.display()
+            "runtime deployments {} is invalid JSON: {}",
+            path.display(),
+            json_error(&err)
         )
     })
 }
@@ -973,7 +1086,7 @@ fn build_leg(
             free_or_membership: plan_classification(deployment).0,
             classification_source: plan_classification(deployment).1,
             classification_confidence: plan_classification(deployment).2,
-            host: deployment.base_url.as_deref().and_then(host_from_url),
+            host: host_from_url(&deployment.base_url),
             shared_quota: deployment.shared_quota.as_ref().map(ToString::to_string),
             parked,
             park_reasons: reasons,
@@ -991,8 +1104,7 @@ fn plan_classification(
     let antigravity_subscription = deployment.provider.0.as_ref() == "antigravity"
         || deployment
             .base_url
-            .as_deref()
-            .is_some_and(|url| url.contains("daily-cloudcode-pa.googleapis.com"));
+            .contains("daily-cloudcode-pa.googleapis.com");
     if antigravity_subscription {
         (
             Some("membership"),
@@ -1068,8 +1180,7 @@ fn shared_scope_id(deployment: &DeploymentInventory) -> Option<String> {
         Some(credential) => format!("credential:{credential}:{name}"),
         None => format!(
             "anonymous:{}:{}:{name}",
-            deployment.provider.0,
-            deployment.base_url.as_deref().unwrap_or("default")
+            deployment.provider.0, deployment.base_url
         ),
     })
 }
@@ -1172,13 +1283,17 @@ fn fill_window_usage(window: &mut QuotaWindowOut, log: Option<&LogData>, now: Of
     }
 }
 
+/// Millisecond counting bounds as a half-open `[start, end)` range. A sliding
+/// window ending at `--now` covers `(now - span, now]`, so a send admitted
+/// exactly at `--now` counts; a fixed window is `[start, reset)`.
 fn usage_key(window: &QuotaWindowOut, now: OffsetDateTime) -> Option<UsageKey> {
     let (start, end) = window_bounds(window, now)?;
+    let shift = u64::from(window.kind == "sliding");
     Some(UsageKey {
         scope: window.scope.clone(),
         scope_id: window.scope_id.clone(),
-        start_ms: unix_ms(start),
-        end_ms: unix_ms(end),
+        start_ms: unix_ms(start).saturating_add(shift),
+        end_ms: unix_ms(end).saturating_add(shift),
     })
 }
 
@@ -1268,7 +1383,7 @@ impl CombinedLog {
         if let Some((ts, kind)) = &model.last_error24h {
             if *ts >= self.last_error_ts {
                 self.last_error_ts = *ts;
-                self.last_error = Some(kind.clone());
+                self.last_error = Some((*kind).to_string());
             }
         }
         for (kind, (count, at)) in &model.recent429 {
@@ -1282,8 +1397,8 @@ impl CombinedLog {
         self.traffic
             .iter()
             .map(|(key, bucket)| TrafficBreakdownOut {
-                traffic_class: key.traffic_class.clone(),
-                client_key_fingerprint: key.fingerprint.clone(),
+                traffic_class: key.traffic_class.to_string(),
+                client_key_fingerprint: key.fingerprint.exported(),
                 classification_source: bucket.source.clone(),
                 classification_confidence: bucket.confidence.clone(),
                 attempted_units1h: bucket.attempted1h,
