@@ -2046,6 +2046,73 @@ async fn remaining_rate_limit_headers_keep_the_deployment() {
     assert_eq!(second.deployment.as_ref(), "dep0");
 }
 
+/// A provider that reported one request left is not sent a second one
+/// before its stated reset: the gateway counts its own admissions against
+/// the observed remaining budget and routes around the leg ahead of the 429,
+/// naming the reason in the request log.
+#[tokio::test]
+async fn observed_remaining_budget_skips_the_leg_before_the_provider_429s() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    *adapter.observed.lock().unwrap() = Some(LimitObservation {
+        remaining_requests: Some(1),
+        reset_requests: Some(Duration::from_secs(60)),
+        ..LimitObservation::default()
+    });
+
+    executor.execute(request()).await.unwrap();
+    executor
+        .execute(request())
+        .await
+        .expect("the one reported remaining request is still sent");
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the observed budget is spent until the provider's reset");
+    assert!(matches!(
+        &error,
+        GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+    ));
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        2,
+        "no upstream send once the observed budget is spent"
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[2]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"observed_quota": 1})
+    );
+    let retry_ms = lines[2]["candidate_selection"]["retry_after_ms"]
+        .as_u64()
+        .expect("the reset is a known wait");
+    assert!(
+        (55_000..=60_000).contains(&retry_ms),
+        "retry is the provider's reported reset: {retry_ms}"
+    );
+}
+
 #[tokio::test]
 async fn rate_limit_headers_on_error_responses_do_not_cool_down() {
     let (executor, adapter, _, _server) = fixture(Vec::new(), false).await;

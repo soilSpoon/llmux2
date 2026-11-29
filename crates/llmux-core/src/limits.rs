@@ -24,6 +24,8 @@ pub(super) enum AdmissionDenial {
     TokensPerDay,
     FixedRequests,
     FixedTokens,
+    /// The provider-reported request budget is spent until its reset.
+    ObservedQuota,
 }
 
 impl AdmissionDenial {
@@ -38,7 +40,44 @@ impl AdmissionDenial {
             Self::TokensPerDay => "tpd_limited",
             Self::FixedRequests => "fixed_request_quota",
             Self::FixedTokens => "fixed_token_quota",
+            Self::ObservedQuota => "observed_quota",
         }
+    }
+}
+
+/// Where an observed quota window came from. Observation is passive: the
+/// gateway reads what upstream already returned to a buyer request and
+/// never spends quota to learn a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowSource {
+    /// `x-ratelimit-remaining-*` with a reset on a successful response.
+    ResponseHeader,
+    /// A classified quota exhaustion that carried an explicit reset.
+    QuotaError,
+}
+
+/// A request window the provider reported for this route (credential ×
+/// upstream model): the budget it said was left, what this gateway has
+/// admitted against it since, and when the provider said it resets. The
+/// provider's cap and window start are not reported by these signals, so
+/// they are not modeled; an observation without a reset is not a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ObservedWindow {
+    pub reported_remaining: u64,
+    pub admitted_since: u64,
+    pub observed_at: Instant,
+    pub reset_at: Instant,
+    pub source: WindowSource,
+}
+
+impl ObservedWindow {
+    /// Predicted requests left before the provider would refuse.
+    pub fn remaining(&self) -> u64 {
+        self.reported_remaining.saturating_sub(self.admitted_since)
+    }
+
+    fn spent(&self, now: Instant) -> bool {
+        now < self.reset_at && self.remaining() == 0
     }
 }
 
@@ -59,6 +98,9 @@ pub(super) struct DeploymentLimits {
     limit_strikes: AtomicU32,
     /// After a limit, one request at a time probes the deployment until one succeeds.
     probe: AtomicBool,
+    /// Latest provider-reported request window; read and charged under
+    /// `admission` so concurrent admissions cannot overspend it.
+    observed: Mutex<Option<ObservedWindow>>,
 }
 
 impl DeploymentLimits {
@@ -104,6 +146,7 @@ impl DeploymentLimits {
                 .collect(),
             limit_strikes: AtomicU32::new(0),
             probe: AtomicBool::new(false),
+            observed: Mutex::new(None),
         }
     }
 
@@ -130,7 +173,11 @@ impl DeploymentLimits {
             Some(reset) => reset.min(quota_max),
             None => backoff.min(max),
         };
-        self.cool_down_with_scope(wait, true)
+        let until = self.cool_down_with_scope(wait, true);
+        if hint.is_some() {
+            self.record_window(0, until, WindowSource::QuotaError);
+        }
+        until
     }
 
     fn strike_backoff(&self, default: Duration) -> Duration {
@@ -147,7 +194,15 @@ impl DeploymentLimits {
 
     /// Skips the deployment until reset when the provider reports no requests or tokens left.
     /// The reset is authoritative: `max` should be the quota cap, not the backoff cap.
+    /// A reported request budget with a reset becomes the observed window
+    /// that admissions draw down, so the leg is skipped before a 429.
     pub fn observe(&self, observed: LimitObservation, max: Duration) {
+        if let (Some(remaining), Some(reset)) =
+            (observed.remaining_requests, observed.reset_requests)
+        {
+            let reset_at = Instant::now() + reset.min(max);
+            self.record_window(u64::from(remaining), reset_at, WindowSource::ResponseHeader);
+        }
         for (remaining, reset) in [
             (observed.remaining_requests, observed.reset_requests),
             (observed.remaining_tokens, observed.reset_tokens),
@@ -155,6 +210,41 @@ impl DeploymentLimits {
             if let (Some(0), Some(reset)) = (remaining, reset) {
                 self.cool_down(reset.min(max));
             }
+        }
+    }
+
+    /// The newest report replaces the local estimate: the provider's count
+    /// already includes every request it has seen, so stacking local
+    /// charges on top would double-count.
+    fn record_window(&self, reported_remaining: u64, reset_at: Instant, source: WindowSource) {
+        let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+        *self.observed.lock().unwrap_or_else(|err| err.into_inner()) = Some(ObservedWindow {
+            reported_remaining,
+            admitted_since: 0,
+            observed_at: Instant::now(),
+            reset_at,
+            source,
+        });
+    }
+
+    /// The live observed window, if the provider reported one that has not
+    /// reset yet.
+    pub fn observed_window(&self, now: Instant) -> Option<ObservedWindow> {
+        let observed = *self.observed.lock().unwrap_or_else(|err| err.into_inner());
+        observed.filter(|window| now < window.reset_at)
+    }
+
+    fn observed_spent(&self, now: Instant) -> bool {
+        self.observed_window(now)
+            .is_some_and(|window| window.spent(now))
+    }
+
+    /// Charges one upstream send against the live observed window. Callers
+    /// hold `admission` and have checked `observed_spent` under it.
+    fn charge_observed(&self, now: Instant) {
+        let mut observed = self.observed.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(window) = observed.as_mut().filter(|window| now < window.reset_at) {
+            window.admitted_since = window.admitted_since.saturating_add(1);
         }
     }
 
@@ -220,6 +310,9 @@ impl DeploymentLimits {
 
     pub fn available_at(&self, now: Instant, tokens: u64) -> Instant {
         let mut ready = self.cooldown_until(now).unwrap_or(now);
+        if let Some(window) = self.observed_window(now).filter(|w| w.spent(now)) {
+            ready = ready.max(window.reset_at);
+        }
         for window in self.windows.iter() {
             let used = window.lock(now);
             let cost = window.unit.cost(tokens);
@@ -279,7 +372,12 @@ impl DeploymentLimits {
         } else {
             Permit(None, None)
         };
-        self.charge_windows(tokens, Instant::now())?;
+        let now = Instant::now();
+        if self.observed_spent(now) {
+            return Err(AdmissionDenial::ObservedQuota);
+        }
+        self.charge_windows(tokens, now)?;
+        self.charge_observed(now);
         permit.1 = probe.1.take();
         Ok(permit)
     }
@@ -287,7 +385,13 @@ impl DeploymentLimits {
     pub fn admit_repair(&self, tokens: u64) -> bool {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
-        self.cooldown_until(now).is_none() && self.charge_windows(tokens, now).is_ok()
+        let admitted = self.cooldown_until(now).is_none()
+            && !self.observed_spent(now)
+            && self.charge_windows(tokens, now).is_ok();
+        if admitted {
+            self.charge_observed(now);
+        }
+        admitted
     }
 
     fn charge_windows(&self, tokens: u64, now: Instant) -> Result<(), AdmissionDenial> {
@@ -613,6 +717,112 @@ mod tests {
         );
         assert_eq!(limits.cooldown_until(now), Some(now + cap));
         assert_eq!(limits.cooldown_until(now + cap), None);
+    }
+
+    /// Reported remaining requests are a budget the gateway spends locally:
+    /// each admission draws one, the leg is denied once the budget is spent,
+    /// and it returns at the provider's reset. A fresh report replaces the
+    /// local estimate, and a report without a reset is not trusted as a
+    /// window (unknown stays unknown).
+    #[tokio::test(start_paused = true)]
+    async fn observed_request_budget_denies_until_reset_and_follows_new_reports() {
+        let max = Duration::from_secs(86_400);
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let start = Instant::now();
+        limits.observe(
+            LimitObservation {
+                remaining_requests: Some(2),
+                reset_requests: Some(Duration::from_secs(30)),
+                ..LimitObservation::default()
+            },
+            max,
+        );
+        let window = limits.observed_window(start).expect("header window");
+        assert_eq!(
+            (window.remaining(), window.reset_at, window.source),
+            (
+                2,
+                start + Duration::from_secs(30),
+                WindowSource::ResponseHeader
+            )
+        );
+        assert!(limits.admit(0).is_some());
+        assert!(limits.admit(0).is_some());
+        assert_eq!(
+            limits.admit_with_reason(0).err(),
+            Some(AdmissionDenial::ObservedQuota)
+        );
+        assert_eq!(AdmissionDenial::ObservedQuota.log_key(), "observed_quota");
+        assert_eq!(
+            limits.available_at(start, 0),
+            start + Duration::from_secs(30)
+        );
+        assert!(!limits.admit_repair(0), "a repair is another upstream send");
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(limits.observed_window(Instant::now()).is_none());
+        assert!(limits.admit(0).is_some(), "the window reset");
+
+        limits.observe(
+            LimitObservation {
+                remaining_requests: Some(1),
+                reset_requests: Some(Duration::from_secs(10)),
+                ..LimitObservation::default()
+            },
+            max,
+        );
+        assert!(limits.admit(0).is_some());
+        limits.observe(
+            LimitObservation {
+                remaining_requests: Some(5),
+                reset_requests: Some(Duration::from_secs(10)),
+                ..LimitObservation::default()
+            },
+            max,
+        );
+        assert!(limits.admit(0).is_some(), "the newer report replaces");
+
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        limits.observe(
+            LimitObservation {
+                remaining_requests: Some(1),
+                ..LimitObservation::default()
+            },
+            max,
+        );
+        assert!(limits.observed_window(Instant::now()).is_none());
+        assert!(limits.admit(0).is_some() && limits.admit(0).is_some());
+    }
+
+    /// An explicit quota-exhaustion reset is recorded as an error-sourced
+    /// empty window, so the window state names why the leg is parked.
+    #[tokio::test(start_paused = true)]
+    async fn quota_error_reset_records_an_empty_window() {
+        let now = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        let until = limits.quota_limited(
+            Some(Duration::from_secs(3_600)),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(86_400),
+        );
+        let window = limits.observed_window(now).expect("error window");
+        assert_eq!(
+            (window.remaining(), window.reset_at, window.source),
+            (0, until, WindowSource::QuotaError)
+        );
+
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.quota_limited(
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(86_400),
+        );
+        assert!(
+            limits.observed_window(now).is_none(),
+            "an unhinted backoff is an estimate, not a known window"
+        );
     }
 
     /// A provider's explicit quota reset is authoritative: it can outlast the
