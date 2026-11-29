@@ -498,68 +498,23 @@ fn trusted_route_candidates<'a>(
         .enumerate()
         .filter_map(|(index, inventory)| {
             let raw = raw_deployments?.get(index)?;
-            if inventory.expires_at.is_some_and(|expires| now >= expires)
-                || credential_disabled_in_trusted(trusted, inventory)
-                || !preservable_free_route(trusted, inventory, raw, names)
+            if inventory.billing != Billing::Free
+                || raw["fallback"].as_bool() == Some(true)
+                || inventory.expires_at.is_some_and(|expires| now >= expires)
+                || forbidden_resurrection(inventory.provider.0.as_ref(), &inventory.base_url)
+                || inventory.credential.as_ref().is_some_and(|id| {
+                    trusted
+                        .inventory
+                        .credentials
+                        .get(id)
+                        .is_none_or(|credential| credential.disabled)
+                })
+                || approved_drops::lookup(inventory.upstream_model.as_ref()).is_some()
+                || !same_version(inventory.upstream_model.as_ref(), names)
             {
                 return None;
             }
             Some(Ok(raw))
-        })
-        .collect()
-}
-
-fn preservable_free_route(
-    trusted: &TrustedConfig,
-    inventory: &llmux_config::DeploymentInventory,
-    raw: &Value,
-    names: &[String],
-) -> bool {
-    inventory.billing == Billing::Free
-        && raw["fallback"].as_bool() != Some(true)
-        && !forbidden_resurrection(inventory.provider.0.as_ref(), &inventory.base_url)
-        && approved_drops::lookup(inventory.upstream_model.as_ref()).is_none()
-        && same_version(inventory.upstream_model.as_ref(), names)
-        && inventory
-            .credential
-            .as_ref()
-            .is_none_or(|id| trusted.inventory.credentials.contains_key(id))
-}
-
-fn credential_disabled_in_trusted(
-    trusted: &TrustedConfig,
-    inventory: &llmux_config::DeploymentInventory,
-) -> bool {
-    inventory.credential.as_ref().is_some_and(|id| {
-        trusted
-            .inventory
-            .credentials
-            .get(id)
-            .is_none_or(|credential| credential.disabled)
-    })
-}
-
-fn trusted_stopped_route_candidates<'a>(
-    trusted: &'a TrustedConfig,
-    model_index: usize,
-    names: &[String],
-    now: SystemTime,
-) -> Vec<&'a Value> {
-    let model = &trusted.inventory.models[model_index];
-    let raw_model = &trusted.raw["models"][model_index];
-    let raw_deployments = raw_model["deployments"].as_array();
-    model
-        .deployments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, inventory)| {
-            let raw = raw_deployments?.get(index)?;
-            let stopped = inventory.expires_at.is_some_and(|expires| now >= expires)
-                || credential_disabled_in_trusted(trusted, inventory);
-            if !stopped || !preservable_free_route(trusted, inventory, raw, names) {
-                return None;
-            }
-            Some(raw)
         })
         .collect()
 }
@@ -610,29 +565,15 @@ pub(super) fn restore_free_routes(
                 .iter()
                 .map(|alias| alias.to_string()),
         );
-        let active_routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)?
+        let routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)?
             .into_iter()
             .cloned()
             .collect();
-        if active_routes.is_empty() {
+        if routes.is_empty() {
             continue;
         }
-        let stopped_candidates: Vec<Value> =
-            trusted_stopped_route_candidates(trusted, index, &names, now)
-                .into_iter()
-                .cloned()
-                .collect();
-        let credential_candidates: Vec<Value> = active_routes
-            .iter()
-            .chain(stopped_candidates.iter())
-            .cloned()
-            .collect();
-        copy_missing_credentials(config, trusted, &credential_candidates)?;
-        let mut routes = active_routes;
-        routes.extend(stopped_candidates.into_iter().filter(|route| {
-            !unexpired(route["expires_at"].as_str(), now) || credential_stopped(config, route)
-        }));
         required.push((name.clone(), names, routes.clone()));
+        copy_missing_credentials(config, trusted, &routes)?;
         copy_missing_shared_quotas(config, trusted, &routes)?;
         merge_routes(
             config,

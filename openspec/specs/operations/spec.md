@@ -568,15 +568,11 @@ needed by those deployments before validation. Eligibility is config-structural:
 deployment is unexpired and its credential is not config-disabled. The
 importer SHALL NOT mix model versions, resurrect Antigravity or direct
 Anthropic-provider routes, reactivate user-approved interruptions or names in
-`--exclude-models`, or copy credential values (secret references only). When
-a model is restored because another same-version free path is eligible, an
-expired or credential-disabled trusted free path MAY be preserved as inert
-only while it remains expired or disabled in the regenerated config; it
-SHALL NOT be copied if regeneration would make it eligible again. A
+`--exclude-models`, or copy credential values (secret references only). A
 regenerated credential naming the same id SHALL retain the trusted
-authentication identity unless it is explicitly disabled; a disable-only or
-compatible partial overlay row MAY be completed from the trusted credential
-without clearing that stop. Trusted model key restrictions SHALL be preserved or the import
+authentication identity unless it is explicitly disabled; a disable-only
+overlay row MAY be completed from the trusted credential without clearing
+that stop. Trusted model key restrictions SHALL be preserved or the import
 SHALL fail closed. Restored free routes SHALL be ordered ahead of billed
 routes for ordinary failover while preserving their existing priority ties and relative rank. Literal deployment header values SHALL NOT be
 copied because they may be credential material; operators must use

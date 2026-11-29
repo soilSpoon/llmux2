@@ -611,11 +611,8 @@ importer reconstructs the model shell and aliases, then attaches that
 deployment with the credential and shared-quota rows it needs. Only secret references are copied. Cross-version
 routes, Antigravity, direct Anthropic-provider routes, config-disabled or
 expired paths, user-approved interruptions, and `--exclude-models` names are
-not restored as available routes. When another free path restores the model,
-an already stopped path may be preserved only while it remains disabled or
-expired in the regenerated config; it is omitted rather than reactivated.
-Existing credentials must keep the same authentication identity unless
-explicitly disabled; compatible partial overlay rows are completed without
+not restored. Existing credentials must keep the same authentication identity
+unless explicitly disabled; disable-only overlay rows are completed without
 clearing that stop. Trusted model `allowed_keys` restrictions are preserved,
 restored free routes are placed ahead of billed routes without erasing priority ties, and literal deployment
 headers fail closed only when they would actually be copied as possible secrets. A
