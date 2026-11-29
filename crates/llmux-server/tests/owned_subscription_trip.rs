@@ -1,0 +1,382 @@
+//! An owned subscription is one person's account. Signals that the account
+//! itself is at risk stop all traffic to it automatically:
+//!
+//! - a 403, an account warning in an error body, or a failed token refresh
+//!   trips the account until an operator clears its trip file, across
+//!   reloads and restarts;
+//! - repeated 429s within a day park the whole account for a day, then it
+//!   recovers on its own.
+
+use axum::{
+    body::Bytes,
+    extract::State,
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use http::{header, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use llmux_config::RuntimeConfig;
+use llmux_testkit::TestServer;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::time::{advance, pause, resume};
+
+#[derive(Default)]
+struct Upstream {
+    seen: Mutex<Vec<String>>,
+    /// Answers to give before falling back to 200, in order.
+    script: Mutex<Vec<(StatusCode, Value)>>,
+    token_calls: AtomicUsize,
+    /// When set, every token refresh after the first is refused.
+    refuse_refresh: AtomicBool,
+}
+
+async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
+    state
+        .seen
+        .lock()
+        .unwrap()
+        .push(body["model"].as_str().unwrap().to_owned());
+    let scripted = {
+        let mut script = state.script.lock().unwrap();
+        (!script.is_empty()).then(|| script.remove(0))
+    };
+    match scripted {
+        Some((status, body)) => (status, [(header::RETRY_AFTER, "120")], Json(body)).into_response(),
+        None => Json(json!({
+            "id":"ok","object":"chat.completion",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response(),
+    }
+}
+
+async fn token(State(state): State<Arc<Upstream>>) -> Response {
+    let call = state.token_calls.fetch_add(1, Ordering::Relaxed);
+    if call > 0 && state.refuse_refresh.load(Ordering::Relaxed) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_grant","error_description":"refresh token revoked"})),
+        )
+            .into_response();
+    }
+    Json(json!({"access_token":"access","token_type":"Bearer","expires_in":3600})).into_response()
+}
+
+fn config(url: &str, dir: &Path, extra_guard: &str) -> String {
+    for (file, value) in [
+        ("owner", "owner-key"),
+        ("ci", "ci-key"),
+        ("refresh", "synthetic-refresh"),
+    ] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let trip = trip_file(dir);
+    let dir = dir.display();
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+free_only = true
+owned_subscription = true
+
+[[credentials]]
+id = "acct"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{url}/token"
+client_id = "public-client"
+refresh_token = "file:{dir}/refresh"
+
+[[subscription_guards]]
+credential = "acct"
+concurrent = 2
+rpm = 60
+rph = 600
+rpd = 6000
+trip_file = "{trip}"
+{extra_guard}
+
+[[models]]
+name = "gpt-5.5"
+[[models.deployments]]
+id = "acct-gpt-5.5"
+credential = "acct"
+base_url = "{url}/v1"
+upstream_model = "gpt-5.5"
+billing = "owned_subscription"
+
+[[models]]
+name = "gpt-6-sol"
+[[models.deployments]]
+id = "acct-gpt-6-sol"
+credential = "acct"
+base_url = "{url}/v1"
+upstream_model = "gpt-6-sol"
+billing = "owned_subscription"
+"#,
+        trip = trip.display()
+    )
+}
+
+fn trip_file(dir: &Path) -> PathBuf {
+    dir.join("acct.tripped")
+}
+
+async fn remote(state: Arc<Upstream>) -> TestServer {
+    TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .route("/token", post(token))
+            .with_state(state),
+    )
+    .await
+    .unwrap()
+}
+
+async fn gateway(remote: &TestServer, dir: &Path) -> TestServer {
+    let cfg = RuntimeConfig::parse(&config(&remote.url(), dir, "")).unwrap();
+    TestServer::start(llmux_server::app(cfg).await.unwrap())
+        .await
+        .unwrap()
+}
+
+async fn chat(gateway: &str, key: &str, model: &str) -> StatusCode {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{gateway}/v1/chat/completions"))
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let _ = response.into_body().collect().await;
+    status
+}
+
+fn seen(state: &Upstream) -> usize {
+    state.seen.lock().unwrap().len()
+}
+
+fn script(state: &Upstream, answers: Vec<(StatusCode, Value)>) {
+    *state.script.lock().unwrap() = answers;
+}
+
+async fn step(secs: u64) {
+    pause();
+    advance(Duration::from_secs(secs)).await;
+    resume();
+}
+
+/// After a hard trip neither the ci key nor the owner reaches the account,
+/// on any of its models, in this process or the next one.
+async fn assert_tripped(state: &Arc<Upstream>, remote: &TestServer, dir: &Path, gateway: &str) {
+    let before = seen(state);
+    for (key, model) in [("ci-key", "gpt-6-sol"), ("owner-key", "gpt-5.5")] {
+        assert_ne!(chat(gateway, key, model).await, StatusCode::OK);
+    }
+    assert_eq!(seen(state), before, "a tripped account got upstream traffic");
+    let recorded = std::fs::read_to_string(trip_file(dir)).expect("trip file written");
+    assert!(recorded.contains("acct"), "{recorded}");
+    assert!(!recorded.contains("synthetic-refresh"), "{recorded}");
+
+    // A restart (or a slot swap) builds a fresh gateway from the same
+    // config: the trip file keeps the account closed.
+    let restarted = gateway_after_restart(remote, dir).await;
+    assert_ne!(
+        chat(&restarted.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(state), before, "a restart reopened a tripped account");
+
+    // Only the operator reopens it, by removing the trip file.
+    std::fs::remove_file(trip_file(dir)).unwrap();
+    let cleared = gateway_after_restart(remote, dir).await;
+    assert_eq!(chat(&cleared.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
+}
+
+async fn gateway_after_restart(remote: &TestServer, dir: &Path) -> TestServer {
+    gateway(remote, dir).await
+}
+
+#[tokio::test]
+async fn a_forbidden_owned_leg_trips_the_whole_account() {
+    let state = Arc::new(Upstream::default());
+    script(
+        &state,
+        vec![(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"message":"forbidden","type":"invalid_request_error"}}),
+        )],
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = gateway(&remote, dir.path()).await;
+
+    assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
+    assert_eq!(seen(&state), 1);
+    assert_tripped(&state, &remote, dir.path(), &gateway.url()).await;
+}
+
+#[tokio::test]
+async fn an_account_warning_in_an_error_body_trips_the_whole_account() {
+    for message in [
+        "Your account has been deactivated. Contact support.",
+        "This request violates our usage policies.",
+        "We detected suspicious activity on your account.",
+    ] {
+        let state = Arc::new(Upstream::default());
+        script(
+            &state,
+            vec![(
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"message":message,"type":"invalid_request_error"}}),
+            )],
+        );
+        let remote = remote(state.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = gateway(&remote, dir.path()).await;
+
+        assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
+        assert_tripped(&state, &remote, dir.path(), &gateway.url()).await;
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_bad_request_does_not_trip_the_account() {
+    let state = Arc::new(Upstream::default());
+    script(
+        &state,
+        vec![(
+            StatusCode::BAD_REQUEST,
+            json!({"error":{"message":"Unsupported parameter: 'logprobs'","type":"invalid_request_error"}}),
+        )],
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = gateway(&remote, dir.path()).await;
+
+    assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
+    assert_eq!(chat(&gateway.url(), "ci-key", "gpt-6-sol").await, StatusCode::OK);
+    assert!(!trip_file(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn a_failed_token_refresh_trips_the_whole_account() {
+    let state = Arc::new(Upstream::default());
+    state.refuse_refresh.store(true, Ordering::Relaxed);
+    script(
+        &state,
+        vec![(
+            StatusCode::UNAUTHORIZED,
+            json!({"error":{"message":"token expired","type":"invalid_request_error"}}),
+        )],
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = gateway(&remote, dir.path()).await;
+
+    assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
+    assert!(state.token_calls.load(Ordering::Relaxed) >= 2, "refresh attempted");
+    state.refuse_refresh.store(false, Ordering::Relaxed);
+    assert_tripped(&state, &remote, dir.path(), &gateway.url()).await;
+}
+
+#[tokio::test]
+async fn three_rate_limits_within_a_day_park_the_account_for_a_day() {
+    let state = Arc::new(Upstream::default());
+    let limited = (
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"error":{"message":"slow down","type":"rate_limit_error"}}),
+    );
+    script(&state, vec![limited.clone(), limited.clone(), limited.clone()]);
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = gateway.url();
+
+    // Two 429s only park the account until each Retry-After (120 s).
+    for _ in 0..2 {
+        assert_ne!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+        step(121).await;
+    }
+    // The third within a day parks the account, every model on it, for a day.
+    assert_ne!(chat(&gateway, "ci-key", "gpt-6-sol").await, StatusCode::OK);
+    assert_eq!(seen(&state), 3);
+    step(121).await;
+    assert_ne!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+    step(3_600 * 12).await;
+    assert_ne!(chat(&gateway, "owner-key", "gpt-6-sol").await, StatusCode::OK);
+    assert_eq!(seen(&state), 3, "a parked account got upstream traffic");
+    // A park is not a trip: nothing needs an operator, and it reopens itself.
+    assert!(!trip_file(dir.path()).exists());
+    step(3_600 * 12).await;
+    assert_eq!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+
+    // The count restarts after a park: one new 429 is only a Retry-After pause.
+    script(&state, vec![limited]);
+    assert_ne!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+    step(121).await;
+    assert_eq!(chat(&gateway, "ci-key", "gpt-6-sol").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rate_limits_spread_over_more_than_a_day_do_not_park_the_account_for_a_day() {
+    let state = Arc::new(Upstream::default());
+    let limited = (
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"error":{"message":"slow down","type":"rate_limit_error"}}),
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = gateway.url();
+
+    for _ in 0..3 {
+        script(&state, vec![limited.clone()]);
+        assert_ne!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+        step(13 * 3_600).await;
+    }
+    assert_eq!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+}
+
+fn rejected(text: &str) -> String {
+    RuntimeConfig::parse(text)
+        .err()
+        .expect("config must be rejected")
+        .to_string()
+}
+
+#[test]
+fn trip_settings_must_be_meaningful() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1:1";
+    assert!(RuntimeConfig::parse(&config(url, dir.path(), "trip_429s = 5")).is_ok());
+    let err = rejected(&config(url, dir.path(), "trip_429s = 0"));
+    assert!(err.contains("trip_429s"), "{err}");
+    let empty = config(url, dir.path(), "").replace(
+        &format!("trip_file = \"{}\"", trip_file(dir.path()).display()),
+        "trip_file = \"\"",
+    );
+    let err = rejected(&empty);
+    assert!(err.contains("trip_file"), "{err}");
+}

@@ -1478,6 +1478,32 @@ mod tests {
     }
 
     #[test]
+    fn codex_usage_limit_is_a_spent_plan_window_until_its_reset() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        // The ChatGPT Codex backend's shape for a spent 5-hour or weekly window.
+        let body = br#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1018000}}"#;
+        assert!(matches!(
+            classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), Bytes::from_static(body), now),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == SystemTime::UNIX_EPOCH + Duration::from_secs(1_018_000)
+        ));
+        // Without a usable reset it is still a spent window, not a throttle;
+        // the cooldown policy picks the wait.
+        for body in [
+            r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#,
+            r#"{"error":{"type":"usage_limit_reached","message":"limit","resets_at":10}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), Bytes::copy_from_slice(body.as_bytes()), now),
+                    UpstreamError::QuotaExhausted { reset_at: None }
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn gemini_quota_details_distinguish_daily_limits_and_prefer_retry_info() {
         let now = SystemTime::UNIX_EPOCH;
         for (quota_id, delay, daily, wait) in [
