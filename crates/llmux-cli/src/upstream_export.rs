@@ -38,6 +38,11 @@ pub fn run(options: ExportOptions) -> Result<String, String> {
                 .map_err(|err| format!("--snapshot-at must be RFC 3339: {err}"))
         })
         .transpose()?;
+    // Runtime state captured after `--now` did not exist at the reported
+    // instant, and the snapshot cannot say when it began.
+    if snapshot_at.is_some_and(|at| at > now) {
+        return Err("--snapshot-at must not be later than --now".into());
+    }
     let explicit_log = options.request_log.is_some();
     let log_path = if options.no_request_log {
         None
@@ -686,13 +691,18 @@ fn build_row(
         }
     }
 
-    // Leg resets carry runtime cooldown expiry as well as their windows.
-    let reset_at = earliest(
-        quota_windows
-            .iter()
-            .map(|window| &window.reset_at)
-            .chain(legs.iter().map(|leg| &leg.reset_at)),
-    );
+    // Leg resets carry runtime cooldown expiry as well as their windows. An
+    // unplaceable cooldown may end before any of them, so none is earliest.
+    let reset_at = if cooldown_unknown {
+        None
+    } else {
+        earliest(
+            quota_windows
+                .iter()
+                .map(|window| &window.reset_at)
+                .chain(legs.iter().map(|leg| &leg.reset_at)),
+        )
+    };
     let classes: Vec<_> = legs.iter().map(|leg| leg.free_or_membership).collect();
     let free_or_membership = if classes.is_empty() || classes.iter().any(Option::is_none) {
         None
@@ -790,7 +800,7 @@ fn build_row(
         field_sources.insert("demandAndFailureFields".into(), "request_log".into());
         field_sources.insert(
             "medianFailureLatencyMs".into(),
-            "request_log; exact below 128 ms, otherwise a log-linear histogram bucket midpoint within 1/128".into(),
+            "request_log; exact when below 128 ms, otherwise a log-linear histogram bucket midpoint within 1/128".into(),
         );
     }
 
@@ -923,12 +933,18 @@ fn build_leg(
     } else {
         None
     };
-    let reset_at = earliest(
-        windows
-            .iter()
-            .map(|window| &window.reset_at)
-            .chain([&runtime_reset]),
-    );
+    // Window resets stay in `quotaWindows`; the combined reset is unknown
+    // while an unplaceable cooldown may end first.
+    let reset_at = if cooldown_unknown {
+        None
+    } else {
+        earliest(
+            windows
+                .iter()
+                .map(|window| &window.reset_at)
+                .chain([&runtime_reset]),
+        )
+    };
     let has_token_window = windows.iter().any(|window| window.unit == "tokens");
     let has_windows = !windows.is_empty();
     let remaining = if has_windows && !has_token_window {
@@ -1306,10 +1322,11 @@ fn demand_models(inventory: &ConfigInventory) -> HashSet<String> {
         .collect()
 }
 
-/// Failure latencies in log-linear buckets: exact below 128 ms, then 64
-/// buckets per power of two. Memory stays under ~3.8k buckets however many
-/// failures the log holds; a reported value is a bucket midpoint within
-/// 1/128 of the observation.
+/// Failure latencies in log-linear buckets: 1 ms buckets through 255 ms, then
+/// 64 buckets per power of two. Memory stays under ~3.9k buckets however many
+/// failures the log holds. A median below 128 ms is exact, since neither middle
+/// observation can then exceed 255 ms; otherwise a value is a bucket midpoint
+/// within 1/128 of the observation.
 #[derive(Default)]
 struct LatencyHistogram {
     buckets: BTreeMap<u64, u64>,
@@ -1319,7 +1336,11 @@ struct LatencyHistogram {
 impl LatencyHistogram {
     /// Lower bound and width of the bucket holding `value`.
     fn bucket(value: u64) -> (u64, u64) {
-        let shift = (u64::BITS - value.leading_zeros()).saturating_sub(7);
+        let shift = if value < 256 {
+            0
+        } else {
+            (u64::BITS - value.leading_zeros()).saturating_sub(7)
+        };
         ((value >> shift) << shift, 1 << shift)
     }
 
@@ -1423,5 +1444,13 @@ mod tests {
         merged.merge(&small);
         assert_eq!(merged.median(), Some(20));
         assert_eq!(LatencyHistogram::default().median(), None);
+    }
+
+    #[test]
+    fn failure_latency_median_below_128_ms_is_exact_across_the_boundary() {
+        let mut straddling = LatencyHistogram::default();
+        straddling.record(27);
+        straddling.record(128);
+        assert_eq!(straddling.median(), Some(77));
     }
 }

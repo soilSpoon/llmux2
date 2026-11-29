@@ -74,8 +74,11 @@ carries no capture time)
 THEN with `--snapshot-at` the expiry is capture time plus `cooldown_ms`: a leg
 still cooling at the export timestamp is parked with that expiry in the leg's and
 the row's `resetAt`, and an expired cooldown is ignored; without `--snapshot-at`
-the leg's cooldown state, `parked` and its `resetAt` are `null`, with the reason
-in `availability`, rather than assuming capture at export time.
+the leg's cooldown state, `parked`, and the leg's and row's combined `resetAt`
+are `null`, with the reason in `availability`, rather than assuming capture at
+export time; each quota window still reports its own `resetAt`. A
+`--snapshot-at` later than `--now` is rejected, because state captured after
+the reported instant cannot show what applied at it.
 
 #### Scenario: Runtime state absent
 
@@ -105,8 +108,9 @@ deployments do not establish coverage. Otherwise the window exposes observed
 usage but null remaining units. The exporter SHALL keep memory bounded by the
 configured windows and models rather than by the log's history: records for
 names that are neither a configured model nor an alias are not retained, and
-`medianFailureLatencyMs` comes from a log-linear histogram (exact below 128 ms,
-otherwise within 1/128 of the observed median). Token-denominated windows SHALL expose configured capacity but
+`medianFailureLatencyMs` comes from a log-linear histogram with 1 ms buckets
+through 255 ms (so a median below 128 ms is exact), otherwise within 1/128 of
+the observed median. Token-denominated windows SHALL expose configured capacity but
 null remaining units because the request-log contract does not preserve the
 admission-time token estimate.
 

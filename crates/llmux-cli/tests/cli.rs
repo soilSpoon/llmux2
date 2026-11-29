@@ -699,6 +699,10 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:LLMUX_TEST_OTHER_KEY"
 
+[[shared_quotas]]
+name = "cooling-daily"
+fixed = [ { unit = "requests", max = 100, span_secs = 86400, anchor = "2026-11-25T00:00:00Z" } ]
+
 [[models]]
 name = "reenabled-model"
 
@@ -716,6 +720,7 @@ id = "cooling-leg"
 credential = "cred-cooling"
 base_url = "https://example.com/v1"
 upstream_model = "cooling-upstream"
+shared_quota = "cooling-daily"
 "#;
     // The credential was re-enabled through the admin API after startup.
     let runtime = r#"{"deployments":[
@@ -731,8 +736,14 @@ upstream_model = "cooling-upstream"
     assert_eq!(reenabled["legs"][0]["parkReasons"], json!([]));
     let cooling = row(&rows, "cooling-model");
     assert_eq!(cooling["parked"], Value::Null);
+    // The cooldown may end before midnight, so the window reset is not the
+    // earliest known reset; the window keeps its own reset.
     assert_eq!(cooling["legs"][0]["resetAt"], Value::Null);
     assert_eq!(cooling["resetAt"], Value::Null);
+    assert_eq!(
+        cooling["quotaWindows"][0]["resetAt"],
+        "2026-11-27T00:00:00Z"
+    );
     assert!(cooling["availability"]["resetAt"]
         .as_str()
         .unwrap()
@@ -751,7 +762,17 @@ upstream_model = "cooling-upstream"
     let cooling = row(&rows, "cooling-model");
     assert_eq!(cooling["parked"], false);
     assert_eq!(cooling["legs"][0]["parkReasons"], json!([]));
-    assert_eq!(cooling["resetAt"], Value::Null);
+    assert_eq!(cooling["resetAt"], "2026-11-27T00:00:00Z");
+
+    // A capture after `--now` would apply state that did not yet exist.
+    let future = ["--snapshot-at", "2026-11-26T12:00:01Z"];
+    let out = export_upstream_with(config, None, Some(runtime), now, &future);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "future snapshot was accepted");
+    assert!(
+        stderr.contains("--snapshot-at must not be later than --now"),
+        "unexpected error: {stderr}"
+    );
 }
 
 #[test]
