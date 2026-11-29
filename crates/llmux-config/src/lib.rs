@@ -565,6 +565,15 @@ impl RawConfig {
                     disabled,
                     ..
                 }
+                // Secret references, state files and token material are never
+                // read here; only non-secret identity and limits are kept.
+                | RawCredential::Dahl {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
                 | RawCredential::AcpAgent {
                     id,
                     provider,
