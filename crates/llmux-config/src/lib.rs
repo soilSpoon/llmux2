@@ -141,6 +141,53 @@ pub struct RuntimeConfig {
     pub deployments: Box<[Deployment]>,
 }
 
+pub struct ConfigInventory {
+    pub request_log: Option<PathBuf>,
+    pub credentials: HashMap<Arc<str>, CredentialInventory>,
+    pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    pub models: Vec<ModelInventory>,
+}
+
+pub struct CredentialInventory {
+    pub provider: ProviderKind,
+    pub quota: QuotaSpec,
+    pub disabled: bool,
+}
+
+pub struct ModelInventory {
+    pub name: Arc<str>,
+    pub aliases: Vec<Arc<str>>,
+    pub deployments: Vec<DeploymentInventory>,
+}
+
+pub struct DeploymentInventory {
+    pub id: Arc<str>,
+    pub credential: Option<Arc<str>>,
+    pub provider: ProviderKind,
+    /// Validated and URI-normalised, an omitted URL resolved to the
+    /// provider default as the runtime loader does.
+    pub base_url: String,
+    pub upstream_model: Arc<str>,
+    pub priority: i32,
+    pub quota: QuotaSpec,
+    pub shared_quota: Option<Arc<str>>,
+    pub expires_at: Option<SystemTime>,
+    pub priority_boost: Option<i32>,
+    pub priority_boost_until: Option<SystemTime>,
+    pub billing: Billing,
+}
+
+impl ConfigInventory {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
+        Self::parse(&content)
+    }
+
+    pub fn parse(content: &str) -> Result<Self, ConfigError> {
+        parse_raw(content)?.into_inventory()
+    }
+}
+
 pub struct OAuthCredential {
     pub token_url: String,
     pub client_id: String,
@@ -177,11 +224,14 @@ impl RuntimeConfig {
     }
 
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(content).map_err(|err| ConfigError::Parse {
-            offset: err.span().map_or(0, |span| span.start),
-        })?;
-        raw.into_runtime()
+        parse_raw(content)?.into_runtime()
     }
+}
+
+fn parse_raw(content: &str) -> Result<RawConfig, ConfigError> {
+    toml::from_str(content).map_err(|err| ConfigError::Parse {
+        offset: err.span().map_or(0, |span| span.start),
+    })
 }
 
 #[derive(Deserialize)]
@@ -481,6 +531,147 @@ struct RawDeployment {
 #[serde(rename_all = "snake_case")]
 enum DeploymentAuth {
     None,
+}
+
+impl RawConfig {
+    fn into_inventory(self) -> Result<ConfigInventory, ConfigError> {
+        let RawConfig {
+            server,
+            credentials,
+            shared_quotas: raw_shared_quotas,
+            models,
+            ..
+        } = self;
+        let mut credential_inventories = HashMap::new();
+        let mut provider_by_id = HashMap::new();
+        for credential in credentials {
+            let (id, provider, quota, disabled) = match credential {
+                RawCredential::ApiKey {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::Oauth {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::NousPortal {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                // Secret references, state files and token material are never
+                // read here; only non-secret identity and limits are kept.
+                | RawCredential::Dahl {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::AcpAgent {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                } => (id, provider, quota, disabled),
+            };
+            let id: Arc<str> = id.as_str().into();
+            let provider = ProviderKind(provider.as_str().into());
+            provider_by_id.insert(id.clone(), provider.clone());
+            credential_inventories.insert(
+                id,
+                CredentialInventory {
+                    provider,
+                    quota,
+                    disabled,
+                },
+            );
+        }
+        let shared_quotas: HashMap<Arc<str>, QuotaSpec> = raw_shared_quotas
+            .into_iter()
+            .map(|group| (Arc::from(group.name.as_str()), group.quota))
+            .collect();
+        let mut inventory_models = Vec::new();
+        for model in models {
+            let mut inventory_deployments = Vec::new();
+            for deployment in model.deployments {
+                let credential: Option<Arc<str>> = deployment.credential.as_deref().map(Arc::from);
+                let provider = match (&credential, deployment.provider.as_deref()) {
+                    (Some(id), None) => provider_by_id
+                        .get(id.as_ref())
+                        .cloned()
+                        .ok_or_else(|| invalid("deployment references an unknown credential"))?,
+                    (None, Some(provider)) => ProviderKind(provider.into()),
+                    _ => {
+                        return Err(invalid(
+                            "deployment requires a credential, or auth = 'none' with a provider; do not combine them",
+                        ))
+                    }
+                };
+                let id: Arc<str> = deployment.id.as_str().into();
+                // Resolved and validated as the runtime does: an omitted URL
+                // and its explicit default are one route, and a URL with
+                // userinfo, a query or a fragment could carry a secret into
+                // the exported host and anonymous shared-quota scope ids.
+                let base_url = deployment
+                    .base_url
+                    .as_deref()
+                    .or_else(|| default_base_url(&provider))
+                    .ok_or_else(|| invalid("deployment requires base_url"))
+                    .and_then(upstream_uri)?
+                    .to_string();
+                if deployment
+                    .shared_quota
+                    .as_deref()
+                    .is_some_and(|name| !shared_quotas.contains_key(name))
+                {
+                    return Err(invalid("deployment references an unknown shared_quota"));
+                }
+                let expires_at = deployment
+                    .expires_at
+                    .map(|stamp| expiry(&id, stamp))
+                    .transpose()?;
+                let priority_boost_until = deployment
+                    .priority_boost_until
+                    .map(|stamp| boost_until(&id, stamp))
+                    .transpose()?;
+                inventory_deployments.push(DeploymentInventory {
+                    id,
+                    credential,
+                    provider,
+                    base_url,
+                    upstream_model: deployment.upstream_model.into(),
+                    priority: deployment.priority,
+                    quota: deployment.quota,
+                    shared_quota: deployment.shared_quota.as_deref().map(Arc::from),
+                    expires_at,
+                    priority_boost: deployment.priority_boost,
+                    priority_boost_until,
+                    billing: deployment.billing,
+                });
+            }
+            inventory_models.push(ModelInventory {
+                name: model.name.into(),
+                aliases: model.aliases.into_iter().map(Arc::from).collect(),
+                deployments: inventory_deployments,
+            });
+        }
+        Ok(ConfigInventory {
+            request_log: server.request_log,
+            credentials: credential_inventories,
+            shared_quotas,
+            models: inventory_models,
+        })
+    }
 }
 
 impl RawConfig {
@@ -1063,26 +1254,7 @@ impl RawConfig {
                 let base_url = dep
                     .base_url
                     .as_deref()
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::OPENAI_RESPONSES)
-                            .then_some("https://api.openai.com/v1")
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::OPENCODE)
-                            .then_some(provider::OPENCODE_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::DEVIN_ACP)
-                            .then_some(provider::DEVIN_ACP_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::ACP_AGENT)
-                            .then_some(provider::ACP_AGENT_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::AWS_QUICK)
-                            .then_some(provider::AWS_QUICK_BASE_URL)
-                    })
+                    .or_else(|| default_base_url(&provider))
                     .ok_or_else(|| invalid("deployment requires base_url"))?;
                 if dep.upstream_model.is_empty() {
                     return Err(invalid("upstream_model must not be empty"));
@@ -1396,6 +1568,18 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
         return Err(invalid("timeouts must be 1 through 86400000 milliseconds"));
     }
     Ok(Duration::from_millis(ms))
+}
+
+/// The endpoint a deployment that omits `base_url` routes to.
+fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
+    match provider.0.as_ref() {
+        provider::OPENAI_RESPONSES => Some("https://api.openai.com/v1"),
+        provider::OPENCODE => Some(provider::OPENCODE_BASE_URL),
+        provider::DEVIN_ACP => Some(provider::DEVIN_ACP_BASE_URL),
+        provider::ACP_AGENT => Some(provider::ACP_AGENT_BASE_URL),
+        provider::AWS_QUICK => Some(provider::AWS_QUICK_BASE_URL),
+        _ => None,
+    }
 }
 
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
