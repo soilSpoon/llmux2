@@ -993,6 +993,22 @@ fn classify_error_details(
         });
     // Morph's account-wide Ultra daily allowance refills at UTC midnight.
     let ultra_daily = [code, kind].contains(&"ultra_daily_budget_exceeded");
+    // The ChatGPT Codex backend reports a spent 5-hour or weekly plan window
+    // as `usage_limit_reached`, with the window's end in `resets_at` (unix
+    // seconds). A reset in the past or beyond the hint cap is not trusted.
+    let usage_limit = [code, kind].contains(&"usage_limit_reached");
+    let usage_reset = if usage_limit {
+        details["resets_at"]
+            .as_u64()
+            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .filter(|reset| {
+                reset
+                    .duration_since(now)
+                    .is_ok_and(|wait| !wait.is_zero() && wait <= MAX_RESET_HINT)
+            })
+    } else {
+        None
+    };
     // Monthly-plan providers say so in the message.
     let monthly = message.contains("monthly quota");
     // A plan without an API allowance can never serve: this leg is parked
@@ -1017,6 +1033,9 @@ fn classify_error_details(
                     .or_else(|| free_allowance.then(|| next_utc_monday(now))),
             }
         }
+        429 if usage_limit => UpstreamError::QuotaExhausted {
+            reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
+        },
         429 => UpstreamError::RateLimited { retry_after: wait },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -1495,7 +1514,12 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), Bytes::copy_from_slice(body.as_bytes()), now),
+                    classify_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        &HeaderMap::new(),
+                        Bytes::copy_from_slice(body.as_bytes()),
+                        now
+                    ),
                     UpstreamError::QuotaExhausted { reset_at: None }
                 ),
                 "{body}"

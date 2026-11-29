@@ -4,6 +4,7 @@ mod limits;
 mod machine;
 mod request_log;
 mod stats;
+mod trip;
 
 #[cfg(test)]
 mod tests;
@@ -128,6 +129,8 @@ struct Binding {
     limits: Arc<DeploymentLimits>,
     /// Other routes on the same credential, cooled together when its quota runs out.
     key_peers: Arc<[Arc<DeploymentLimits>]>,
+    /// Account-safety trips when the credential is an owned subscription.
+    trip: Option<Arc<trip::AccountTrip>>,
     stats: Option<Arc<AttemptStats>>,
 }
 
@@ -385,12 +388,28 @@ impl Executor {
                 (
                     id.clone(),
                     (
-                        Window::for_subscription_guard(*guard),
+                        Window::for_subscription_guard(guard),
                         Arc::new(Gate::new(guard.concurrent)),
                     ),
                 )
             })
             .collect();
+        let trips: HashMap<Arc<str>, Arc<trip::AccountTrip>> = cfg
+            .subscription_guards
+            .iter()
+            .map(|(id, guard)| {
+                (
+                    id.clone(),
+                    Arc::new(trip::AccountTrip::new(id.clone(), guard)),
+                )
+            })
+            .collect();
+        // A credential starts disabled when the config says so or when its
+        // owned subscription's trip file survives from an earlier trip.
+        let starts_disabled = |id: &Arc<str>| {
+            cfg.credential_disabled.contains(id)
+                || cfg.subscription_guards.get(id).is_some_and(trip::tripped)
+        };
         let mut bindings = cfg
             .deployments
             .iter()
@@ -413,9 +432,7 @@ impl Executor {
                     |id| {
                         disabled
                             .entry(id.clone())
-                            .or_insert_with(|| {
-                                Arc::new(AtomicBool::new(cfg.credential_disabled.contains(id)))
-                            })
+                            .or_insert_with(|| Arc::new(AtomicBool::new(starts_disabled(id))))
                             .clone()
                     },
                 );
@@ -433,6 +450,7 @@ impl Executor {
                         dep,
                     ),
                     key_peers: Arc::default(),
+                    trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
                 })
             })
@@ -460,7 +478,7 @@ impl Executor {
         for id in credentials.keys() {
             disabled
                 .entry(id.clone())
-                .or_insert_with(|| Arc::new(AtomicBool::new(cfg.credential_disabled.contains(id))));
+                .or_insert_with(|| Arc::new(AtomicBool::new(starts_disabled(id))));
         }
 
         let orders = cfg
@@ -558,6 +576,52 @@ impl Executor {
         self.credentials
             .get(id)
             .map(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// React to an answer from an owned subscription that speaks about the
+    /// account: trip it on a 403, a failed refresh or an account warning, and
+    /// park it for a day once its rate limits within a day reach the guard's
+    /// `trip_429s`.
+    fn account_signal(
+        &self,
+        trip: &trip::AccountTrip,
+        binding: &Binding,
+        dep: &Deployment,
+        outcome: Outcome,
+        result: &Result<GatewayResponse, GatewayError>,
+    ) {
+        let error = match result {
+            Err(GatewayError::Client(error)) => Some(error),
+            _ => None,
+        };
+        let reason = match (outcome, error) {
+            // An expired deployment's auth failure says nothing about the account.
+            (Outcome::AuthFatal, _) if dep.expires_at.is_none_or(|end| SystemTime::now() < end) => {
+                Some("auth_fatal")
+            }
+            (
+                _,
+                Some(
+                    UpstreamError::BadRequest { body, .. }
+                    | UpstreamError::ModelNotFound { body, .. },
+                ),
+            ) if trip::account_warning(body) => Some("account_warning"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            trip.trip(&binding.disabled, reason);
+            return;
+        }
+        if matches!(
+            error,
+            Some(UpstreamError::RateLimited { .. } | UpstreamError::QuotaExhausted { .. })
+        ) && trip.rate_limited(Instant::now())
+        {
+            binding.limits.cool_down_credential(trip::DAY);
+            for peer in binding.key_peers.iter() {
+                peer.cool_down_credential(trip::DAY);
+            }
+        }
     }
 
     /// Enable or disable every deployment drawing on this credential.
@@ -1119,7 +1183,12 @@ impl Executor {
                             });
                         }
                         Effect::Abort => {
-                            return result.map(|_| unreachable!("abort follows an error"))
+                            // A request-level refusal can still carry an
+                            // account warning on an owned subscription.
+                            if let Some(trip) = &binding.trip {
+                                self.account_signal(trip, binding, dep, Outcome::Fatal, &result);
+                            }
+                            return result.map(|_| unreachable!("abort follows an error"));
                         }
                         Effect::Refresh => {
                             drop(permit.take());
@@ -1137,6 +1206,9 @@ impl Executor {
                             stop_groups,
                         } => {
                             drop(permit.take());
+                            if let Some(trip) = &binding.trip {
+                                self.account_signal(trip, binding, dep, outcome, &result);
+                            }
                             match (outcome, result) {
                                 (Outcome::AuthFatal, _) => {
                                     // An expired deployment must not poison the

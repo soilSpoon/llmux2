@@ -73,7 +73,15 @@ async fn token(State(state): State<Arc<Upstream>>) -> Response {
     Json(json!({"access_token":"access","token_type":"Bearer","expires_in":3600})).into_response()
 }
 
-fn config(url: &str, dir: &Path, extra_guard: &str) -> String {
+/// The account's credential: OAuth where a token refresh matters, else a
+/// plain key so day-long time jumps never race a token's own expiry timer.
+#[derive(Clone, Copy)]
+enum Auth {
+    Oauth,
+    Key,
+}
+
+fn config(url: &str, dir: &Path, auth: Auth, extra_guard: &str) -> String {
     for (file, value) in [
         ("owner", "owner-key"),
         ("ci", "ci-key"),
@@ -83,6 +91,12 @@ fn config(url: &str, dir: &Path, extra_guard: &str) -> String {
     }
     let trip = trip_file(dir);
     let dir = dir.display();
+    let credential = match auth {
+        Auth::Oauth => format!(
+            "kind = \"oauth\"\nprovider = \"openai_compat\"\ntoken_url = \"{url}/token\"\nclient_id = \"public-client\"\nrefresh_token = \"file:{dir}/refresh\""
+        ),
+        Auth::Key => format!("kind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{dir}/refresh\""),
+    };
     format!(
         r#"
 [server]
@@ -95,11 +109,7 @@ owned_subscription = true
 
 [[credentials]]
 id = "acct"
-kind = "oauth"
-provider = "openai_compat"
-token_url = "{url}/token"
-client_id = "public-client"
-refresh_token = "file:{dir}/refresh"
+{credential}
 
 [[subscription_guards]]
 credential = "acct"
@@ -147,8 +157,8 @@ async fn remote(state: Arc<Upstream>) -> TestServer {
     .unwrap()
 }
 
-async fn gateway(remote: &TestServer, dir: &Path) -> TestServer {
-    let cfg = RuntimeConfig::parse(&config(&remote.url(), dir, "")).unwrap();
+async fn start_gateway(remote: &TestServer, dir: &Path, auth: Auth) -> TestServer {
+    let cfg = RuntimeConfig::parse(&config(&remote.url(), dir, auth, "")).unwrap();
     TestServer::start(llmux_server::app(cfg).await.unwrap())
         .await
         .unwrap()
@@ -189,19 +199,29 @@ async fn step(secs: u64) {
 
 /// After a hard trip neither the ci key nor the owner reaches the account,
 /// on any of its models, in this process or the next one.
-async fn assert_tripped(state: &Arc<Upstream>, remote: &TestServer, dir: &Path, gateway: &str) {
+async fn assert_tripped(
+    state: &Arc<Upstream>,
+    remote: &TestServer,
+    dir: &Path,
+    gateway: &str,
+    auth: Auth,
+) {
     let before = seen(state);
     for (key, model) in [("ci-key", "gpt-6-sol"), ("owner-key", "gpt-5.5")] {
         assert_ne!(chat(gateway, key, model).await, StatusCode::OK);
     }
-    assert_eq!(seen(state), before, "a tripped account got upstream traffic");
+    assert_eq!(
+        seen(state),
+        before,
+        "a tripped account got upstream traffic"
+    );
     let recorded = std::fs::read_to_string(trip_file(dir)).expect("trip file written");
     assert!(recorded.contains("acct"), "{recorded}");
     assert!(!recorded.contains("synthetic-refresh"), "{recorded}");
 
     // A restart (or a slot swap) builds a fresh gateway from the same
     // config: the trip file keeps the account closed.
-    let restarted = gateway_after_restart(remote, dir).await;
+    let restarted = start_gateway(remote, dir, auth).await;
     assert_ne!(
         chat(&restarted.url(), "ci-key", "gpt-5.5").await,
         StatusCode::OK
@@ -210,12 +230,11 @@ async fn assert_tripped(state: &Arc<Upstream>, remote: &TestServer, dir: &Path, 
 
     // Only the operator reopens it, by removing the trip file.
     std::fs::remove_file(trip_file(dir)).unwrap();
-    let cleared = gateway_after_restart(remote, dir).await;
-    assert_eq!(chat(&cleared.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
-}
-
-async fn gateway_after_restart(remote: &TestServer, dir: &Path) -> TestServer {
-    gateway(remote, dir).await
+    let cleared = start_gateway(remote, dir, auth).await;
+    assert_eq!(
+        chat(&cleared.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -230,11 +249,14 @@ async fn a_forbidden_owned_leg_trips_the_whole_account() {
     );
     let remote = remote(state.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
 
-    assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
     assert_eq!(seen(&state), 1);
-    assert_tripped(&state, &remote, dir.path(), &gateway.url()).await;
+    assert_tripped(&state, &remote, dir.path(), &gateway.url(), Auth::Key).await;
 }
 
 #[tokio::test]
@@ -254,10 +276,13 @@ async fn an_account_warning_in_an_error_body_trips_the_whole_account() {
         );
         let remote = remote(state.clone()).await;
         let dir = tempfile::tempdir().unwrap();
-        let gateway = gateway(&remote, dir.path()).await;
+        let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
 
-        assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
-        assert_tripped(&state, &remote, dir.path(), &gateway.url()).await;
+        assert_ne!(
+            chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+            StatusCode::OK
+        );
+        assert_tripped(&state, &remote, dir.path(), &gateway.url(), Auth::Key).await;
     }
 }
 
@@ -273,10 +298,16 @@ async fn an_ordinary_bad_request_does_not_trip_the_account() {
     );
     let remote = remote(state.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
 
-    assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
-    assert_eq!(chat(&gateway.url(), "ci-key", "gpt-6-sol").await, StatusCode::OK);
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        chat(&gateway.url(), "ci-key", "gpt-6-sol").await,
+        StatusCode::OK
+    );
     assert!(!trip_file(dir.path()).exists());
 }
 
@@ -293,12 +324,18 @@ async fn a_failed_token_refresh_trips_the_whole_account() {
     );
     let remote = remote(state.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = start_gateway(&remote, dir.path(), Auth::Oauth).await;
 
-    assert_ne!(chat(&gateway.url(), "ci-key", "gpt-5.5").await, StatusCode::OK);
-    assert!(state.token_calls.load(Ordering::Relaxed) >= 2, "refresh attempted");
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert!(
+        state.token_calls.load(Ordering::Relaxed) >= 2,
+        "refresh attempted"
+    );
     state.refuse_refresh.store(false, Ordering::Relaxed);
-    assert_tripped(&state, &remote, dir.path(), &gateway.url()).await;
+    assert_tripped(&state, &remote, dir.path(), &gateway.url(), Auth::Oauth).await;
 }
 
 #[tokio::test]
@@ -308,10 +345,13 @@ async fn three_rate_limits_within_a_day_park_the_account_for_a_day() {
         StatusCode::TOO_MANY_REQUESTS,
         json!({"error":{"message":"slow down","type":"rate_limit_error"}}),
     );
-    script(&state, vec![limited.clone(), limited.clone(), limited.clone()]);
+    script(
+        &state,
+        vec![limited.clone(), limited.clone(), limited.clone()],
+    );
     let remote = remote(state.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
     let gateway = gateway.url();
 
     // Two 429s only park the account until each Retry-After (120 s).
@@ -325,7 +365,10 @@ async fn three_rate_limits_within_a_day_park_the_account_for_a_day() {
     step(121).await;
     assert_ne!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
     step(3_600 * 12).await;
-    assert_ne!(chat(&gateway, "owner-key", "gpt-6-sol").await, StatusCode::OK);
+    assert_ne!(
+        chat(&gateway, "owner-key", "gpt-6-sol").await,
+        StatusCode::OK
+    );
     assert_eq!(seen(&state), 3, "a parked account got upstream traffic");
     // A park is not a trip: nothing needs an operator, and it reopens itself.
     assert!(!trip_file(dir.path()).exists());
@@ -348,7 +391,7 @@ async fn rate_limits_spread_over_more_than_a_day_do_not_park_the_account_for_a_d
     );
     let remote = remote(state.clone()).await;
     let dir = tempfile::tempdir().unwrap();
-    let gateway = gateway(&remote, dir.path()).await;
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
     let gateway = gateway.url();
 
     for _ in 0..3 {
@@ -370,10 +413,10 @@ fn rejected(text: &str) -> String {
 fn trip_settings_must_be_meaningful() {
     let dir = tempfile::tempdir().unwrap();
     let url = "http://127.0.0.1:1";
-    assert!(RuntimeConfig::parse(&config(url, dir.path(), "trip_429s = 5")).is_ok());
-    let err = rejected(&config(url, dir.path(), "trip_429s = 0"));
+    assert!(RuntimeConfig::parse(&config(url, dir.path(), Auth::Key, "trip_429s = 5")).is_ok());
+    let err = rejected(&config(url, dir.path(), Auth::Key, "trip_429s = 0"));
     assert!(err.contains("trip_429s"), "{err}");
-    let empty = config(url, dir.path(), "").replace(
+    let empty = config(url, dir.path(), Auth::Key, "").replace(
         &format!("trip_file = \"{}\"", trip_file(dir.path()).display()),
         "trip_file = \"\"",
     );
