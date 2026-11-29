@@ -110,6 +110,47 @@ an exhausted scoped token window still selects `x-ratelimit-reset-tokens`.
 
 New signatures SHALL be added here with the code change that parses them.
 
+### Requirement: Daily internal-spend guard on shared allowances
+
+When an account allowance is shared with traffic that bypasses the gateway
+(for example a Morph Ultra key that cheaperinference also sells directly), a
+`[[budget_guards]]` entry SHALL poll the account's per-model usage for the
+current UTC day (free metadata, never inference), attribute the rows named in
+`external_models` to the outside traffic, and price every other row at the
+configured list prices (uncached input, cache-read input, output per 1M
+tokens). Rows the provider bills outside the shared allowance (Morph
+`includedInPlan: false`) SHALL NOT count. When that internal spend reaches
+`internal_budget_usd`, every
+deployment on the guard's credential plus its listed extra `deployments`
+SHALL be skipped with reason `budget_parked` until the next 00:00 UTC, and
+SHALL serve again at that instant without operator action. A park is never
+shortened by a later decision on the same day and is never a removal.
+
+The guard SHALL fail open: a failed fetch, a body without today's row, or an
+internal row with tokens but no configured price creates no new park. A park
+already decided for the current UTC day SHALL be re-applied on every poll,
+including after `/admin/reload` rebuilds routing state. Errors and logs SHALL
+NOT carry credential values.
+
+#### Scenario: Outside traffic alone
+
+WHEN today's usage is almost entirely the external `DeepSeek V4.1 Flash` row
+and internal rows price below the budget
+THEN the guarded legs keep serving.
+
+#### Scenario: Personal Kimi use reaches the internal budget
+
+WHEN internal rows such as `Kimi K3.1 Pro` price at or above
+`internal_budget_usd`
+THEN the Morph legs and the listed fallback legs skip as `budget_parked`
+until 00:00 UTC, other legs on the fallback relay's credential keep serving,
+and the next day's first poll below budget leaves them serving.
+
+#### Scenario: Usage endpoint unavailable
+
+WHEN the usage endpoint times out or answers non-200
+THEN no new park is created, and a park decided earlier the same day stays.
+
 ### Requirement: Multi-account providers stay independent
 
 Sibling credentials for one provider (gemini keys, antigravity accounts) SHALL

@@ -2,6 +2,7 @@
 
 mod admin;
 mod body_spool;
+mod budget_guard;
 mod catalog;
 mod dashboard;
 mod lifecycle;
@@ -49,6 +50,13 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+/// The commit this binary was built from (see `build.rs`): a full git SHA,
+/// an explicit `LLMUX_BUILD_SHA`, or `unknown`.
+pub const BUILD_SHA: &str = env!("LLMUX_BUILD_SHA");
+const BUILD_HEADER: HeaderName = HeaderName::from_static("x-llmux-build");
+// Evaluated at compile time: a commit string that is not a valid header
+// value fails the build instead of turning `/healthz` into a 500.
+const BUILD_HEADER_VALUE: HeaderValue = HeaderValue::from_static(BUILD_SHA);
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-llmux-deployment");
 const ATTEMPTS_HEADER: HeaderName = HeaderName::from_static("x-llmux-attempts");
 const CONTEXT_OVERFLOW_HEADER: HeaderName = HeaderName::from_static("x-llmux-context-overflow");
@@ -58,9 +66,14 @@ const MAX_MESSAGES_ERROR_BYTES: usize = 16 * 1024 * 1024;
 const ANTHROPIC_KEY_HEADER: HeaderName = HeaderName::from_static(provider::ANTHROPIC_KEY_HEADER);
 const DEEPAI_KEY_HEADER: HeaderName = HeaderName::from_static(provider::DEEPAI_KEY_HEADER);
 
+/// Credential sources of `[[budget_guards]]` credentials, by credential id.
+type GuardAuth = std::collections::HashMap<Arc<str>, Arc<dyn CredentialSource>>;
+
 struct Active {
     config: Arc<RuntimeConfig>,
     executor: Arc<Executor>,
+    /// Auth for each budget guard's usage endpoint (its credential's key).
+    guard_auth: GuardAuth,
 }
 
 struct AppState {
@@ -70,6 +83,8 @@ struct AppState {
     config_path: Option<std::path::PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
     catalog: Arc<catalog::Catalog>,
+    /// Wakes the budget-guard poller after a reload so changed guards apply now.
+    budget_wake: Arc<tokio::sync::Notify>,
 }
 
 fn provider_registry(
@@ -155,7 +170,14 @@ async fn app_with(
     config_path: Option<std::path::PathBuf>,
     devin: DevinAcpConfig,
 ) -> Result<Router, Box<dyn Error + Send + Sync>> {
-    Ok(app_with_state(config, config_path, devin).await?.0)
+    let (router, state) = app_with_state(config, config_path, devin).await?;
+    // Always running, so guards added later by `/admin/reload` are polled
+    // too; with no guards configured it only waits for the reload wake-up.
+    budget_guard::spawn(
+        Arc::downgrade(&state),
+        Arc::new(budget_guard::HttpUsageSource::new()),
+    );
+    Ok(router)
 }
 
 async fn app_with_state(
@@ -168,7 +190,7 @@ async fn app_with_state(
         &config.server.request_body_spool_dir,
         config.server.request_body_spool_budget_bytes,
     )?;
-    let (config, executor) = build(config, devin, catalog.live()).await?;
+    let (config, executor, guard_auth) = build(config, devin, catalog.live()).await?;
     let dashboard = config
         .server
         .dashboard_key
@@ -178,15 +200,22 @@ async fn app_with_state(
         active: arc_swap::ArcSwap::from_pointee(Active {
             config,
             executor: Arc::new(executor),
+            guard_auth,
         }),
         spool,
         dashboard,
         config_path,
         reload_lock: tokio::sync::Mutex::new(()),
         catalog,
+        budget_wake: Arc::default(),
     });
     let mut router = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        // The body stays exactly `ok` for deploy, guard, alert and probe; the
+        // header lets a deploy check compare the running commit to main.
+        .route(
+            "/healthz",
+            get(|| async { ([(BUILD_HEADER, BUILD_HEADER_VALUE)], "ok") }),
+        )
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))
@@ -202,7 +231,7 @@ async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
     live: Arc<LiveModels>,
-) -> Result<(Arc<RuntimeConfig>, Executor), Box<dyn Error + Send + Sync>> {
+) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
     let mut sources = static_sources(&mut config)?;
     // Validate before starting OAuth sources: a rejected build must not
@@ -276,10 +305,18 @@ async fn build(
         sources.insert(id.clone(), Arc::new(NoAuthSource));
     }
 
+    let guard_auth = config
+        .budget_guards
+        .iter()
+        .filter_map(|guard| {
+            let source = sources.get(&guard.credential)?;
+            Some((guard.credential.clone(), Arc::clone(source)))
+        })
+        .collect();
     let config = Arc::new(config);
     let mut executor = Executor::new(config.clone(), &registry, &sources, request_log)?;
     executor.set_devin_catalog(live);
-    Ok((config, executor))
+    Ok((config, executor, guard_auth))
 }
 
 /// The explicit `x-llmux-free-only` request flag: absent and `false` are
@@ -1275,5 +1312,75 @@ priority = 0
         let after = matched_key(&headers, &reordered, InboundFormat::OpenAiChat)
             .map(|matched| matched.fingerprint);
         assert_eq!(before, after);
+    }
+}
+
+#[cfg(test)]
+mod build_commit;
+
+#[cfg(test)]
+mod build_commit_tests {
+    use super::build_commit::{explicit_commit, explicit_commit_env, watch_target};
+    use std::fs;
+
+    #[test]
+    fn explicit_commit_accepts_tokens_and_rejects_header_breaking_bytes() {
+        assert_eq!(explicit_commit(None), Ok(None));
+        assert_eq!(explicit_commit(Some("  ")), Ok(None));
+        assert_eq!(
+            explicit_commit(Some(" c46935d0e9c93be29a2a75adbaf0b4a9099c6deb\n")),
+            Ok(Some("c46935d0e9c93be29a2a75adbaf0b4a9099c6deb".into()))
+        );
+        assert_eq!(
+            explicit_commit(Some("v0.1.0-rc.1+c46935d")),
+            Ok(Some("v0.1.0-rc.1+c46935d".into()))
+        );
+        // Colorized git output, inner whitespace, non-ASCII and oversized
+        // values must fail the build rather than break /healthz.
+        for bad in [
+            "\u{1b}[33mc46935d\u{1b}[m",
+            "c46935d dirty",
+            "c46935d\u{7f}",
+            "c46935dé",
+            &"a".repeat(65),
+        ] {
+            assert!(explicit_commit(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_override_fails_the_build_instead_of_reading_as_unset() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        assert_eq!(explicit_commit_env(None), Ok(None));
+        assert_eq!(
+            explicit_commit_env(Some(OsStr::new("c46935d"))),
+            Ok(Some("c46935d".into()))
+        );
+        // Environment values are bytes on Unix: an explicit override that is
+        // not UTF-8 is still an explicit (invalid) value, never "not set".
+        let error = explicit_commit_env(Some(OsStr::from_bytes(b"\xff\xfe")))
+            .expect_err("a non-UTF-8 override must fail the build");
+        assert!(error.contains("LLMUX_BUILD_SHA"), "{error}");
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn watch_target_falls_back_to_the_nearest_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let heads = root.path().join("refs/heads");
+        fs::create_dir_all(&heads).unwrap();
+        // A packed-only branch in a nested namespace: neither the loose ref
+        // nor `feat/` exists yet, so `refs/heads` is what the next commit
+        // changes.
+        let packed = heads.join("feat/build-sha");
+        assert_eq!(watch_target(&packed), Some(heads.clone()));
+        fs::create_dir_all(heads.join("feat")).unwrap();
+        fs::write(&packed, "c46935d0e9c93be29a2a75adbaf0b4a9099c6deb\n").unwrap();
+        assert_eq!(watch_target(&packed), Some(packed.clone()));
+        // A relative path with no existing ancestor yields nothing to watch.
+        assert_eq!(
+            watch_target(std::path::Path::new("no-such-dir/no-such-ref")),
+            None
+        );
     }
 }

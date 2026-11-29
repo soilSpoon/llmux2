@@ -43,6 +43,7 @@ struct Adapter {
     calls: Mutex<Vec<(Arc<str>, Arc<str>)>>,
     cool_on_build: Mutex<Option<Arc<DeploymentLimits>>>,
     cool_on_repair: Mutex<Option<Arc<DeploymentLimits>>>,
+    park_on_repair: Mutex<Option<Arc<AtomicU64>>>,
     wire_calls: Arc<AtomicUsize>,
 }
 
@@ -133,6 +134,12 @@ impl ProviderAdapter for Adapter {
     }
 
     fn repair_rejected(&self, _: &Bytes, _: &UpstreamError) -> Option<Bytes> {
+        if let Some(park) = self.park_on_repair.lock().unwrap().take() {
+            // Land a budget park at the exact point between the rejected send
+            // and its repaired resend.
+            park.store(u64::MAX, Ordering::Relaxed);
+            return Some(Bytes::from_static(b"repaired"));
+        }
         let limits = self.cool_on_repair.lock().unwrap().take()?;
         limits.cool_down(Duration::from_secs(30));
         Some(Bytes::from_static(b"repaired"))
@@ -224,6 +231,7 @@ async fn fixture_full(
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
+        park_on_repair: Mutex::new(None),
         wire_calls,
     });
     let credential = Arc::new(Credential {
@@ -325,6 +333,7 @@ async fn fixture_full(
             })
             .collect(),
         deployments,
+        budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -1101,6 +1110,44 @@ async fn cooldown_before_repair_returns_original_rejection_without_resending() {
 }
 
 #[tokio::test]
+async fn budget_park_before_repair_resend_skips_the_resend() {
+    // A repair resend is another upstream send. A park that lands after the
+    // rejection but before the resend must stop it exactly like a cooldown.
+    let rejection = Bytes::from_static(b"deprecated parameter");
+    let (executor, adapter, _, _server) = fixture_with_models(
+        vec![UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: rejection.clone(),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            rpm: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    adapter.status.store(400, Ordering::Relaxed);
+    *adapter.park_on_repair.lock().unwrap() =
+        Some(executor.bindings[0].budget_parked_until.clone());
+
+    let result = executor.execute_attributed(request()).await;
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 1);
+    let Err(error) = result else {
+        panic!("expected the original rejection");
+    };
+    assert_eq!(error.attempts, 1);
+    assert!(matches!(
+        error.error,
+        GatewayError::Client(UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body,
+        }) if body == rejection
+    ));
+}
+
+#[tokio::test]
 async fn client_error_does_not_fall_back() {
     let (executor, adapter, _, _server) = fixture(
         vec![UpstreamError::BadRequest {
@@ -1387,6 +1434,7 @@ async fn fixture_shared_group(
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
+        park_on_repair: Mutex::new(None),
         wire_calls,
     });
     let credential = Arc::new(Credential {
@@ -1485,6 +1533,7 @@ async fn fixture_shared_group(
             })
             .collect(),
         deployments,
+        budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -3926,6 +3975,22 @@ async fn passthrough_deployment_cooled_during_build_is_recalled_at_the_gate() {
     assert_eq!(result.deployment.as_ref(), "dep2");
 }
 
+fn budget_guard(credential: &str, deployments: &[&str]) -> llmux_config::BudgetGuard {
+    llmux_config::BudgetGuard {
+        id: "internal".into(),
+        credential: credential.into(),
+        deployments: deployments.iter().map(|dep| Arc::from(*dep)).collect(),
+        usage_url: "https://usage.example/api/v1/account/usage"
+            .parse()
+            .unwrap(),
+        usage_format: llmux_config::UsageFormat::Morph,
+        internal_budget_usd: 10.0,
+        external_models: Box::new([]),
+        prices: HashMap::new(),
+        poll_interval: Duration::from_secs(600),
+    }
+}
+
 struct HangingCredential;
 
 #[async_trait]
@@ -3937,6 +4002,263 @@ impl CredentialSource for HangingCredential {
     async fn refresh(&self) -> Result<(), AuthError> {
         std::future::pending().await
     }
+}
+
+#[tokio::test]
+async fn budget_park_skips_the_credential_scope_and_logs_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let until = SystemTime::now() + Duration::from_secs(3600);
+
+    assert_eq!(
+        executor.park_budget_guard(&budget_guard("first", &[]), until),
+        2
+    );
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "parked legs must not reach the upstream"
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"budget_parked": 2})
+    );
+}
+
+#[tokio::test]
+async fn budget_park_covers_listed_deployments_and_lapses_at_reset() {
+    let (executor, _adapter, _, _server) = fixture(Vec::new(), false).await;
+    let now = SystemTime::now();
+    let until = now + Duration::from_secs(3600);
+    // Credential "second" is dep2; dep0 rides along as an extra listed leg.
+    assert_eq!(
+        executor.park_budget_guard(&budget_guard("second", &["dep0"]), until),
+        2
+    );
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(executor.budget_parked_until("dep0", now), Some(until));
+    assert_eq!(executor.budget_parked_until("dep2", now), Some(until));
+    assert_eq!(executor.budget_parked_until("dep1", now), None);
+    // A shorter re-park never shortens an active park.
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        now + Duration::from_secs(60),
+    );
+    assert_eq!(executor.budget_parked_until("dep2", now), Some(until));
+    // At the reset instant the park has lapsed without any further call.
+    assert_eq!(executor.budget_parked_until("dep2", until), None);
+    assert_eq!(executor.budget_parked_until("unknown", now), None);
+    assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
+}
+
+#[tokio::test]
+async fn budget_park_landing_during_spool_read_is_honored_before_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = llmux_types::SpoolStore::open(dir.path(), 4096).unwrap();
+    let replay = store
+        .spool_bytes(br#"{"model":"model","messages":[]}"#)
+        .unwrap();
+    let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let executor = Arc::new(executor);
+    let replay_path = replay.path().to_path_buf();
+    let (started, release) = install_materialize_gate(&replay_path);
+    let routing = tokio::spawn({
+        let executor = executor.clone();
+        let mut req = request();
+        req.body = Bytes::new();
+        async move {
+            executor
+                .execute_attributed_with_replay(req, Some(replay))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .unwrap();
+    // dep0 was selected and is reading its body when the guard parks it.
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    release.notify_one();
+    // The fallback leg rereads the spooled body through the same gate.
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("the request moves on to the next leg");
+    release.notify_one();
+    let routed = routing.await.unwrap().unwrap();
+    clear_materialize_gate(&replay_path);
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        1,
+        "only the fallback leg reaches the upstream; the parked leg was built but never sent"
+    );
+}
+
+#[tokio::test]
+async fn budget_parked_legs_do_not_count_as_context_fits() {
+    let (executor, adapter, _, _server) =
+        fixture_with_context(Vec::new(), false, [Some(1000), Some(1000), Some(100_000)]).await;
+    executor.park_budget_guard(
+        &budget_guard("second", &[]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let error = executor
+        .execute(sized_request(5000, None))
+        .await
+        .err()
+        .expect("only the parked leg fits");
+    assert!(
+        matches!(
+            error,
+            GatewayError::ContextLengthExceeded { limit: 1000, .. }
+        ),
+        "the caller needs the context error to truncate for the smaller legs, got {error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn budget_park_sets_the_retry_hint() {
+    // Only leg parked for an hour: the hint is the reset, not "ready now".
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(
+        &budget_guard("first", &[]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let Err(GatewayError::AllCandidatesExhausted {
+        attempts: 0,
+        retry_after: Some(wait),
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(3590), "{wait:?}");
+
+    // A sooner unparked fallback still drives the hint (its cooldown is
+    // capped by the fixture's 5 s `cooldown.max`).
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(
+        wait > Duration::ZERO && wait <= Duration::from_secs(5),
+        "{wait:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_hint_keeps_both_the_observed_budget_wait_and_the_park_clamp() {
+    // The merge of the observed-budget change and this guard changed the same
+    // line of the hint. Each side alone silently drops the other wait, so the
+    // hint must be the later of the two on one leg.
+    let parked_until = |secs: u64| SystemTime::now() + Duration::from_secs(secs);
+    let observed_spent = |binding: &Binding, secs: u64| {
+        binding.observed.observe(
+            LimitObservation {
+                remaining_requests: Some(0),
+                reset_requests: Some(Duration::from_secs(secs)),
+                ..LimitObservation::default()
+            },
+            Duration::from_secs(86_400),
+        );
+    };
+
+    // Observed budget outlasts the park: the hint is the observed reset.
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(&budget_guard("second", &["dep0"]), parked_until(10));
+    observed_spent(&executor.bindings[0], 60);
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(50), "{wait:?}");
+
+    // Park outlasts the observed budget: the hint is the park end.
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(&budget_guard("second", &["dep0"]), parked_until(3600));
+    observed_spent(&executor.bindings[0], 60);
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(3590), "{wait:?}");
 }
 
 #[tokio::test]
