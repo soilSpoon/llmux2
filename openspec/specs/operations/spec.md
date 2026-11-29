@@ -570,7 +570,7 @@ authentication identity unless it is explicitly disabled; a disable-only
 overlay row MAY be completed from the trusted credential without clearing
 that stop. Trusted model key restrictions SHALL be preserved or the import
 SHALL fail closed. Restored free routes SHALL be ordered ahead of billed
-routes for ordinary failover. Literal deployment header values SHALL NOT be
+routes for ordinary failover while preserving their existing priority ties and relative rank. Literal deployment header values SHALL NOT be
 copied because they may be credential material; operators must use
 `env:`/`file:` references. When the export contains no importable models,
 the empty-catalog failure SHALL be evaluated only after overlay and trusted

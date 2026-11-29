@@ -274,12 +274,18 @@ fn copy_missing_credentials(
             .find(|row| row["id"].as_str() == Some(id))
         {
             if current["disabled"].as_bool() == Some(true) {
-                if let (Some(current), Some(base)) =
-                    (current.as_object_mut(), trusted_row.as_object())
-                {
-                    for (key, value) in base {
-                        if key != "disabled" && !current.contains_key(key) {
-                            current.insert(key.clone(), value.clone());
+                let disable_only = current
+                    .as_object()
+                    .is_some_and(|row| row.keys().all(|key| key == "id" || key == "disabled"));
+                let same_kind = current["kind"] == trusted_row["kind"];
+                if disable_only || same_kind {
+                    if let (Some(current), Some(base)) =
+                        (current.as_object_mut(), trusted_row.as_object())
+                    {
+                        for (key, value) in base {
+                            if key != "disabled" && !current.contains_key(key) {
+                                current.insert(key.clone(), value.clone());
+                            }
                         }
                     }
                 }
@@ -340,17 +346,49 @@ fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result
     else {
         return Ok(());
     };
+    let mut groups: Vec<i64> = routes
+        .iter()
+        .filter_map(|route| route["priority"].as_i64())
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    if groups.last().is_some_and(|max_free| *max_free < min_billed) {
+        return Ok(());
+    }
     let base = min_billed
-        .checked_sub(routes.len() as i64)
+        .checked_sub(groups.len() as i64)
         .ok_or_else(|| "could not place trusted free routes ahead of billed routes".to_owned())?;
-    for (offset, route) in routes.iter().enumerate() {
+    for route in routes {
         let id = route["id"].as_str().unwrap_or_default();
+        let Some(priority) = route["priority"].as_i64() else {
+            continue;
+        };
+        let group = groups
+            .iter()
+            .position(|group| *group == priority)
+            .unwrap_or_default();
         if let Some(deployment) = deployments
             .iter_mut()
             .find(|deployment| deployment["id"].as_str() == Some(id))
         {
-            deployment["priority"] = (base + offset as i64).into();
+            deployment["priority"] = (base + group as i64).into();
         }
+    }
+    Ok(())
+}
+
+fn ensure_header_references(route: &Value) -> Result<(), String> {
+    if route["headers"].as_object().is_some_and(|headers| {
+        headers.values().any(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| !text.starts_with("env:") && !text.starts_with("file:"))
+        })
+    }) {
+        return Err(
+            "trusted free route has a literal deployment header; use env:/file: references instead of copying possible credential material"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -386,6 +424,7 @@ fn merge_routes(
                     ));
                 }
             } else {
+                ensure_header_references(route)?;
                 deployments.push(route.clone());
             }
         }
@@ -403,6 +442,9 @@ fn merge_routes(
                 .map(|alias| Value::String(alias.clone()))
                 .collect(),
         );
+    }
+    for route in routes {
+        ensure_header_references(route)?;
     }
     model["deployments"] = Value::Array(routes.to_vec());
     models.push(model);
@@ -439,18 +481,6 @@ fn trusted_route_candidates<'a>(
                 || !same_version(inventory.upstream_model.as_ref(), names)
             {
                 return None;
-            }
-            if raw["headers"].as_object().is_some_and(|headers| {
-                headers
-                    .values()
-                    .any(|value| value.as_str().is_some_and(|text| {
-                        !text.starts_with("env:") && !text.starts_with("file:")
-                    }))
-            }) {
-                return Some(Err(
-                    "trusted free route has a literal deployment header; use env:/file: references instead of copying possible credential material"
-                        .to_owned(),
-                ));
             }
             Some(Ok(raw))
         })

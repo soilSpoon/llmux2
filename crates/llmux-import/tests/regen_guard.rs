@@ -564,3 +564,91 @@ fn literal_deployment_headers_fail_closed_instead_of_copying_possible_secrets() 
     assert!(!stderr.contains("literal-test-token"));
     assert!(!output_path.exists());
 }
+
+#[test]
+fn restored_free_priority_groups_stay_tied_when_already_ahead_of_billed() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = format!(
+        "{}\n[[models.deployments]]\nid = \"deepai-claude-haiku-5-5-second\"\ncredential = \"deepai-free\"\nupstream_model = \"anthropic/claude-haiku-5.5\"\nbase_url = \"https://deepai2.example/v1\"\nbilling = \"free\"\npriority = 0\n",
+        trusted_single(false, None)
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 10
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    let haiku = model(&inventory, "claude-haiku-5.5").unwrap();
+    let free_priorities: Vec<_> = haiku
+        .deployments
+        .iter()
+        .filter(|deployment| deployment.billing == Billing::Free)
+        .map(|deployment| deployment.priority)
+        .collect();
+    assert_eq!(free_priorities, [0, 0]);
+}
+
+#[test]
+fn literal_headers_on_already_retained_routes_do_not_block_regeneration() {
+    let dir = tempfile::tempdir().unwrap();
+    let with_literal_header = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-client = \"gateway\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &with_literal_header);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+headers = { x-client = "gateway" }
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+}

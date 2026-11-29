@@ -611,8 +611,8 @@ expired paths, user-approved interruptions, and `--exclude-models` names are
 not restored. Existing credentials must keep the same authentication identity
 unless explicitly disabled; disable-only overlay rows are completed without
 clearing that stop. Trusted model `allowed_keys` restrictions are preserved,
-restored free routes are placed ahead of billed routes, and literal deployment
-headers fail closed rather than being copied as possible secrets. A
+restored free routes are placed ahead of billed routes without erasing priority ties, and literal deployment
+headers fail closed only when they would actually be copied as possible secrets. A
 conflicting or otherwise unsafe loss aborts before the output is written;
 `deploy/prune.sh` passes the recorded active slot config and never mutates the
 running config itself.
