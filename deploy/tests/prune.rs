@@ -28,9 +28,10 @@ impl Fixture {
         fs::write(dir.join("import.env"), b"IMPORT_FLAGS=()\n").unwrap();
         fs::write(
             dir.join("active.json"),
-            b"{\"config\":{\"server\":{\"listen\":\"127.0.0.1:8090\"}}}",
+            b"{\"slot\":\"a\",\"listen\":\"127.0.0.1:8090\"}",
         )
         .unwrap();
+        fs::write(dir.join("llmux-a.toml"), b"[server]\n").unwrap();
         Self { home }
     }
 
@@ -97,6 +98,35 @@ fn the_export_is_shredded_after_a_successful_run() {
     assert!(
         fixture.home.join("llmux2/secrets").exists(),
         "the shared secrets directory was removed"
+    );
+}
+
+#[test]
+fn the_import_receives_the_recorded_active_slot_config_as_trusted_input() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.home.join("llmux2/active.json"),
+        b"{\"slot\":\"a\",\"listen\":\"127.0.0.1:8090\"}",
+    )
+    .unwrap();
+    fs::write(fixture.home.join("llmux2/llmux-a.toml"), b"[server]\n").unwrap();
+    fixture.stub(
+        "llmux-import",
+        "printf '%s\n' \"$@\" > \"$HOME/llmux2/import.args\"\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
+    );
+    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.stub("llmux-server", "true\n");
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let args = fs::read_to_string(fixture.home.join("llmux2/import.args")).unwrap();
+    let trusted = fixture.home.join("llmux2/llmux-a.toml");
+    assert!(
+        args.contains(&format!("--trusted-config\n{}\n", trusted.display())),
+        "active config was not passed as trusted input: {args}"
     );
 }
 

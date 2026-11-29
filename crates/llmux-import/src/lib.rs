@@ -16,6 +16,7 @@ mod free_conditions;
 mod morph;
 mod nous;
 mod policy;
+mod regen_guard;
 mod replacements;
 mod secondary;
 mod upstream;
@@ -87,6 +88,12 @@ pub struct ImportOptions<'a> {
     /// their aliases are pruned, and with `--omniroute-fallback` they land in
     /// the catch-all's `exclude` so the wildcard never serves them again.
     pub exclude_models: Option<&'a Path>,
+    /// Trusted active configuration from the running slot. When regeneration
+    /// loses a model whose trusted config carries eligible same-version free
+    /// routes, those routes and aliases are restored; an unsafe loss fails
+    /// generation before any output is written. Secret references are copied
+    /// only as references, never resolved into the generated config.
+    pub trusted_config: Option<&'a Path>,
     /// JSON list of `{"provider": ..., "evidence": ...}` entries marking
     /// custom provider legs free: `provider` matches the provider-node id or
     /// the connection's base-url host, and `evidence` must record how the
@@ -1221,6 +1228,10 @@ pub fn import_with_options(
             )
         })
         .transpose()?;
+    let trusted = options
+        .trusted_config
+        .map(|path| regen_guard::load(path, &dir))
+        .transpose()?;
     // Connections resolving to this gateway's own listen port through a
     // container host alias are the OmniRoute -> llmux2 bridge; importing
     // them would loop requests. Guard the port the emitted config actually
@@ -2195,6 +2206,9 @@ pub fn import_with_options(
                 }
             }
         }
+    }
+    if let Some(trusted) = &trusted {
+        regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
     }
     validation::validate(&config, &dir)?;
     if let Some(path) = options.canonical_map {

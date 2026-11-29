@@ -553,6 +553,47 @@ THEN every listed non-scarce model marked `free` is probed exactly once, billed
 models are skipped without an upstream call, scarce Claude-family models are catalog-only unless `--probe-scarce` is present, and the rotation cursor is
 unchanged, so recurring probes keep their place.
 
+### Requirement: Trusted-config regeneration guard
+
+The scheduled import SHALL pass the recorded active slot's config as
+`--trusted-config`. When the export plus overlay lose a model whose trusted
+config carries an eligible non-fallback `billing = "free"` deployment for the
+same model version, the importer SHALL reconstruct that model's trusted free
+deployments, aliases, credential rows, and shared-quota rows needed by those
+deployments before validation. Eligibility is config-structural: the trusted
+deployment is unexpired and its credential is not config-disabled. The
+importer SHALL NOT mix model versions, resurrect Antigravity or direct
+Anthropic-provider routes, reactivate user-approved interruptions or names in
+`--exclude-models`, or copy credential values (secret references only).
+
+If a trusted free route conflicts with a regenerated route identity or no
+eligible same-version free route survives and the loss is not an explicit
+config stop, import SHALL fail before writing the output configuration. A
+credential disabled in the regenerated config or a deployment expiry in the
+regenerated config is an explicit stop and SHALL NOT be reactivated. Repeated
+regeneration using the previous output as the next trusted config SHALL be
+byte-for-byte idempotent.
+
+#### Scenario: Lost approved free route survives regeneration
+
+WHEN the running config serves `claude-haiku-5.5` through an unexpired free
+same-version deployment and a later export plus overlay omit that model
+THEN regeneration restores the model, its aliases, free deployment,
+credential reference, and shared-quota dependency before validation.
+
+#### Scenario: Unsafe regeneration fails closed
+
+WHEN regeneration would drop such a model or a regenerated deployment id
+conflicts with the trusted free route's upstream identity
+THEN import fails and writes no regressed output configuration.
+
+#### Scenario: Intentional stop stays stopped
+
+WHEN the trusted route is expired, its credential is disabled, the model is
+in the dead-route exclusion list, or the regenerated config explicitly
+disables or expires every restored path
+THEN regeneration proceeds without making that model available again.
+
 ### Requirement: Free-model discovery scan
 
 `llmux-import --scan-free PROVIDER` SHALL list candidate free-model ids

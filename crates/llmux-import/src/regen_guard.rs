@@ -1,0 +1,448 @@
+use crate::{approved_drops, overlay_value};
+use llmux_config::ConfigInventory;
+use llmux_types::Billing;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    time::SystemTime,
+};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+pub(super) struct TrustedConfig {
+    raw: Value,
+    inventory: ConfigInventory,
+}
+
+pub(super) fn load(path: &Path, validation_dir: &Path) -> Result<TrustedConfig, String> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "could not read --trusted-config {}: {error}",
+            path.display()
+        )
+    })?;
+    let inventory = ConfigInventory::parse(&text).map_err(|error| {
+        format!(
+            "--trusted-config {} failed llmux config validation: {error}",
+            path.display()
+        )
+    })?;
+    let raw = overlay_value(
+        toml::from_str::<toml::Value>(&text)
+            .map_err(|_| "--trusted-config must be valid TOML".to_owned())?,
+    )?;
+    crate::validation::validate(&raw, validation_dir).map_err(|error| {
+        format!(
+            "--trusted-config {} failed runtime validation: {error}",
+            path.display()
+        )
+    })?;
+    Ok(TrustedConfig { raw, inventory })
+}
+
+fn normalized_leaf(id: &str) -> String {
+    let leaf = id.rsplit('/').next().unwrap_or(id);
+    let leaf = leaf.split_once(':').map_or(leaf, |(base, _)| base);
+    let mut out = String::new();
+    let mut separated = true;
+    for c in leaf.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            separated = false;
+        } else if !separated {
+            out.push('-');
+            separated = true;
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+fn same_version(upstream: &str, names: &[String]) -> bool {
+    let upstream = normalized_leaf(upstream);
+    !upstream.is_empty() && names.iter().any(|name| normalized_leaf(name) == upstream)
+}
+
+fn credential_rows(value: &Value) -> HashMap<&str, &Value> {
+    value["credentials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_str().map(|id| (id, row)))
+        .collect()
+}
+
+fn forbidden_resurrection(provider: &str, base_url: &str) -> bool {
+    matches!(provider, "anthropic" | "antigravity") || base_url.contains("://api.anthropic.com")
+}
+
+fn unexpired(stamp: Option<&str>, now: SystemTime) -> bool {
+    let Some(stamp) = stamp else {
+        return true;
+    };
+    let Ok(expires) = OffsetDateTime::parse(stamp, &Rfc3339) else {
+        return false;
+    };
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    expires.unix_timestamp() > now
+}
+
+fn raw_free_eligible(
+    deployment: &Value,
+    credentials: &HashMap<&str, &Value>,
+    now: SystemTime,
+) -> bool {
+    if deployment["billing"].as_str() != Some("free")
+        || deployment["fallback"].as_bool() == Some(true)
+        || !unexpired(deployment["expires_at"].as_str(), now)
+    {
+        return false;
+    }
+    match deployment["credential"].as_str() {
+        Some(id) => credentials
+            .get(id)
+            .is_some_and(|credential| credential["disabled"].as_bool() != Some(true)),
+        None => deployment["provider"].as_str().is_some(),
+    }
+}
+
+fn deployment_identity_matches(current: &Value, trusted: &Value) -> bool {
+    ["upstream_model", "credential", "base_url", "billing"]
+        .iter()
+        .all(|field| current[*field] == trusted[*field])
+        && current["fallback"].as_bool() == trusted["fallback"].as_bool()
+}
+
+fn credential_stopped(config: &Value, deployment: &Value) -> bool {
+    let Some(id) = deployment["credential"].as_str() else {
+        return false;
+    };
+    credential_rows(config)
+        .get(id)
+        .is_some_and(|credential| credential["disabled"].as_bool() == Some(true))
+}
+
+fn deployment_expired_in_final(config: &Value, route: &Value, now: SystemTime) -> bool {
+    let Some(id) = route["id"].as_str() else {
+        return false;
+    };
+    config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .filter(|deployment| deployment["id"].as_str() == Some(id))
+        .any(|deployment| !unexpired(deployment["expires_at"].as_str(), now))
+}
+
+fn final_provider<'a>(config: &'a Value, deployment: &'a Value) -> Option<&'a str> {
+    if let Some(id) = deployment["credential"].as_str() {
+        credential_rows(config)
+            .get(id)
+            .and_then(|credential| credential["provider"].as_str())
+    } else {
+        deployment["provider"].as_str()
+    }
+}
+
+fn final_free_route_eligible(config: &Value, deployment: &Value, now: SystemTime) -> bool {
+    let credentials = credential_rows(config);
+    raw_free_eligible(deployment, &credentials, now)
+        && !forbidden_resurrection(
+            final_provider(config, deployment).unwrap_or_default(),
+            deployment["base_url"].as_str().unwrap_or_default(),
+        )
+}
+
+fn copy_missing_shared_quotas(
+    config: &mut Value,
+    trusted: &TrustedConfig,
+    routes: &[Value],
+) -> Result<(), String> {
+    let needed: HashSet<&str> = routes
+        .iter()
+        .filter_map(|route| route["shared_quota"].as_str())
+        .collect();
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let trusted_rows = trusted.raw["shared_quotas"].as_array();
+    let missing: Vec<Value> = {
+        let generated: HashSet<&str> = config["shared_quotas"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        needed
+            .iter()
+            .filter(|name| !generated.contains(**name))
+            .map(|name| {
+                trusted_rows
+                    .iter()
+                    .flat_map(|rows| rows.iter())
+                    .find(|row| row["name"].as_str() == Some(*name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        "trusted free route references a shared quota missing from trusted config"
+                            .to_owned()
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if !config.get("shared_quotas").is_some_and(Value::is_array) {
+        config["shared_quotas"] = Value::Array(Vec::new());
+    }
+    let rows = config["shared_quotas"].as_array_mut().unwrap();
+    let mut existing: HashSet<String> = rows
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    for row in missing {
+        let name = row["name"].as_str().unwrap_or_default().to_owned();
+        if existing.insert(name) {
+            rows.push(row);
+        }
+    }
+    Ok(())
+}
+
+fn merge_aliases(model: &mut Value, aliases: &[String]) {
+    if aliases.is_empty() {
+        return;
+    }
+    if !model.get("aliases").is_some_and(Value::is_array) {
+        model["aliases"] = Value::Array(Vec::new());
+    }
+    let existing = model["aliases"].as_array_mut().unwrap();
+    for alias in aliases {
+        if !existing
+            .iter()
+            .any(|current| current.as_str() == Some(alias))
+        {
+            existing.push(Value::String(alias.clone()));
+        }
+    }
+}
+
+fn copy_missing_credentials(
+    config: &mut Value,
+    trusted: &TrustedConfig,
+    routes: &[Value],
+) -> Result<(), String> {
+    let trusted_credentials = credential_rows(&trusted.raw);
+    let missing: Vec<Value> = {
+        let generated = credential_rows(config);
+        routes
+            .iter()
+            .filter_map(|route| route["credential"].as_str())
+            .filter(|id| !generated.contains_key(id))
+            .map(|id| {
+                trusted_credentials
+                    .get(id)
+                    .map(|row| (*row).clone())
+                    .ok_or_else(|| {
+                        "trusted free route references a credential missing from trusted config"
+                            .to_owned()
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let credentials = config["credentials"]
+        .as_array_mut()
+        .ok_or_else(|| "generated config credentials must be an array".to_owned())?;
+    let mut existing: HashSet<String> = credentials
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    for row in missing {
+        let id = row["id"].as_str().unwrap_or_default().to_owned();
+        if existing.insert(id) {
+            credentials.push(row);
+        }
+    }
+    Ok(())
+}
+
+fn merge_routes(
+    config: &mut Value,
+    raw_model: &Value,
+    name: &str,
+    aliases: &[String],
+    routes: &[Value],
+) -> Result<(), String> {
+    let models = config["models"]
+        .as_array_mut()
+        .ok_or_else(|| "generated config models must be an array".to_owned())?;
+    if let Some(model) = models
+        .iter_mut()
+        .find(|model| model["name"].as_str() == Some(name))
+    {
+        merge_aliases(model, aliases);
+        let deployments = model["deployments"]
+            .as_array_mut()
+            .ok_or_else(|| format!("model {name} deployments must be an array"))?;
+        for route in routes {
+            let id = route["id"].as_str().unwrap_or_default();
+            if let Some(current) = deployments
+                .iter()
+                .find(|current| current["id"].as_str() == Some(id))
+            {
+                if !deployment_identity_matches(current, route) {
+                    return Err(format!(
+                        "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
+                    ));
+                }
+            } else {
+                deployments.push(route.clone());
+            }
+        }
+        return Ok(());
+    }
+    let mut model = raw_model.clone();
+    if aliases.is_empty() {
+        if let Some(object) = model.as_object_mut() {
+            object.remove("aliases");
+        }
+    } else {
+        model["aliases"] = Value::Array(
+            aliases
+                .iter()
+                .map(|alias| Value::String(alias.clone()))
+                .collect(),
+        );
+    }
+    model["deployments"] = Value::Array(routes.to_vec());
+    models.push(model);
+    Ok(())
+}
+
+fn trusted_route_candidates<'a>(
+    trusted: &'a TrustedConfig,
+    model_index: usize,
+    names: &[String],
+    now: SystemTime,
+) -> Vec<&'a Value> {
+    let model = &trusted.inventory.models[model_index];
+    let raw_model = &trusted.raw["models"][model_index];
+    let raw_deployments = raw_model["deployments"].as_array();
+    model
+        .deployments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, inventory)| {
+            let raw = raw_deployments?.get(index)?;
+            if inventory.billing != Billing::Free
+                || raw["fallback"].as_bool() == Some(true)
+                || inventory.expires_at.is_some_and(|expires| now >= expires)
+                || forbidden_resurrection(inventory.provider.0.as_ref(), &inventory.base_url)
+                || inventory.credential.as_ref().is_some_and(|id| {
+                    trusted
+                        .inventory
+                        .credentials
+                        .get(id)
+                        .is_none_or(|credential| credential.disabled)
+                })
+                || approved_drops::lookup(inventory.upstream_model.as_ref()).is_some()
+                || !same_version(inventory.upstream_model.as_ref(), names)
+            {
+                return None;
+            }
+            Some(raw)
+        })
+        .collect()
+}
+
+fn final_model_has_free_route(
+    config: &Value,
+    name: &str,
+    names: &[String],
+    now: SystemTime,
+) -> bool {
+    config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["name"].as_str() == Some(name))
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .any(|deployment| {
+            deployment["upstream_model"]
+                .as_str()
+                .is_some_and(|upstream| same_version(upstream, names))
+                && final_free_route_eligible(config, deployment, now)
+        })
+}
+
+pub(super) fn restore_free_routes(
+    config: &mut Value,
+    trusted: &TrustedConfig,
+    dead: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let now = SystemTime::now();
+    let mut required = Vec::new();
+    for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
+        let name = inventory_model.name.to_string();
+        if dead.contains(&name) {
+            continue;
+        }
+        let aliases: Vec<String> = inventory_model
+            .aliases
+            .iter()
+            .map(|alias| alias.to_string())
+            .filter(|alias| !dead.contains(alias))
+            .collect();
+        let mut names = vec![name.clone()];
+        names.extend(
+            inventory_model
+                .aliases
+                .iter()
+                .map(|alias| alias.to_string()),
+        );
+        let routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)
+            .into_iter()
+            .cloned()
+            .collect();
+        if routes.is_empty() {
+            continue;
+        }
+        required.push((name.clone(), names, routes.clone()));
+        copy_missing_credentials(config, trusted, &routes)?;
+        copy_missing_shared_quotas(config, trusted, &routes)?;
+        merge_routes(
+            config,
+            &trusted.raw["models"][index],
+            &name,
+            &aliases,
+            &routes,
+        )?;
+        warnings.push(format!(
+            "model {name}: restored {} trusted same-version free route(s)",
+            routes.len()
+        ));
+    }
+    for (name, names, routes) in required {
+        if final_model_has_free_route(config, &name, &names, now) {
+            continue;
+        }
+        let stopped = !routes.is_empty()
+            && routes.iter().all(|route| {
+                credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            });
+        if !stopped {
+            return Err(format!(
+                "trusted free route for model {name} would be lost by regeneration; refusing to write regressed config"
+            ));
+        }
+    }
+    Ok(())
+}

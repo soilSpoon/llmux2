@@ -1,0 +1,377 @@
+use llmux_config::ConfigInventory;
+use llmux_types::Billing;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const DB_FIXTURE: &str = include_str!("fixtures/db-dump.json");
+
+fn trusted_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[credentials]]
+id = "cantrust-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_CANTRUST_KEY"
+
+[[credentials]]
+id = "freemodel-zero"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREEMODEL_KEY"
+
+[[shared_quotas]]
+name = "cantrust-free"
+rpm = 15
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5", "anthropic/claude-haiku-5-5"]
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+
+[[models]]
+name = "claude-haiku-4.5"
+aliases = ["haiku-4.5"]
+
+[[models.deployments]]
+id = "cantrust-claude-haiku-4-5"
+credential = "cantrust-free"
+shared_quota = "cantrust-free"
+upstream_model = "anthropic/claude-haiku-4.5"
+base_url = "https://cantrust.example/v1"
+billing = "free"
+priority = 0
+
+[[models]]
+name = "claude-fable-5.1"
+aliases = ["fable-5.1", "anthropic/claude-fable-5.1"]
+
+[[models.deployments]]
+id = "cantrust-claude-fable-5-1"
+credential = "cantrust-free"
+shared_quota = "cantrust-free"
+upstream_model = "anthropic/claude-fable-5.1"
+base_url = "https://cantrust.example/v1"
+billing = "free"
+priority = 0
+
+[[models.deployments]]
+id = "freemodel-claude-fable-5-1"
+credential = "freemodel-zero"
+upstream_model = "claude-fable-5-1"
+base_url = "https://freemodel.example/v1"
+billing = "free"
+priority = 1
+"#
+}
+
+fn trusted_single(credential_disabled: bool, expires_at: Option<&str>) -> String {
+    let disabled = if credential_disabled {
+        "disabled = true\n"
+    } else {
+        ""
+    };
+    let expires = expires_at
+        .map(|stamp| format!("expires_at = {stamp}\n"))
+        .unwrap_or_default();
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+{disabled}
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+{expires}"#
+    )
+}
+
+fn write(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, content).unwrap();
+    path
+}
+
+fn run_import(dir: &Path, trusted: &Path, output: &Path, extra: &[PathBuf]) -> Output {
+    let input = write(dir, "export.json", DB_FIXTURE);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .arg("--input")
+        .arg(input)
+        .arg("--output")
+        .arg(output)
+        .arg("--secrets-dir")
+        .arg(dir.join("secrets"))
+        .arg("--trusted-config")
+        .arg(trusted);
+    for arg in extra {
+        command.arg(arg);
+    }
+    command.output().unwrap()
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn model<'a>(
+    inventory: &'a ConfigInventory,
+    name: &str,
+) -> Option<&'a llmux_config::ModelInventory> {
+    inventory
+        .models
+        .iter()
+        .find(|model| model.name.as_ref() == name)
+}
+
+#[test]
+fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(inventory
+        .shared_quotas
+        .keys()
+        .any(|name| name.as_ref() == "cantrust-free"));
+
+    let haiku55 = model(&inventory, "claude-haiku-5.5").unwrap();
+    assert!(haiku55
+        .aliases
+        .iter()
+        .any(|alias| alias.as_ref() == "haiku-5.5"));
+    assert!(haiku55
+        .aliases
+        .iter()
+        .any(|alias| alias.as_ref() == "anthropic/claude-haiku-5-5"));
+    assert!(haiku55.deployments.iter().any(|deployment| {
+        deployment.upstream_model.as_ref() == "claude-haiku-5-5"
+            && deployment.billing == Billing::Free
+    }));
+
+    let haiku45 = model(&inventory, "claude-haiku-4.5").unwrap();
+    assert!(haiku45
+        .aliases
+        .iter()
+        .any(|alias| alias.as_ref() == "haiku-4.5"));
+    assert!(haiku45.deployments.iter().any(|deployment| {
+        deployment.upstream_model.as_ref() == "anthropic/claude-haiku-4.5"
+            && deployment.billing == Billing::Free
+    }));
+
+    let fable = model(&inventory, "claude-fable-5.1").unwrap();
+    assert!(fable
+        .aliases
+        .iter()
+        .any(|alias| alias.as_ref() == "fable-5.1"));
+    assert!(fable
+        .aliases
+        .iter()
+        .any(|alias| alias.as_ref() == "anthropic/claude-fable-5.1"));
+    let free_upstreams: Vec<_> = fable
+        .deployments
+        .iter()
+        .filter(|deployment| deployment.billing == Billing::Free)
+        .map(|deployment| deployment.upstream_model.as_ref())
+        .collect();
+    assert_eq!(
+        free_upstreams,
+        ["anthropic/claude-fable-5.1", "claude-fable-5-1"]
+    );
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(!text.contains("TRUSTED_DEEPAI_KEY-value"));
+}
+
+#[test]
+fn conflicting_trusted_free_route_fails_generation_without_writing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_config());
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "overlay-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "overlay-cred"
+upstream_model = "claude-haiku-4-5"
+base_url = "https://overlay.example/v1"
+billing = "free"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert!(!output.status.success(), "regressed config was written");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("trusted free route") && stderr.contains("conflict"),
+        "unexpected failure: {stderr}"
+    );
+    assert!(
+        !output_path.exists(),
+        "regressed output must not be written"
+    );
+}
+
+#[test]
+fn intentional_disable_expiry_and_exclusion_do_not_reactivate_free_models() {
+    for (name, trusted, exclude) in [
+        ("disabled", trusted_single(true, None), None),
+        (
+            "expired",
+            trusted_single(false, Some("2020-01-01T00:00:00Z")),
+            None,
+        ),
+        (
+            "excluded",
+            trusted_single(false, None),
+            Some("[\"claude-haiku-5.5\"]"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = write(dir.path(), "trusted.toml", &trusted);
+        let output_path = dir.path().join("out.toml");
+        let mut extra = Vec::new();
+        if let Some(list) = exclude {
+            let dead = write(dir.path(), "dead.json", list);
+            extra.push(PathBuf::from("--exclude-models"));
+            extra.push(dead);
+        }
+        let output = run_import(dir.path(), &trusted, &output_path, &extra);
+        assert_success(&output);
+        let inventory = ConfigInventory::load(&output_path).unwrap();
+        assert!(
+            model(&inventory, "claude-haiku-5.5").is_none(),
+            "{name}: stopped or excluded model reactivated"
+        );
+    }
+}
+
+#[test]
+fn regenerated_disabled_credential_is_respected_without_reactivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+disabled = true
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(inventory.credentials["deepai-free"].disabled);
+    let haiku = model(&inventory, "claude-haiku-5.5").unwrap();
+    assert!(haiku
+        .deployments
+        .iter()
+        .all(|deployment| { deployment.credential.as_deref() == Some("deepai-free") }));
+}
+
+#[test]
+fn cross_version_antigravity_and_direct_anthropic_routes_are_not_resurrected() {
+    let cross_version = trusted_single(false, None).replace(
+        "upstream_model = \"claude-haiku-5-5\"",
+        "upstream_model = \"claude-haiku-4-5\"",
+    );
+    let direct_anthropic = trusted_single(false, None)
+        .replace("provider = \"openai_compat\"", "provider = \"anthropic\"");
+    let antigravity = trusted_single(false, None)
+        .replace("provider = \"openai_compat\"", "provider = \"antigravity\"");
+    for (name, trusted) in [
+        ("cross-version", cross_version),
+        ("direct-anthropic", direct_anthropic),
+        ("antigravity", antigravity),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = write(dir.path(), "trusted.toml", &trusted);
+        let output_path = dir.path().join("out.toml");
+        let output = run_import(dir.path(), &trusted, &output_path, &[]);
+        assert_success(&output);
+        let inventory = ConfigInventory::load(&output_path).unwrap();
+        assert!(
+            model(&inventory, "claude-haiku-5.5").is_none(),
+            "{name}: forbidden or cross-version route reactivated"
+        );
+    }
+}
+
+#[test]
+fn repeated_regeneration_with_the_previous_output_is_byte_for_byte_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_config());
+    let first_path = dir.path().join("first.toml");
+    let first = run_import(dir.path(), &trusted, &first_path, &[]);
+    assert_success(&first);
+
+    let second_path = dir.path().join("second.toml");
+    let second = run_import(dir.path(), &first_path, &second_path, &[]);
+    assert_success(&second);
+    assert_eq!(
+        fs::read(&first_path).unwrap(),
+        fs::read(&second_path).unwrap(),
+        "regeneration changed bytes when the previous output became trusted input"
+    );
+}

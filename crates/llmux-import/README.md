@@ -601,6 +601,17 @@ after the merge, so dead overlay models are dropped with the rest.
 An import therefore never advertises an embedding or typed-endpoint model as
 a chat route.
 
+`--trusted-config PATH` gives the importer the running slot's validated
+config. If the new export plus overlay lose a model that config serves through
+an unexpired, non-fallback `billing = "free"` same-version deployment, the
+importer restores that deployment with its aliases and the credential and
+shared-quota rows it needs. Only secret references are copied. Cross-version
+routes, Antigravity, direct Anthropic-provider routes, config-disabled or
+expired paths, user-approved interruptions, and `--exclude-models` names are
+not restored. A conflicting or otherwise unsafe loss aborts before the output
+is written; `deploy/prune.sh` passes the recorded active slot config and never
+mutates the running config itself.
+
 ### Marking custom providers free
 
 Custom provider legs emit `billing = "billed"` by default — a deployment
