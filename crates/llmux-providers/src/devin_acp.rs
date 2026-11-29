@@ -83,6 +83,7 @@ pub async fn list_models(config: &DevinAcpConfig) -> Result<Vec<DevinModel>, Ups
     if models.is_empty() {
         return Err(UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         });
     }
     Ok(models)
@@ -443,6 +444,7 @@ impl ProviderAdapter for DevinAcp {
     ) -> Result<GatewayResponse, UpstreamError> {
         Err(UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         })
     }
 

@@ -196,13 +196,35 @@ impl Billing {
 /// Account-wide ceiling for an owned subscription, sized to one person's use:
 /// every leg on the guarded credential shares one concurrency limit and one
 /// set of per-minute, per-hour and per-day request windows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionGuard {
     pub concurrent: u32,
     pub rpm: u32,
     pub rph: u32,
     pub rpd: u32,
+    /// This many 429s from the account within a day park every leg on it
+    /// for a day; the park then lifts on its own.
+    pub trip_429s: u32,
+    /// Durable trip marker. An account signal (a 403, an account warning in
+    /// an error body, a failed token refresh) writes it and disables the
+    /// credential; while it exists the credential starts disabled on every
+    /// load, so only an operator who removes it reopens the account.
+    pub trip_file: Option<Arc<str>>,
 }
+
+impl SubscriptionGuard {
+    /// Whether the account's durable trip marker exists. The marker is the
+    /// authority across executors, reloads, restarts and the admin API.
+    pub fn tripped(&self) -> bool {
+        self.trip_file
+            .as_deref()
+            .is_some_and(|path| std::path::Path::new(path).exists())
+    }
+}
+
+/// Default for `trip_429s`: three rate limits in a day is no longer one
+/// person's occasional burst.
+pub const DEFAULT_TRIP_429S: u32 = 3;
 
 /// What to do with a request that fits no deployment's context window.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]

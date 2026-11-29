@@ -4,7 +4,7 @@ use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
     ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
-    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
+    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -393,6 +393,8 @@ struct RawSubscriptionGuard {
     rpm: Option<u32>,
     rph: Option<u32>,
     rpd: Option<u32>,
+    trip_429s: Option<u32>,
+    trip_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1656,11 +1658,27 @@ fn resolve_subscription_guards(
                 "subscription_guards entries must name a configured credential",
             ));
         };
+        let trip_429s = entry.trip_429s.unwrap_or(DEFAULT_TRIP_429S);
+        if trip_429s == 0 {
+            return Err(invalid(
+                "subscription_guards trip_429s must be positive: a zero would park the account on no signal",
+            ));
+        }
+        let trip_file = match entry.trip_file {
+            Some(path) if path.trim().is_empty() => {
+                return Err(invalid(
+                    "subscription_guards trip_file must be a nonempty path",
+                ));
+            }
+            path => path.map(Arc::from),
+        };
         let guard = SubscriptionGuard {
             concurrent,
             rpm,
             rph,
             rpd,
+            trip_429s,
+            trip_file,
         };
         if guards.insert(credential.clone(), guard).is_some() {
             return Err(invalid("subscription_guards must not repeat a credential"));

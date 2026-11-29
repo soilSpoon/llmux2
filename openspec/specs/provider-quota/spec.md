@@ -237,3 +237,120 @@ error frame
 THEN a sibling model on the same credential is refused without an upstream
 call until the response's `Retry-After` passes, or, without one, until the
 strike backoff (starting at `cooldown.default_ms`) passes.
+
+### Requirement: Account trips for owned subscriptions
+
+An owned subscription is one person's account, so some upstream answers SHALL
+stop all traffic to it. On any deployment whose credential has a
+`[[subscription_guards]]` entry:
+
+- A hard trip SHALL follow a fatal auth outcome (a 403, or a 401 whose token
+  refresh fails) on a deployment that has not expired, or an error body that
+  speaks about the account (`deactivated`, `suspended`, `banned`,
+  `terms of service`, `terms of use`, `violat…`, `suspicious activity`,
+  `unusual activity`, case-insensitive). Only the upstream's own words
+  SHALL count: a JSON body's `error`, `errors`, `message`, `msg`, `detail`, `code`,
+  `type`, `reason` and `error_description` strings (a non-JSON body as a
+  whole), without spans quoted in `"…"`, `` `…` ``, or `'…'` (an apostrophe
+  inside a word does not quote), so a request value the upstream quotes back
+  cannot trip the account. A transient HTML firewall/WAF 403 page SHALL NOT
+  count as the upstream's own account-warning evidence, even when its markup
+  contains warning-shaped words. The credential SHALL be disabled at
+  once, and when the guard names a `trip_file` the gateway SHALL write it
+  with the credential id, a fixed reason label, and a timestamp, never
+  upstream text or credential material; the label SHALL be `auth_failure` or
+  `account_warning`. While that file exists the credential SHALL start
+  disabled on every config load, so a reload, restart, or slot swap does not
+  reopen it. Reopening SHALL take both steps: remove the file, then reload or
+  restart. A trip seen by an executor (at load, at runtime, or as a marker
+  that appeared after load) SHALL hold for that executor's lifetime, because startup builds no usable credential source
+  for an account tripped at load.
+- A soft trip SHALL follow the guard's `trip_429s`-th (default 3, positive)
+  rate-limit or quota answer within a sliding day: every deployment on the
+  credential SHALL be parked for one day, after which it reopens without an
+  operator, and the count SHALL restart.
+- Each trip SHALL write one line to stderr naming the credential and the
+  reason, for host alerting.
+
+- The trip file SHALL be the authority while it exists, whoever wrote it:
+  routing SHALL refuse the credential in every executor (including one
+  loaded before the trip), the admin API SHALL refuse to re-enable it with
+  409 `credential_tripped` naming the reload step (and the file only when
+  the guard names a `trip_file`), and startup SHALL NOT contact the credential's
+  OAuth token endpoint, so a revoked account cannot block the gateway.
+- Errors inside an already committed stream SHALL count the same way: a
+  rate-limit or quota failure toward the soft trip, a fatal auth answer or
+  account warning toward the hard trip. A fatal auth answer from a deployment
+  that has expired SHALL NOT trip the account, inside a stream or not.
+
+Config SHALL reject `trip_429s = 0` and an empty `trip_file`.
+
+#### Scenario: A 403 trips the account across a restart
+
+WHEN an owned-subscription leg returns 403 and the guard names a `trip_file`
+THEN no key reaches any model on that credential, a gateway restarted from
+the same config still refuses it without an upstream call, and after the
+file is removed a restarted gateway serves it again.
+
+#### Scenario: An ordinary bad request is not an account signal
+
+WHEN an owned-subscription leg returns 400 for an unsupported parameter
+THEN the credential stays enabled and no trip file is written.
+
+#### Scenario: A quoted request value is not an account warning
+
+WHEN an owned-subscription leg returns 400 with
+`Unsupported parameter: 'banned_tools'`
+THEN the credential stays enabled and no trip file is written.
+
+#### Scenario: Firewall markup is not an account warning
+
+WHEN an owned-subscription leg returns a transient HTML firewall/WAF 403
+page whose markup mentions a rule violation or terms of service
+THEN the credential stays enabled and no trip file is written.
+
+#### Scenario: A trip without a trip file
+
+WHEN a guard names no `trip_file`, its account trips, and an operator posts
+`{"disabled": false}` for the credential
+THEN the admin API answers 409 naming a reload or restart and no file.
+
+#### Scenario: Three rate limits within a day
+
+WHEN an owned subscription returns its third 429 within a day
+THEN every model on the credential is refused without an upstream call for a
+day, no trip file is written, and the account then serves again.
+
+#### Scenario: A revoked tripped account does not block startup
+
+WHEN an owned subscription's trip file exists and its token endpoint refuses
+every request
+THEN the gateway starts without calling the token endpoint, and the account's
+models are refused without an upstream call.
+
+#### Scenario: The admin API cannot reopen a tripped account
+
+WHEN the trip file exists and an operator posts `{"disabled": false}` for the
+credential
+THEN the admin API answers 409 and routing still refuses the credential.
+
+#### Scenario: Limits inside committed streams
+
+WHEN three streams on an owned subscription each commit text and then fail
+with `usage_limit_reached` within a day
+THEN every model on the credential is refused for a day.
+
+#### Scenario: Rate limits spread over more than a day
+
+WHEN three 429s arrive more than a day apart from the first
+THEN the account is parked only until each `Retry-After`.
+
+### Requirement: Codex plan usage limits
+
+A 429 whose error `type` or `code` is `usage_limit_reached` (the ChatGPT Codex
+backend's spent 5-hour or weekly plan window) SHALL be classified as quota
+exhaustion, parked until the error's `resets_at` (unix seconds) when it lies
+in the future and within the reset-hint cap, else until a retry hint or the
+cooldown policy's estimate.
+The same value inside a Responses stream's `response.failed` event, in
+either `code` or `type`, SHALL be classified the same way.

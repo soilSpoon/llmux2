@@ -245,6 +245,7 @@ impl AcpAgent {
             .get(&dep.credential)
             .ok_or(UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             })?;
         let body: Value =
             serde_json::from_slice(&req.body).map_err(|_| UpstreamError::BadRequest {
@@ -363,6 +364,7 @@ impl ProviderAdapter for AcpAgent {
     ) -> Result<GatewayResponse, UpstreamError> {
         Err(UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         })
     }
 
@@ -418,6 +420,7 @@ mod tests {
             UpstreamError::StreamBroken { bytes_sent: 0 },
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             },
         ] {
             assert!(!reusable_after(&err), "{err}");

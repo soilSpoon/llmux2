@@ -360,13 +360,17 @@ fn stream_error(
         .or_else(|| value.get("error"))
         .unwrap_or(value);
     let code = error["code"].as_str().unwrap_or("");
+    // The Codex backend may name a spent plan window in `type` alone.
+    let usage_limit = [code, error["type"].as_str().unwrap_or("")].contains(&"usage_limit_reached");
     if matches!(
         code,
         "subscription_sharing_usage_limit_exceeded" | "subscription_sharing_usage_unavailable"
     ) {
         return UpstreamError::QuotaExhausted { reset_at: None };
     }
-    let status = if matches!(code, "rate_limit_exceeded" | "insufficient_quota") {
+    // `usage_limit_reached` is the Codex backend's spent plan window; as a
+    // 429 the shared classifier parks it until its `resets_at`.
+    let status = if usage_limit || matches!(code, "rate_limit_exceeded" | "insufficient_quota") {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         StatusCode::BAD_GATEWAY
@@ -504,6 +508,32 @@ fn chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_usage_limits_in_a_stream_are_quota_whichever_field_names_them() {
+        let reset = SystemTime::now() + Duration::from_secs(3_600);
+        let resets_at = reset
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for field in ["code", "type"] {
+            let event = json!({"type":"response.failed","response":{"error":{
+                field: "usage_limit_reached", "message": "limit", "resets_at": resets_at
+            }}});
+            assert!(
+                matches!(
+                    stream_error(
+                        &event,
+                        &HeaderMap::new(),
+                        SystemTime::now(),
+                        SystemTime::now(),
+                    ),
+                    UpstreamError::QuotaExhausted { reset_at: Some(_) }
+                ),
+                "{field}"
+            );
+        }
+    }
     use futures_util::FutureExt;
     use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
     use std::time::Duration;
@@ -754,12 +784,21 @@ mod tests {
             ),
             UpstreamError::RateLimited { retry_after: None }
         ));
-        assert!(matches!(
-            stream_error(&json!({"code":"server_error"}), &no_headers, now, now),
-            UpstreamError::Server {
-                status: StatusCode::BAD_GATEWAY
-            }
-        ));
+        let error = stream_error(
+            &json!({"code":"server_error","message":"upstream failed"}),
+            &no_headers,
+            now,
+            now,
+        );
+        let UpstreamError::Server { status, body } = error else {
+            panic!("non-quota stream error was not a server error");
+        };
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":{"code":"server_error","message":"upstream failed"}}),
+            "the upstream-owned error text must survive stream classification"
+        );
     }
 
     #[test]

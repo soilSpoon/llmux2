@@ -25,7 +25,7 @@ pub enum UpstreamError {
     #[error("context too long")]
     ContextLength,
     #[error("server error ({status})")]
-    Server { status: StatusCode },
+    Server { status: StatusCode, body: Bytes },
     #[error("timeout")]
     Timeout,
     #[error("connect error")]

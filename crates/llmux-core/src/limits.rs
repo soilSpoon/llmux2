@@ -589,7 +589,7 @@ impl Window {
 
     /// An owned subscription's per-minute, per-hour and per-day request
     /// ceilings: hard, sliding, and shared by every leg on the account.
-    pub fn for_subscription_guard(guard: SubscriptionGuard) -> Vec<Arc<Self>> {
+    pub fn for_subscription_guard(guard: &SubscriptionGuard) -> Vec<Arc<Self>> {
         [(guard.rpm, MINUTE), (guard.rph, HOUR), (guard.rpd, DAY)]
             .into_iter()
             .map(|(max, span)| {

@@ -391,7 +391,8 @@ mod tests {
                 _ => assert!(matches!(
                     result,
                     Err(UpstreamError::Server {
-                        status: StatusCode::BAD_GATEWAY
+                        status: StatusCode::BAD_GATEWAY,
+                        ..
                     })
                 )),
             }

@@ -1036,6 +1036,22 @@ fn classify_error_details(
         });
     // Morph's account-wide Ultra daily allowance refills at UTC midnight.
     let ultra_daily = [code, kind].contains(&"ultra_daily_budget_exceeded");
+    // The ChatGPT Codex backend reports a spent 5-hour or weekly plan window
+    // as `usage_limit_reached`, with the window's end in `resets_at` (unix
+    // seconds). A reset in the past or beyond the hint cap is not trusted.
+    let usage_limit = [code, kind].contains(&"usage_limit_reached");
+    let usage_reset = if usage_limit {
+        details["resets_at"]
+            .as_u64()
+            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .filter(|reset| {
+                reset
+                    .duration_since(now)
+                    .is_ok_and(|wait| !wait.is_zero() && wait <= MAX_RESET_HINT)
+            })
+    } else {
+        None
+    };
     // Monthly-plan providers say so in the message.
     let monthly = message.contains("monthly quota");
     // A plan without an API allowance can never serve: this leg is parked
@@ -1060,6 +1076,9 @@ fn classify_error_details(
                     .or_else(|| free_allowance.then(|| next_utc_monday(now))),
             }
         }
+        429 if usage_limit => UpstreamError::QuotaExhausted {
+            reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
+        },
         429 => UpstreamError::RateLimited { retry_after: wait },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -1072,7 +1091,10 @@ fn classify_error_details(
                 reset_at: quota_reset(now, false, false, wait_raw),
             }
         }
-        403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server { status },
+        403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
+            status,
+            body: Bytes::new(),
+        },
         403 => UpstreamError::Auth { refreshable: false },
         408 => UpstreamError::Timeout,
         400 if message.contains("pass a valid api key")
@@ -1091,7 +1113,7 @@ fn classify_error_details(
             UpstreamError::ContextLength
         }
         _ if is_model_not_found(status, details) => UpstreamError::ModelNotFound { status, body },
-        500..=599 => UpstreamError::Server { status },
+        500..=599 => UpstreamError::Server { status, body },
         400..=499 => UpstreamError::BadRequest { status, body },
         _ => bad_gateway(),
     }
@@ -1339,6 +1361,7 @@ fn explicit_error_status(error: &serde_json::Value) -> Option<StatusCode> {
 pub(crate) fn bad_gateway() -> UpstreamError {
     UpstreamError::Server {
         status: StatusCode::BAD_GATEWAY,
+        body: Bytes::new(),
     }
 }
 
@@ -1542,6 +1565,37 @@ mod tests {
     }
 
     #[test]
+    fn codex_usage_limit_is_a_spent_plan_window_until_its_reset() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        // The ChatGPT Codex backend's shape for a spent 5-hour or weekly window.
+        let body = br#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1018000}}"#;
+        assert!(matches!(
+            classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), Bytes::from_static(body), now),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == SystemTime::UNIX_EPOCH + Duration::from_secs(1_018_000)
+        ));
+        // Without a usable reset it is still a spent window, not a throttle;
+        // the cooldown policy picks the wait.
+        for body in [
+            r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#,
+            r#"{"error":{"type":"usage_limit_reached","message":"limit","resets_at":10}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        &HeaderMap::new(),
+                        Bytes::copy_from_slice(body.as_bytes()),
+                        now
+                    ),
+                    UpstreamError::QuotaExhausted { reset_at: None }
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn gemini_quota_details_distinguish_daily_limits_and_prefer_retry_info() {
         let now = SystemTime::UNIX_EPOCH;
         for (quota_id, delay, daily, wait) in [
@@ -1623,7 +1677,7 @@ mod tests {
         ] {
             assert!(matches!(
                 classify(403, body),
-                UpstreamError::Server { status } if status == StatusCode::FORBIDDEN
+                UpstreamError::Server { status, .. } if status == StatusCode::FORBIDDEN
             ));
         }
         for body in [r#"{"error":{"message":"forbidden"}}"#, "Forbidden", ""] {
@@ -1719,7 +1773,7 @@ mod tests {
             ));
             for status in [500, 503, 529, 599] {
                 assert!(
-                    matches!(classify(status, body), UpstreamError::Server { status: s } if s.as_u16() == status)
+                    matches!(classify(status, body), UpstreamError::Server { status: s, .. } if s.as_u16() == status)
                 );
             }
             for status in [400, 404, 413, 422] {
@@ -1730,7 +1784,8 @@ mod tests {
             assert!(matches!(
                 classify(302, body),
                 UpstreamError::Server {
-                    status: StatusCode::BAD_GATEWAY
+                    status: StatusCode::BAD_GATEWAY,
+                    ..
                 }
             ));
         }
@@ -2557,7 +2612,8 @@ mod tests {
             )
             .unwrap(),
             UpstreamError::Server {
-                status: StatusCode::BAD_GATEWAY
+                status: StatusCode::BAD_GATEWAY,
+                ..
             }
         ));
         assert!(matches!(

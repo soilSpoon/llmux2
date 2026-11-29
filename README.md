@@ -378,6 +378,33 @@ A 429 from an owned leg, including one inside a stream that already started,
 parks every leg on the account until `Retry-After`, or for the strike backoff
 (from `cooldown.default_ms`) when the provider sends none.
 
+Some answers speak about the account rather than the request. A 403, a failed
+token refresh, or an error body that mentions a deactivated, suspended or
+banned account, the terms of service, a violation, or suspicious activity
+disables the credential at once. Only the upstream's own words count: the
+error(s), message, detail, code and type fields, minus quoted text, so a rejected
+parameter or value that the upstream quotes back (`'banned_tools'`) cannot
+close the account. With `trip_file` set, the gateway records
+the trip there and the credential starts disabled on every load until an
+operator removes the file. `trip_429s` (default 3) rate limits within a day
+park the whole account for a day instead; that park lifts on its own. Both
+write one `llmux: owned subscription …` line to stderr for alerting. While the
+trip file exists, the admin API refuses to re-enable the credential (409) and
+startup does not contact its token endpoint. To reopen a tripped account,
+remove the file and then reload or restart. Without `trip_file` the trip
+lasts only until the next reload or restart, and the 409 says so.
+
+```toml
+[[subscription_guards]]
+credential = "my-subscription"
+concurrent = 1
+rpm = 3
+rph = 30
+rpd = 150
+trip_429s = 3
+trip_file = "/var/lib/llmux/my-subscription.tripped"
+```
+
 ## Credentials
 
 OpenAI-compatible deployments can explicitly opt into anonymous access with

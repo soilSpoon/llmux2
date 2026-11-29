@@ -5,6 +5,7 @@ mod limits;
 mod machine;
 mod request_log;
 mod stats;
+mod trip;
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+pub use trip::TripRecovery;
 
 /// A rejected request body may be repaired and resent to the same deployment
 /// at most this many times (one per removable field).
@@ -135,6 +137,8 @@ struct Binding {
     observed: ObservedSlot,
     /// Other routes on the same credential, cooled together when its quota runs out.
     key_peers: Arc<[Arc<DeploymentLimits>]>,
+    /// Account-safety trips when the credential is an owned subscription.
+    trip: Option<Arc<trip::AccountTrip>>,
     stats: Option<Arc<AttemptStats>>,
 }
 
@@ -188,6 +192,12 @@ impl Binding {
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
+    /// Disabled by config or the admin API, or closed by an account trip.
+    fn closed(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+            || self.trip.as_ref().is_some_and(|trip| trip.is_tripped())
+    }
+
     fn skip_reason(
         &self,
         support: Support,
@@ -195,7 +205,7 @@ impl Binding {
         output_fits: bool,
         expires_at: Option<SystemTime>,
     ) -> Option<SkipReason> {
-        if self.disabled.load(Ordering::Relaxed) {
+        if self.closed() {
             Some(SkipReason::Disabled)
         } else if self.budget_parked_until(SystemTime::now()).is_some() {
             Some(SkipReason::BudgetParked)
@@ -251,6 +261,8 @@ pub struct Executor {
     /// Credentials an admin explicitly re-enabled since this executor was
     /// built. Kept apart from the routing flag, which auth failures also set.
     admin_enabled: HashMap<Arc<str>, AtomicBool>,
+    /// Account trips of owned subscriptions, by credential id.
+    trips: HashMap<Arc<str>, Arc<trip::AccountTrip>>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
@@ -466,12 +478,31 @@ impl Executor {
                 (
                     id.clone(),
                     (
-                        Window::for_subscription_guard(*guard),
+                        Window::for_subscription_guard(guard),
                         Arc::new(Gate::new(guard.concurrent)),
                     ),
                 )
             })
             .collect();
+        let trips: HashMap<Arc<str>, Arc<trip::AccountTrip>> = cfg
+            .subscription_guards
+            .iter()
+            .map(|(id, guard)| {
+                (
+                    id.clone(),
+                    Arc::new(trip::AccountTrip::new(id.clone(), guard)),
+                )
+            })
+            .collect();
+        // A credential starts disabled when the config says so or when its
+        // owned subscription's trip file survives from an earlier trip.
+        let starts_disabled = |id: &Arc<str>| {
+            cfg.credential_disabled.contains(id)
+                || cfg
+                    .subscription_guards
+                    .get(id)
+                    .is_some_and(|guard| guard.tripped())
+        };
         let mut bindings = cfg
             .deployments
             .iter()
@@ -494,9 +525,7 @@ impl Executor {
                     |id| {
                         disabled
                             .entry(id.clone())
-                            .or_insert_with(|| {
-                                Arc::new(AtomicBool::new(cfg.credential_disabled.contains(id)))
-                            })
+                            .or_insert_with(|| Arc::new(AtomicBool::new(starts_disabled(id))))
                             .clone()
                     },
                 );
@@ -516,6 +545,7 @@ impl Executor {
                     ),
                     observed: Self::observed_slot(&mut observed_slots, dep),
                     key_peers: Arc::default(),
+                    trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
                 })
             })
@@ -543,7 +573,7 @@ impl Executor {
         for id in credentials.keys() {
             disabled
                 .entry(id.clone())
-                .or_insert_with(|| Arc::new(AtomicBool::new(cfg.credential_disabled.contains(id))));
+                .or_insert_with(|| Arc::new(AtomicBool::new(starts_disabled(id))));
         }
 
         let orders = cfg
@@ -593,6 +623,7 @@ impl Executor {
                 .map(|id| (id.clone(), AtomicBool::new(false)))
                 .collect(),
             credentials: disabled,
+            trips,
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
@@ -627,7 +658,7 @@ impl Executor {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
-        if binding.disabled.load(Ordering::Relaxed)
+        if binding.closed()
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
@@ -683,6 +714,39 @@ impl Executor {
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
+    /// React to an answer from an owned subscription that speaks about the
+    /// account: trip it on a 403, a failed refresh or an account warning, and
+    /// park it for a day once its rate limits within a day reach the guard's
+    /// `trip_429s`.
+    fn account_signal(
+        &self,
+        trip: &trip::AccountTrip,
+        binding: &Binding,
+        dep: &Deployment,
+        outcome: Outcome,
+        result: &Result<GatewayResponse, GatewayError>,
+    ) {
+        let error = match result {
+            Err(GatewayError::Client(error)) => Some(error),
+            _ => None,
+        };
+        // An expired deployment's auth failure says nothing about the account.
+        let auth_fatal = outcome == Outcome::AuthFatal;
+        if trip.observe(&binding.disabled, error, auth_fatal, dep.expires_at) {
+            park_account(&binding.limits, &binding.key_peers);
+        }
+    }
+
+    /// How an owned subscription's credential closed by an account trip
+    /// reopens, or `None` when it is not tripped; the admin API must not
+    /// reopen it while the trip stands.
+    pub fn credential_tripped(&self, id: &str) -> Option<TripRecovery> {
+        self.trips
+            .get(id)
+            .filter(|trip| trip.is_tripped())
+            .map(|trip| trip.recovery())
+    }
+
     /// Enable or disable every deployment drawing on this credential.
     /// Returns false for unknown credential ids.
     pub fn set_credential_disabled(&self, id: &str, disabled: bool) -> bool {
@@ -712,7 +776,7 @@ impl Executor {
                             &model.name,
                             dep,
                             stats::LiveState {
-                                disabled: binding.disabled.load(Ordering::Relaxed),
+                                disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
                                 cooldown_ms: binding
                                     .limits
@@ -930,7 +994,7 @@ impl Executor {
                 // Legs routing can never use for this request do not define
                 // its context limit: a parked leg, or a billed leg under
                 // free-only (truncating would not make either usable).
-                if binding.disabled.load(Ordering::Relaxed)
+                if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || (req.free_only && dep.billing == Billing::Billed)
                     || binding.limits.not_provisioned()
@@ -1322,7 +1386,12 @@ impl Executor {
                             });
                         }
                         Effect::Abort => {
-                            return result.map(|_| unreachable!("abort follows an error"))
+                            // A request-level refusal can still carry an
+                            // account warning on an owned subscription.
+                            if let Some(trip) = &binding.trip {
+                                self.account_signal(trip, binding, dep, Outcome::Fatal, &result);
+                            }
+                            return result.map(|_| unreachable!("abort follows an error"));
                         }
                         Effect::Refresh => {
                             drop(permit.take());
@@ -1350,6 +1419,9 @@ impl Executor {
                             stop_groups,
                         } => {
                             drop(permit.take());
+                            if let Some(trip) = &binding.trip {
+                                self.account_signal(trip, binding, dep, outcome, &result);
+                            }
                             match (outcome, result) {
                                 (Outcome::AuthFatal, _) => {
                                     // An expired deployment must not poison the
@@ -1439,7 +1511,7 @@ impl Executor {
             })
             .map(|idx| &self.bindings[index(*idx)])
             .filter(|binding| {
-                !binding.disabled.load(Ordering::Relaxed)
+                !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
@@ -1603,9 +1675,14 @@ impl Executor {
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
+                        binding
+                            .trip
+                            .clone()
+                            .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, observed, key_peers, mut idle) = state?;
+                        let (mut events, stats, limits, observed, key_peers, mut idle, trip) =
+                            state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
                         idle.as_mut().reset(Instant::now() + idle_timeout);
@@ -1614,7 +1691,7 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, observed, key_peers, idle)),
+                                        Some((events, stats, limits, observed, key_peers, idle, trip)),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1645,6 +1722,15 @@ impl Executor {
                             }
                             _ => {}
                         }
+                        // A committed stream's failure still speaks about an
+                        // owned subscription's account.
+                        if let Some((trip, disabled, expires_at)) = &trip {
+                            let auth_fatal =
+                                matches!(error, UpstreamError::Auth { refreshable: false });
+                            if trip.observe(disabled, Some(&error), auth_fatal, *expires_at) {
+                                park_account(&limits, &key_peers);
+                            }
+                        }
                         Some((Err(error), None))
                     },
                 );
@@ -1654,6 +1740,7 @@ impl Executor {
             }
             _ => Err(GatewayError::Client(UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             })),
         };
         response
@@ -1710,6 +1797,14 @@ fn rate_limited(
         park_credential(limits, peers, retry_after, default, max, quota_max);
     } else {
         limits.limited(retry_after, default, max);
+    }
+}
+
+/// Park every leg on an owned subscription's account for a day.
+fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
+    limits.cool_down_credential(trip::DAY);
+    for peer in peers {
+        peer.cool_down_credential(trip::DAY);
     }
 }
 
