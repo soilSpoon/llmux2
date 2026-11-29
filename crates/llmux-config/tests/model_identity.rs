@@ -50,6 +50,7 @@ fn punctuation_case_and_namespace_spellings_are_the_same_version() {
     }
     assert_allowed("4-1-flash", "4.1-flash");
     assert_allowed("openrouter/mistralai/mistral-large-4-0", "mistral-large-4");
+    assert_allowed("deepseek-r1-05-28", "deepseek/deepseek-r1-0528");
 }
 
 #[test]
@@ -70,6 +71,7 @@ fn anthropic_family_mismatch_is_rejected() {
         ("claude-haiku-5.5", "anthropic/claude-sonnet-5-5"),
         ("claude-sonnet-5.5", "claude-opus-5-5"),
         ("claude-fable-5.1", "claude-opus-5-1-thinking"),
+        ("claude-3-haiku", "claude-3-opus-20240229"),
     ] {
         assert_rejected(canonical, upstream);
     }
@@ -82,6 +84,7 @@ fn same_version_serving_variants_are_allowed() {
         ("claude-opus-5.5", "claude-opus-5-5-high"),
         ("claude-fable-5.1", "claude-fable-5-1-thinking"),
         ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("claude-3-haiku", "claude-3-haiku-20240307"),
         ("claude-sonnet-4.5-low", "claude-sonnet-4-5-high"),
     ] {
         assert_allowed(canonical, upstream);

@@ -33,11 +33,15 @@ spellings such as `deepseek-v4.1-flash` and
 `nvidia/DeepSeek-V4-1-Flash-NVFP4` carry the same family and version evidence.
 When both names yield interpretable evidence, different family tokens (for
 example `claude-haiku` versus `claude-sonnet`) or different numeric versions
-(for example `4-5` versus `4.6`) SHALL be rejected. Same-version upstream IDs
-whose trailing serving variant is `-low`, `-high`, or `-thinking` MAY serve.
-Opaque, abbreviated, or incomplete IDs that do not yield comparable evidence
-SHALL remain accepted rather than being forced to fail; the guard disproves
-explicit mismatches but does not prove exact SKU or variant identity.
+(for example `4-5` versus `4.6`) SHALL be rejected. Claude tier tokens such as
+`haiku`, `sonnet`, `opus`, and `fable` are family evidence whether they appear
+before or after the numeric version. Recognizable release-date suffixes, whether
+split (`r1-05-28`) or compact (`r1-0528`), SHALL NOT be consumed as numeric
+minor versions. Same-version upstream IDs whose trailing serving variant is
+`-low`, `-high`, or `-thinking` MAY serve. Opaque, abbreviated, or incomplete
+IDs that do not yield comparable evidence SHALL remain accepted rather than
+being forced to fail; the guard disproves explicit mismatches but does not
+prove exact SKU or variant identity.
 
 #### Scenario: Punctuation-only spelling is the same version
 
@@ -57,6 +61,19 @@ WHEN canonical `claude-haiku-5.5` maps a deployment whose upstream ID is
 `claude-sonnet-5-5`
 THEN config validation rejects the config even though the numeric versions
 match.
+
+#### Scenario: Version-first Claude tier mismatch rejected
+
+WHEN canonical `claude-3-haiku` maps a deployment whose upstream ID is
+`claude-3-opus-20240229`
+THEN config validation rejects the config even though both numeric versions are
+3.
+
+#### Scenario: Split and compact release dates are equivalent
+
+WHEN canonical `deepseek-r1-05-28` maps a deployment whose upstream ID is
+`deepseek/deepseek-r1-0528`
+THEN config validation accepts the deployment.
 
 #### Scenario: Same-version serving variant accepted
 

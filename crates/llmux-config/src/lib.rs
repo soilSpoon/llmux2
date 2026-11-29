@@ -1330,6 +1330,7 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
 struct ModelIdentity {
     family: Vec<String>,
     version: Vec<u64>,
+    claude_tier: Option<String>,
 }
 
 fn model_identity_mismatch(canonical: &str, upstream: &str) -> Option<&'static str> {
@@ -1337,6 +1338,12 @@ fn model_identity_mismatch(canonical: &str, upstream: &str) -> Option<&'static s
     let upstream = parse_model_identity(upstream)?;
     let compatible = identity_families_compatible(&canonical.family, &upstream.family);
     if compatible || canonical.family.is_empty() || upstream.family.is_empty() {
+        if canonical.claude_tier.is_some()
+            && upstream.claude_tier.is_some()
+            && canonical.claude_tier != upstream.claude_tier
+        {
+            return Some("different model families");
+        }
         if canonical.version != upstream.version {
             return Some("different numeric model versions");
         }
@@ -1355,6 +1362,7 @@ fn parse_model_identity(raw: &str) -> Option<ModelIdentity> {
         if tokens
             .get(index + 1)
             .is_some_and(|token| identity_version_component(token))
+            && !identity_split_date_suffix(&tokens, index)
         {
             version.push(tokens[index + 1].parse().ok()?);
         }
@@ -1365,7 +1373,21 @@ fn parse_model_identity(raw: &str) -> Option<ModelIdentity> {
         if !matches!(prefix.as_str(), "" | "v" | "m" | "k") {
             family.push(prefix);
         }
-        return Some(ModelIdentity { family, version });
+        let claude_tier = tokens
+            .iter()
+            .any(|token| token == "claude")
+            .then(|| {
+                tokens
+                    .iter()
+                    .find(|token| identity_claude_tier(token))
+                    .cloned()
+            })
+            .flatten();
+        return Some(ModelIdentity {
+            family,
+            version,
+            claude_tier,
+        });
     }
     None
 }
@@ -1406,6 +1428,26 @@ fn identity_version_start(token: &str) -> Option<(String, u64)> {
 
 fn identity_version_component(token: &str) -> bool {
     !token.is_empty() && token.len() <= 2 && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn identity_split_date_suffix(tokens: &[String], version_index: usize) -> bool {
+    let Some(month) = tokens.get(version_index + 1) else {
+        return false;
+    };
+    let Some(day) = tokens.get(version_index + 2) else {
+        return false;
+    };
+    month.len() == 2
+        && month.starts_with('0')
+        && day.len() == 2
+        && month
+            .parse::<u64>()
+            .is_ok_and(|month| (1..=12).contains(&month))
+        && day.parse::<u64>().is_ok_and(|day| (1..=31).contains(&day))
+}
+
+fn identity_claude_tier(token: &str) -> bool {
+    matches!(token, "haiku" | "sonnet" | "opus" | "fable")
 }
 
 fn identity_families_compatible(canonical: &[String], upstream: &[String]) -> bool {
