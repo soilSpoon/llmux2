@@ -1,0 +1,239 @@
+//! Conservative model identity comparison between a canonical model name and a
+//! deployment's `upstream_model`.
+//!
+//! Both names are normalized (ASCII case, `/` namespace, `:` tag, and
+//! `-`/`_`/`.` separators), then split into three kinds of evidence:
+//!
+//! - the numeric version run (every component, trailing `.0` ignored),
+//! - identity tokens (family, SKU, vendor, and packaging words), and
+//! - ignored tokens: the serving-variant allowlist [`SERVING_VARIANTS`],
+//!   all-digit release metadata (compact or split dates, snapshot numbers),
+//!   `v<N>` revision tags after the version run, and the `free` pricing tag.
+//!
+//! The names conflict when any version component differs, when each side has
+//! an identity token the other lacks (`scout` vs `maverick`, `deepseek` vs
+//! `qwen`), or when a token from [`SKU_TOKENS`] appears on only one side
+//! (`flash` vs `flash-vision`, `codex` vs `codex-max`). An unknown token on
+//! only one side, such as a vendor prefix (`runcrate-`, `deepseek-ai`) or a
+//! packaging word (`preview`, `instruct`, `fp8`), is not explicit evidence of
+//! another model and is accepted.
+//!
+//! A name without a version token yields no comparable evidence (opaque or
+//! incomplete) and is not judged, except that differing Claude tier tokens
+//! always conflict.
+
+use std::collections::BTreeSet;
+
+/// Trailing serving variants that may differ between canonical and upstream
+/// names of the same model. Nothing else is ignored.
+pub const SERVING_VARIANTS: [&str; 3] = ["low", "high", "thinking"];
+
+/// Words that name a distinct model tier, size, modality, or line. One of
+/// these on only one side is an explicit SKU mismatch.
+pub const SKU_TOKENS: [&str; 32] = [
+    "haiku",
+    "sonnet",
+    "opus",
+    "fable",
+    "scout",
+    "maverick",
+    "behemoth",
+    "pro",
+    "flash",
+    "lite",
+    "mini",
+    "nano",
+    "max",
+    "plus",
+    "ultra",
+    "medium",
+    "small",
+    "large",
+    "tiny",
+    "micro",
+    "air",
+    "vision",
+    "vl",
+    "omni",
+    "audio",
+    "image",
+    "coder",
+    "codex",
+    "embed",
+    "embedding",
+    "reasoner",
+    "nemotron",
+];
+
+const CLAUDE_TIERS: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
+
+/// Why two names cannot be the same model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityConflict {
+    Version,
+    Family,
+}
+
+impl IdentityConflict {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Version => "different numeric model versions",
+            Self::Family => "different model families or SKUs",
+        }
+    }
+}
+
+/// Returns the explicit conflict between `canonical` and `upstream`, or `None`
+/// when they agree or either name is too opaque to compare.
+pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<IdentityConflict> {
+    let canonical = normalized_tokens(canonical);
+    let upstream = normalized_tokens(upstream);
+    if claude_tier_conflict(&canonical, &upstream) {
+        return Some(IdentityConflict::Family);
+    }
+    let canonical = parse(&canonical)?;
+    let upstream = parse(&upstream)?;
+    if canonical.version != upstream.version {
+        return Some(IdentityConflict::Version);
+    }
+    let only_canonical: Vec<&String> = canonical.identity.difference(&upstream.identity).collect();
+    let only_upstream: Vec<&String> = upstream.identity.difference(&canonical.identity).collect();
+    let both_sides_differ = !only_canonical.is_empty() && !only_upstream.is_empty();
+    let one_sided_sku = only_canonical
+        .iter()
+        .chain(&only_upstream)
+        .any(|token| SKU_TOKENS.contains(&token.as_str()));
+    (both_sides_differ || one_sided_sku).then_some(IdentityConflict::Family)
+}
+
+struct Identity {
+    version: Vec<u64>,
+    identity: BTreeSet<String>,
+}
+
+fn normalized_tokens(raw: &str) -> Vec<String> {
+    let leaf = raw.trim().rsplit('/').next().unwrap_or_default();
+    let leaf = leaf.split(':').next().unwrap_or_default();
+    leaf.split(['-', '_', '.'])
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn parse(tokens: &[String]) -> Option<Identity> {
+    let start = tokens
+        .iter()
+        .position(|token| version_start(token).is_some())?;
+    let (prefix, major) = version_start(&tokens[start])?;
+    let mut version = vec![major];
+    let mut end = start + 1;
+    while end < tokens.len() && version_component(&tokens[end]) && !split_date_at(tokens, end) {
+        version.push(tokens[end].parse().ok()?);
+        end += 1;
+    }
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
+    let mut identity: BTreeSet<String> = tokens[..start]
+        .iter()
+        .chain(&tokens[end..])
+        .filter(|token| !is_ignored(token))
+        .cloned()
+        .collect();
+    if !matches!(prefix, "" | "v" | "m" | "k") {
+        identity.insert(prefix.to_owned());
+    }
+    Some(Identity { version, identity })
+}
+
+/// A token that opens a version run: a bare 1–2 digit number (`4`) or an
+/// alphabetic prefix followed by exactly one digit (`v4`, `r1`, `qwen3`).
+fn version_start(token: &str) -> Option<(&str, u64)> {
+    if version_component(token) {
+        return token.parse().ok().map(|value| ("", value));
+    }
+    let digits = token.bytes().rev().take_while(u8::is_ascii_digit).count();
+    if digits != 1 || digits == token.len() {
+        return None;
+    }
+    let (prefix, digit) = token.split_at(token.len() - 1);
+    if !prefix.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    digit.parse().ok().map(|value| (prefix, value))
+}
+
+fn version_component(token: &str) -> bool {
+    (1..=2).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `MM-DD` release date at `index` that ends the numeric run, e.g. the
+/// `05-28` in `deepseek-r1-05-28`.
+fn split_date_at(tokens: &[String], index: usize) -> bool {
+    let (Some(month), Some(day)) = (tokens.get(index), tokens.get(index + 1)) else {
+        return false;
+    };
+    let terminates = tokens
+        .get(index + 2)
+        .is_none_or(|next| !version_component(next));
+    terminates
+        && month.len() == 2
+        && day.len() == 2
+        && month.parse::<u64>().is_ok_and(|m| (1..=12).contains(&m))
+        && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+/// Serving variants, the `free` pricing tag, all-digit release metadata, and
+/// `v<N>` revision tags outside the version run.
+fn is_ignored(token: &str) -> bool {
+    SERVING_VARIANTS.contains(&token)
+        || token == "free"
+        || token.bytes().all(|byte| byte.is_ascii_digit())
+        || token
+            .strip_prefix('v')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn claude_tier(tokens: &[String]) -> Option<&str> {
+    if !tokens.iter().any(|token| token == "claude") {
+        return None;
+    }
+    tokens
+        .iter()
+        .map(String::as_str)
+        .find(|token| CLAUDE_TIERS.contains(token))
+}
+
+fn claude_tier_conflict(canonical: &[String], upstream: &[String]) -> bool {
+    matches!(
+        (claude_tier(canonical), claude_tier(upstream)),
+        (Some(a), Some(b)) if a != b
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_reasons_are_distinct() {
+        assert_ne!(
+            IdentityConflict::Version.reason(),
+            IdentityConflict::Family.reason()
+        );
+    }
+
+    #[test]
+    fn pure_function_matches_config_boundary_cases() {
+        assert_eq!(model_identity_conflict("4-1-flash", "4.1-flash"), None);
+        assert_eq!(
+            model_identity_conflict("4-5", "4.6"),
+            Some(IdentityConflict::Version)
+        );
+        assert_eq!(
+            model_identity_conflict("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+            Some(IdentityConflict::Family)
+        );
+        assert_eq!(model_identity_conflict("big-pickle", "big-pickle"), None);
+    }
+}

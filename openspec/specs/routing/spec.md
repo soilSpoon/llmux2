@@ -31,17 +31,26 @@ deployment's `upstream_model` before runtime. The comparison SHALL normalize
 ASCII case, `/` provider namespaces, `:` tags, and `-`/`_`/`.` punctuation so
 spellings such as `deepseek-v4.1-flash` and
 `nvidia/DeepSeek-V4-1-Flash-NVFP4` carry the same family and version evidence.
-When both names yield interpretable evidence, different family tokens (for
-example `claude-haiku` versus `claude-sonnet`) or different numeric versions
-(for example `4-5` versus `4.6`) SHALL be rejected. Claude tier tokens such as
-`haiku`, `sonnet`, `opus`, and `fable` are family evidence whether they appear
-before or after the numeric version. Recognizable release-date suffixes, whether
-split (`r1-05-28`) or compact (`r1-0528`), SHALL NOT be consumed as numeric
-minor versions. Same-version upstream IDs whose trailing serving variant is
-`-low`, `-high`, or `-thinking` MAY serve. Opaque, abbreviated, or incomplete
-IDs that do not yield comparable evidence SHALL remain accepted rather than
-being forced to fail; the guard disproves explicit mismatches but does not
-prove exact SKU or variant identity.
+When both names yield interpretable evidence, the comparison SHALL reject the
+deployment if any numeric version component differs after trailing `.0`
+components are dropped (for example `4-5` versus `4.6`, or `4.1.1` versus
+`4.1.2`). It SHALL also reject the deployment as a family/SKU mismatch when
+each name carries an identity token the other lacks, wherever the token
+appears (for example `llama-4-scout` versus `llama-4-maverick`, `flash` versus
+`pro`, or `deepseek` versus `qwen`), or when a known SKU token such as
+`vision`, `pro`, `flash`, `mini`, `max`, `medium`, `coder`, `codex`, or a Claude
+tier (`haiku`, `sonnet`, `opus`, `fable`) appears on only one side. Differing
+Claude tier tokens SHALL be rejected even when one name omits the version.
+Only these tokens SHALL be ignored: the serving variants `low`, `high`, and
+`thinking`; the `free` pricing tag; all-digit release metadata outside the
+version run, whether split (`r1-05-28`) or compact (`r1-0528`); and `v<N>`
+revision tags after the version run. An unknown token on only one side, such
+as a vendor prefix or a packaging word like `preview` or `instruct`, is not
+explicit evidence of another model and SHALL NOT by itself reject the
+deployment. Opaque, abbreviated, or incomplete IDs that do not yield
+comparable evidence SHALL remain accepted rather than being forced to fail;
+the guard disproves explicit mismatches but does not prove exact SKU or
+variant identity.
 
 #### Scenario: Punctuation-only spelling is the same version
 
@@ -80,6 +89,24 @@ THEN config validation accepts the deployment.
 WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
 `claude-sonnet-4-5-low`
 THEN config validation accepts the deployment.
+
+#### Scenario: Third version component compared
+
+WHEN canonical `deepseek-v4.1.1-flash` maps a deployment whose upstream ID is
+`deepseek-v4.1.2-flash`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Post-version SKU mismatch rejected
+
+WHEN canonical `llama-4-scout-17b-16e-instruct` maps a deployment whose
+upstream ID is `@cf/meta/llama-4-maverick-17b-16e-instruct`
+THEN config validation rejects the config even though both versions are 4.
+
+#### Scenario: One-sided SKU token rejected
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
+`deepseek-vision-v4.1-flash`
+THEN config validation rejects the config.
 
 #### Scenario: Opaque upstream alias not judged
 

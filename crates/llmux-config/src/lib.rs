@@ -1,5 +1,9 @@
 //! Parse and validate an immutable MVP routing configuration.
 
+mod model_identity;
+
+pub use model_identity::{model_identity_conflict, IdentityConflict, SERVING_VARIANTS, SKU_TOKENS};
+
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
@@ -1015,10 +1019,11 @@ impl RawConfig {
                     ));
                 }
                 if !is_catch_all {
-                    if let Some(reason) = model_identity_mismatch(&name, &dep.upstream_model) {
+                    if let Some(conflict) = model_identity_conflict(&name, &dep.upstream_model) {
                         return Err(invalid(&format!(
-                            "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({reason})",
-                            dep.upstream_model
+                            "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({})",
+                            dep.upstream_model,
+                            conflict.reason()
                         )));
                     }
                 }
@@ -1325,139 +1330,6 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
         return Err(invalid("timeouts must be 1 through 86400000 milliseconds"));
     }
     Ok(Duration::from_millis(ms))
-}
-
-struct ModelIdentity {
-    family: Vec<String>,
-    version: Vec<u64>,
-    claude_tier: Option<String>,
-}
-
-fn model_identity_mismatch(canonical: &str, upstream: &str) -> Option<&'static str> {
-    let canonical = parse_model_identity(canonical)?;
-    let upstream = parse_model_identity(upstream)?;
-    let compatible = identity_families_compatible(&canonical.family, &upstream.family);
-    if compatible || canonical.family.is_empty() || upstream.family.is_empty() {
-        if canonical.claude_tier.is_some()
-            && upstream.claude_tier.is_some()
-            && canonical.claude_tier != upstream.claude_tier
-        {
-            return Some("different model families");
-        }
-        if canonical.version != upstream.version {
-            return Some("different numeric model versions");
-        }
-        return None;
-    }
-    Some("different model families")
-}
-
-fn parse_model_identity(raw: &str) -> Option<ModelIdentity> {
-    let tokens = normalized_identity_tokens(raw);
-    for (index, token) in tokens.iter().enumerate() {
-        let Some((prefix, major)) = identity_version_start(token) else {
-            continue;
-        };
-        let mut version = vec![major];
-        if tokens
-            .get(index + 1)
-            .is_some_and(|token| identity_version_component(token))
-            && !identity_split_date_suffix(&tokens, index)
-        {
-            version.push(tokens[index + 1].parse().ok()?);
-        }
-        while version.len() > 1 && version.last() == Some(&0) {
-            version.pop();
-        }
-        let mut family: Vec<String> = tokens[..index].to_vec();
-        if !matches!(prefix.as_str(), "" | "v" | "m" | "k") {
-            family.push(prefix);
-        }
-        let claude_tier = tokens
-            .iter()
-            .any(|token| token == "claude")
-            .then(|| {
-                tokens
-                    .iter()
-                    .find(|token| identity_claude_tier(token))
-                    .cloned()
-            })
-            .flatten();
-        return Some(ModelIdentity {
-            family,
-            version,
-            claude_tier,
-        });
-    }
-    None
-}
-
-fn normalized_identity_tokens(raw: &str) -> Vec<String> {
-    let leaf = raw.trim().rsplit('/').next().unwrap_or_default();
-    let leaf = leaf.split(':').next().unwrap_or_default();
-    leaf.split(['-', '_', '.'])
-        .filter(|token| !token.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-fn identity_version_start(token: &str) -> Option<(String, u64)> {
-    if token.bytes().all(|byte| byte.is_ascii_digit()) {
-        if token.len() <= 2 {
-            return token.parse().ok().map(|value| (String::new(), value));
-        }
-        return None;
-    }
-    let digit_len = token
-        .bytes()
-        .rev()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if digit_len != 1 || digit_len == token.len() {
-        return None;
-    }
-    let prefix = &token[..token.len() - digit_len];
-    if !prefix.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-        return None;
-    }
-    token[token.len() - digit_len..]
-        .parse()
-        .ok()
-        .map(|value| (prefix.to_owned(), value))
-}
-
-fn identity_version_component(token: &str) -> bool {
-    !token.is_empty() && token.len() <= 2 && token.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn identity_split_date_suffix(tokens: &[String], version_index: usize) -> bool {
-    let Some(month) = tokens.get(version_index + 1) else {
-        return false;
-    };
-    let Some(day) = tokens.get(version_index + 2) else {
-        return false;
-    };
-    month.len() == 2
-        && day.len() == 2
-        && month
-            .parse::<u64>()
-            .is_ok_and(|month| (1..=12).contains(&month))
-        && day.parse::<u64>().is_ok_and(|day| (1..=31).contains(&day))
-}
-
-fn identity_claude_tier(token: &str) -> bool {
-    matches!(token, "haiku" | "sonnet" | "opus" | "fable")
-}
-
-fn identity_families_compatible(canonical: &[String], upstream: &[String]) -> bool {
-    if canonical.is_empty() || upstream.is_empty() {
-        return canonical.is_empty() && upstream.is_empty();
-    }
-    identity_family_subset(canonical, upstream) || identity_family_subset(upstream, canonical)
-}
-
-fn identity_family_subset(longer: &[String], shorter: &[String]) -> bool {
-    longer.len() >= shorter.len() && shorter.iter().all(|token| longer.contains(token))
 }
 
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {

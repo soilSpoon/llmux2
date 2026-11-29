@@ -172,3 +172,24 @@ fn serving_variant_allowlist_is_exact() {
 fn claude_tier_mismatch_without_version_is_rejected() {
     assert_rejected("claude-sonnet", "claude-opus-4-6");
 }
+
+// Vendor prefixes and packaging words on one side only are not evidence of a
+// different model; production canonical rows rely on this.
+#[test]
+fn one_sided_vendor_and_packaging_tokens_are_not_judged() {
+    for (canonical, upstream) in [
+        ("runcrate-glm-5.3-flash", "zai-org/GLM-5.3-Flash"),
+        ("llama-3.3-70b", "llama-3.3-70b-versatile"),
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1017-free",
+        ),
+        ("gemini-3-flash", "gemini-3-flash-preview"),
+        (
+            "morph-kimi-k3-abliterated",
+            "uniboshi/kimi-k3-abliterated-v1",
+        ),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
