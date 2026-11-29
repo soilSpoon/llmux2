@@ -21,13 +21,23 @@ const FREE_PROVIDERS: &[&str] = &["aihorde", "duckduckgo-web", "github-models"];
 /// allowances), reviewed free subsets (Kilo
 /// verified-free models, XPLabs free routes — billed XPLabs routes never
 /// reach this point — and Devin models the free-models list names), and
-/// custom provider legs only when --free-providers lists the provider-node id
-/// or the connection's host with recorded evidence. Workers legs bill
-/// wherever they appear: a custom provider node claiming the Cloudflare
-/// prefix shares the same capped account.
+/// legs --free-providers evidence names. A custom node matches by node id
+/// or host. A free plan on a builtin commercial provider (for example a
+/// Gemini API key on the free tier) is account state, so its evidence must
+/// name the export connection id: one free key never vouches for another key
+/// of the same provider or host. Workers legs bill unless the evidence names
+/// the Cloudflare account id in the leg's endpoint — Workers Free stops at
+/// the daily allocation instead of billing overage, and a node claiming the
+/// Cloudflare prefix or another account never proves that plan.
 pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> bool {
     if connection.policy == ModelPolicy::Workers {
-        return true;
+        return !workers_account(&connection.base_url).is_some_and(|account| {
+            evidence_free(
+                policy,
+                &[FreeEvidence::WorkersAccount(account.to_owned())],
+                model,
+            )
+        });
     }
     if connection.policy == ModelPolicy::DeepAiCode {
         if let Some(state) = &policy.deepai_code {
@@ -46,14 +56,14 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
         return false;
     }
     match &connection.provider {
-        ProviderIdentity::Custom(id) => policy.free_custom.as_ref().is_none_or(|free| {
-            let entries = [free.get(id.as_str()), free.get(&host(&connection.base_url))];
-            !entries.iter().any(|e| matches!(e, Some(None)))
-                && !entries
-                    .iter()
-                    .filter_map(|e| e.and_then(|m| m.as_ref()))
-                    .any(|models| models.contains(model))
-        }),
+        ProviderIdentity::Custom(id) => !evidence_free(
+            policy,
+            &[
+                FreeEvidence::Node(id.clone()),
+                FreeEvidence::Node(host(&connection.base_url)),
+            ],
+            model,
+        ),
         ProviderIdentity::Builtin(id) if id == "deepai-code" => policy
             .deepai_code
             .as_ref()
@@ -62,8 +72,59 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
             .devin_free
             .as_ref()
             .is_some_and(|free| free.contains(model)),
-        ProviderIdentity::Builtin(id) => !FREE_PROVIDERS.contains(&id.as_str()),
+        ProviderIdentity::Builtin(id) => {
+            !FREE_PROVIDERS.contains(&id.as_str())
+                && !evidence_free(
+                    policy,
+                    &[FreeEvidence::Connection(connection.source_id.clone())],
+                    model,
+                )
+        }
     }
+}
+
+/// The identity a `--free-providers` row vouches for. Each kind is its own
+/// namespace: a row only ever matches the identity type it names, so a
+/// provider-node id or host never vouches for a builtin key whose connection
+/// id spells the same string, and a Workers account row never marks a custom
+/// node free.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FreeEvidence {
+    /// A custom provider-node id or connection host (`kind` omitted or
+    /// `"provider"`).
+    Node(String),
+    /// The export connection id of one builtin provider key
+    /// (`kind = "connection"`).
+    Connection(String),
+    /// A Cloudflare account id on Workers Free
+    /// (`kind = "workers-account"`).
+    WorkersAccount(String),
+}
+
+/// Whether `--free-providers` evidence for any of `keys` covers `model`:
+/// a whole-entry row, or a model list naming it.
+fn evidence_free(policy: &Policy, keys: &[FreeEvidence], model: &str) -> bool {
+    policy.free_custom.as_ref().is_some_and(|free| {
+        keys.iter()
+            .filter_map(|key| free.get(key))
+            .any(|entry| entry.as_ref().is_none_or(|models| models.contains(model)))
+    })
+}
+
+const WORKERS_PREFIX: &str = "https://api.cloudflare.com/client/v4/accounts/";
+
+/// The account id in a Workers AI endpoint
+/// (`https://api.cloudflare.com/client/v4/accounts/<id>/ai/v1`). Only that
+/// exact shape — the one `Policy::load` builds — names an account.
+fn workers_account(base_url: &str) -> Option<&str> {
+    base_url
+        .strip_prefix(WORKERS_PREFIX)?
+        .strip_suffix("/ai/v1")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn cloudflare_account_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(super) fn host(base_url: &str) -> String {
@@ -120,10 +181,10 @@ pub(super) struct Policy {
     pub openrouter_replacements: bool,
     pub morph_ultra: bool,
     pub devin_free: Option<HashSet<String>>,
-    /// Provider-node ids and connection hosts marked free by
-    /// `--free-providers`. A `None` model set marks the whole provider free;
-    /// a `Some` set marks only the listed upstream model ids free.
-    pub free_custom: Option<HashMap<String, Option<HashSet<String>>>>,
+    /// Identities marked free by `--free-providers`, keyed by evidence kind.
+    /// A `None` model set marks the whole identity free; a `Some` set marks
+    /// only the listed upstream model ids free.
+    pub free_custom: Option<HashMap<FreeEvidence, Option<HashSet<String>>>>,
     /// DeepAI Code discovery state (`--deepai-code-state`): its `free` set
     /// marks catalog ids free on the deepai-code connection.
     pub deepai_code: Option<crate::deepai_code::State>,
@@ -170,7 +231,7 @@ impl Policy {
             (Some(account), Some(token)) => {
                 let account = fs::read_to_string(account).map_err(|_| "could not read Cloudflare account ID file")?;
                 let account = account.trim();
-                if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !cloudflare_account_id(account) {
                     return Err("Cloudflare account ID must contain 32 hexadecimal characters".into());
                 }
                 Some(External { reference: reference(token)?, base_url: format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1") })
@@ -239,7 +300,7 @@ impl Policy {
                 let rows = rows
                     .as_array()
                     .ok_or("free-providers JSON must be an array")?;
-                let mut free = HashMap::<String, Option<HashSet<String>>>::new();
+                let mut free = HashMap::<FreeEvidence, Option<HashSet<String>>>::new();
                 for row in rows {
                     let provider = string(row, "provider");
                     let evidence = string(row, "evidence");
@@ -257,11 +318,30 @@ impl Policy {
                             "free-providers entry {provider} has an empty model"
                         ));
                     }
-                    let provider = provider
-                        .strip_prefix('[')
-                        .and_then(|p| p.strip_suffix(']'))
-                        .unwrap_or(provider)
-                        .to_owned();
+                    let provider = match row.get("kind").map(|kind| kind.as_str()) {
+                        None | Some(Some("provider")) => FreeEvidence::Node(
+                            provider
+                                .strip_prefix('[')
+                                .and_then(|p| p.strip_suffix(']'))
+                                .unwrap_or(provider)
+                                .to_owned(),
+                        ),
+                        Some(Some("connection")) => FreeEvidence::Connection(provider.to_owned()),
+                        Some(Some("workers-account")) if cloudflare_account_id(provider) => {
+                            FreeEvidence::WorkersAccount(provider.to_owned())
+                        }
+                        Some(Some("workers-account")) => {
+                            return Err(format!(
+                                "free-providers entry {provider} must be a 32-hex Cloudflare account id"
+                            ))
+                        }
+                        Some(_) => {
+                            return Err(format!(
+                                "free-providers entry {provider} has an unknown kind \
+                                 (expected provider, connection, or workers-account)"
+                            ))
+                        }
+                    };
                     if model.is_empty() {
                         free.insert(provider, None);
                     } else {
@@ -438,7 +518,7 @@ mod tests {
 
     fn options_policy(
         devin_free: Option<HashSet<String>>,
-        free_custom: Option<HashMap<String, Option<HashSet<String>>>>,
+        free_custom: Option<HashMap<FreeEvidence, Option<HashSet<String>>>>,
     ) -> Policy {
         Policy {
             workers: None,
@@ -461,7 +541,10 @@ mod tests {
         let builtin = |name: &str| ProviderIdentity::Builtin(name.into());
         let policy = options_policy(
             Some(HashSet::from(["devin-free-model".to_string()])),
-            Some(HashMap::from([("free-node".to_string(), None)])),
+            Some(HashMap::from([(
+                FreeEvidence::Node("free-node".into()),
+                None,
+            )])),
         );
 
         // A custom provider node claiming the Cloudflare prefix shares the
@@ -521,7 +604,10 @@ mod tests {
         ));
         let host_listed = options_policy(
             None,
-            Some(HashMap::from([("example.com".to_string(), None)])),
+            Some(HashMap::from([(
+                FreeEvidence::Node("example.com".into()),
+                None,
+            )])),
         );
         assert!(!billed(
             &connection(custom, ModelPolicy::Any),
@@ -536,6 +622,211 @@ mod tests {
         let mut xplabs = connection(builtin("anthropic"), ModelPolicy::Any);
         xplabs.base_url = crate::xplabs::BASE_URL.into();
         assert!(!billed(&xplabs, "m", &policy));
+    }
+
+    #[test]
+    fn free_plan_evidence_binds_to_one_builtin_key_or_workers_account() {
+        let on = |provider: &str, source: &str, policy: ModelPolicy, base_url: &str| {
+            let mut c = connection(ProviderIdentity::Builtin(provider.into()), policy);
+            c.source_id = source.into();
+            c.base_url = base_url.into();
+            c
+        };
+        let gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai";
+        let account = "0123456789abcdef0123456789abcdef";
+        let workers_url = format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1");
+        let other_url =
+            "https://api.cloudflare.com/client/v4/accounts/ffffffffffffffffffffffffffffffff/ai/v1";
+        let evidence = options_policy(
+            None,
+            Some(HashMap::from([
+                (
+                    FreeEvidence::Connection("free-key".into()),
+                    Some(HashSet::from(["gemini-3.1-flash-lite".to_string()])),
+                ),
+                (
+                    FreeEvidence::WorkersAccount(account.into()),
+                    Some(HashSet::from(["@cf/openai/gpt-oss-20b".to_string()])),
+                ),
+                (FreeEvidence::Connection("groq-free".into()), None),
+                // Provider-wide rows cannot vouch for an account's plan.
+                (FreeEvidence::Node("gemini".into()), None),
+                (
+                    FreeEvidence::Node("generativelanguage.googleapis.com".into()),
+                    None,
+                ),
+                (FreeEvidence::Node("api.cloudflare.com".into()), None),
+            ])),
+        );
+
+        // The listed free-tier key is free only for the models it names.
+        let free_key = on("gemini", "free-key", ModelPolicy::Any, gemini_url);
+        assert!(!billed(&free_key, "gemini-3.1-flash-lite", &evidence));
+        assert!(billed(&free_key, "gemini-3.1-pro-preview", &evidence));
+        // Another key of the same provider and host stays billed even though
+        // provider-id and host rows exist.
+        let paid_key = on("gemini", "paid-key", ModelPolicy::Any, gemini_url);
+        assert!(billed(&paid_key, "gemini-3.1-flash-lite", &evidence));
+        // A connection listed without a model is free as a whole.
+        let groq = on(
+            "groq",
+            "groq-free",
+            ModelPolicy::Any,
+            "https://api.groq.com/openai/v1",
+        );
+        assert!(!billed(&groq, "openai/gpt-oss-20b", &evidence));
+        assert!(billed(
+            &free_key,
+            "gemini-3.1-flash-lite",
+            &options_policy(None, None)
+        ));
+
+        // Workers legs are free only on the listed account and model.
+        let workers = on(
+            "workers-ai",
+            "workers-ai-opt-in",
+            ModelPolicy::Workers,
+            &workers_url,
+        );
+        assert!(!billed(&workers, "@cf/openai/gpt-oss-20b", &evidence));
+        assert!(billed(
+            &workers,
+            "@cf/meta/llama-3.1-8b-instruct",
+            &evidence
+        ));
+        let other = on(
+            "workers-ai",
+            "workers-ai-opt-in",
+            ModelPolicy::Workers,
+            other_url,
+        );
+        assert!(billed(&other, "@cf/openai/gpt-oss-20b", &evidence));
+        // A node id claiming the Cloudflare prefix never proves the plan.
+        let mut claimed = connection(
+            ProviderIdentity::Custom(account.into()),
+            ModelPolicy::Workers,
+        );
+        claimed.base_url = "https://example.com/v1".into();
+        assert!(billed(&claimed, "@cf/openai/gpt-oss-20b", &evidence));
+        assert!(billed(
+            &workers,
+            "@cf/openai/gpt-oss-20b",
+            &options_policy(None, None)
+        ));
+    }
+
+    /// Loads `rows` as a `--free-providers` file.
+    fn load_free(rows: Value) -> Result<Policy, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("free-providers.json");
+        fs::write(&path, rows.to_string()).unwrap();
+        Policy::load(&ImportOptions {
+            free_providers: Some(&path),
+            ..ImportOptions::default()
+        })
+    }
+
+    #[test]
+    fn free_evidence_never_crosses_identity_types() {
+        const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+        let gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai";
+        let workers_url = format!("https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/ai/v1");
+        let builtin = |source: &str, base_url: &str, policy: ModelPolicy| {
+            let mut c = connection(ProviderIdentity::Builtin("gemini".into()), policy);
+            c.source_id = source.into();
+            c.base_url = base_url.into();
+            c
+        };
+        let custom =
+            |node: &str| connection(ProviderIdentity::Custom(node.into()), ModelPolicy::Any);
+        let policy = load_free(json!([
+            // Provider-node rows (the default kind): node id or host.
+            {"provider": "gemini", "evidence": "e"},
+            {"provider": "generativelanguage.googleapis.com", "evidence": "e"},
+            {"provider": ACCOUNT, "evidence": "e"},
+            // Typed rows for one builtin key and one Workers account.
+            {"provider": "free-key", "kind": "connection", "evidence": "e"},
+            {"provider": "node-x", "kind": "connection", "evidence": "e"},
+            {"provider": "fedcba9876543210fedcba9876543210", "kind": "workers-account", "evidence": "e"},
+        ]))
+        .unwrap();
+
+        // Provider-id and host rows never vouch for a builtin key whose
+        // connection id happens to equal them.
+        assert!(billed(
+            &builtin("gemini", gemini_url, ModelPolicy::Any),
+            "m",
+            &policy
+        ));
+        assert!(billed(
+            &builtin(
+                "generativelanguage.googleapis.com",
+                gemini_url,
+                ModelPolicy::Any
+            ),
+            "m",
+            &policy
+        ));
+        // A node row never proves a Workers account's plan.
+        assert!(billed(
+            &builtin("workers-ai-opt-in", &workers_url, ModelPolicy::Workers),
+            "m",
+            &policy
+        ));
+        // Connection and account rows never mark a custom node free.
+        assert!(billed(&custom("node-x"), "m", &policy));
+        assert!(billed(
+            &custom("fedcba9876543210fedcba9876543210"),
+            "m",
+            &policy
+        ));
+        // Each typed row still covers its own identity.
+        assert!(!billed(
+            &builtin("free-key", gemini_url, ModelPolicy::Any),
+            "m",
+            &policy
+        ));
+        assert!(!billed(&custom("gemini"), "m", &policy));
+        assert!(!billed(
+            &builtin(
+                "workers-ai-opt-in",
+                "https://api.cloudflare.com/client/v4/accounts/fedcba9876543210fedcba9876543210/ai/v1",
+                ModelPolicy::Workers
+            ),
+            "m",
+            &policy
+        ));
+    }
+
+    #[test]
+    fn free_evidence_rejects_unknown_kinds_and_malformed_accounts() {
+        for row in [
+            json!({"provider": "k", "kind": "host", "evidence": "e"}),
+            json!({"provider": "k", "kind": "", "evidence": "e"}),
+            json!({"provider": "not-an-account", "kind": "workers-account", "evidence": "e"}),
+            json!({"provider": "0123456789ABCDEF0123456789ABCDEF0", "kind": "workers-account", "evidence": "e"}),
+        ] {
+            assert!(
+                load_free(json!([row])).is_err(),
+                "{row} must abort the import"
+            );
+        }
+    }
+
+    #[test]
+    fn workers_account_parses_only_the_workers_endpoint() {
+        assert_eq!(
+            workers_account("https://api.cloudflare.com/client/v4/accounts/abc/ai/v1"),
+            Some("abc")
+        );
+        for url in [
+            "https://api.cloudflare.com/client/v4/accounts/abc",
+            "https://api.cloudflare.com/client/v4/accounts/abc/ai",
+            "https://evil.example/client/v4/accounts/abc/ai/v1",
+            "https://api.cloudflare.com/client/v4/accounts//ai/v1",
+        ] {
+            assert_eq!(workers_account(url), None, "{url}");
+        }
     }
 
     #[test]

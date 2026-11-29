@@ -506,8 +506,15 @@ importer SHALL mark each emitted deployment `billing = "free"` or
 `"billed"` (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
 entry may also name one upstream `model` id, marking only that leg free on a
-mixed node — and commercial, quota-capped, and OmniRoute fallback legs are
-billed —
+mixed node; a builtin commercial provider's legs are free only when a
+`kind = "connection"` entry names that key's export connection id (a free
+plan is account state, so provider ids and hosts never vouch for it), and
+Workers AI legs only when a `kind = "workers-account"` entry names the
+Cloudflare account id in the leg's endpoint, since only that account's
+Workers Free plan rules out paid overage; entries without `kind` name
+provider-node ids or hosts, each kind matches only its own identity type, and
+an unknown kind aborts the import — and commercial,
+quota-capped, and OmniRoute fallback legs are otherwise billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
 `free` only when every non-fallback leg is free. Each `/v1/models` entry
@@ -810,6 +817,27 @@ free
 THEN its deployment carries the documented `quota` fields — or a
 `shared_quota` binding when the row's cap is one account allowance — so the
 gateway throttles the leg instead of learning the cap from a 429.
+
+#### Scenario: Free-plan evidence binds to one account
+
+WHEN `--free-providers` has a `kind = "connection"` entry naming a builtin
+key's export connection id with `model = "gemini-3.1-flash-lite"`, or a
+`kind = "workers-account"` entry naming a Cloudflare account id with a
+Workers AI model
+THEN only those legs on that key or account emit `billing = "free"`; other
+models, other keys of the same provider or host, other Cloudflare accounts,
+provider-id or host rows, and a node id claiming the Cloudflare prefix stay
+billed.
+
+#### Scenario: Free-plan evidence kinds never cross
+
+WHEN a `--free-providers` entry without `kind` names a string that equals a
+builtin key's export connection id or a Cloudflare account id, or a
+`connection` or `workers-account` entry names a string that equals a custom
+provider-node id
+THEN that leg stays `billing = "billed"`; and an entry with an unknown `kind`
+or a `workers-account` value that is not a 32-hex account id aborts the
+import.
 
 #### Scenario: Free variant marks itself
 
