@@ -21,13 +21,17 @@ const FREE_PROVIDERS: &[&str] = &["aihorde", "duckduckgo-web", "github-models"];
 /// allowances), reviewed free subsets (Kilo
 /// verified-free models, XPLabs free routes — billed XPLabs routes never
 /// reach this point — and Devin models the free-models list names), and
-/// custom provider legs only when --free-providers lists the provider-node id
-/// or the connection's host with recorded evidence. Workers legs bill
-/// wherever they appear: a custom provider node claiming the Cloudflare
-/// prefix shares the same capped account.
+/// legs --free-providers evidence names: a custom provider-node id, a builtin
+/// provider id, or the connection's host. A free plan on a commercial
+/// provider (for example a Gemini API key on the free tier) is account
+/// state, not provider identity, so only recorded evidence marks it free.
+/// Workers legs bill unless the evidence names the Workers API host: a node
+/// claiming the Cloudflare prefix shares the same capped account, and only
+/// the account's plan (Workers Free cannot overrun into paid usage) makes
+/// its free allocation free.
 pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> bool {
     if connection.policy == ModelPolicy::Workers {
-        return true;
+        return !evidence_free(policy, &[&host(&connection.base_url)], model);
     }
     if connection.policy == ModelPolicy::DeepAiCode {
         if let Some(state) = &policy.deepai_code {
@@ -46,14 +50,9 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
         return false;
     }
     match &connection.provider {
-        ProviderIdentity::Custom(id) => policy.free_custom.as_ref().is_none_or(|free| {
-            let entries = [free.get(id.as_str()), free.get(&host(&connection.base_url))];
-            !entries.iter().any(|e| matches!(e, Some(None)))
-                && !entries
-                    .iter()
-                    .filter_map(|e| e.and_then(|m| m.as_ref()))
-                    .any(|models| models.contains(model))
-        }),
+        ProviderIdentity::Custom(id) => {
+            !evidence_free(policy, &[id, &host(&connection.base_url)], model)
+        }
         ProviderIdentity::Builtin(id) if id == "deepai-code" => policy
             .deepai_code
             .as_ref()
@@ -62,8 +61,21 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
             .devin_free
             .as_ref()
             .is_some_and(|free| free.contains(model)),
-        ProviderIdentity::Builtin(id) => !FREE_PROVIDERS.contains(&id.as_str()),
+        ProviderIdentity::Builtin(id) => {
+            !FREE_PROVIDERS.contains(&id.as_str())
+                && !evidence_free(policy, &[id, &host(&connection.base_url)], model)
+        }
     }
+}
+
+/// Whether `--free-providers` evidence keyed on any of `keys` (provider id or
+/// host) covers `model`: a whole-provider entry, or a model list naming it.
+fn evidence_free(policy: &Policy, keys: &[&str], model: &str) -> bool {
+    policy.free_custom.as_ref().is_some_and(|free| {
+        keys.iter()
+            .filter_map(|key| free.get(*key))
+            .any(|entry| entry.as_ref().is_none_or(|models| models.contains(model)))
+    })
 }
 
 pub(super) fn host(base_url: &str) -> String {
@@ -536,6 +548,79 @@ mod tests {
         let mut xplabs = connection(builtin("anthropic"), ModelPolicy::Any);
         xplabs.base_url = crate::xplabs::BASE_URL.into();
         assert!(!billed(&xplabs, "m", &policy));
+    }
+
+    #[test]
+    fn free_provider_evidence_covers_builtin_and_workers_free_plans() {
+        let builtin = |name: &str| ProviderIdentity::Builtin(name.into());
+        let on = |provider: ProviderIdentity, policy: ModelPolicy, base_url: &str| {
+            let mut c = connection(provider, policy);
+            c.base_url = base_url.into();
+            c
+        };
+        let gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai";
+        let workers_url = "https://api.cloudflare.com/client/v4/accounts/abc/ai/v1";
+        let evidence = options_policy(
+            None,
+            Some(HashMap::from([
+                (
+                    "generativelanguage.googleapis.com".to_string(),
+                    Some(HashSet::from(["gemini-3.1-flash-lite".to_string()])),
+                ),
+                (
+                    "api.cloudflare.com".to_string(),
+                    Some(HashSet::from(["@cf/openai/gpt-oss-20b".to_string()])),
+                ),
+                ("groq".to_string(), None),
+                ("free-node".to_string(), None),
+            ])),
+        );
+
+        // A builtin keyed provider on a free plan (Gemini API free tier) is
+        // free only for the upstream models the evidence names.
+        let gemini = on(builtin("gemini"), ModelPolicy::Any, gemini_url);
+        assert!(!billed(&gemini, "gemini-3.1-flash-lite", &evidence));
+        assert!(billed(&gemini, "gemini-3.1-pro-preview", &evidence));
+        // A builtin provider id listed without a model is free as a whole.
+        let groq = on(
+            builtin("groq"),
+            ModelPolicy::Any,
+            "https://api.groq.com/openai/v1",
+        );
+        assert!(!billed(&groq, "openai/gpt-oss-20b", &evidence));
+        // Without evidence builtin commercial providers keep billing.
+        assert!(billed(
+            &gemini,
+            "gemini-3.1-flash-lite",
+            &options_policy(None, None)
+        ));
+
+        // Workers AI on a Workers Free account cannot bill: evidence naming
+        // the Workers host marks the listed free-allocation model free.
+        let workers = on(
+            ProviderIdentity::Custom("node".into()),
+            ModelPolicy::Workers,
+            workers_url,
+        );
+        assert!(!billed(&workers, "@cf/openai/gpt-oss-20b", &evidence));
+        assert!(billed(
+            &workers,
+            "@cf/meta/llama-3.1-8b-instruct",
+            &evidence
+        ));
+        // Only the account host proves the plan: a listed node id claiming
+        // the Cloudflare prefix still bills.
+        let claimed = on(
+            ProviderIdentity::Custom("free-node".into()),
+            ModelPolicy::Workers,
+            "https://example.com/v1",
+        );
+        assert!(billed(&claimed, "@cf/openai/gpt-oss-20b", &evidence));
+        assert!(billed(
+            &workers,
+            "@cf/openai/gpt-oss-20b",
+            &options_policy(None, None)
+        ));
     }
 
     #[test]

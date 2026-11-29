@@ -612,3 +612,13 @@ nonempty record of how the operator confirmed the provider is free (a plan
 or pricing page, or the account usage API). An entry missing either field
 aborts the import. Unlisted custom legs stay billed, so the sweep never
 spends on an unconfirmed credential.
+
+The same evidence covers a free plan on a builtin commercial provider: a free
+tier is account state, not provider identity, so a Gemini API key on the
+free tier stays billed until an entry names the provider id (`gemini`) or the
+host (`generativelanguage.googleapis.com`). Add `"model"` to scope the entry
+to the upstream model ids the free tier serves; other models on the same
+key stay billed. Workers AI legs bill unless an entry names the Workers API
+host `api.cloudflare.com` — evidence that the account is on Workers Free,
+which stops at the daily allocation instead of billing overage. A node id
+claiming the Cloudflare prefix never proves the plan.

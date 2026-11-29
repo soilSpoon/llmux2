@@ -411,8 +411,11 @@ importer SHALL mark each emitted deployment `billing = "free"` or
 `"billed"` (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
 entry may also name one upstream `model` id, marking only that leg free on a
-mixed node — and commercial, quota-capped, and OmniRoute fallback legs are
-billed —
+mixed node; the same evidence marks a builtin commercial provider's legs free
+when the account is on a free plan, and Workers AI legs free only when the
+entry names the Workers API host, since only the account's Workers Free plan
+rules out paid overage — and commercial, quota-capped, and OmniRoute
+fallback legs are otherwise billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
 `free` only when every non-fallback leg is free. Within each emitted model
@@ -521,6 +524,15 @@ free
 THEN its deployment carries the documented `quota` fields — or a
 `shared_quota` binding when the row's cap is one account allowance — so the
 gateway throttles the leg instead of learning the cap from a 429.
+
+#### Scenario: Free-plan evidence on builtin and Workers legs
+
+WHEN `--free-providers` names a builtin provider id or host (for example
+`generativelanguage.googleapis.com` with `model = "gemini-3.1-flash-lite"`)
+or names `api.cloudflare.com` with a Workers AI model
+THEN only the named legs emit `billing = "free"`; other models on the same
+key, Workers legs without host evidence, and a node id claiming the
+Cloudflare prefix stay billed.
 
 #### Scenario: Free variant marks itself
 
