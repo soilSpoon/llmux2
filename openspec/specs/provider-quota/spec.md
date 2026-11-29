@@ -207,7 +207,12 @@ stop all traffic to it. On any deployment whose credential has a
   refresh fails) on a deployment that has not expired, or an error body that
   speaks about the account (`deactivated`, `suspended`, `banned`,
   `terms of service`, `terms of use`, `violat…`, `suspicious activity`,
-  `unusual activity`, case-insensitive). The credential SHALL be disabled at
+  `unusual activity`, case-insensitive). Only the upstream's own words
+  SHALL count: a JSON body's `error`, `message`, `msg`, `detail`, `code`,
+  `type`, `reason` and `error_description` strings (a non-JSON body as a
+  whole), without spans quoted in `"…"`, `` `…` ``, or `'…'` (an apostrophe
+  inside a word does not quote), so a request value the upstream quotes back
+  cannot trip the account. The credential SHALL be disabled at
   once, and when the guard names a `trip_file` the gateway SHALL write it
   with the credential id, a fixed reason label, and a timestamp, never
   upstream text or credential material; the label SHALL be `auth_failure` or
@@ -227,7 +232,8 @@ stop all traffic to it. On any deployment whose credential has a
 - The trip file SHALL be the authority while it exists, whoever wrote it:
   routing SHALL refuse the credential in every executor (including one
   loaded before the trip), the admin API SHALL refuse to re-enable it with
-  409 `credential_tripped` naming the reload step, and startup SHALL NOT contact the credential's
+  409 `credential_tripped` naming the reload step (and the file only when
+  the guard names a `trip_file`), and startup SHALL NOT contact the credential's
   OAuth token endpoint, so a revoked account cannot block the gateway.
 - Errors inside an already committed stream SHALL count the same way: a
   rate-limit or quota failure toward the soft trip, a fatal auth answer or
@@ -247,6 +253,18 @@ file is removed a restarted gateway serves it again.
 
 WHEN an owned-subscription leg returns 400 for an unsupported parameter
 THEN the credential stays enabled and no trip file is written.
+
+#### Scenario: A quoted request value is not an account warning
+
+WHEN an owned-subscription leg returns 400 with
+`Unsupported parameter: 'banned_tools'`
+THEN the credential stays enabled and no trip file is written.
+
+#### Scenario: A trip without a trip file
+
+WHEN a guard names no `trip_file`, its account trips, and an operator posts
+`{"disabled": false}` for the credential
+THEN the admin API answers 409 naming a reload or restart and no file.
 
 #### Scenario: Three rate limits within a day
 

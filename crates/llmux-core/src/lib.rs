@@ -39,6 +39,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use thiserror::Error;
+pub use trip::TripRecovery;
 
 /// A rejected request body may be repaired and resent to the same deployment
 /// at most this many times (one per removable field).
@@ -613,10 +614,14 @@ impl Executor {
         }
     }
 
-    /// Whether an owned subscription's credential is closed by an account
-    /// trip; the admin API must not reopen it while the trip stands.
-    pub fn credential_tripped(&self, id: &str) -> bool {
-        self.trips.get(id).is_some_and(|trip| trip.is_tripped())
+    /// How an owned subscription's credential closed by an account trip
+    /// reopens, or `None` when it is not tripped; the admin API must not
+    /// reopen it while the trip stands.
+    pub fn credential_tripped(&self, id: &str) -> Option<TripRecovery> {
+        self.trips
+            .get(id)
+            .filter(|trip| trip.is_tripped())
+            .map(|trip| trip.recovery())
     }
 
     /// Enable or disable every deployment drawing on this credential.

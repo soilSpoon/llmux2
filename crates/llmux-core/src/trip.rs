@@ -40,9 +40,115 @@ const ACCOUNT_WARNINGS: [&str; 8] = [
     "unusual activity",
 ];
 
+/// Characters of each upstream string read for account warnings.
+const SCANNED_CHARS: usize = 4_096;
+
+/// Whether an error body speaks about the account. Only the upstream's own
+/// words count: the message-like fields of a JSON body (or the whole text of
+/// a non-JSON one), minus anything quoted, because upstreams quote a rejected
+/// request's parameters and values back and a buyer must not be able to close
+/// the owner's account by naming one.
 pub(crate) fn account_warning(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    ACCOUNT_WARNINGS.iter().any(|marker| text.contains(marker))
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let lossy;
+    let mut texts = Vec::new();
+    match &parsed {
+        Some(value) => spoken(value, &mut texts),
+        None => {
+            lossy = String::from_utf8_lossy(body);
+            texts.push(&*lossy);
+        }
+    }
+    texts.iter().any(|text| {
+        let text = unquoted(text).to_ascii_lowercase();
+        ACCOUNT_WARNINGS.iter().any(|marker| text.contains(marker))
+    })
+}
+
+/// Collect the strings an upstream writes itself. `param`, `loc` and other
+/// fields that name parts of the request are skipped.
+fn spoken<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| spoken(item, out)),
+        serde_json::Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(
+                    key.as_str(),
+                    "error"
+                        | "message"
+                        | "msg"
+                        | "detail"
+                        | "code"
+                        | "type"
+                        | "reason"
+                        | "error_description"
+                ) {
+                    spoken(value, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `text` without its quoted spans. `"…"` and `` `…` `` always quote; `'`
+/// quotes only when it opens after a non-word character and closes before
+/// one, so an apostrophe (`account's`) is ordinary text. Only the first
+/// [`SCANNED_CHARS`] characters are read, which bounds the quadratic worst
+/// case of many unclosed quotes; account warnings lead their message.
+fn unquoted(text: &str) -> String {
+    let chars: Vec<char> = text.chars().take(SCANNED_CHARS).collect();
+    let word = |at: usize| chars.get(at).is_some_and(|c| c.is_alphanumeric());
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let quote = chars[at];
+        let opens = match quote {
+            '"' | '`' => true,
+            '\'' => at == 0 || !word(at - 1),
+            _ => false,
+        };
+        let close = opens
+            .then(|| {
+                (at + 1..chars.len())
+                    .find(|&end| chars[end] == quote && (quote != '\'' || !word(end + 1)))
+            })
+            .flatten();
+        match close {
+            Some(end) => {
+                out.push(' ');
+                at = end + 1;
+            }
+            None => {
+                out.push(quote);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// What an operator does to reopen a tripped account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TripRecovery {
+    /// The guard keeps a trip file: remove it, then reload or restart.
+    RemoveFileThenReload,
+    /// No trip file is configured, so the trip lives only in this process:
+    /// a reload or restart reopens the account.
+    Reload,
+}
+
+impl TripRecovery {
+    /// The operator instruction, for errors and logs.
+    pub fn instruction(self) -> &'static str {
+        match self {
+            Self::RemoveFileThenReload => {
+                "remove its trip file, then reload or restart the gateway"
+            }
+            Self::Reload => "reload or restart the gateway (the trip is not recorded on disk)",
+        }
+    }
 }
 
 pub(crate) struct AccountTrip {
@@ -88,6 +194,14 @@ impl AccountTrip {
             self.tripped.store(true, Ordering::Relaxed);
         }
         seen
+    }
+
+    pub fn recovery(&self) -> TripRecovery {
+        if self.file.is_some() {
+            TripRecovery::RemoveFileThenReload
+        } else {
+            TripRecovery::Reload
+        }
     }
 
     /// React to an upstream error from the account, inside or outside a
@@ -138,7 +252,8 @@ impl AccountTrip {
             }
         }
         eprintln!(
-            "llmux: owned subscription {credential} tripped ({reason}): disabled until its trip file is removed"
+            "llmux: owned subscription {credential} tripped ({reason}): disabled; to reopen, {}",
+            self.recovery().instruction()
         );
     }
 
@@ -198,6 +313,26 @@ mod tests {
             let (trip, disabled) = (account(), AtomicBool::new(false));
             trip.observe(&disabled, Some(&forbidden), true, expires_at);
             assert!(trip.is_tripped() && disabled.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn account_warnings_survive_apostrophes_but_not_quoted_request_values() {
+        for spoken in [
+            br#"{"error":{"message":"Your account's access was suspended for violating OpenAI's terms."}}"#.as_slice(),
+            br#"{"error":{"code":"account_deactivated","message":"Unsupported parameter: 'x'"}}"#,
+            b"Your account's been suspended for violating our 'usage' terms.",
+            b"Your account has been banned.",
+        ] {
+            assert!(account_warning(spoken), "{}", String::from_utf8_lossy(spoken));
+        }
+        for echoed in [
+            br#"{"error":{"message":"Unsupported parameter: 'banned_tools'","param":"banned_tools"}}"#.as_slice(),
+            br#"{"error":{"message":"Unknown tool \"suspended\" in 'tools[0]'"}}"#,
+            br#"{"error":{"message":"Bad request","param":"terms_of_service"}}"#,
+            b"unknown field `violation`",
+        ] {
+            assert!(!account_warning(echoed), "{}", String::from_utf8_lossy(echoed));
         }
     }
 }
