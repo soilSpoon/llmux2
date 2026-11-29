@@ -914,17 +914,19 @@ fn classify_error_details(
     // runs, and leaves zero only when no family has anything left: zero means
     // free to retry now, while no hint at all would start a fresh backoff.
     let header_hint = |waits: [Option<Duration>; 4]| {
+        // A direct error keeps the original precedence, zero included: an
+        // explicit `Retry-After: 0` means retry now, not "look at another
+        // header". Only a late frame treats zero as an expired window.
+        if late.is_none() {
+            return waits.into_iter().flatten().next();
+        }
         let mut expired = false;
-        for raw in waits {
-            let left = raw.map(|wait| match late {
-                Some(_) => wait.saturating_sub(elapsed),
-                None => wait,
-            });
-            match left {
-                Some(left) if !left.is_zero() => return Some(left),
-                Some(_) => expired = true,
-                None => {}
+        for wait in waits.into_iter().flatten() {
+            let left = wait.saturating_sub(elapsed);
+            if !left.is_zero() {
+                return Some(left);
             }
+            expired = true;
         }
         expired.then_some(Duration::ZERO)
     };
@@ -2696,6 +2698,29 @@ mod tests {
         assert_eq!(
             late_error_wait(expired, now - Duration::from_secs(65)).await,
             Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn an_immediate_retry_hint_wins_over_a_later_reset() {
+        let now = SystemTime::now();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("0"));
+        headers.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("40s"),
+        );
+        let error = classify_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Bytes::from_static(
+                br#"{"error":{"message":"requests per minute exceeded","type":"rate_limit_error"}}"#,
+            ),
+            now,
+        );
+        assert!(
+            matches!(error, UpstreamError::RateLimited { retry_after: Some(wait) } if wait.is_zero()),
+            "an immediate retry hint became a cooldown: {error:?}"
         );
     }
 
