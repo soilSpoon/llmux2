@@ -99,15 +99,16 @@ pub fn internal_spend(guard: &BudgetGuard, usage: &DailyUsage) -> Result<f64, Un
         if guard.external_models.contains(&row.model) {
             continue;
         }
-        let tokens = row.input_tokens.max(row.cached_input_tokens) + row.output_tokens;
+        // The same split decides "has tokens" and prices them, so a row the
+        // formula would bill is never skipped as empty.
+        let cached = row.cached_input_tokens;
+        let uncached = row.input_tokens.saturating_sub(cached);
         let Some(price) = guard.prices.get(&row.model) else {
-            if tokens == 0 {
+            if uncached == 0 && cached == 0 && row.output_tokens == 0 {
                 continue;
             }
             return Err(Unknown::Unpriced(row.model.clone()));
         };
-        let cached = row.cached_input_tokens;
-        let uncached = row.input_tokens.saturating_sub(cached);
         total += (uncached as f64 * price.input
             + cached as f64 * price.cached_input
             + row.output_tokens as f64 * price.output)
@@ -222,6 +223,21 @@ mod tests {
         );
         let spend = internal_spend(&guard(10.0), &usage).unwrap();
         assert!((spend - 10.08).abs() < 1e-9, "{spend}");
+    }
+
+    #[test]
+    fn rows_are_counted_by_the_tokens_the_price_formula_bills() {
+        // A source that breaks the cached-is-a-subset invariant still reports
+        // billable cache reads: an unpriced row of them is unknown, not zero,
+        // and a priced one bills every reported cached token.
+        let unpriced = day("2026-11-29", vec![row("Unlisted", 0, 7, 0)]);
+        assert_eq!(
+            internal_spend(&guard(10.0), &unpriced),
+            Err(Unknown::Unpriced("Unlisted".into()))
+        );
+        let priced = day("2026-11-29", vec![row("Kimi K3.1 Pro", 0, 1_000_000, 0)]);
+        let spend = internal_spend(&guard(10.0), &priced).unwrap();
+        assert!((spend - 0.29).abs() < 1e-9, "{spend}");
     }
 
     #[test]
