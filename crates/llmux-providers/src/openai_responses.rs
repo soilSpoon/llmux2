@@ -1,7 +1,7 @@
 use crate::{
     messages,
     openai_compat::{
-        apply_auth, bad_gateway, classify_error, collect_error, endpoint_uri, late_retry_hint,
+        apply_auth, bad_gateway, classify_error, collect_error, endpoint_uri, late_stream_error,
     },
     sse, OpenAiCompat,
 };
@@ -348,7 +348,7 @@ fn usage(response: &Value) -> Option<Usage> {
     })
 }
 
-fn stream_error(value: &Value, headers: &HeaderMap) -> UpstreamError {
+fn stream_error(value: &Value, headers: &HeaderMap, now: SystemTime) -> UpstreamError {
     let error = value
         .get("response")
         .and_then(|v| v.get("error"))
@@ -370,7 +370,7 @@ fn stream_error(value: &Value, headers: &HeaderMap) -> UpstreamError {
         status,
         headers,
         Bytes::from(json!({"error":error}).to_string()),
-        SystemTime::now(),
+        now,
     )
 }
 
@@ -385,8 +385,11 @@ fn validated(
             let value: Value = serde_json::from_str(&event.data).map_err(|_| bad_gateway())?;
             let kind = value["type"].as_str().ok_or_else(bad_gateway)?;
             if matches!(kind, "response.failed" | "error") {
-                let hint = late_retry_hint(&headers, received, SystemTime::now());
-                Err(stream_error(&value, &hint))?;
+                let now = SystemTime::now();
+                let elapsed = now.duration_since(received).unwrap_or_default();
+                let at_receipt = stream_error(&value, &headers, received);
+                let at_now = stream_error(&value, &headers, now);
+                Err(late_stream_error(at_receipt, at_now, elapsed))?;
             }
             if kind == "response.incomplete" { Err(bad_gateway())?; }
             let done = kind == "response.completed";
@@ -725,19 +728,28 @@ mod tests {
             "insufficient_quota",
         ] {
             assert!(matches!(
-                stream_error(&json!({"response":{"error":{"code":code}}}), &no_headers),
+                stream_error(
+                    &json!({"response":{"error":{"code":code}}}),
+                    &no_headers,
+                    SystemTime::now()
+                ),
                 UpstreamError::QuotaExhausted { .. }
             ));
         }
         assert!(matches!(
             stream_error(
                 &json!({"error":{"code":"rate_limit_exceeded"}}),
-                &no_headers
+                &no_headers,
+                SystemTime::now()
             ),
             UpstreamError::RateLimited { retry_after: None }
         ));
         assert!(matches!(
-            stream_error(&json!({"code":"server_error"}), &no_headers),
+            stream_error(
+                &json!({"code":"server_error"}),
+                &no_headers,
+                SystemTime::now()
+            ),
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY
             }
@@ -876,14 +888,16 @@ mod tests {
             }
         };
         assert_eq!(seen, 1, "the committed delta must still reach the client");
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("the provider's hint was dropped: {error:?}");
+        };
+        // Measured from receipt, so a few milliseconds of test time are gone.
         assert!(
-            matches!(
-                error,
-                UpstreamError::RateLimited {
-                    retry_after: Some(wait)
-                } if wait == Duration::from_secs(120)
-            ),
-            "the provider's hint was dropped: {error:?}"
+            wait > Duration::from_secs(119) && wait <= Duration::from_secs(120),
+            "unexpected window: {wait:?}"
         );
     }
 

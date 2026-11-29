@@ -1206,46 +1206,69 @@ fn embedded_error(body: &Bytes, headers: &HeaderMap, now: SystemTime) -> Option<
 
 fn without_stream_errors(
     headers: HeaderMap,
-    mut stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
 ) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
-    // The reset window is relative to when the headers arrived.
-    let received = SystemTime::now();
+    without_stream_errors_at(headers, stream, SystemTime::now())
+}
+
+/// `without_stream_errors` with the instant the response headers arrived,
+/// which the retry hints are measured from.
+fn without_stream_errors_at(
+    headers: HeaderMap,
+    mut stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    received: SystemTime,
+) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
     Box::pin(async_stream::try_stream! {
         while let Some(event) = stream.next().await {
             let event = event?;
             let now = SystemTime::now();
-            let hint = late_retry_hint(&headers, received, now);
-            if let Some(error) = stream_frame_error(&event.data, &hint, now) {
-                Err(error)?;
+            let at_receipt = stream_frame_error(&event.data, &headers, received);
+            let at_now = stream_frame_error(&event.data, &headers, now);
+            match (at_receipt, at_now) {
+                (Some(at_receipt), Some(at_now)) => {
+                    let elapsed = now.duration_since(received).unwrap_or_default();
+                    Err(late_stream_error(at_receipt, at_now, elapsed))?;
+                }
+                (_, Some(at_now)) => Err(at_now)?,
+                _ => {}
             }
             yield event;
         }
     })
 }
 
-/// The retry hint still in force when a late stream error arrives.
+/// A stream error's retry hint, resolved at the moment the frame arrives.
 ///
-/// The response headers were read when the stream opened: a relative reset
-/// window counts from then, and an `HTTP-date` is absolute. The hint is
-/// reduced to what is left of it, and dropped once the window has expired, so
-/// a late error cannot restart a window the provider already served out.
-pub(crate) fn late_retry_hint(
-    headers: &HeaderMap,
-    received: SystemTime,
-    now: SystemTime,
-) -> HeaderMap {
-    let mut hint = HeaderMap::new();
-    let remaining = retry_after_cap(headers, received)
-        .and_then(|wait| (received + wait).duration_since(now).ok())
-        .filter(|wait| !wait.is_zero());
-    if let Some(remaining) = remaining {
-        // Round up: the window must not end before the provider's reset.
-        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-        if let Ok(value) = HeaderValue::from_str(&seconds.max(1).to_string()) {
-            hint.insert(header::RETRY_AFTER, value);
+/// The response headers were read at `received`. A hint written as a delta
+/// (`Retry-After: 30`, `retry-after-ms`, a relative `x-ratelimit-reset-*`)
+/// counts from then, while an `HTTP-date` or a unix-timestamp reset is
+/// absolute. Reading the frame both ways and taking the earlier result keeps a
+/// still-valid hint and never restarts a window the provider already served
+/// out, so the account neither reopens early nor parks past the reset.
+pub(crate) fn late_stream_error(
+    at_receipt: UpstreamError,
+    at_now: UpstreamError,
+    elapsed: Duration,
+) -> UpstreamError {
+    match (at_receipt, at_now) {
+        (
+            UpstreamError::RateLimited {
+                retry_after: receipt,
+            },
+            UpstreamError::RateLimited { retry_after: now },
+        ) => {
+            // A delta reads the same both ways and counts from receipt; an
+            // absolute hint (HTTP-date, unix reset) is shorter now than it was
+            // then, so the second reading is already the remaining window.
+            let left = match (receipt, now) {
+                (Some(receipt), Some(now)) if receipt <= now => receipt.checked_sub(elapsed),
+                (_, now) => now,
+            }
+            .filter(|wait| !wait.is_zero());
+            UpstreamError::RateLimited { retry_after: left }
         }
+        (_, at_now) => at_now,
     }
-    hint
 }
 
 /// An SSE data frame with an `error` object and no non-empty `choices`.
@@ -2594,24 +2617,60 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_late_stream_hint_keeps_only_the_unexpired_window() {
-        let received = SystemTime::now();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        // Ten seconds in, fifty of the window are left.
-        let hint = late_retry_hint(&headers, received, received + Duration::from_secs(10));
-        assert_eq!(hint.get(header::RETRY_AFTER).unwrap(), "50");
-        // Served out: there is nothing left to park on.
-        assert!(late_retry_hint(&headers, received, received + Duration::from_secs(65)).is_empty());
-        // A relative reset window was measured from receipt, so it is not a
-        // retry hint for a later error and must not be restarted.
-        let mut reset = HeaderMap::new();
-        reset.insert(
-            "x-ratelimit-reset-requests",
-            HeaderValue::from_static("60s"),
+    fn late_error_stream() -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
+        Box::pin(futures_util::stream::iter([Ok(SseEvent {
+            event: None,
+            data: r#"{"choices":[],"error":{"message":"rate limit","type":"rate_limit_error","code":429}}"#
+                .to_owned(),
+        })]))
+    }
+
+    /// The retry wait a late error frame produces, with the headers read at
+    /// `received`.
+    async fn late_error_wait(headers: HeaderMap, received: SystemTime) -> Option<Duration> {
+        use futures_util::StreamExt;
+        let mut stream = without_stream_errors_at(headers, late_error_stream(), received);
+        while let Some(item) = stream.next().await {
+            if let Err(UpstreamError::RateLimited { retry_after }) = item {
+                return retry_after;
+            }
+        }
+        panic!("the error frame was not classified as rate limited");
+    }
+
+    #[tokio::test]
+    async fn a_late_stream_hint_keeps_valid_delta_and_generic_windows() {
+        let now = SystemTime::now();
+        // `retry-after-ms` is a delta from receipt and still valid.
+        let mut millis = HeaderMap::new();
+        millis.insert("retry-after-ms", HeaderValue::from_static("5000"));
+        let wait = late_error_wait(millis, now).await.unwrap();
+        assert!(
+            wait >= Duration::from_secs(4) && wait <= Duration::from_secs(5),
+            "retry-after-ms hint lost: {wait:?}"
         );
-        assert!(late_retry_hint(&reset, received, received + Duration::from_secs(1)).is_empty());
+        // A unix-timestamp `x-ratelimit-reset` stays valid until its instant.
+        let epoch = (now + Duration::from_secs(30))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut generic = HeaderMap::new();
+        generic.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_str(&epoch.to_string()).unwrap(),
+        );
+        let wait = late_error_wait(generic, now).await.unwrap();
+        assert!(
+            wait >= Duration::from_secs(28) && wait <= Duration::from_secs(30),
+            "absolute reset hint lost: {wait:?}"
+        );
+        // A window that already ended is not restarted.
+        let mut expired = HeaderMap::new();
+        expired.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        assert_eq!(
+            late_error_wait(expired, now - Duration::from_secs(65)).await,
+            None
+        );
     }
 
     #[test]
