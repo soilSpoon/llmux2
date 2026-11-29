@@ -577,6 +577,15 @@ WHEN opt-in is absent or a model is unknown, deprecated, or excluded
 THEN no Workers AI deployment is emitted for that leg and a warning explains
 the omission, including for `@cf/meta/llama-3.2-1b-instruct`.
 
+#### Scenario: GLM-4.7 Flash maps to its exact Workers AI ID
+
+WHEN an opted-in `cfp`, `cfpd`, or plain leg targets `zai-org/glm-4.7-flash`
+THEN it emits the exact `@cf/zai-org/glm-4.7-flash` (a Workers Free model
+with no paid-access notice, rated 5,500 / 36,400 neurons per million input /
+output tokens, so `tpd = 6500` stays under the free daily allowance), while
+suffixed, nested-namespace, case-variant, and truncated spellings emit no
+Workers AI deployment.
+
 #### Scenario: Workers AI quota is not a spending guarantee
 
 WHEN a Workers AI deployment is emitted

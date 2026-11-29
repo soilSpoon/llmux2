@@ -904,6 +904,22 @@ mod tests {
                 "{raw}"
             );
         }
+        // Exact-ID boundary: suffixed, nested, case-variant, and truncated
+        // spellings must not reach the shared capped Workers account.
+        for raw in [
+            "zai-org/glm-4.7-flash-attacker",
+            "cfpd/zai-org/glm-4.7-flash-attacker",
+            "@cf/zai-org/glm-4.7-flash-attacker",
+            "evil/zai-org/glm-4.7-flash",
+            "evil/@cf/zai-org/glm-4.7-flash",
+            "zai-org/GLM-4.7-Flash",
+            "ZAI-ORG/glm-4.7-flash",
+            "zai-org/glm-4.7",
+            "zai-org/glm-4.7-fla",
+            "glm-4.7-flash",
+        ] {
+            assert!(workers_model(raw).is_none(), "{raw}");
+        }
         for model in [
             "",
             "meta/llama-3.2-1b-instruct",
