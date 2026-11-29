@@ -202,3 +202,18 @@ fn one_sided_vendor_and_packaging_tokens_are_not_judged() {
         assert_allowed(canonical, upstream);
     }
 }
+
+// Review round on 41a50ce: date detection must not depend on trailing `.0`
+// components, and `v<N>` before the version is identity evidence (only a
+// revision tag after the version run is ignored).
+#[test]
+fn split_date_detection_ignores_trailing_zero_components() {
+    assert_allowed("acme-4.1.10.12", "acme-4.1.10.12.0");
+    assert_allowed("deepseek-r1-05-28", "deepseek-r1");
+}
+
+#[test]
+fn revision_tags_are_ignored_only_after_the_version() {
+    assert_allowed("acme-4.1", "acme-4.1-v2");
+    assert_rejected("acme-v10-4.1", "acme-v11-4.1");
+}
