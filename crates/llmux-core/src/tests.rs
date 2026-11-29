@@ -43,6 +43,7 @@ struct Adapter {
     calls: Mutex<Vec<(Arc<str>, Arc<str>)>>,
     cool_on_build: Mutex<Option<Arc<DeploymentLimits>>>,
     cool_on_repair: Mutex<Option<Arc<DeploymentLimits>>>,
+    park_on_repair: Mutex<Option<Arc<AtomicU64>>>,
     wire_calls: Arc<AtomicUsize>,
 }
 
@@ -133,6 +134,12 @@ impl ProviderAdapter for Adapter {
     }
 
     fn repair_rejected(&self, _: &Bytes, _: &UpstreamError) -> Option<Bytes> {
+        if let Some(park) = self.park_on_repair.lock().unwrap().take() {
+            // Land a budget park at the exact point between the rejected send
+            // and its repaired resend.
+            park.store(u64::MAX, Ordering::Relaxed);
+            return Some(Bytes::from_static(b"repaired"));
+        }
         let limits = self.cool_on_repair.lock().unwrap().take()?;
         limits.cool_down(Duration::from_secs(30));
         Some(Bytes::from_static(b"repaired"))
@@ -224,6 +231,7 @@ async fn fixture_full(
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
+        park_on_repair: Mutex::new(None),
         wire_calls,
     });
     let credential = Arc::new(Credential {
@@ -1100,6 +1108,44 @@ async fn cooldown_before_repair_returns_original_rejection_without_resending() {
 }
 
 #[tokio::test]
+async fn budget_park_before_repair_resend_skips_the_resend() {
+    // A repair resend is another upstream send. A park that lands after the
+    // rejection but before the resend must stop it exactly like a cooldown.
+    let rejection = Bytes::from_static(b"deprecated parameter");
+    let (executor, adapter, _, _server) = fixture_with_models(
+        vec![UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: rejection.clone(),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            rpm: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    adapter.status.store(400, Ordering::Relaxed);
+    *adapter.park_on_repair.lock().unwrap() =
+        Some(executor.bindings[0].budget_parked_until.clone());
+
+    let result = executor.execute_attributed(request()).await;
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 1);
+    let Err(error) = result else {
+        panic!("expected the original rejection");
+    };
+    assert_eq!(error.attempts, 1);
+    assert!(matches!(
+        error.error,
+        GatewayError::Client(UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body,
+        }) if body == rejection
+    ));
+}
+
+#[tokio::test]
 async fn client_error_does_not_fall_back() {
     let (executor, adapter, _, _server) = fixture(
         vec![UpstreamError::BadRequest {
@@ -1386,6 +1432,7 @@ async fn fixture_shared_group(
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
+        park_on_repair: Mutex::new(None),
         wire_calls,
     });
     let credential = Arc::new(Credential {
@@ -4149,6 +4196,64 @@ async fn budget_park_sets_the_retry_hint() {
         wait > Duration::ZERO && wait <= Duration::from_secs(5),
         "{wait:?}"
     );
+}
+
+#[tokio::test]
+async fn retry_hint_keeps_both_the_observed_budget_wait_and_the_park_clamp() {
+    // The merge of the observed-budget change and this guard changed the same
+    // line of the hint. Each side alone silently drops the other wait, so the
+    // hint must be the later of the two on one leg.
+    let parked_until = |secs: u64| SystemTime::now() + Duration::from_secs(secs);
+    let observed_spent = |binding: &Binding, secs: u64| {
+        binding.observed.observe(
+            LimitObservation {
+                remaining_requests: Some(0),
+                reset_requests: Some(Duration::from_secs(secs)),
+                ..LimitObservation::default()
+            },
+            Duration::from_secs(86_400),
+        );
+    };
+
+    // Observed budget outlasts the park: the hint is the observed reset.
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(&budget_guard("second", &["dep0"]), parked_until(10));
+    observed_spent(&executor.bindings[0], 60);
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(50), "{wait:?}");
+
+    // Park outlasts the observed budget: the hint is the park end.
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(&budget_guard("second", &["dep0"]), parked_until(3600));
+    observed_spent(&executor.bindings[0], 60);
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(3590), "{wait:?}");
 }
 
 #[tokio::test]

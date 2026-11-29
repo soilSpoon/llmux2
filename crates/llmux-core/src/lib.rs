@@ -127,8 +127,9 @@ struct Binding {
     auth: Option<Arc<dyn CredentialSource>>,
     disabled: Arc<AtomicBool>,
     /// End of a budget-guard park as nanoseconds since the Unix epoch; 0 is
-    /// none. The park lapses by itself once the wall clock reaches it.
-    budget_parked_until: AtomicU64,
+    /// none. The park lapses by itself once the wall clock reaches it. Shared
+    /// so a test seam can land a park at an exact point in the request.
+    budget_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -162,15 +163,20 @@ impl Binding {
             .admit(|| self.limits.admit_with_reason(tokens))
     }
 
+    /// A repaired resend is another upstream send on the route, so it passes
+    /// the same budget-park check as a first send. Without it, a park that
+    /// lands after the rejection still gets up to `MAX_REPAIRS` sends.
     fn admit_repair(&self, tokens: u64) -> bool {
-        self.observed
-            .admit(|| {
-                self.limits
-                    .admit_repair(tokens)
-                    .then_some(())
-                    .ok_or(limits::AdmissionDenial::Cooldown)
-            })
-            .is_ok()
+        self.budget_parked_until(SystemTime::now()).is_none()
+            && self
+                .observed
+                .admit(|| {
+                    self.limits
+                        .admit_repair(tokens)
+                        .then_some(())
+                        .ok_or(limits::AdmissionDenial::Cooldown)
+                })
+                .is_ok()
     }
 
     fn record_skip(&self, reason: SkipReason) {
@@ -476,7 +482,7 @@ impl Executor {
                     adapter,
                     auth,
                     disabled,
-                    budget_parked_until: AtomicU64::new(0),
+                    budget_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
