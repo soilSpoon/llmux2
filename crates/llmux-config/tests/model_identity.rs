@@ -162,8 +162,16 @@ fn serving_variant_allowlist_is_exact() {
         ("gpt-5.1-codex", "openai/gpt-5.1-codex-max"),
         ("gpt-5.1", "gpt-5-1-mini"),
         ("claude-sonnet-4.5", "claude-sonnet-4-5-medium"),
+        ("gemini-3.1", "gemini-3-1-pro"),
     ] {
         assert_rejected(canonical, upstream);
+    }
+    for sku in llmux_config::SKU_TOKENS {
+        assert_rejected("acme-4.1", &format!("acme-4.1-{sku}"));
+        assert_rejected(&format!("acme-4.1-{sku}"), "acme-4-1");
+    }
+    for variant in ["low", "high", "thinking"] {
+        assert_allowed("acme-4.1", &format!("acme-4.1-{variant}"));
     }
 }
 
@@ -189,6 +197,7 @@ fn one_sided_vendor_and_packaging_tokens_are_not_judged() {
             "morph-kimi-k3-abliterated",
             "uniboshi/kimi-k3-abliterated-v1",
         ),
+        ("runcrate-deepseek-v4.1-flash", "deepseek-v4.1-flash-free"),
     ] {
         assert_allowed(canonical, upstream);
     }
