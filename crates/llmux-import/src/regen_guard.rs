@@ -396,6 +396,21 @@ fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Resul
     }
 }
 
+fn merge_allowed_keys_into_existing_model(
+    config: &mut Value,
+    raw_model: &Value,
+    name: &str,
+) -> Result<(), String> {
+    let Some(model) = config["models"].as_array_mut().and_then(|models| {
+        models
+            .iter_mut()
+            .find(|model| model["name"].as_str() == Some(name))
+    }) else {
+        return Ok(());
+    };
+    merge_allowed_keys(model, raw_model, name)
+}
+
 fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result<(), String> {
     let restored: HashSet<&str> = routes
         .iter()
@@ -652,6 +667,7 @@ pub(super) fn restore_free_routes(
             .cloned()
             .collect();
         if routes.is_empty() {
+            merge_allowed_keys_into_existing_model(config, &trusted.raw["models"][index], &name)?;
             continue;
         }
         required.push((name.clone(), names, routes.clone()));

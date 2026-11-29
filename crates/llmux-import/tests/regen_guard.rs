@@ -1113,3 +1113,58 @@ priority = 0
     assert!(!stderr.contains("literal-agent-token"));
     assert!(!output_path.exists());
 }
+
+#[test]
+fn model_key_restrictions_survive_when_trusted_free_route_stays_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let restricted = trusted_single(false, None).replace(
+        "name = \"claude-haiku-5.5\"\n",
+        "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &restricted);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+disabled = true
+
+[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(
+        text.contains("allowed_keys"),
+        "trusted model access restrictions were lost"
+    );
+    assert!(text.contains("env:TRUSTED_CLIENT_KEY"));
+}

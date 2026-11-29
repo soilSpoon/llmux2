@@ -619,7 +619,8 @@ clearing that stop. Explicitly stopped trusted deployments are not
 reinserted or header-reconciled: the regenerated route state, including an
 intentionally changed or removed header, stays authoritative. Dead aliases do
 not count as same-version evidence. Trusted model `allowed_keys` restrictions
-are preserved, restored free routes are placed ahead of billed routes without
+are preserved whenever the regenerated model exists, even when the trusted
+free route remains stopped; restored free routes are placed ahead of billed routes without
 erasing priority ties, and literal deployment headers fail closed only when
 they would actually be copied as possible secrets. Agent credentials with
 literal environment values fail closed rather than copying them. A
