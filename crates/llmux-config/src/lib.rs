@@ -1945,6 +1945,49 @@ upstream_model = "upstream"
         )
     }
 
+    #[test]
+    fn dahl_credential_requires_explicit_budget_and_absolute_state() {
+        let dahl = |fields: &str| {
+            RuntimeConfig::parse(
+                &config(&format!(
+                    "fingerprint = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n{fields}"
+                ))
+                .replace("kind = \"oauth\"", "kind = \"dahl\""),
+            )
+        };
+        let loaded =
+            dahl("state_file = \"/var/lib/llmux/dahl.json\"\nallocation_tokens = 10").unwrap();
+        let credential = &loaded.dahl["oauth"];
+        assert_eq!(credential.base_url, "https://inference.dahl.global");
+        assert_eq!(credential.allocation_tokens, Some(10));
+        assert!(!credential.allocate_entire_pool);
+        assert!(
+            dahl("state_file = \"/var/lib/llmux/dahl.json\"\nallocate_entire_pool = true")
+                .unwrap()
+                .dahl["oauth"]
+                .allocate_entire_pool
+        );
+        for (fields, message) in [
+            (
+                "state_file = \"dahl.json\"\nallocation_tokens = 10",
+                "dahl state_file must be an absolute path",
+            ),
+            (
+                "state_file = \"/var/lib/llmux/dahl.json\"\nallocation_tokens = 0",
+                "dahl allocation_tokens must be positive",
+            ),
+            (
+                "state_file = \"/var/lib/llmux/dahl.json\"",
+                "dahl requires allocation_tokens or allocate_entire_pool = true",
+            ),
+        ] {
+            assert!(
+                matches!(dahl(fields), Err(ConfigError::Invalid(error)) if error == message),
+                "{fields}"
+            );
+        }
+    }
+
     const REQUIRED: &str = r#"token_url = "https://example.com/token"
 client_id = "client"
 refresh_token = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET""#;

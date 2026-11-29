@@ -394,11 +394,27 @@ mod tests {
     const NEW_KEY: &str = "synthetic-new-dahl-key";
     const OLD_KEY: &str = "synthetic-old-dahl-key";
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct Fake {
         calls: Arc<StdMutex<Vec<String>>>,
         allocate_gate: Option<Arc<Semaphore>>,
         delete_stalls: bool,
+        balance: u64,
+        old_available: u64,
+        reject_allocate: bool,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                calls: Arc::default(),
+                allocate_gate: None,
+                delete_stalls: false,
+                balance: 900_000,
+                old_available: 0,
+                reject_allocate: false,
+            }
+        }
     }
 
     impl Fake {
@@ -429,14 +445,14 @@ mod tests {
                     "/v1/account",
                     get(|State(fake): State<Fake>| async move {
                         fake.push("account");
-                        Json(json!({"token_balance": 900_000}))
+                        Json(json!({"token_balance": fake.balance}))
                     }),
                 )
                 .route(
                     "/v1/account/keys",
                     get(|State(fake): State<Fake>| async move {
                         fake.push("keys");
-                        Json(json!({"keys": [{"id": 7, "available_tokens": 0}]}))
+                        Json(json!({"keys": [{"id": 7, "available_tokens": fake.old_available}]}))
                     })
                     .post(|State(fake): State<Fake>| async move {
                         fake.push("create");
@@ -445,13 +461,19 @@ mod tests {
                 )
                 .route(
                     "/v1/account/allocate",
-                    post(|State(fake): State<Fake>| async move {
-                        fake.push("allocate");
-                        if let Some(gate) = &fake.allocate_gate {
-                            gate.acquire().await.unwrap().forget();
-                        }
-                        Json(json!({}))
-                    }),
+                    post(
+                        |State(fake): State<Fake>, Json(body): Json<Value>| async move {
+                            fake.push(format!("allocate:{}", body["amount"]));
+                            if let Some(gate) = &fake.allocate_gate {
+                                gate.acquire().await.unwrap().forget();
+                            }
+                            if fake.reject_allocate {
+                                StatusCode::PAYMENT_REQUIRED
+                            } else {
+                                StatusCode::OK
+                            }
+                        },
+                    ),
                 )
                 .route(
                     "/v1/account/keys/{id}",
@@ -521,7 +543,7 @@ mod tests {
                 tokio::select! {
                     _ = &mut refresh => panic!("allocation is gated"),
                     _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        if fake.calls().iter().any(|call| call == "allocate") {
+                        if fake.calls().iter().any(|call| call.starts_with("allocate:")) {
                             break;
                         }
                     }
@@ -563,7 +585,7 @@ mod tests {
                 "keys",
                 "account",
                 "create",
-                "allocate",
+                "allocate:500000",
                 "delete:42"
             ]
             .map(str::to_string),
@@ -594,5 +616,129 @@ mod tests {
         );
         assert_eq!(bearer(&source), format!("Bearer {NEW_KEY}"));
         assert!(fs::read_to_string(&state).unwrap().contains(NEW_KEY));
+    }
+
+    async fn refresh_old_owned_key(
+        fake: Fake,
+        entire_pool: bool,
+    ) -> (
+        Result<(), AuthError>,
+        DahlCredentialSource,
+        tempfile::TempDir,
+        TestServer,
+    ) {
+        let server = server(fake).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("dahl-state.json");
+        write_old_state(&state);
+        let mut config = config(&server, state, Duration::from_secs(5));
+        if entire_pool {
+            config.allocation_tokens = None;
+            config.allocate_entire_pool = true;
+        }
+        let source = DahlCredentialSource::start(config).await.unwrap();
+        let refreshed = source.refresh().await;
+        (refreshed, source, dir, server)
+    }
+
+    #[tokio::test]
+    async fn entire_pool_frees_old_allocation_before_creating_replacement() {
+        let fake = Fake {
+            balance: 100,
+            old_available: 50,
+            ..Fake::default()
+        };
+        let (refreshed, source, _dir, _server) = refresh_old_owned_key(fake.clone(), true).await;
+
+        assert!(refreshed.is_ok());
+        assert_eq!(bearer(&source), format!("Bearer {NEW_KEY}"));
+        assert_eq!(
+            fake.calls(),
+            [
+                "signin",
+                "keys",
+                "account",
+                "delete:7",
+                "create",
+                "allocate:150"
+            ]
+            .map(str::to_string),
+            "old allocation returns to the pool first and is revoked only once"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_pool_fails_without_creating_or_switching() {
+        let fake = Fake {
+            balance: 0,
+            ..Fake::default()
+        };
+        let (refreshed, source, _dir, _server) = refresh_old_owned_key(fake.clone(), false).await;
+
+        assert!(refreshed.is_err());
+        assert_eq!(bearer(&source), format!("Bearer {OLD_KEY}"));
+        assert_eq!(
+            fake.calls(),
+            ["signin", "keys", "account"].map(str::to_string)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_allocation_revokes_replacement_and_keeps_old_key() {
+        let fake = Fake {
+            reject_allocate: true,
+            ..Fake::default()
+        };
+        let (refreshed, source, dir, _server) = refresh_old_owned_key(fake.clone(), false).await;
+
+        assert!(refreshed.is_err());
+        assert_eq!(bearer(&source), format!("Bearer {OLD_KEY}"));
+        assert_eq!(
+            fake.calls(),
+            [
+                "signin",
+                "keys",
+                "account",
+                "create",
+                "allocate:500000",
+                "delete:42"
+            ]
+            .map(str::to_string)
+        );
+        let persisted = fs::read_to_string(dir.path().join("dahl-state.json")).unwrap();
+        assert!(persisted.contains(OLD_KEY) && !persisted.contains(NEW_KEY));
+    }
+
+    #[tokio::test]
+    async fn start_rejects_unsafe_config_and_unusable_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("dahl-state.json");
+        let base = |base_url: &str, timeout: Duration| DahlConfig {
+            base_url: base_url.to_string(),
+            fingerprint: Arc::from("synthetic-fingerprint"),
+            state_path: state.clone(),
+            allocation_tokens: Some(1),
+            allocate_entire_pool: false,
+            request_timeout: timeout,
+        };
+        for (url, timeout) in [
+            ("https://dahl.invalid", Duration::ZERO),
+            ("http://dahl.invalid", Duration::from_secs(1)),
+            ("https://user@dahl.invalid", Duration::from_secs(1)),
+            ("not a uri", Duration::from_secs(1)),
+        ] {
+            assert!(matches!(
+                DahlCredentialSource::start(base(url, timeout)).await,
+                Err(AuthError::RefreshFailed)
+            ));
+        }
+        for contents in ["not json", r#"{"key_id":0,"token":"x","owned":true}"#] {
+            fs::write(&state, contents).unwrap();
+            assert!(matches!(
+                DahlCredentialSource::start(base("https://dahl.invalid", Duration::from_secs(1)))
+                    .await,
+                Err(AuthError::Unavailable)
+            ));
+        }
     }
 }
