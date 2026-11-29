@@ -490,6 +490,27 @@ fn chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_usage_limits_in_a_stream_are_quota_whichever_field_names_them() {
+        let reset = SystemTime::now() + Duration::from_secs(3_600);
+        let resets_at = reset
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for field in ["code", "type"] {
+            let event = json!({"type":"response.failed","response":{"error":{
+                field: "usage_limit_reached", "message": "limit", "resets_at": resets_at
+            }}});
+            assert!(
+                matches!(
+                    stream_error(&event),
+                    UpstreamError::QuotaExhausted { reset_at: Some(_) }
+                ),
+                "{field}"
+            );
+        }
+    }
     use futures_util::FutureExt;
     use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
     use std::time::Duration;

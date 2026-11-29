@@ -292,6 +292,9 @@ async fn a_forbidden_owned_leg_trips_the_whole_account() {
         StatusCode::OK
     );
     assert_eq!(seen(&state), 1);
+    // The marker names the account and a fixed label for the cause.
+    let recorded = std::fs::read_to_string(trip_file(dir.path())).unwrap();
+    assert!(recorded.contains("\"auth_failure\""), "{recorded}");
     assert_tripped(&state, &remote, dir.path(), &gateway.url(), Auth::Key).await;
 }
 
@@ -480,6 +483,76 @@ async fn a_tripped_account_does_not_block_gateway_startup() {
     assert_eq!(seen(&state), 0);
 }
 
+async fn enable(gateway: &str) -> (StatusCode, String) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{gateway}/admin/credentials/acct/disabled"))
+                .header(header::AUTHORIZATION, "Bearer admin-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(r#"{"disabled":false}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn an_account_closed_at_startup_stays_closed_until_a_reload() {
+    // Startup never asked for a token, so this executor holds no usable
+    // credential: removing the marker cannot reopen it without a reload,
+    // and nothing may reach upstream unauthenticated.
+    let state = Arc::new(Upstream::default());
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(trip_file(dir.path()), "{}\n").unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::Oauth).await;
+    std::fs::remove_file(trip_file(dir.path())).unwrap();
+
+    let (status, body) = enable(&gateway.url()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("reload"), "{body}");
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), 0);
+    assert_eq!(state.token_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_cleared_runtime_trip_reopens_only_through_a_reload() {
+    let state = Arc::new(Upstream::default());
+    script(
+        &state,
+        vec![(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"message":"forbidden","type":"invalid_request_error"}}),
+        )],
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    std::fs::remove_file(trip_file(dir.path())).unwrap();
+
+    // The operator must reload or restart: the error says so.
+    let (status, body) = enable(&gateway.url()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("reload"), "{body}");
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-6-sol").await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), 1);
+}
+
 #[tokio::test]
 async fn the_admin_api_cannot_reopen_a_tripped_account() {
     let state = Arc::new(Upstream::default());
@@ -488,18 +561,9 @@ async fn the_admin_api_cannot_reopen_a_tripped_account() {
     let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
     std::fs::write(trip_file(dir.path()), "{}\n").unwrap();
 
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let response = client
-        .request(
-            Request::post(format!("{}/admin/credentials/acct/disabled", gateway.url()))
-                .header(header::AUTHORIZATION, "Bearer admin-key")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(r#"{"disabled":false}"#)))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let (status, body) = enable(&gateway.url()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("credential_tripped"), "{body}");
     assert_ne!(
         chat(&gateway.url(), "ci-key", "gpt-5.5").await,
         StatusCode::OK

@@ -153,3 +153,37 @@ impl AccountTrip {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn account() -> AccountTrip {
+        let guard = SubscriptionGuard {
+            concurrent: 1,
+            rpm: 1,
+            rph: 1,
+            rpd: 1,
+            trip_429s: 3,
+            trip_file: None,
+        };
+        AccountTrip::new("acct".into(), &guard)
+    }
+
+    #[test]
+    fn an_expired_legs_auth_failure_says_nothing_about_the_account() {
+        let forbidden = UpstreamError::Auth { refreshable: false };
+        let expired = Some(SystemTime::now() - Duration::from_secs(1));
+        let (trip, disabled) = (account(), AtomicBool::new(false));
+        trip.observe(&disabled, Some(&forbidden), true, expired);
+        assert!(!trip.is_tripped() && !disabled.load(Ordering::Relaxed));
+
+        let live = Some(SystemTime::now() + Duration::from_secs(3_600));
+        for expires_at in [live, None] {
+            let (trip, disabled) = (account(), AtomicBool::new(false));
+            trip.observe(&disabled, Some(&forbidden), true, expires_at);
+            assert!(trip.is_tripped() && disabled.load(Ordering::Relaxed));
+        }
+    }
+}
