@@ -351,6 +351,58 @@ async fn an_ordinary_bad_request_does_not_trip_the_account() {
 }
 
 #[tokio::test]
+async fn an_account_warning_in_a_bare_detail_trips_the_whole_account() {
+    // Backends that answer `{"detail": ...}` or a bare string speak about the
+    // account the same way.
+    for body in [
+        json!({"detail":"Your account has been suspended."}),
+        json!("This account was banned for unusual activity."),
+    ] {
+        let state = Arc::new(Upstream::default());
+        script(&state, vec![(StatusCode::BAD_REQUEST, body)]);
+        let remote = remote(state.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
+
+        assert_ne!(
+            chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+            StatusCode::OK
+        );
+        assert_tripped(&state, &remote, dir.path(), &gateway.url(), Auth::Key).await;
+    }
+}
+
+#[tokio::test]
+async fn a_bad_request_that_echoes_client_text_does_not_trip_the_account() {
+    // Upstreams quote a rejected request's own values back. A buyer must not
+    // be able to close the owner's account by naming a parameter, a tool or a
+    // value after an account warning.
+    for body in [
+        json!({"error":{"message":"Unsupported parameter: 'banned_tools'","type":"invalid_request_error","param":"banned_tools"}}),
+        json!({"error":{"message":"Invalid value for 'tool_choice': \"suspended\".","type":"invalid_request_error","param":"tool_choice"}}),
+        json!({"detail":"Unknown field `terms_of_service_violation`"}),
+        json!({"error":{"message":"Invalid schema for function 'report_violation': missing 'type'.","type":"invalid_request_error","code":"invalid_function_parameters"}}),
+    ] {
+        let state = Arc::new(Upstream::default());
+        script(&state, vec![(StatusCode::BAD_REQUEST, body.clone())]);
+        let remote = remote(state.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
+
+        assert_ne!(
+            chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            chat(&gateway.url(), "ci-key", "gpt-6-sol").await,
+            StatusCode::OK,
+            "{body}"
+        );
+        assert!(!trip_file(dir.path()).exists(), "{body}");
+    }
+}
+
+#[tokio::test]
 async fn a_failed_token_refresh_trips_the_whole_account() {
     let state = Arc::new(Upstream::default());
     state.refuse_refresh.store(true, Ordering::Relaxed);
@@ -572,6 +624,46 @@ async fn the_admin_api_cannot_reopen_a_tripped_account() {
 }
 
 #[tokio::test]
+async fn without_a_trip_file_the_admin_conflict_names_only_the_reload() {
+    // A guard without `trip_file` keeps no marker, so the operator has no
+    // file to remove: the 409 must not send them looking for one.
+    let state = Arc::new(Upstream::default());
+    script(
+        &state,
+        vec![(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"message":"forbidden"}}),
+        )],
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let text = config(&remote.url(), dir.path(), Auth::Key, "");
+    let text: String = text
+        .lines()
+        .filter(|line| !line.starts_with("trip_file"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&text).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+
+    let (status, body) = enable(&gateway.url()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("credential_tripped"), "{body}");
+    assert!(body.contains("reload"), "{body}");
+    assert!(!body.contains("trip file"), "{body}");
+    assert!(!trip_file(dir.path()).exists());
+}
+
+#[tokio::test]
 async fn a_trip_recorded_after_load_closes_the_running_gateway() {
     // A request still running on a replaced executor (a reload) can trip the
     // account after the new executor loaded. The marker, not a per-executor
@@ -623,6 +715,28 @@ async fn limits_inside_committed_streams_count_toward_the_day_park() {
     step(86_400).await;
     assert_eq!(stream(&gateway, "gpt-6-sol").await.0, StatusCode::OK);
     assert_eq!(seen(&state), 4);
+}
+
+#[tokio::test]
+async fn each_limit_inside_a_committed_stream_counts_once() {
+    // The committed-stream path both parks the account until the reset and
+    // feeds the day counter; one stream failure must count once, so two do
+    // not reach the default threshold of three.
+    let state = Arc::new(Upstream::default());
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::ResponsesKey).await;
+    let gateway = gateway.url();
+
+    for _ in 0..2 {
+        let (status, body) = stream(&gateway, "gpt-5.5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Hello"), "{body}");
+        step(3_700).await;
+    }
+    step(3_600).await;
+    assert_eq!(stream(&gateway, "gpt-6-sol").await.0, StatusCode::OK);
+    assert_eq!(seen(&state), 3);
 }
 
 fn rejected(text: &str) -> String {
