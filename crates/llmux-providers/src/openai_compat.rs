@@ -1208,18 +1208,44 @@ fn without_stream_errors(
     headers: HeaderMap,
     mut stream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
 ) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
+    // The reset window is relative to when the headers arrived.
+    let received = SystemTime::now();
     Box::pin(async_stream::try_stream! {
         while let Some(event) = stream.next().await {
             let event = event?;
-            // An HTTP-date `Retry-After` is an absolute deadline: measure it
-            // when the frame arrives, not when the stream started, so a long
-            // stream cannot park the account past the provider's reset.
-            if let Some(error) = stream_frame_error(&event.data, &headers, SystemTime::now()) {
+            let now = SystemTime::now();
+            let hint = late_retry_hint(&headers, received, now);
+            if let Some(error) = stream_frame_error(&event.data, &hint, now) {
                 Err(error)?;
             }
             yield event;
         }
     })
+}
+
+/// The retry hint still in force when a late stream error arrives.
+///
+/// The response headers were read when the stream opened: a relative reset
+/// window counts from then, and an `HTTP-date` is absolute. The hint is
+/// reduced to what is left of it, and dropped once the window has expired, so
+/// a late error cannot restart a window the provider already served out.
+pub(crate) fn late_retry_hint(
+    headers: &HeaderMap,
+    received: SystemTime,
+    now: SystemTime,
+) -> HeaderMap {
+    let mut hint = HeaderMap::new();
+    let remaining = retry_after_cap(headers, received)
+        .and_then(|wait| (received + wait).duration_since(now).ok())
+        .filter(|wait| !wait.is_zero());
+    if let Some(remaining) = remaining {
+        // Round up: the window must not end before the provider's reset.
+        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        if let Ok(value) = HeaderValue::from_str(&seconds.max(1).to_string()) {
+            hint.insert(header::RETRY_AFTER, value);
+        }
+    }
+    hint
 }
 
 /// An SSE data frame with an `error` object and no non-empty `choices`.
@@ -2566,6 +2592,26 @@ mod tests {
             wait < Duration::from_secs(5),
             "parked {wait:?}: the date was measured at stream start, not when the 429 arrived"
         );
+    }
+
+    #[test]
+    fn a_late_stream_hint_keeps_only_the_unexpired_window() {
+        let received = SystemTime::now();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        // Ten seconds in, fifty of the window are left.
+        let hint = late_retry_hint(&headers, received, received + Duration::from_secs(10));
+        assert_eq!(hint.get(header::RETRY_AFTER).unwrap(), "50");
+        // Served out: there is nothing left to park on.
+        assert!(late_retry_hint(&headers, received, received + Duration::from_secs(65)).is_empty());
+        // A relative reset window was measured from receipt, so it is not a
+        // retry hint for a later error and must not be restarted.
+        let mut reset = HeaderMap::new();
+        reset.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("60s"),
+        );
+        assert!(late_retry_hint(&reset, received, received + Duration::from_secs(1)).is_empty());
     }
 
     #[test]
