@@ -43,6 +43,10 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, convert::Infallible, error::Error, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 
+/// The commit this binary was built from (see `build.rs`): a full git SHA,
+/// an explicit `LLMUX_BUILD_SHA`, or `unknown`.
+pub const BUILD_SHA: &str = env!("LLMUX_BUILD_SHA");
+const BUILD_HEADER: HeaderName = HeaderName::from_static("x-llmux-build");
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-llmux-deployment");
 const ATTEMPTS_HEADER: HeaderName = HeaderName::from_static("x-llmux-attempts");
 const CONTEXT_OVERFLOW_HEADER: HeaderName = HeaderName::from_static("x-llmux-context-overflow");
@@ -180,7 +184,12 @@ async fn app_with_state(
         catalog,
     });
     let mut router = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        // The body stays exactly `ok` for deploy, guard, alert and probe; the
+        // header lets a deploy check compare the running commit to main.
+        .route(
+            "/healthz",
+            get(|| async { ([(BUILD_HEADER, BUILD_SHA)], "ok") }),
+        )
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))

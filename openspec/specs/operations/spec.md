@@ -662,6 +662,24 @@ WHEN the same export imports without `--morph-ultra`
 THEN existing Morph deployments keep their prior behavior, because not every
 Morph key is an Ultra-plan key.
 
+### Requirement: Build commit is observable
+
+`llmux-server` SHALL embed the commit it was built from: an explicit
+`LLMUX_BUILD_SHA` build environment value, otherwise `git rev-parse HEAD` of
+the checkout, otherwise `unknown`. It SHALL expose that value as the
+`x-llmux-build` header on `/healthz` (the body stays exactly `ok`), as
+`commit` in `GET /admin/status`, and through `llmux-server --version` (or
+`-V`), which prints `llmux-server <version> (<commit>)` and exits 0 without
+loading a config. The build script SHALL watch only git files that exist and
+SHALL NOT include a dirty marker, so builds stay cached between commits.
+
+#### Scenario: Merged but not deployed is mechanical
+
+WHEN an operator compares `curl -sI http://127.0.0.1:8090/healthz` header
+`x-llmux-build` against `origin/main`
+THEN a merged commit that is not an ancestor of the running commit is known
+to be undeployed, without reading binary names or logs.
+
 ### Requirement: Simple and extensible
 
 The codebase SHALL stay simple with low overhead, and be easy to extend and

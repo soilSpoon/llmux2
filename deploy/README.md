@@ -19,6 +19,13 @@ install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
 
+The server embeds its build commit from the git checkout; when building from a
+source tarball without `.git`, set `LLMUX_BUILD_SHA=<full sha>` for the build
+(otherwise it reports `unknown`). After a deploy,
+`curl -sI http://127.0.0.1:8090/healthz | grep -i x-llmux-build` (or
+`llmux-server --version`) names the running commit, so a merged change that is
+not yet deployed is a mechanical check against `origin/main`.
+
 The host administrator should persist `net.ipv4.tcp_migrate_req=1` in sysctl
 configuration. With SO_REUSEPORT, connections queued on a closing listener
 otherwise risk resets instead of migrating to the other slot. Use a Linux
