@@ -564,7 +564,17 @@ deployments before validation. Eligibility is config-structural: the trusted
 deployment is unexpired and its credential is not config-disabled. The
 importer SHALL NOT mix model versions, resurrect Antigravity or direct
 Anthropic-provider routes, reactivate user-approved interruptions or names in
-`--exclude-models`, or copy credential values (secret references only).
+`--exclude-models`, or copy credential values (secret references only). A
+regenerated credential naming the same id SHALL retain the trusted
+authentication identity unless it is explicitly disabled; a disable-only
+overlay row MAY be completed from the trusted credential without clearing
+that stop. Trusted model key restrictions SHALL be preserved or the import
+SHALL fail closed. Restored free routes SHALL be ordered ahead of billed
+routes for ordinary failover. Literal deployment header values SHALL NOT be
+copied because they may be credential material; operators must use
+`env:`/`file:` references. When the export contains no importable models,
+the empty-catalog failure SHALL be evaluated only after overlay and trusted
+restoration.
 
 If a trusted free route conflicts with a regenerated route identity or no
 eligible same-version free route survives and the loss is not an explicit
@@ -579,7 +589,8 @@ byte-for-byte idempotent.
 WHEN the running config serves `claude-haiku-5.5` through an unexpired free
 same-version deployment and a later export plus overlay omit that model
 THEN regeneration restores the model, its aliases, free deployment,
-credential reference, and shared-quota dependency before validation.
+credential reference, key restriction, and shared-quota dependency before
+validation, with free capacity ordered ahead of billed capacity.
 
 #### Scenario: Unsafe regeneration fails closed
 

@@ -125,7 +125,17 @@ fn write(dir: &Path, name: &str, content: &str) -> PathBuf {
 }
 
 fn run_import(dir: &Path, trusted: &Path, output: &Path, extra: &[PathBuf]) -> Output {
-    let input = write(dir, "export.json", DB_FIXTURE);
+    run_import_input(dir, DB_FIXTURE, trusted, output, extra)
+}
+
+fn run_import_input(
+    dir: &Path,
+    input_text: &str,
+    trusted: &Path,
+    output: &Path,
+    extra: &[PathBuf],
+) -> Output {
+    let input = write(dir, "export.json", input_text);
     let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
     command
         .arg("--input")
@@ -374,4 +384,183 @@ fn repeated_regeneration_with_the_previous_output_is_byte_for_byte_idempotent() 
         fs::read(&second_path).unwrap(),
         "regeneration changed bytes when the previous output became trusted input"
     );
+}
+
+#[test]
+fn empty_export_can_be_recovered_from_trusted_free_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let empty_export = r#"{"api_keys":[{"id":"client","key":"test-db-client-secret","is_active":1,"allowed_models":[]}]}"#;
+    let output = run_import_input(dir.path(), empty_export, &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(model(&inventory, "claude-haiku-5.5").is_some());
+    assert!(model(&inventory, "claude-haiku-4.5").is_some());
+    assert!(model(&inventory, "claude-fable-5.1").is_some());
+}
+
+#[test]
+fn replacement_credential_identity_fails_closed_without_overwriting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:REPLACEMENT_PAID_KEY"
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("authentication identity changed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("REPLACEMENT_PAID_KEY-value"));
+    assert!(!output_path.exists());
+}
+
+#[test]
+fn disable_only_overlay_is_completed_but_not_reactivated() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+disabled = true
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(inventory.credentials["deepai-free"].disabled);
+}
+
+#[test]
+fn restored_free_routes_are_prioritized_before_billed_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    let haiku = model(&inventory, "claude-haiku-5.5").unwrap();
+    let free = haiku
+        .deployments
+        .iter()
+        .find(|deployment| deployment.billing == Billing::Free)
+        .unwrap();
+    let billed = haiku
+        .deployments
+        .iter()
+        .find(|deployment| deployment.billing != Billing::Free)
+        .unwrap();
+    assert!(free.priority < billed.priority);
+}
+
+#[test]
+fn trusted_model_key_restrictions_are_preserved_on_existing_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let restricted = trusted_single(false, None).replace(
+        "name = \"claude-haiku-5.5\"\n",
+        "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &restricted);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("allowed_keys"));
+    assert!(text.contains("env:TRUSTED_CLIENT_KEY"));
+}
+
+#[test]
+fn literal_deployment_headers_fail_closed_instead_of_copying_possible_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let with_literal_header = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-api-key = \"Bearer literal-test-token\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &with_literal_header);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("literal deployment header"), "{stderr}");
+    assert!(!stderr.contains("literal-test-token"));
+    assert!(!output_path.exists());
 }

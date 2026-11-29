@@ -1092,6 +1092,17 @@ pub fn import_with_fallback(
     )
 }
 
+fn no_importable_models_error(warnings: &[String]) -> String {
+    if warnings
+        .iter()
+        .any(|warning| warning.contains("--omniroute-fallback"))
+    {
+        "no importable models; pass --omniroute-fallback and --omniroute-key to keep serving DuckDuckGo and Cloudflare Playground through OmniRoute".into()
+    } else {
+        "no importable models; no configuration written".into()
+    }
+}
+
 pub fn import_with_options(
     input: &str,
     output: &Path,
@@ -2020,14 +2031,8 @@ pub fn import_with_options(
         .iter()
         .map(|model| array(model, "deployments").len())
         .sum();
-    if models.is_empty() {
-        if warnings
-            .iter()
-            .any(|warning| warning.contains("--omniroute-fallback"))
-        {
-            return Err("no importable models; pass --omniroute-fallback and --omniroute-key to keep serving DuckDuckGo and Cloudflare Playground through OmniRoute".into());
-        }
-        return Err("no importable models; no configuration written".into());
+    if models.is_empty() && trusted.is_none() {
+        return Err(no_importable_models_error(&warnings));
     }
     let mut client_keys = Vec::new();
     let mut key_policies = Vec::new();
@@ -2209,6 +2214,12 @@ pub fn import_with_options(
     }
     if let Some(trusted) = &trusted {
         regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
+    }
+    if config["models"]
+        .as_array()
+        .is_none_or(|models| models.is_empty())
+    {
+        return Err(no_importable_models_error(&warnings));
     }
     validation::validate(&config, &dir)?;
     if let Some(path) = options.canonical_map {

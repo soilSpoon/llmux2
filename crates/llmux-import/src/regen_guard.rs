@@ -231,43 +231,125 @@ fn merge_aliases(model: &mut Value, aliases: &[String]) {
     }
 }
 
+fn credential_identity_matches(current: &Value, trusted: &Value) -> bool {
+    [
+        "kind",
+        "provider",
+        "key",
+        "refresh_token",
+        "client_secret",
+        "client_id",
+        "token_url",
+        "state_file",
+        "fingerprint",
+        "base_url",
+        "command",
+        "scopes",
+        "resource",
+        "token_field",
+        "allowed_upstream_models",
+    ]
+    .iter()
+    .all(|field| current[*field] == trusted[*field])
+}
+
 fn copy_missing_credentials(
     config: &mut Value,
     trusted: &TrustedConfig,
     routes: &[Value],
 ) -> Result<(), String> {
     let trusted_credentials = credential_rows(&trusted.raw);
-    let missing: Vec<Value> = {
-        let generated = credential_rows(config);
-        routes
-            .iter()
-            .filter_map(|route| route["credential"].as_str())
-            .filter(|id| !generated.contains_key(id))
-            .map(|id| {
-                trusted_credentials
-                    .get(id)
-                    .map(|row| (*row).clone())
-                    .ok_or_else(|| {
-                        "trusted free route references a credential missing from trusted config"
-                            .to_owned()
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    if missing.is_empty() {
-        return Ok(());
-    }
     let credentials = config["credentials"]
         .as_array_mut()
         .ok_or_else(|| "generated config credentials must be an array".to_owned())?;
-    let mut existing: HashSet<String> = credentials
+    for id in routes
         .iter()
-        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .filter_map(|route| route["credential"].as_str())
+    {
+        let trusted_row = trusted_credentials.get(id).copied().ok_or_else(|| {
+            "trusted free route references a credential missing from trusted config".to_owned()
+        })?;
+        if let Some(current) = credentials
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(id))
+        {
+            if current["disabled"].as_bool() == Some(true) {
+                if let (Some(current), Some(base)) =
+                    (current.as_object_mut(), trusted_row.as_object())
+                {
+                    for (key, value) in base {
+                        if key != "disabled" && !current.contains_key(key) {
+                            current.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            } else if !credential_identity_matches(current, trusted_row) {
+                return Err(format!(
+                    "trusted free route credential {id} authentication identity changed; refusing to write regressed config"
+                ));
+            }
+        } else {
+            credentials.push(trusted_row.clone());
+        }
+    }
+    Ok(())
+}
+
+fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Result<(), String> {
+    let Some(trusted_keys) = raw_model.get("allowed_keys") else {
+        return Ok(());
+    };
+    if model.get("allowed_keys").is_none() {
+        model["allowed_keys"] = trusted_keys.clone();
+        return Ok(());
+    }
+    let current: HashSet<&str> = model["allowed_keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
         .collect();
-    for row in missing {
-        let id = row["id"].as_str().unwrap_or_default().to_owned();
-        if existing.insert(id) {
-            credentials.push(row);
+    let trusted: HashSet<&str> = trusted_keys
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if current == trusted {
+        Ok(())
+    } else {
+        Err(format!(
+            "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
+        ))
+    }
+}
+
+fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result<(), String> {
+    let restored: HashSet<&str> = routes
+        .iter()
+        .filter_map(|route| route["id"].as_str())
+        .collect();
+    let Some(min_billed) = deployments
+        .iter()
+        .filter(|deployment| {
+            !restored.contains(deployment["id"].as_str().unwrap_or_default())
+                && deployment["billing"].as_str() != Some("free")
+        })
+        .filter_map(|deployment| deployment["priority"].as_i64())
+        .min()
+    else {
+        return Ok(());
+    };
+    let base = min_billed
+        .checked_sub(routes.len() as i64)
+        .ok_or_else(|| "could not place trusted free routes ahead of billed routes".to_owned())?;
+    for (offset, route) in routes.iter().enumerate() {
+        let id = route["id"].as_str().unwrap_or_default();
+        if let Some(deployment) = deployments
+            .iter_mut()
+            .find(|deployment| deployment["id"].as_str() == Some(id))
+        {
+            deployment["priority"] = (base + offset as i64).into();
         }
     }
     Ok(())
@@ -288,6 +370,7 @@ fn merge_routes(
         .find(|model| model["name"].as_str() == Some(name))
     {
         merge_aliases(model, aliases);
+        merge_allowed_keys(model, raw_model, name)?;
         let deployments = model["deployments"]
             .as_array_mut()
             .ok_or_else(|| format!("model {name} deployments must be an array"))?;
@@ -306,7 +389,7 @@ fn merge_routes(
                 deployments.push(route.clone());
             }
         }
-        return Ok(());
+        return restore_priority_order(deployments, routes);
     }
     let mut model = raw_model.clone();
     if aliases.is_empty() {
@@ -331,7 +414,7 @@ fn trusted_route_candidates<'a>(
     model_index: usize,
     names: &[String],
     now: SystemTime,
-) -> Vec<&'a Value> {
+) -> Result<Vec<&'a Value>, String> {
     let model = &trusted.inventory.models[model_index];
     let raw_model = &trusted.raw["models"][model_index];
     let raw_deployments = raw_model["deployments"].as_array();
@@ -357,7 +440,19 @@ fn trusted_route_candidates<'a>(
             {
                 return None;
             }
-            Some(raw)
+            if raw["headers"].as_object().is_some_and(|headers| {
+                headers
+                    .values()
+                    .any(|value| value.as_str().is_some_and(|text| {
+                        !text.starts_with("env:") && !text.starts_with("file:")
+                    }))
+            }) {
+                return Some(Err(
+                    "trusted free route has a literal deployment header; use env:/file: references instead of copying possible credential material"
+                        .to_owned(),
+                ));
+            }
+            Some(Ok(raw))
         })
         .collect()
 }
@@ -408,7 +503,7 @@ pub(super) fn restore_free_routes(
                 .iter()
                 .map(|alias| alias.to_string()),
         );
-        let routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)
+        let routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)?
             .into_iter()
             .cloned()
             .collect();
