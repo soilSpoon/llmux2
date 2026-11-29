@@ -2228,46 +2228,104 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
                 &mut shared,
                 &mut caps,
                 &mut local,
-                &mut slots,
                 &HashMap::new(),
                 &HashMap::new(),
                 dep,
             )
         })
         .collect();
-    limits[0].observe_window(
-        LimitObservation {
-            remaining_requests: Some(0),
-            reset_requests: Some(Duration::from_secs(60)),
-            ..LimitObservation::default()
-        },
-        Duration::from_secs(86_400),
+    let observed: Vec<_> = deps
+        .iter()
+        .map(|dep| Executor::observed_slot(&mut slots, dep))
+        .collect();
+    assert!(
+        Arc::ptr_eq(&limits[0], &limits[1]) && Arc::ptr_eq(&limits[3], &limits[4]),
+        "header-only variants keep sharing cooldowns, strikes and concurrency"
     );
+    let spent = LimitObservation {
+        remaining_requests: Some(0),
+        reset_requests: Some(Duration::from_secs(60)),
+        ..LimitObservation::default()
+    };
+    observed[0].observe(spent, Duration::from_secs(86_400));
     let now = Instant::now();
     assert!(
-        limits[1].observed_window(now).is_none(),
+        observed[1].window(now).is_none(),
         "another account's report must not spend this account's budget"
     );
     assert!(
-        limits[2].observed_window(now).is_some(),
+        observed[2].window(now).is_some(),
         "the same account on a quota variant shares the route's budget"
     );
-    limits[3].observe_window(
+    observed[3].observe(spent, Duration::from_secs(86_400));
+    assert!(
+        observed[4].window(now).is_none(),
+        "a different organization header under one credential keeps its budget"
+    );
+    assert!(
+        observed[5].window(now).is_some(),
+        "a named credential's quota variants with the same headers share one budget"
+    );
+}
+
+/// The binding's admission paths — first sends and repaired resends — both
+/// draw on the route's observed budget.
+#[tokio::test]
+async fn binding_send_and_repair_share_the_observed_budget() {
+    let (executor, _adapter, _, _server) = fixture(Vec::new(), false).await;
+    let binding = &executor.bindings[0];
+    binding.observed.observe(
         LimitObservation {
-            remaining_requests: Some(0),
+            remaining_requests: Some(2),
             reset_requests: Some(Duration::from_secs(60)),
             ..LimitObservation::default()
         },
         Duration::from_secs(86_400),
     );
-    assert!(
-        limits[4].observed_window(now).is_none(),
-        "a different organization header under one credential keeps its budget"
+    let first = binding.admit(0).expect("first send");
+    assert!(binding.admit_repair(0), "repair resend");
+    drop(first);
+    assert_eq!(
+        binding.admit(0).err(),
+        Some(limits::AdmissionDenial::ObservedQuota)
     );
-    assert!(
-        limits[5].observed_window(now).is_some(),
-        "a named credential's quota variants with the same headers share one budget"
+    let now = Instant::now();
+    assert!(binding.available_at(now, 0) > now + Duration::from_secs(50));
+}
+
+/// An explicit quota-exhaustion reset is recorded as an error-sourced empty
+/// window next to the credential cooldown; an unhinted backoff is only an
+/// estimate and records none.
+#[tokio::test(start_paused = true)]
+async fn quota_error_reset_records_an_empty_window() {
+    let (default, max, quota_max) = (
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+        Duration::from_secs(86_400),
     );
+    let limits = DeploymentLimits::new(Default::default());
+    let observed = ObservedSlot::default();
+    let now = Instant::now();
+    cool_credential(
+        &limits,
+        &observed,
+        &[],
+        Some(SystemTime::now() + Duration::from_secs(3_600)),
+        default,
+        max,
+        quota_max,
+    );
+    let window = observed.window(now).expect("error window");
+    assert_eq!(
+        (window.remaining(), window.source),
+        (0, WindowSource::QuotaError)
+    );
+    assert_eq!(Some(window.reset_at), limits.cooldown_until(now));
+
+    let limits = DeploymentLimits::new(Default::default());
+    let observed = ObservedSlot::default();
+    cool_credential(&limits, &observed, &[], None, default, max, quota_max);
+    assert!(observed.window(now).is_none());
 }
 
 /// A catch-all leg forwards whatever model the client named, and each
