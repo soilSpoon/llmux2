@@ -473,6 +473,8 @@ const WORKERS: &[&str] = &[
     "@cf/qwen/qwen2.5-coder-32b-instruct",
     // https://developers.cloudflare.com/workers-ai/models/granite-4.0-h-micro/
     "@cf/ibm-granite/granite-4.0-h-micro",
+    // https://developers.cloudflare.com/workers-ai/models/glm-4.7-flash/
+    "@cf/zai-org/glm-4.7-flash",
 ];
 
 /// Upstream model IDs that cannot serve `/v1/chat/completions`: embedding or
@@ -830,6 +832,29 @@ mod tests {
     }
 
     #[test]
+    fn glm_47_flash_emits_only_when_the_snapshot_allows_it() {
+        let glm = "cfpd/zai-org/glm-4.7-flash";
+        let mut policy = options_policy(None, None);
+        // Without a snapshot the exact mapping is emitted.
+        assert_eq!(
+            policy.model(ModelPolicy::Workers, glm).as_deref(),
+            Ok("@cf/zai-org/glm-4.7-flash")
+        );
+        // A snapshot that omits the id fails closed.
+        policy.workers_models = Some(HashSet::from(["@cf/openai/gpt-oss-20b".to_string()]));
+        assert_eq!(
+            policy.model(ModelPolicy::Workers, glm),
+            Err("mapped model not present in Workers AI model snapshot")
+        );
+        // A snapshot that lists it emits the exact id.
+        policy.workers_models = Some(HashSet::from(["@cf/zai-org/glm-4.7-flash".to_string()]));
+        assert_eq!(
+            policy.model(ModelPolicy::Workers, glm).as_deref(),
+            Ok("@cf/zai-org/glm-4.7-flash")
+        );
+    }
+
+    #[test]
     fn host_extraction_strips_port_userinfo_and_ipv6_brackets() {
         assert_eq!(host("https://example.com:8443/v1"), "example.com");
         assert_eq!(host("http://[2001:db8::1]:8080/v1"), "2001:db8::1");
@@ -889,6 +914,48 @@ mod tests {
             workers_model("meta-llama/llama-3.3-70b-instruct-fp8-fast"),
             Some("@cf/meta/llama-3.3-70b-instruct-fp8-fast")
         );
+        // OmniRoute's cfp/cfpd spellings of GLM-4.7 Flash, a Workers Free
+        // model (no "Paid access required" notice on its model page).
+        for raw in [
+            "zai-org/glm-4.7-flash",
+            "cfpd/zai-org/glm-4.7-flash",
+            "cloudflare-playground/zai-org/glm-4.7-flash",
+        ] {
+            assert_eq!(
+                workers_model(raw),
+                Some("@cf/zai-org/glm-4.7-flash"),
+                "{raw}"
+            );
+        }
+        // Recognized Cloudflare prefixes, stacked or not, only name the same
+        // Workers model, so they normalize to the exact ID.
+        for raw in [
+            "cfpd/@cf/zai-org/glm-4.7-flash",
+            "@cf/@cf/zai-org/glm-4.7-flash",
+        ] {
+            assert_eq!(
+                workers_model(raw),
+                Some("@cf/zai-org/glm-4.7-flash"),
+                "{raw}"
+            );
+        }
+        // Exact-ID boundary: suffixed, case-variant, and truncated spellings,
+        // and nesting under an unrecognized namespace (`evil/`), must not
+        // reach the shared capped Workers account.
+        for raw in [
+            "zai-org/glm-4.7-flash-attacker",
+            "cfpd/zai-org/glm-4.7-flash-attacker",
+            "@cf/zai-org/glm-4.7-flash-attacker",
+            "evil/zai-org/glm-4.7-flash",
+            "evil/@cf/zai-org/glm-4.7-flash",
+            "zai-org/GLM-4.7-Flash",
+            "ZAI-ORG/glm-4.7-flash",
+            "zai-org/glm-4.7",
+            "zai-org/glm-4.7-fla",
+            "glm-4.7-flash",
+        ] {
+            assert!(workers_model(raw).is_none(), "{raw}");
+        }
         for model in [
             "",
             "meta/llama-3.2-1b-instruct",
@@ -923,6 +990,7 @@ mod tests {
         ("@cf/meta/llama-4-scout-17b-16e-instruct", 24_545, 77_273),
         ("@cf/qwen/qwen2.5-coder-32b-instruct", 60_000, 90_909),
         ("@cf/ibm-granite/granite-4.0-h-micro", 1_542, 10_158),
+        ("@cf/zai-org/glm-4.7-flash", 5_500, 36_400),
     ];
 
     #[test]
