@@ -135,6 +135,31 @@ fn run_import_input(
     output: &Path,
     extra: &[PathBuf],
 ) -> Output {
+    run_import_input_with_env(dir, input_text, trusted, output, extra, &[])
+}
+
+fn run_import_acp(dir: &Path, trusted: &Path, output: &Path, extra: &[PathBuf]) -> Output {
+    run_import_input_with_env(
+        dir,
+        DB_FIXTURE,
+        trusted,
+        output,
+        extra,
+        &[
+            ("TRUSTED_AGENT_KEY", "synthetic-trusted-agent-key"),
+            ("CHANGED_AGENT_KEY", "synthetic-changed-agent-key"),
+        ],
+    )
+}
+
+fn run_import_input_with_env(
+    dir: &Path,
+    input_text: &str,
+    trusted: &Path,
+    output: &Path,
+    extra: &[PathBuf],
+    env: &[(&str, &str)],
+) -> Output {
     let input = write(dir, "export.json", input_text);
     let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
     command
@@ -148,6 +173,9 @@ fn run_import_input(
         .arg(trusted);
     for arg in extra {
         command.arg(arg);
+    }
+    for (name, value) in env {
+        command.env(name, value);
     }
     command.output().unwrap()
 }
@@ -1021,6 +1049,149 @@ fn complete_disabled_credential_does_not_restore_stale_optional_allowlist() {
     assert_success(&output);
     let text = fs::read_to_string(&output_path).unwrap();
     assert!(!text.contains("allowed_upstream_models"));
+}
+
+fn trusted_acp_identity_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "agent-free"
+kind = "acp_agent"
+provider = "acp_agent"
+command = "/usr/bin/env"
+args = ["--trusted-mode"]
+env = { AGENT_KEY = "env:TRUSTED_AGENT_KEY", AGENT_REGION = "test-region" }
+cwd = "/tmp/trusted-agent-cwd"
+home = "/tmp/trusted-agent-home"
+auth_method = "oauth-personal"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "agent-claude-haiku-5-5"
+credential = "agent-free"
+upstream_model = "claude-haiku-5-5"
+billing = "free"
+priority = 0
+"#
+}
+
+fn acp_identity_overlay() -> &'static str {
+    r#"[[credentials]]
+id = "agent-free"
+kind = "acp_agent"
+provider = "acp_agent"
+command = "/usr/bin/env"
+args = ["--trusted-mode"]
+env = { AGENT_KEY = "env:TRUSTED_AGENT_KEY", AGENT_REGION = "test-region" }
+cwd = "/tmp/trusted-agent-cwd"
+home = "/tmp/trusted-agent-home"
+auth_method = "oauth-personal"
+"#
+}
+
+fn assert_acp_identity_mutation_fails_closed(overlay_text: String) {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_acp_identity_config());
+    let overlay = write(dir.path(), "site.toml", &overlay_text);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_acp(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert!(
+        !output.status.success(),
+        "changed ACP authentication identity was accepted"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("authentication identity changed"),
+        "{stderr}"
+    );
+    assert!(!output_path.exists());
+}
+
+#[test]
+fn unchanged_acp_authentication_identity_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_acp_identity_config());
+    let overlay = write(dir.path(), "site.toml", acp_identity_overlay());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_acp(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("agent-claude-haiku-5-5"));
+    assert!(text.contains("/tmp/trusted-agent-home"));
+    assert!(text.contains("env:TRUSTED_AGENT_KEY"));
+}
+
+#[test]
+fn changed_acp_home_fails_closed() {
+    assert_acp_identity_mutation_fails_closed(
+        acp_identity_overlay().replace("/tmp/trusted-agent-home", "/tmp/changed-agent-home"),
+    );
+}
+
+#[test]
+fn changed_acp_auth_environment_fails_closed() {
+    assert_acp_identity_mutation_fails_closed(
+        acp_identity_overlay().replace("env:TRUSTED_AGENT_KEY", "env:CHANGED_AGENT_KEY"),
+    );
+}
+
+#[test]
+fn changed_acp_args_fail_closed() {
+    assert_acp_identity_mutation_fails_closed(
+        acp_identity_overlay().replace("--trusted-mode", "--changed-mode"),
+    );
+}
+
+#[test]
+fn changed_acp_cwd_fails_closed() {
+    assert_acp_identity_mutation_fails_closed(
+        acp_identity_overlay().replace("/tmp/trusted-agent-cwd", "/tmp/changed-agent-cwd"),
+    );
+}
+
+#[test]
+fn changed_acp_auth_method_fails_closed() {
+    assert_acp_identity_mutation_fails_closed(
+        acp_identity_overlay().replace("oauth-personal", "api-key"),
+    );
+}
+
+#[test]
+fn disabled_changed_acp_credential_remains_an_explicit_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_acp_identity_config());
+    let overlay_text = acp_identity_overlay()
+        .replace("/tmp/trusted-agent-home", "/tmp/changed-agent-home")
+        .replace(
+            "auth_method = \"oauth-personal\"",
+            "auth_method = \"oauth-personal\"\ndisabled = true",
+        );
+    let overlay = write(dir.path(), "site.toml", &overlay_text);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_acp(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("disabled = true"));
+    assert!(!text.contains("agent-claude-haiku-5-5"));
 }
 
 #[test]

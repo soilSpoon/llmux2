@@ -574,7 +574,11 @@ rather than copy those values; disabled completion SHALL copy only fields
 structurally required for the credential kind, not optional policy,
 allowlist, quota, or agent-environment fields. A regenerated credential
 naming the same id SHALL retain the trusted authentication identity unless it
-is explicitly disabled; a disable-only overlay row MAY be completed from the
+is explicitly disabled. For an ACP agent that identity includes the command,
+args, environment, working directory, home directory, and authentication
+method: `home` selects the CLI config/credential directory, `env` can carry
+credential references, and `args`, `cwd`, and `auth_method` affect what
+authenticates and how. A disable-only overlay row MAY be completed from the
 trusted credential without clearing that stop. Trusted model key restrictions
 SHALL be preserved whenever the regenerated config contains the model, even
 when every trusted free route is explicitly stopped, or the import SHALL fail

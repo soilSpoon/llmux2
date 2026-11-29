@@ -612,7 +612,10 @@ deployment with the credential and shared-quota rows it needs. Only secret refer
 routes, Antigravity, direct Anthropic-provider routes, config-disabled or
 expired paths, user-approved interruptions, and `--exclude-models` names are
 not restored. Existing credentials must keep the same authentication identity
-unless explicitly disabled; disable-only overlay rows are completed only
+unless explicitly disabled. For ACP agents that identity includes `command`,
+`args`, `env`, `cwd`, `home`, and `auth_method`, because the home directory
+locates the child CLI's config/credentials and the other fields can change
+what authenticates or how. Disable-only overlay rows are completed only
 with fields structurally required for the credential kind, without copying
 optional policy, allowlist, quota, or agent-environment fields and without
 clearing that stop. Explicitly stopped trusted deployments are not
