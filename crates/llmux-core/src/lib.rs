@@ -1137,10 +1137,20 @@ impl Executor {
                         Effect::Refresh => {
                             drop(permit.take());
                             let refreshed = match binding.auth.as_ref() {
-                                Some(source) => matches!(
-                                    timeout_at(deadline, source.refresh()).await,
-                                    Ok(Ok(()))
-                                ),
+                                Some(source) => {
+                                    match timeout_at(deadline, source.refresh()).await {
+                                        Ok(result) => result.is_ok(),
+                                        // The request ran out of time, not the credential:
+                                        // a refresh cut off here may still finish (Dahl
+                                        // rotation runs detached), so do not latch the
+                                        // credential disabled.
+                                        Err(_) => {
+                                            return Err(GatewayError::Client(
+                                                UpstreamError::Timeout,
+                                            ))
+                                        }
+                                    }
+                                }
                                 None => false,
                             };
                             event = Event::Refreshed(refreshed);
