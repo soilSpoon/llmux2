@@ -166,7 +166,9 @@ hard sliding request windows per minute, hour, and day, and a refused
 request SHALL NOT reach upstream. A rate limit returned by an
 `owned_subscription` leg SHALL park every deployment on its credential until
 the provider's `Retry-After` (capped by `cooldown.quota_max`) or, without a
-hint, the strike backoff — never only the failing leg.
+hint, the strike backoff — never only the failing leg. This SHALL hold too
+for a 429 that arrives inside a stream after the response committed; the
+committed stream is never replayed.
 
 #### Scenario: Concurrency belongs to the account
 
@@ -186,3 +188,11 @@ oldest admitted request leaves that window.
 WHEN an owned-subscription leg returns 429 with `Retry-After: 120`
 THEN a following request for a sibling model on the same credential is
 refused without an upstream call, and served again after 120 seconds.
+
+#### Scenario: A mid-stream 429 parks the whole account
+
+WHEN an owned-subscription stream has sent content and then carries a 429
+error frame
+THEN a sibling model on the same credential is refused without an upstream
+call until the response's `Retry-After` passes, or, without one, until the
+strike backoff (starting at `cooldown.default_ms`) passes.

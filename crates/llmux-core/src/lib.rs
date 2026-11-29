@@ -1152,26 +1152,17 @@ impl Executor {
                                         ..
                                     })),
                                 ) => {
-                                    if dep.billing == Billing::OwnedSubscription {
-                                        // A rate limit on an owned subscription is
-                                        // an account signal: park every leg on the
-                                        // account until the provider's reset, so
-                                        // no sibling model bursts retries at it.
-                                        cool_credential(
-                                            &binding.limits,
-                                            &binding.key_peers,
-                                            retry_after.map(|wait| SystemTime::now() + wait),
+                                    rate_limited(
+                                        dep.billing,
+                                        &binding.limits,
+                                        &binding.key_peers,
+                                        retry_after,
+                                        (
                                             self.cfg.cooldown.default,
                                             self.cfg.cooldown.max,
                                             self.cfg.cooldown.quota_max,
-                                        );
-                                    } else {
-                                        binding.limits.limited(
-                                            retry_after,
-                                            self.cfg.cooldown.default,
-                                            self.cfg.cooldown.max,
-                                        );
-                                    }
+                                        ),
+                                    );
                                 }
                                 (
                                     _,
@@ -1384,6 +1375,7 @@ impl Executor {
                     self.cfg.cooldown.max,
                     self.cfg.cooldown.quota_max,
                 );
+                let billing = dep.billing;
                 let events = stream::unfold(
                     Some((
                         events,
@@ -1418,7 +1410,9 @@ impl Executor {
                         }
                         match &error {
                             UpstreamError::RateLimited { retry_after, .. } => {
-                                limits.limited(*retry_after, cooldown.0, cooldown.1);
+                                // Committed bytes are never replayed, but the
+                                // account still has to stop taking requests.
+                                rate_limited(billing, &limits, &key_peers, *retry_after, cooldown);
                             }
                             UpstreamError::QuotaExhausted { reset_at } => {
                                 cool_credential(
@@ -1472,6 +1466,25 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
     }
 }
 
+/// A 429 from a leg, before or after its response committed. On an owned
+/// subscription it is an account signal: every leg on the account parks until
+/// the provider's `Retry-After` (capped by `quota_max`) or, without a hint,
+/// the strike backoff, so no sibling model bursts retries at it. Any other leg
+/// cools down alone.
+fn rate_limited(
+    billing: Billing,
+    limits: &DeploymentLimits,
+    peers: &[Arc<DeploymentLimits>],
+    retry_after: Option<Duration>,
+    (default, max, quota_max): (Duration, Duration, Duration),
+) {
+    if billing == Billing::OwnedSubscription {
+        park_credential(limits, peers, retry_after, default, max, quota_max);
+    } else {
+        limits.limited(retry_after, default, max);
+    }
+}
+
 fn cool_credential(
     limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
@@ -1481,6 +1494,17 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
+    park_credential(limits, peers, hint, default, max, quota_max);
+}
+
+fn park_credential(
+    limits: &DeploymentLimits,
+    peers: &[Arc<DeploymentLimits>],
+    hint: Option<Duration>,
+    default: Duration,
+    max: Duration,
+    quota_max: Duration,
+) {
     let until = limits.quota_limited(hint, default, max, quota_max);
     for peer in peers {
         match hint {

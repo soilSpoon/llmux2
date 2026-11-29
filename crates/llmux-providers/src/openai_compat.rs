@@ -379,8 +379,10 @@ pub(crate) fn rewrite_model(body: &Bytes, model: &str) -> Result<Bytes, BuildErr
 /// Client-controlled spend knobs — paid model fallbacks (`models`), billed
 /// addons (`plugins`, `web_search_options`), and provider/tier overrides
 /// (`provider`, `service_tier`) — can cost money even when the rewritten
-/// `model` is free, so free legs always drop them on top of the deployment's
-/// configured strips.
+/// `model` is free, so free and owned-subscription legs always drop them on
+/// top of the deployment's configured strips. An owned subscription is
+/// flat-rate capacity reached by free-only keys; these knobs would spend
+/// outside it.
 const FREE_STRIP_FIELDS: &[ChatRequestField] = &[
     ChatRequestField::Models,
     ChatRequestField::Plugins,
@@ -390,7 +392,7 @@ const FREE_STRIP_FIELDS: &[ChatRequestField] = &[
 ];
 
 fn strip_fields(dep: &Deployment) -> Cow<'_, [ChatRequestField]> {
-    if dep.billing != Billing::Free {
+    if dep.billing == Billing::Billed {
         return Cow::Borrowed(&dep.strip_request_fields[..]);
     }
     let mut strip = dep.strip_request_fields.to_vec();
@@ -2684,10 +2686,33 @@ mod tests {
         }
         // Free features like transforms stay.
         assert_eq!(body["transforms"], serde_json::json!(["middle-out"]));
+        // An owned-subscription leg is flat-rate capacity behind a free-only
+        // key: a paid fallback, addon, provider route, or tier would spend
+        // outside the subscription, so it drops the same knobs.
+        let owned_dep = Deployment {
+            billing: Billing::OwnedSubscription,
+            ..deployment
+        };
+        let upstream = adapter
+            .build_request(&req, &owned_dep, &AuthMaterial::None)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(upstream.body()).unwrap();
+        assert_eq!(body["model"], "google/test:free");
+        for field in [
+            "models",
+            "plugins",
+            "provider",
+            "service_tier",
+            "web_search_options",
+        ] {
+            assert!(body.get(field).is_none(), "owned_subscription {field}");
+        }
+        assert_eq!(body["transforms"], serde_json::json!(["middle-out"]));
         // A billed leg keeps client fallbacks untouched.
         let billed_dep = Deployment {
             billing: Billing::Billed,
-            ..deployment
+            ..owned_dep
         };
         let upstream = adapter
             .build_request(&req, &billed_dep, &AuthMaterial::None)

@@ -351,7 +351,11 @@ request or one needing unsupported conversion features will fit. A
 A subscription the operator owns but whose quota is scarce or personal can be
 marked `billing = "owned_subscription"` instead of `free`. Probes, sweeps, and
 plain free-only keys skip it like a billed leg. A free-only key opts in with
-`owned_subscription = true` (rejected without `free_only = true`). Every such
+`owned_subscription = true` (rejected without `free_only = true`); a request
+that sends `x-llmux-free-only: true` still skips owned legs, even on that key.
+On `openai_compat` owned legs the client spend knobs (`models`, `plugins`,
+`provider`, `service_tier`, `web_search_options`) are dropped as on free legs.
+Every such
 leg's credential needs an account guard, which binds all of that credential's
 legs:
 
@@ -364,7 +368,9 @@ rph = 40
 rpd = 200
 ```
 
-A 429 from an owned leg parks every leg on the account until `Retry-After`.
+A 429 from an owned leg, including one inside a stream that already started,
+parks every leg on the account until `Retry-After`, or for the strike backoff
+(from `cooldown.default_ms`) when the provider sends none.
 
 ## Credentials
 

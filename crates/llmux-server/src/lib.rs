@@ -257,6 +257,36 @@ async fn build(
     Ok((config, executor))
 }
 
+/// The explicit `x-llmux-free-only` request flag: absent and `false` are
+/// off, `true` is on, anything else is `None` (a client error).
+fn free_only_header(headers: &HeaderMap) -> Option<bool> {
+    match headers.get(FREE_ONLY_HEADER) {
+        None => Some(false),
+        Some(value) if value == "true" => Some(true),
+        Some(value) if value == "false" => Some(false),
+        Some(_) => None,
+    }
+}
+
+fn invalid_free_only_header() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        "x-llmux-free-only must be true or false",
+    )
+}
+
+/// Only the key's own policy opens owned-subscription legs, and an explicit
+/// `x-llmux-free-only: true` closes them again: that header is the probe's
+/// and sweep's promise not to spend, so no request header can open a
+/// subscription and the opted-in key cannot spend one under the header.
+fn owned_subscription_allowed(
+    header_free_only: bool,
+    key_policy: Option<&llmux_config::KeyPolicy>,
+) -> bool {
+    !header_free_only && key_policy.is_some_and(|p| p.owned_subscription)
+}
+
 async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let active = state.active.load();
     // Bearer-only identity, same extraction as `authorized`.
@@ -284,12 +314,16 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         .key_policies
         .get(client_key.index)
         .and_then(Option::as_ref);
+    let Some(header_free_only) = free_only_header(&headers) else {
+        return invalid_free_only_header();
+    };
+    let free_only = header_free_only || key_policy.is_some_and(|p| p.free_only);
     // A usable free leg is a non-fallback deployment marked free (or owned
     // subscription capacity the key opted into) that could admit an OpenAI
     // chat request right now. Quota, cooldown, parking, expiry, and
     // stale-catalog state count because ci otherwise keeps buying models
     // whose every free leg can only return all_candidates_exhausted.
-    let owned_subscription = key_policy.is_some_and(|p| p.owned_subscription);
+    let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
     let has_usable_free_leg = |id: &str| match active.config.model_names.get(id) {
         Some(&index) => active.config.models[index].deployments.iter().any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
@@ -307,7 +341,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         .into_iter()
         .filter(|&id| !policy::model_denied(deny, id))
         .filter(|&id| key_policy.is_none_or(|p| policy::allows_model(p, id)))
-        .filter(|&id| !key_policy.is_some_and(|p| p.free_only) || has_usable_free_leg(id))
+        .filter(|&id| !free_only || has_usable_free_leg(id))
         .map(|id| {
             // `free` only when the model has at least one non-fallback leg and
             // every non-fallback leg is marked free; a missing marker is billed.
@@ -548,17 +582,8 @@ async fn route_request(
         }
     }
 
-    let free_only = match headers.get(FREE_ONLY_HEADER) {
-        None => false,
-        Some(value) if value == "true" => true,
-        Some(value) if value == "false" => false,
-        Some(_) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "x-llmux-free-only must be true or false",
-            );
-        }
+    let Some(header_free_only) = free_only_header(headers) else {
+        return invalid_free_only_header();
     };
     let model: Arc<str> = Arc::from(metadata.model.as_ref());
     // The global deny list wins over everything — checked on the requested id
@@ -579,10 +604,8 @@ async fn route_request(
         .key_policies
         .get(client_key.index)
         .and_then(Option::as_ref);
-    let free_only = free_only || key_policy.is_some_and(|p| p.free_only);
-    // Only the key's own policy opens owned-subscription legs; no request
-    // header can, so probes and sweeps never spend a subscription.
-    let owned_subscription = key_policy.is_some_and(|p| p.owned_subscription);
+    let free_only = header_free_only || key_policy.is_some_and(|p| p.free_only);
+    let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
     if key_policy.is_some_and(|key_policy| !policy::allows_model(key_policy, &model)) {
         return error(
             StatusCode::FORBIDDEN,

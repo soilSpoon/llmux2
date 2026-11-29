@@ -30,6 +30,9 @@ struct Upstream {
     /// Statuses to answer before falling back to 200, in order.
     script: Mutex<Vec<StatusCode>>,
     hold: Option<(Notify, Notify)>,
+    /// `Retry-After` sent with a streamed answer that rate-limits after its
+    /// first content chunk; the outer `None` means streams never fail.
+    stream_429: Option<Option<&'static str>>,
 }
 
 async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
@@ -46,6 +49,29 @@ async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -
         let mut script = state.script.lock().unwrap();
         (!script.is_empty()).then(|| script.remove(0))
     };
+    if body["stream"] == true {
+        let retry_after = state
+            .stream_429
+            .expect("this upstream does not stream")
+            .map(|wait| (header::RETRY_AFTER, wait));
+        // The first content chunk commits the response to the client; the
+        // rate limit only arrives after that, inside the event stream.
+        let events = concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"rate limit\",\"type\":\"rate_limit_error\",\"code\":429}}\n\n",
+        );
+        let mut response = (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            events.to_owned(),
+        )
+            .into_response();
+        if let Some((name, value)) = retry_after {
+            response
+                .headers_mut()
+                .insert(name, http::HeaderValue::from_static(value));
+        }
+        return response;
+    }
     match scripted {
         Some(status) => (status, [(header::RETRY_AFTER, "120")]).into_response(),
         None => Json(json!({
@@ -147,18 +173,36 @@ async fn start(state: Arc<Upstream>, guard: &str) -> (tempfile::TempDir, TestSer
 }
 
 async fn chat(gateway: &str, key: &str, model: &str, free_only_header: bool) -> StatusCode {
+    send(
+        gateway,
+        key,
+        model,
+        free_only_header.then_some("true"),
+        false,
+    )
+    .await
+}
+
+async fn send(
+    gateway: &str,
+    key: &str,
+    model: &str,
+    free_only_header: Option<&str>,
+    stream: bool,
+) -> StatusCode {
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let mut request = Request::post(format!("{gateway}/v1/chat/completions"))
         .header(header::AUTHORIZATION, format!("Bearer {key}"))
         .header(header::CONTENT_TYPE, "application/json");
-    if free_only_header {
-        request = request.header("x-llmux-free-only", "true");
+    if let Some(value) = free_only_header {
+        request = request.header("x-llmux-free-only", value);
     }
     let response = client
         .request(
             request
                 .body(Full::new(Bytes::from(
-                    json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+                    json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
                 )))
                 .unwrap(),
         )
@@ -170,14 +214,22 @@ async fn chat(gateway: &str, key: &str, model: &str, free_only_header: bool) -> 
 }
 
 async fn listed(gateway: &str, key: &str) -> Vec<(String, String)> {
+    listed_with(gateway, key, None).await
+}
+
+async fn listed_with(
+    gateway: &str,
+    key: &str,
+    free_only_header: Option<&str>,
+) -> Vec<(String, String)> {
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let mut request = Request::get(format!("{gateway}/v1/models"))
+        .header(header::AUTHORIZATION, format!("Bearer {key}"));
+    if let Some(value) = free_only_header {
+        request = request.header("x-llmux-free-only", value);
+    }
     let response = client
-        .request(
-            Request::get(format!("{gateway}/v1/models"))
-                .header(header::AUTHORIZATION, format!("Bearer {key}"))
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
+        .request(request.body(Full::new(Bytes::new())).unwrap())
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -376,6 +428,127 @@ async fn a_rate_limit_on_an_owned_leg_parks_the_whole_account_until_retry_after(
         StatusCode::OK
     );
     assert_eq!(seen(&state), ["claude-opus-5-5-low", "claude-sonnet-4-6"]);
+}
+
+#[tokio::test]
+async fn an_explicit_free_only_header_overrides_the_keys_owned_subscription_opt_in() {
+    let state = Arc::new(Upstream::default());
+    let (_dir, _remote, gateway) = start(state.clone(), GUARD).await;
+    let gateway = gateway.url();
+
+    // The header is the probe/sweep's own promise not to spend: even on the
+    // opted-in key, it hides owned-only models from discovery...
+    assert!(listed_with(&gateway, "ci-key", Some("true"))
+        .await
+        .is_empty());
+    // ...and from the plain owner key's discovery too.
+    assert_eq!(
+        names(listed_with(&gateway, "owner-key", Some("true")).await),
+        Vec::<String>::new()
+    );
+    // ...and never reaches the subscription upstream.
+    assert_eq!(
+        send(&gateway, "ci-key", "claude-opus-5.5", Some("true"), false).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        send(&gateway, "ci-key", "claude-sonnet-4.6", Some("true"), true).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(seen(&state).is_empty(), "no upstream call");
+
+    // Without the header, or with an explicit `false`, the key's opt-in holds.
+    assert_eq!(
+        names(listed_with(&gateway, "ci-key", Some("false")).await),
+        ["claude-opus-5.5", "claude-sonnet-4.6"]
+    );
+    assert_eq!(
+        send(&gateway, "ci-key", "claude-opus-5.5", Some("false"), false).await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), ["claude-opus-5-5-low"]);
+}
+
+/// Streams a request on the opus leg whose upstream rate-limits after the
+/// first content chunk, so the 429 arrives after the response is committed.
+async fn rate_limited_mid_stream(
+    retry_after: Option<&'static str>,
+) -> (Arc<Upstream>, String, impl Sized) {
+    let state = Arc::new(Upstream {
+        stream_429: Some(retry_after),
+        ..Default::default()
+    });
+    let (dir, remote, gateway) = start(
+        state.clone(),
+        "concurrent = 2, rpm = 60, rph = 600, rpd = 6000",
+    )
+    .await;
+    let url = gateway.url();
+    // The client already got a 200 and the first chunk: nothing replays.
+    assert_eq!(
+        send(&url, "ci-key", "claude-opus-5.5", None, true).await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), ["claude-opus-5-5-low"], "no stream replay");
+    (state, url, (dir, remote, gateway))
+}
+
+#[tokio::test]
+async fn a_rate_limit_after_the_stream_commits_parks_the_whole_account_until_retry_after() {
+    let (state, gateway, _servers) = rate_limited_mid_stream(Some("120")).await;
+
+    // The sibling model on the same subscription is parked too.
+    assert_eq!(
+        chat(&gateway, "ci-key", "claude-sonnet-4.6", false).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(names(listed(&gateway, "ci-key").await).is_empty());
+    // Still parked just before the provider's hint runs out.
+    pause();
+    advance(Duration::from_secs(119)).await;
+    resume();
+    assert_eq!(
+        chat(&gateway, "ci-key", "claude-sonnet-4.6", false).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(seen(&state), ["claude-opus-5-5-low"]);
+
+    pause();
+    advance(Duration::from_secs(2)).await;
+    resume();
+    assert_eq!(
+        chat(&gateway, "ci-key", "claude-sonnet-4.6", false).await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), ["claude-opus-5-5-low", "claude-sonnet-4-6"]);
+}
+
+#[tokio::test]
+async fn a_mid_stream_rate_limit_without_retry_after_parks_the_account_for_the_default_cooldown() {
+    let (state, gateway, _servers) = rate_limited_mid_stream(None).await;
+
+    // No hint: the whole account waits out the strike backoff, which starts
+    // at `cooldown.default_ms` (30 s unless configured).
+    assert_eq!(
+        chat(&gateway, "ci-key", "claude-sonnet-4.6", false).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    pause();
+    advance(Duration::from_secs(29)).await;
+    resume();
+    assert_eq!(
+        chat(&gateway, "ci-key", "claude-sonnet-4.6", false).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(seen(&state), ["claude-opus-5-5-low"]);
+
+    pause();
+    advance(Duration::from_secs(2)).await;
+    resume();
+    assert_eq!(
+        chat(&gateway, "ci-key", "claude-sonnet-4.6", false).await,
+        StatusCode::OK
+    );
 }
 
 fn rejected(text: &str) -> String {

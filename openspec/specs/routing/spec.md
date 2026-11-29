@@ -428,7 +428,13 @@ it exactly like a billed leg, and `GET /v1/models` SHALL keep labelling a
 model `billed` unless every non-fallback leg is `free`, so probes and sweeps
 never spend the subscription. A free-only key whose policy sets
 `owned_subscription = true` SHALL treat owned-subscription legs as usable for
-routing and for adaptive free-leg advertising. The opt-in SHALL NOT change
+routing and for adaptive free-leg advertising, unless the request itself
+carries `x-llmux-free-only: true`: that explicit header SHALL override the
+key's opt-in for both routing and `GET /v1/models`, and a `GET /v1/models`
+carrying it SHALL list only models with a usable free leg, whatever the key.
+On an OpenAI-compatible owned leg, the client spend knobs that free legs drop
+(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`)
+SHALL also be dropped. The opt-in SHALL NOT change
 which canonical model a leg serves: an owned leg configured under one model
 never serves a request for another.
 
@@ -438,6 +444,12 @@ WHEN a model's only leg is `owned_subscription`
 THEN a free-only key without the opt-in, and any request carrying
 `x-llmux-free-only: true`, neither sees it in `/v1/models` nor reaches
 upstream, while the opted-in key is advertised and served the model.
+
+#### Scenario: Explicit free-only header overrides the opt-in
+
+WHEN the opted-in key sends `x-llmux-free-only: true`
+THEN an owned-only model is neither listed by `/v1/models` nor reaches
+upstream; with the header absent or `false` the key's opt-in applies.
 
 #### Scenario: Opt-in does not cross model identity
 
