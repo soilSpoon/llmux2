@@ -305,6 +305,7 @@ async fn fixture_full(
             })
             .collect(),
         deployments,
+        budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -1460,6 +1461,7 @@ async fn fixture_shared_group(
             })
             .collect(),
         deployments,
+        budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -3283,4 +3285,98 @@ async fn passthrough_deployment_cooled_during_build_is_recalled_at_the_gate() {
     *adapter.cool_on_build.lock().unwrap() = Some(executor.bindings[0].limits.clone());
     let result = executor.execute(request()).await.unwrap();
     assert_eq!(result.deployment.as_ref(), "dep2");
+}
+
+fn budget_guard(credential: &str, deployments: &[&str]) -> llmux_config::BudgetGuard {
+    llmux_config::BudgetGuard {
+        id: "internal".into(),
+        credential: credential.into(),
+        deployments: deployments.iter().map(|dep| Arc::from(*dep)).collect(),
+        usage_url: "https://usage.example/api/v1/account/usage"
+            .parse()
+            .unwrap(),
+        usage_format: llmux_config::UsageFormat::Morph,
+        internal_budget_usd: 10.0,
+        external_models: Box::new([]),
+        prices: HashMap::new(),
+        poll_interval: Duration::from_secs(600),
+    }
+}
+
+#[tokio::test]
+async fn budget_park_skips_the_credential_scope_and_logs_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let until = SystemTime::now() + Duration::from_secs(3600);
+
+    assert_eq!(
+        executor.park_budget_guard(&budget_guard("first", &[]), until),
+        2
+    );
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "parked legs must not reach the upstream"
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"budget_parked": 2})
+    );
+}
+
+#[tokio::test]
+async fn budget_park_covers_listed_deployments_and_lapses_at_reset() {
+    let (executor, _adapter, _, _server) = fixture(Vec::new(), false).await;
+    let now = SystemTime::now();
+    let until = now + Duration::from_secs(3600);
+    // Credential "second" is dep2; dep0 rides along as an extra listed leg.
+    assert_eq!(
+        executor.park_budget_guard(&budget_guard("second", &["dep0"]), until),
+        2
+    );
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(executor.budget_parked_until("dep0", now), Some(until));
+    assert_eq!(executor.budget_parked_until("dep2", now), Some(until));
+    assert_eq!(executor.budget_parked_until("dep1", now), None);
+    // A shorter re-park never shortens an active park.
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        now + Duration::from_secs(60),
+    );
+    assert_eq!(executor.budget_parked_until("dep2", now), Some(until));
+    // At the reset instant the park has lapsed without any further call.
+    assert_eq!(executor.budget_parked_until("dep2", until), None);
+    assert_eq!(executor.budget_parked_until("unknown", now), None);
+    assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
 }

@@ -146,3 +146,26 @@ timeout_ms = 120000
 # credential = "auggie"
 # upstream_model = "default"
 # timeout_ms = 120000
+
+# A daily internal-spend guard for an account allowance this gateway shares
+# with outside traffic (for example a Morph Ultra key also sold directly).
+# Every `poll_interval_secs` the guard reads today's per-model account usage
+# (free metadata, no inference) with the credential's key, prices every row
+# not listed in `external_models` at the list prices below (USD per 1M
+# tokens; cached input is a subset of input), and once that internal spend
+# reaches `internal_budget_usd` it parks every leg on `credential` plus the
+# extra `deployments` until the next 00:00 UTC. Request logs show the skip as
+# `budget_parked`. Unreadable or unpriced usage is fail-open: no new park,
+# but a park already decided today stays (also across /admin/reload).
+# [[budget_guards]]
+# id = "morph-internal"
+# credential = "morph"
+# deployments = ["omniroute-fallback-morph-morph-kimik31"]
+# usage_url = "https://api.morphllm.com/api/v1/account/usage"
+# internal_budget_usd = 10.0
+# external_models = ["DeepSeek V4.1 Flash"]
+# poll_interval_secs = 600
+#
+# [budget_guards.prices]
+# "Kimi K3.1 Pro" = { input = 2.5, cached_input = 0.29, output = 14.0 }
+# "DeepSeek V4.1 Flash Abliterated" = { input = 0.3, cached_input = 0.03, output = 1.2 }

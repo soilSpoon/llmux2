@@ -1,0 +1,718 @@
+//! Polls each `[[budget_guards]]` account usage endpoint and parks the
+//! guarded legs once internal spend reaches the daily budget.
+//!
+//! Failure policy is fail-open: when usage cannot be read or priced, no new
+//! park is created. A park already decided for the current UTC day is kept and
+//! re-applied every tick (so it survives `/admin/reload`), and lapses by itself
+//! at the next 00:00 UTC. The provider's own exhaustion response still parks
+//! the credential reactively (`ultra_daily_budget_exceeded`).
+
+use crate::AppState;
+use axum::body::Bytes;
+use http::{header, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Full, Limited};
+use llmux_config::BudgetGuard;
+use llmux_core::budget_guard::{evaluate, utc_date, DailyUsage, ModelUsage, Verdict};
+use llmux_types::{AuthMaterial, HttpClient};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, SystemTime},
+};
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_USAGE_BYTES: usize = 1024 * 1024;
+
+pub(crate) trait Clock: Send + Sync {
+    fn now(&self) -> SystemTime;
+}
+
+pub(crate) struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+pub(crate) type UsageFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<DailyUsage, String>> + Send + 'a>>;
+
+/// Reads one UTC day of account usage. Errors are short descriptions that
+/// never carry credential material.
+pub(crate) trait UsageSource: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        guard: &'a BudgetGuard,
+        auth: Option<AuthMaterial>,
+        date: &'a str,
+    ) -> UsageFuture<'a>;
+}
+
+/// Parks decided per guard id. Kept outside the executor so a reload, which
+/// rebuilds the executor, gets the same park back on the next tick.
+#[derive(Default)]
+pub(crate) struct Parks {
+    until: Mutex<HashMap<Arc<str>, SystemTime>>,
+}
+
+/// One guard's result for one tick, for logging and tests.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TickReport {
+    pub guard: Arc<str>,
+    pub verdict: Verdict,
+    /// End of the park applied this tick, if any (fresh or remembered).
+    pub parked_until: Option<SystemTime>,
+    pub parked_deployments: usize,
+}
+
+pub(crate) async fn tick(
+    state: &AppState,
+    parks: &Parks,
+    clock: &dyn Clock,
+    source: &dyn UsageSource,
+) -> Vec<TickReport> {
+    let active = state.active.load_full();
+    let mut reports = Vec::with_capacity(active.config.budget_guards.len());
+    for guard in active.config.budget_guards.iter() {
+        let now = clock.now();
+        let date = utc_date(now);
+        let auth = active
+            .guard_auth
+            .get(&guard.credential)
+            .and_then(|source| source.current().ok());
+        let usage = source.fetch(guard, auth, &date).await;
+        let verdict = evaluate(guard, now, usage.as_ref().map_err(String::as_str));
+        let parked_until = {
+            let mut until = parks.until.lock().expect("budget parks");
+            if let Verdict::Park { until: end, .. } = verdict {
+                let entry = until.entry(guard.id.clone()).or_insert(end);
+                *entry = (*entry).max(end);
+            }
+            until.retain(|_, end| *end > now);
+            until.get(&guard.id).copied()
+        };
+        let parked_deployments =
+            parked_until.map_or(0, |end| active.executor.park_budget_guard(guard, end));
+        reports.push(TickReport {
+            guard: guard.id.clone(),
+            verdict,
+            parked_until,
+            parked_deployments,
+        });
+    }
+    reports
+}
+
+fn describe(report: &TickReport) -> String {
+    let state = match &report.verdict {
+        Verdict::Within { internal_usd } => format!("within internal_usd={internal_usd:.2}"),
+        Verdict::Park { internal_usd, .. } => format!("park internal_usd={internal_usd:.2}"),
+        Verdict::Unknown(unknown) => format!("unknown reason={} (fail-open)", unknown.log_key()),
+    };
+    let parked = report.parked_until.map_or(String::new(), |until| {
+        let secs = until
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        format!(
+            " skip_reason=budget_parked parked_until_unix={secs} deployments={}",
+            report.parked_deployments
+        )
+    });
+    format!("budget guard {} {state}{parked}", report.guard)
+}
+
+/// Runs guards until the app state is dropped. The poll period is the
+/// shortest configured interval; the first tick runs immediately.
+pub(crate) fn spawn(state: Weak<AppState>, source: Arc<dyn UsageSource>) {
+    tokio::spawn(async move {
+        let parks = Parks::default();
+        loop {
+            let Some(app) = state.upgrade() else { return };
+            for report in tick(&app, &parks, &SystemClock, source.as_ref()).await {
+                eprintln!("llmux-server: {}", describe(&report));
+            }
+            let period = app
+                .active
+                .load()
+                .config
+                .budget_guards
+                .iter()
+                .map(|guard| guard.poll_interval)
+                .min()
+                .unwrap_or(Duration::from_secs(600));
+            drop(app);
+            tokio::time::sleep(period).await;
+        }
+    });
+}
+
+/// Account usage over HTTPS, in the guard's configured response format.
+pub(crate) struct HttpUsageSource {
+    http: HttpClient,
+}
+
+impl HttpUsageSource {
+    pub(crate) fn new() -> Self {
+        Self {
+            http: llmux_types::http_client(),
+        }
+    }
+
+    async fn get(
+        &self,
+        guard: &BudgetGuard,
+        auth: Option<AuthMaterial>,
+        date: &str,
+    ) -> Result<DailyUsage, String> {
+        let uri: Uri = format!("{}?start={date}&end={date}", guard.usage_url)
+            .parse()
+            .map_err(|_| "invalid usage url".to_owned())?;
+        let mut request = Request::get(uri)
+            .header(header::USER_AGENT, llmux_types::USER_AGENT)
+            .header(header::ACCEPT, "application/json");
+        match auth {
+            Some(AuthMaterial::Bearer(token)) => {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            Some(AuthMaterial::Header { name, value }) => {
+                request = request.header(name, value);
+            }
+            Some(AuthMaterial::None) | None => return Err("credential unavailable".to_owned()),
+        }
+        let request = request
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| "invalid usage request".to_owned())?;
+        let response = tokio::time::timeout(FETCH_TIMEOUT, self.http.request(request))
+            .await
+            .map_err(|_| "timeout".to_owned())?
+            .map_err(|_| "connect error".to_owned())?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Err(format!("status {}", status.as_u16()));
+        }
+        let body = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            Limited::new(response.into_body(), MAX_USAGE_BYTES).collect(),
+        )
+        .await
+        .map_err(|_| "timeout".to_owned())?
+        .map_err(|_| "body unreadable or too large".to_owned())?
+        .to_bytes();
+        parse_morph_usage(&body, date)
+    }
+}
+
+impl UsageSource for HttpUsageSource {
+    fn fetch<'a>(
+        &'a self,
+        guard: &'a BudgetGuard,
+        auth: Option<AuthMaterial>,
+        date: &'a str,
+    ) -> UsageFuture<'a> {
+        Box::pin(self.get(guard, auth, date))
+    }
+}
+
+#[derive(Deserialize)]
+struct MorphUsage {
+    days: Vec<MorphDay>,
+}
+
+#[derive(Deserialize)]
+struct MorphDay {
+    date: String,
+    #[serde(default)]
+    models: Vec<MorphModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MorphModel {
+    model: String,
+    /// `false` rows are billed per token outside the plan allowance.
+    #[serde(default)]
+    included_in_plan: Option<bool>,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+/// The `date` row of a Morph account usage body. A body without that row
+/// reports the latest row it has, so `evaluate` sees a stale day and fails
+/// open rather than treating it as zero spend. Rows marked
+/// `includedInPlan: false` are billed outside the shared plan allowance and
+/// are dropped, so they never spend the guard's budget.
+fn parse_morph_usage(body: &[u8], date: &str) -> Result<DailyUsage, String> {
+    let usage: MorphUsage =
+        serde_json::from_slice(body).map_err(|_| "invalid usage body".to_owned())?;
+    let day = usage
+        .days
+        .into_iter()
+        .max_by(|a, b| {
+            (a.date == date)
+                .cmp(&(b.date == date))
+                .then(a.date.cmp(&b.date))
+        })
+        .ok_or_else(|| "usage body has no days".to_owned())?;
+    Ok(DailyUsage {
+        date: day.date,
+        models: day
+            .models
+            .into_iter()
+            .filter(|row| row.included_in_plan != Some(false))
+            .map(|row| ModelUsage {
+                model: row.model,
+                input_tokens: row.input_tokens,
+                cached_input_tokens: row.cached_input_tokens,
+                output_tokens: row.output_tokens,
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_with_state;
+    use axum::{extract::Query, routing::get, Router};
+    use llmux_config::RuntimeConfig;
+    use llmux_providers::DevinAcpConfig;
+    use llmux_testkit::TestServer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 2026-11-29T12:00:00Z and the following 00:00 UTC.
+    const NOON: u64 = 1_795_953_600;
+    const RESET: u64 = 1_795_996_800;
+
+    struct FixedClock(Mutex<SystemTime>);
+
+    impl FixedClock {
+        fn at(secs: u64) -> Self {
+            Self(Mutex::new(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            ))
+        }
+        fn set(&self, secs: u64) {
+            *self.0.lock().unwrap() = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        }
+    }
+
+    impl Clock for FixedClock {
+        fn now(&self) -> SystemTime {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// Answers with the queued results in order and records requested dates.
+    struct Scripted {
+        answers: Mutex<Vec<Result<DailyUsage, String>>>,
+        dates: Mutex<Vec<String>>,
+        authed: AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(answers: Vec<Result<DailyUsage, String>>) -> Self {
+            Self {
+                answers: Mutex::new(answers.into_iter().rev().collect()),
+                dates: Mutex::default(),
+                authed: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl UsageSource for Scripted {
+        fn fetch<'a>(
+            &'a self,
+            _: &'a BudgetGuard,
+            auth: Option<AuthMaterial>,
+            date: &'a str,
+        ) -> UsageFuture<'a> {
+            let authed = match &auth {
+                Some(AuthMaterial::Bearer(token)) => token.as_ref() == "synthetic-morph",
+                Some(AuthMaterial::Header { value, .. }) => value == "Bearer synthetic-morph",
+                _ => false,
+            };
+            if authed {
+                self.authed.fetch_add(1, Ordering::Relaxed);
+            }
+            self.dates.lock().unwrap().push(date.to_owned());
+            let answer = self.answers.lock().unwrap().pop().expect("scripted answer");
+            Box::pin(async move { answer })
+        }
+    }
+
+    fn kimi(date: &str, output_tokens: u64) -> DailyUsage {
+        DailyUsage {
+            date: date.into(),
+            models: vec![
+                ModelUsage {
+                    model: "DeepSeek V4.1 Flash".into(),
+                    input_tokens: 9_000_000_000,
+                    cached_input_tokens: 8_000_000_000,
+                    output_tokens: 90_000_000,
+                },
+                ModelUsage {
+                    model: "Kimi K3.1 Pro".into(),
+                    input_tokens: 0,
+                    cached_input_tokens: 0,
+                    output_tokens,
+                },
+            ],
+        }
+    }
+
+    fn config(usage_url: &str) -> String {
+        std::env::set_var("LLMUX_BUDGET_GUARD_TEST_MORPH", "synthetic-morph");
+        std::env::set_var("LLMUX_BUDGET_GUARD_TEST_OTHER", "synthetic-other");
+        std::env::set_var("LLMUX_BUDGET_GUARD_TEST_CLIENT", "synthetic-client");
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_BUDGET_GUARD_TEST_CLIENT"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_BUDGET_GUARD_TEST_MORPH"
+
+[[credentials]]
+id = "relay"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_BUDGET_GUARD_TEST_OTHER"
+
+[[models]]
+name = "kimi"
+
+[[models.deployments]]
+id = "morph-kimi"
+credential = "morph"
+base_url = "https://morph.example/v1"
+upstream_model = "morph-kimik31"
+priority = 0
+
+[[models.deployments]]
+id = "relay-morph-kimi"
+credential = "relay"
+base_url = "https://relay.example/v1"
+upstream_model = "morph/morph-kimik31"
+priority = 1
+
+[[models.deployments]]
+id = "relay-other"
+credential = "relay"
+base_url = "https://relay.example/v1"
+upstream_model = "other"
+priority = 2
+
+[[budget_guards]]
+id = "morph-internal"
+credential = "morph"
+deployments = ["relay-morph-kimi"]
+usage_url = "{usage_url}"
+internal_budget_usd = 10.0
+external_models = ["DeepSeek V4.1 Flash"]
+poll_interval_secs = 600
+
+[budget_guards.prices]
+"Kimi K3.1 Pro" = {{ input = 2.5, cached_input = 0.29, output = 14.0 }}
+"#
+        )
+    }
+
+    fn devin() -> DevinAcpConfig {
+        DevinAcpConfig {
+            binary: "/nonexistent/devin".into(),
+            home: std::env::temp_dir(),
+            turn_timeout: Duration::from_secs(10),
+        }
+    }
+
+    async fn state(usage_url: &str) -> Arc<AppState> {
+        app_with_state(
+            RuntimeConfig::parse(&config(usage_url)).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1
+    }
+
+    fn parked(state: &AppState, dep: &str, at: u64) -> bool {
+        state
+            .active
+            .load()
+            .executor
+            .budget_parked_until(dep, SystemTime::UNIX_EPOCH + Duration::from_secs(at))
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn over_budget_parks_the_scope_until_reset_and_recovers_next_day() {
+        let state = state("https://usage.example/api/v1/account/usage").await;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        // 1M Kimi output tokens = $14 internal; ci's DeepSeek row is ignored.
+        let source = Scripted::new(vec![
+            Ok(kimi("2026-11-29", 500_000)),
+            Ok(kimi("2026-11-29", 1_000_000)),
+            Ok(kimi("2026-11-30", 0)),
+        ]);
+
+        let first = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(first[0].verdict, Verdict::Within { .. }));
+        assert_eq!(first[0].parked_until, None);
+        assert!(!parked(&state, "morph-kimi", NOON));
+
+        clock.set(NOON + 600);
+        let second = tick(&state, &parks, &clock, &source).await;
+        let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
+        assert!(matches!(second[0].verdict, Verdict::Park { until, .. } if until == reset));
+        assert_eq!(second[0].parked_until, Some(reset));
+        assert_eq!(second[0].parked_deployments, 2);
+        assert!(parked(&state, "morph-kimi", NOON + 600));
+        assert!(parked(&state, "relay-morph-kimi", NOON + 600));
+        assert!(
+            !parked(&state, "relay-other", NOON + 600),
+            "other legs on the relay credential keep serving"
+        );
+        // The park ends exactly at the reset without another tick.
+        assert!(!parked(&state, "morph-kimi", RESET));
+
+        clock.set(RESET + 60);
+        let third = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(third[0].verdict, Verdict::Within { .. }));
+        assert_eq!(third[0].parked_until, None);
+        assert_eq!(
+            *source.dates.lock().unwrap(),
+            ["2026-11-29", "2026-11-29", "2026-11-30"]
+        );
+        assert_eq!(source.authed.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn unknown_usage_is_fail_open_but_keeps_todays_park_across_reload() {
+        let state = state("https://usage.example/api/v1/account/usage").await;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        let source = Scripted::new(vec![
+            Err("status 503".into()),
+            Ok(kimi("2026-11-29", 1_000_000)),
+            Err("timeout".into()),
+        ]);
+
+        let unknown = tick(&state, &parks, &clock, &source).await;
+        assert_eq!(
+            unknown[0].verdict.clone(),
+            Verdict::Unknown(llmux_core::budget_guard::Unknown::Fetch(
+                "status 503".into()
+            ))
+        );
+        assert_eq!(unknown[0].parked_until, None, "no data never parks");
+
+        tick(&state, &parks, &clock, &source).await;
+        assert!(parked(&state, "morph-kimi", NOON));
+
+        // A reload rebuilds the executor, which forgets the park ...
+        let rebuilt = app_with_state(
+            RuntimeConfig::parse(&config("https://usage.example/api/v1/account/usage")).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        state.active.store(rebuilt.active.load_full());
+        assert!(!parked(&state, "morph-kimi", NOON));
+        // ... and the next tick restores it even though usage is unreadable.
+        let failed = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(failed[0].verdict, Verdict::Unknown(_)));
+        assert!(parked(&state, "morph-kimi", NOON));
+        assert!(parked(&state, "relay-morph-kimi", NOON));
+    }
+
+    #[tokio::test]
+    async fn http_source_reads_today_with_the_credential_and_hides_failures() {
+        let calls = Arc::new(Mutex::new(
+            Vec::<(Option<String>, HashMap<String, String>)>::new(),
+        ));
+        let seen = calls.clone();
+        let server = TestServer::start(Router::new().route(
+            "/api/v1/account/usage",
+            get(
+                move |headers: http::HeaderMap, Query(query): Query<HashMap<String, String>>| {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap().to_owned());
+                    seen.lock().unwrap().push((auth, query.clone()));
+                    async move {
+                        if query.get("start").map(String::as_str) == Some("2026-11-30") {
+                            return (StatusCode::UNAUTHORIZED, "nope".to_owned());
+                        }
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "account": "redacted",
+                                "days": [
+                                    {"date": "2026-11-28", "models": []},
+                                    {"date": "2026-11-29", "models": [
+                                        {"model": "Kimi K3.1 Pro", "includedInPlan": true,
+                                         "inputTokens": 3, "cachedInputTokens": 2, "outputTokens": 1}
+                                    ]}
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    }
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        let state = state(&format!("{}/api/v1/account/usage", server.url())).await;
+        let active = state.active.load_full();
+        let guard = &active.config.budget_guards[0];
+        let auth = active.guard_auth.get("morph").unwrap().current().unwrap();
+        let source = HttpUsageSource::new();
+
+        let usage = source
+            .fetch(guard, Some(auth.clone()), "2026-11-29")
+            .await
+            .unwrap();
+        assert_eq!(
+            usage,
+            DailyUsage {
+                date: "2026-11-29".into(),
+                models: vec![ModelUsage {
+                    model: "Kimi K3.1 Pro".into(),
+                    input_tokens: 3,
+                    cached_input_tokens: 2,
+                    output_tokens: 1,
+                }],
+            }
+        );
+        let error = source
+            .fetch(guard, Some(auth), "2026-11-30")
+            .await
+            .unwrap_err();
+        assert_eq!(error, "status 401");
+        assert!(!error.contains("synthetic"));
+        assert_eq!(
+            source.fetch(guard, None, "2026-11-29").await.unwrap_err(),
+            "credential unavailable"
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "no request goes out without the credential");
+        assert_eq!(calls[0].0.as_deref(), Some("Bearer synthetic-morph"));
+        assert_eq!(
+            calls[0].1.get("start").map(String::as_str),
+            Some("2026-11-29")
+        );
+        assert_eq!(
+            calls[0].1.get("end").map(String::as_str),
+            Some("2026-11-29")
+        );
+    }
+
+    #[tokio::test]
+    async fn spawned_poller_ticks_immediately_with_the_real_clock() {
+        let state = state("https://usage.example/api/v1/account/usage").await;
+        let today = utc_date(SystemTime::now());
+        let source = Arc::new(Scripted::new(vec![Ok(kimi(&today, 1_000_000))]));
+        spawn(Arc::downgrade(&state), source.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state
+                .active
+                .load()
+                .executor
+                .budget_parked_until("morph-kimi", SystemTime::now())
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first tick parks without waiting a poll interval");
+        assert_eq!(*source.dates.lock().unwrap(), [today]);
+    }
+
+    #[test]
+    fn report_lines_name_the_decision_and_never_the_key() {
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
+        let parked = describe(&TickReport {
+            guard: "morph-internal".into(),
+            verdict: Verdict::Park {
+                internal_usd: 14.0,
+                until,
+            },
+            parked_until: Some(until),
+            parked_deployments: 2,
+        });
+        assert_eq!(
+            parked,
+            "budget guard morph-internal park internal_usd=14.00 \
+             skip_reason=budget_parked parked_until_unix=1795996800 deployments=2"
+        );
+        let unknown = describe(&TickReport {
+            guard: "morph-internal".into(),
+            verdict: Verdict::Unknown(llmux_core::budget_guard::Unknown::Fetch(
+                "status 401".into(),
+            )),
+            parked_until: None,
+            parked_deployments: 0,
+        });
+        assert_eq!(
+            unknown,
+            "budget guard morph-internal unknown reason=usage_fetch_failed (fail-open)"
+        );
+        let within = describe(&TickReport {
+            guard: "g".into(),
+            verdict: Verdict::Within { internal_usd: 1.5 },
+            parked_until: None,
+            parked_deployments: 0,
+        });
+        assert_eq!(within, "budget guard g within internal_usd=1.50");
+    }
+
+    #[test]
+    fn morph_body_without_todays_row_reports_the_stale_day() {
+        let mixed = br#"{"days":[{"date":"2026-11-29","models":[
+            {"model":"morph-v3-fast","includedInPlan":false,"inputTokens":9,"outputTokens":9},
+            {"model":"Kimi K3.1 Pro","includedInPlan":true,"outputTokens":5},
+            {"model":"Kimi K3","outputTokens":1}]}]}"#;
+        let models: Vec<_> = parse_morph_usage(mixed, "2026-11-29")
+            .unwrap()
+            .models
+            .into_iter()
+            .map(|row| row.model)
+            .collect();
+        assert_eq!(
+            models,
+            ["Kimi K3.1 Pro", "Kimi K3"],
+            "out-of-plan rows are dropped"
+        );
+        let stale = br#"{"days":[{"date":"2026-11-28","models":[{"model":"Kimi K3.1 Pro","outputTokens":5}]}]}"#;
+        assert_eq!(
+            parse_morph_usage(stale, "2026-11-29").unwrap().date,
+            "2026-11-28"
+        );
+        assert_eq!(
+            parse_morph_usage(br#"{"days":[]}"#, "2026-11-29").unwrap_err(),
+            "usage body has no days"
+        );
+        assert_eq!(
+            parse_morph_usage(b"<html>", "2026-11-29").unwrap_err(),
+            "invalid usage body"
+        );
+    }
+}

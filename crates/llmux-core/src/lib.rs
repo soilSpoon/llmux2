@@ -1,5 +1,6 @@
 //! Priority routing, deployment limits, and HTTP execution.
 
+pub mod budget_guard;
 mod limits;
 mod machine;
 mod request_log;
@@ -17,7 +18,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use limits::{DeploymentLimits, Permit, Window};
-use llmux_config::RuntimeConfig;
+use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
     DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
@@ -32,10 +33,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -125,6 +126,9 @@ struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
     disabled: Arc<AtomicBool>,
+    /// End of a budget-guard park as nanoseconds since the Unix epoch; 0 is
+    /// none. The park lapses by itself once the wall clock reaches it.
+    budget_parked_until: AtomicU64,
     limits: Arc<DeploymentLimits>,
     /// Other routes on the same credential, cooled together when its quota runs out.
     key_peers: Arc<[Arc<DeploymentLimits>]>,
@@ -138,6 +142,11 @@ impl Binding {
         }
     }
 
+    fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
+        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
+    }
+
     fn skip_reason(
         &self,
         support: Support,
@@ -147,6 +156,8 @@ impl Binding {
     ) -> Option<SkipReason> {
         if self.disabled.load(Ordering::Relaxed) {
             Some(SkipReason::Disabled)
+        } else if self.budget_parked_until(SystemTime::now()).is_some() {
+            Some(SkipReason::BudgetParked)
         } else if self.limits.not_provisioned() {
             Some(SkipReason::NotProvisioned)
         } else if support == Support::No {
@@ -399,6 +410,7 @@ impl Executor {
                     adapter,
                     auth,
                     disabled,
+                    budget_parked_until: AtomicU64::new(0),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -516,6 +528,7 @@ impl Executor {
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
         if binding.disabled.load(Ordering::Relaxed)
+            || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
             || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -526,6 +539,33 @@ impl Executor {
         }
         let now = Instant::now();
         binding.limits.available_at(now, needed) == now
+    }
+
+    /// Park every deployment on the guard's credential plus its listed extra
+    /// deployments until `until`. Returns how many deployments the call
+    /// covers. A later reset never shortens an existing park; a park lapses on
+    /// its own once `until` passes, so recovery needs no further call.
+    pub fn park_budget_guard(&self, guard: &BudgetGuard, until: SystemTime) -> usize {
+        let until = epoch_nanos(until);
+        let mut parked = 0;
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if dep.credential == guard.credential || guard.deployments.contains(&dep.id) {
+                binding
+                    .budget_parked_until
+                    .fetch_max(until, Ordering::Relaxed);
+                parked += 1;
+            }
+        }
+        parked
+    }
+
+    /// When the deployment's budget park ends, if one is active at `now`.
+    pub fn budget_parked_until(&self, deployment: &str, now: SystemTime) -> Option<SystemTime> {
+        self.cfg
+            .deployments
+            .iter()
+            .position(|dep| dep.id.as_ref() == deployment)
+            .and_then(|idx| self.bindings[idx].budget_parked_until(now))
     }
 
     /// Whether the credential is disabled in routing; `None` for unknown ids.
@@ -1417,7 +1457,15 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::Expired => "expired",
         SkipReason::NotProvisioned => "not_provisioned",
         SkipReason::OutputTokenLimit => "output_token_limit",
+        SkipReason::BudgetParked => "budget_parked",
     }
+}
+
+/// Nanoseconds since the Unix epoch, saturating; pre-epoch times are 0.
+fn epoch_nanos(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    })
 }
 
 /// A refused admission is a cooldown when the deployment is cooling — even
