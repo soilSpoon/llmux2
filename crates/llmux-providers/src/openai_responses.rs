@@ -1,6 +1,8 @@
 use crate::{
     messages,
-    openai_compat::{apply_auth, bad_gateway, classify_error, collect_error, endpoint_uri},
+    openai_compat::{
+        apply_auth, bad_gateway, classify_error, classify_stream_error, collect_error, endpoint_uri,
+    },
     sse, OpenAiCompat,
 };
 use async_trait::async_trait;
@@ -72,6 +74,8 @@ impl ProviderAdapter for OpenAiResponses {
         _: &Deployment,
         resp: Response<Incoming>,
     ) -> Result<GatewayResponse, UpstreamError> {
+        // The reset window in these headers is relative to their arrival.
+        let received = SystemTime::now();
         let (parts, body) = resp.into_parts();
         if !parts.status.is_success() {
             return Err(classify_error(
@@ -87,7 +91,7 @@ impl ProviderAdapter for OpenAiResponses {
         {
             return Err(bad_gateway());
         }
-        let stream = validated(sse::decode(body));
+        let stream = validated(sse::decode(body), parts.headers.clone(), received);
         if req.stream {
             return Ok(GatewayResponse::Stream(
                 if req.format == InboundFormat::AnthropicMessages {
@@ -344,7 +348,12 @@ fn usage(response: &Value) -> Option<Usage> {
     })
 }
 
-fn stream_error(value: &Value) -> UpstreamError {
+fn stream_error(
+    value: &Value,
+    headers: &HeaderMap,
+    now: SystemTime,
+    received: SystemTime,
+) -> UpstreamError {
     let error = value
         .get("response")
         .and_then(|v| v.get("error"))
@@ -362,23 +371,33 @@ fn stream_error(value: &Value) -> UpstreamError {
     } else {
         StatusCode::BAD_GATEWAY
     };
-    classify_error(
+    classify_stream_error(
         status,
-        &HeaderMap::new(),
+        headers,
         Bytes::from(json!({"error":error}).to_string()),
-        SystemTime::now(),
+        now,
+        received,
     )
 }
 
 fn validated(
     mut upstream: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    headers: HeaderMap,
+    received: SystemTime,
 ) -> BoxStream<'static, Result<SseEvent, UpstreamError>> {
     Box::pin(async_stream::try_stream! {
         while let Some(event) = upstream.next().await {
             let event = event?;
             let value: Value = serde_json::from_str(&event.data).map_err(|_| bad_gateway())?;
             let kind = value["type"].as_str().ok_or_else(bad_gateway)?;
-            if matches!(kind, "response.failed" | "error") { Err(stream_error(&value))?; }
+            if matches!(kind, "response.failed" | "error") {
+                Err(stream_error(
+                    &value,
+                    &headers,
+                    SystemTime::now(),
+                    received,
+                ))?;
+            }
             if kind == "response.incomplete" { Err(bad_gateway())?; }
             let done = kind == "response.completed";
             if done && (!value["response"].is_object() || value["response"]["status"] != "completed") { Err(bad_gateway())?; }
@@ -541,6 +560,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             for (upstream, expected) in [("fixed", "fixed"), ("*", "vendor/New-ID")] {
                 dep.upstream_model = upstream.into();
@@ -708,22 +728,34 @@ mod tests {
 
     #[test]
     fn stream_errors_keep_quota_and_rate_limit_classification() {
+        let no_headers = HeaderMap::new();
+        let now = SystemTime::now();
         for code in [
             "subscription_sharing_usage_limit_exceeded",
             "subscription_sharing_usage_unavailable",
             "insufficient_quota",
         ] {
             assert!(matches!(
-                stream_error(&json!({"response":{"error":{"code":code}}})),
+                stream_error(
+                    &json!({"response":{"error":{"code":code}}}),
+                    &no_headers,
+                    now,
+                    now
+                ),
                 UpstreamError::QuotaExhausted { .. }
             ));
         }
         assert!(matches!(
-            stream_error(&json!({"error":{"code":"rate_limit_exceeded"}})),
-            UpstreamError::RateLimited { .. }
+            stream_error(
+                &json!({"error":{"code":"rate_limit_exceeded"}}),
+                &no_headers,
+                now,
+                now
+            ),
+            UpstreamError::RateLimited { retry_after: None }
         ));
         assert!(matches!(
-            stream_error(&json!({"code":"server_error"})),
+            stream_error(&json!({"code":"server_error"}), &no_headers, now, now),
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY
             }
@@ -826,5 +858,89 @@ mod tests {
             }
         }
         assert!(chat_request(&json!({"messages":[{"role":"assistant","refusal":42}]})).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_responses_stream_error_keeps_the_providers_retry_hint() {
+        use futures_util::StreamExt;
+
+        // The native Responses adapter has the upstream headers. A committed
+        // stream that then reports a rate limit must park the account for the
+        // provider's window, not for the local first-strike backoff.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, http::HeaderValue::from_static("120"));
+        let events: Vec<Result<SseEvent, UpstreamError>> = vec![
+            Ok(SseEvent {
+                event: None,
+                data: r#"{"type":"response.output_text.delta","delta":"hi"}"#.to_owned(),
+            }),
+            Ok(SseEvent {
+                event: None,
+                data: r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}"#.to_owned(),
+            }),
+        ];
+        let received = SystemTime::now();
+        let mut stream = validated(
+            Box::pin(futures_util::stream::iter(events)),
+            headers,
+            received,
+        );
+        let mut seen = 0;
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(_)) => seen += 1,
+                Some(Err(error)) => break error,
+                None => panic!("stream ended without the failure event"),
+            }
+        };
+        assert_eq!(seen, 1, "the committed delta must still reach the client");
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("the provider's hint was dropped: {error:?}");
+        };
+        // Measured from receipt, so a few milliseconds of test time are gone.
+        assert!(
+            wait > Duration::from_secs(119) && wait <= Duration::from_secs(120),
+            "unexpected window: {wait:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_responses_error_does_not_restart_an_expired_window() {
+        use futures_util::StreamExt;
+
+        // The headers asked for 60 s and the error arrives 65 s later: the
+        // window is served out, so the account falls back to the strike
+        // backoff instead of parking for another full window.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, http::HeaderValue::from_static("60"));
+        let events: Vec<Result<SseEvent, UpstreamError>> = vec![Ok(SseEvent {
+            event: None,
+            data: r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}"#.to_owned(),
+        })];
+        let received = SystemTime::now() - Duration::from_secs(65);
+        let mut stream = validated(
+            Box::pin(futures_util::stream::iter(events)),
+            headers,
+            received,
+        );
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => break error,
+                None => panic!("stream ended without the failure event"),
+            }
+        };
+        assert!(
+            matches!(
+                error,
+                UpstreamError::RateLimited {
+                    retry_after: Some(wait)
+                } if wait.is_zero()
+            ),
+            "an expired window was restarted or became a backoff: {error:?}"
+        );
     }
 }

@@ -798,6 +798,7 @@ priority = 2
                 client_key: None,
                 image_count: 0,
                 free_only: true,
+                owned_subscription: false,
             })
             .await;
         match result {

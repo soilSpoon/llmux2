@@ -17,7 +17,7 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{DeploymentLimits, ObservedSlot, Permit, Window, WindowSource};
+use limits::{DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
@@ -257,6 +257,9 @@ pub struct Executor {
     request_log: Option<Arc<RequestLog>>,
 }
 
+/// An owned subscription's shared request windows and concurrency gate.
+type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
+
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
     dep.max_context
         .is_none_or(|limit| needed <= u64::from(limit))
@@ -295,6 +298,7 @@ impl Executor {
         local_windows: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
         group_specs: &HashMap<Arc<str>, QuotaSpec>,
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
+        guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
         let same_route = |other: &&Deployment| {
@@ -386,14 +390,21 @@ impl Executor {
         if let Some(family) = shared_group {
             windows.extend(family);
         }
-        // `with_shared` would rebuild private local windows from `dep.quota`;
+        // An owned subscription's guard binds every leg on its credential,
+        // whatever the leg's own billing: the account is one person's.
+        let guard = guards.get(&dep.credential);
+        if let Some((guard_windows, _)) = guard {
+            windows.extend(guard_windows.iter().cloned());
+        }
+        // `with_gate` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
-        let limits = Arc::new(DeploymentLimits::with_shared(
+        let limits = Arc::new(DeploymentLimits::with_gate(
             QuotaSpec {
                 concurrent: dep.quota.concurrent,
                 ..Default::default()
             },
             &windows,
+            guard.map(|(_, gate)| gate.clone()),
         ));
         shared.push((dep, limits.clone()));
         limits
@@ -448,6 +459,19 @@ impl Executor {
             .iter()
             .map(|(id, quota)| (id.clone(), Window::for_credential(quota.clone())))
             .collect();
+        let guards: HashMap<Arc<str>, AccountGuard> = cfg
+            .subscription_guards
+            .iter()
+            .map(|(id, guard)| {
+                (
+                    id.clone(),
+                    (
+                        Window::for_subscription_guard(*guard),
+                        Arc::new(Gate::new(guard.concurrent)),
+                    ),
+                )
+            })
+            .collect();
         let mut bindings = cfg
             .deployments
             .iter()
@@ -487,6 +511,7 @@ impl Executor {
                         &mut local_windows,
                         &cfg.shared_quotas,
                         &key_windows,
+                        &guards,
                         dep,
                     ),
                     observed: Self::observed_slot(&mut observed_slots, dep),
@@ -1010,12 +1035,13 @@ impl Executor {
                 // fallback legs a dying free leg would otherwise fall through
                 // to. Skipping is not dead evidence: only an upstream's own
                 // model-not-found counts, so exhaustion stays a retryable 429.
-                if req.free_only && dep.billing == Billing::Billed {
+                // Owned-subscription legs open only to keys that opted in.
+                if !dep.billing.eligible(req.free_only, req.owned_subscription) {
                     trace.record_candidate_skip("free_only_billed");
                     continue;
                 }
                 if block_billed_after_terminal_quota
-                    && (dep.billing == Billing::Billed || dep.fallback)
+                    && (dep.billing != Billing::Free || dep.fallback)
                 {
                     trace.record_candidate_skip("terminal_quota_billed");
                     continue;
@@ -1339,10 +1365,16 @@ impl Executor {
                                         ..
                                     })),
                                 ) => {
-                                    binding.limits.limited(
+                                    rate_limited(
+                                        dep.billing,
+                                        &binding.limits,
+                                        &binding.key_peers,
                                         retry_after,
-                                        self.cfg.cooldown.default,
-                                        self.cfg.cooldown.max,
+                                        (
+                                            self.cfg.cooldown.default,
+                                            self.cfg.cooldown.max,
+                                            self.cfg.cooldown.quota_max,
+                                        ),
                                     );
                                 }
                                 (
@@ -1400,7 +1432,7 @@ impl Executor {
                 let dep = &self.cfg.deployments[index(**idx)];
                 // Billed legs are never eligible under free_only, so they
                 // must not drive the retry delay either.
-                !(req.free_only && dep.billing == Billing::Billed)
+                dep.billing.eligible(req.free_only, req.owned_subscription)
                     && fits(dep)
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
@@ -1562,6 +1594,7 @@ impl Executor {
                     self.cfg.cooldown.max,
                     self.cfg.cooldown.quota_max,
                 );
+                let billing = dep.billing;
                 let events = stream::unfold(
                     Some((
                         events,
@@ -1597,7 +1630,9 @@ impl Executor {
                         }
                         match &error {
                             UpstreamError::RateLimited { retry_after, .. } => {
-                                limits.limited(*retry_after, cooldown.0, cooldown.1);
+                                // Committed bytes are never replayed, but the
+                                // account still has to stop taking requests.
+                                rate_limited(billing, &limits, &key_peers, *retry_after, cooldown);
                             }
                             UpstreamError::QuotaExhausted { reset_at } => {
                                 cool_credential(
@@ -1659,6 +1694,25 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
     }
 }
 
+/// A 429 from a leg, before or after its response committed. On an owned
+/// subscription it is an account signal: every leg on the account parks until
+/// the provider's `Retry-After` (capped by `quota_max`) or, without a hint,
+/// the strike backoff, so no sibling model bursts retries at it. Any other leg
+/// cools down alone.
+fn rate_limited(
+    billing: Billing,
+    limits: &DeploymentLimits,
+    peers: &[Arc<DeploymentLimits>],
+    retry_after: Option<Duration>,
+    (default, max, quota_max): (Duration, Duration, Duration),
+) {
+    if billing == Billing::OwnedSubscription {
+        park_credential(limits, peers, retry_after, default, max, quota_max);
+    } else {
+        limits.limited(retry_after, default, max);
+    }
+}
+
 fn cool_credential(
     limits: &DeploymentLimits,
     observed: &ObservedSlot,
@@ -1669,12 +1723,25 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    let until = limits.quota_limited(hint, default, max, quota_max);
+    let until = park_credential(limits, peers, hint, default, max, quota_max);
     if hint.is_some() {
         // An explicit reset is a known, empty window; an unhinted backoff is
         // only an estimate and records none.
         observed.record(0, until, WindowSource::QuotaError);
     }
+}
+
+/// Parks `limits` and cools every peer on the same credential; returns when
+/// `limits` reopens.
+fn park_credential(
+    limits: &DeploymentLimits,
+    peers: &[Arc<DeploymentLimits>],
+    hint: Option<Duration>,
+    default: Duration,
+    max: Duration,
+    quota_max: Duration,
+) -> Instant {
+    let until = limits.quota_limited(hint, default, max, quota_max);
     for peer in peers {
         match hint {
             // An explicit reset is authoritative: the peers' cooldowns follow
@@ -1687,6 +1754,7 @@ fn cool_credential(
             }
         }
     }
+    until
 }
 
 fn hold_permit(response: GatewayResponse, permit: Permit) -> GatewayResponse {

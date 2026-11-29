@@ -1087,6 +1087,10 @@ fn build_leg(
             billing_declared: match deployment.billing {
                 Billing::Free => "free",
                 Billing::Billed => "billed",
+                // A personal subscription is not free capacity, but it is not
+                // paid supply either; report the declaration verbatim so the
+                // inventory claims neither.
+                Billing::OwnedSubscription => "owned_subscription",
             },
             free_or_membership: plan_classification(deployment).0,
             classification_source: plan_classification(deployment).1,

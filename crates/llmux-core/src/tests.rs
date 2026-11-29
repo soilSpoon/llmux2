@@ -309,6 +309,7 @@ async fn fixture_full(
         },
         api_keys: HashMap::new(),
         shared_quotas: HashMap::new(),
+        subscription_guards: HashMap::new(),
         credential_quotas: HashMap::from([("second".into(), second_quota)]),
         credential_meta: HashMap::new(),
         oauth: HashMap::new(),
@@ -379,6 +380,7 @@ fn request() -> GatewayRequest {
         client_key: Some("key_testfp".into()),
         image_count: 2,
         free_only: false,
+        owned_subscription: false,
     }
 }
 
@@ -1507,6 +1509,7 @@ async fn fixture_shared_group(
             .iter()
             .map(|(name, spec)| (Arc::from(*name), spec.clone()))
             .collect(),
+        subscription_guards: HashMap::new(),
         credential_quotas: HashMap::new(),
         credential_meta: HashMap::new(),
         oauth: HashMap::new(),
@@ -2299,6 +2302,7 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
                 &mut shared,
                 &mut caps,
                 &mut local,
+                &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
                 dep,
@@ -3215,6 +3219,7 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
     let error = executor
         .execute(GatewayRequest {
             free_only: true,
+            owned_subscription: false,
             ..request()
         })
         .await

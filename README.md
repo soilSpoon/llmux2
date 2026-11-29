@@ -354,6 +354,30 @@ clears. The list is an admission snapshot, not a guarantee that a larger
 request or one needing unsupported conversion features will fit. A
 `free_only`-only entry needs no `models` or `blocked` lists.
 
+A subscription the operator owns but whose quota is scarce or personal can be
+marked `billing = "owned_subscription"` instead of `free`. Probes, sweeps, and
+plain free-only keys skip it like a billed leg. A free-only key opts in with
+`owned_subscription = true` (rejected without `free_only = true`); a request
+that sends `x-llmux-free-only: true` still skips owned legs, even on that key.
+On `openai_compat` owned legs the client spend knobs (`models`, `plugins`,
+`provider`, `service_tier`, `web_search_options`) are dropped as on free legs.
+Every such
+leg's credential needs an account guard, which binds all of that credential's
+legs:
+
+```toml
+[[subscription_guards]]
+credential = "my-subscription"
+concurrent = 1   # in flight across every model on the account
+rpm = 3
+rph = 40
+rpd = 200
+```
+
+A 429 from an owned leg, including one inside a stream that already started,
+parks every leg on the account until `Retry-After`, or for the strike backoff
+(from `cooldown.default_ms`) when the provider sends none.
+
 ## Credentials
 
 OpenAI-compatible deployments can explicitly opt into anonymous access with
