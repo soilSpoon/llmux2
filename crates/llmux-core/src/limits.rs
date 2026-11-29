@@ -795,6 +795,28 @@ mod tests {
         assert!(limits.admit(0).is_some() && limits.admit(0).is_some());
     }
 
+    /// A repaired body resent to the same deployment is another upstream
+    /// send: it spends the observed budget like a first send does.
+    #[tokio::test(start_paused = true)]
+    async fn repair_resend_spends_the_observed_budget() {
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        limits.observe_window(
+            LimitObservation {
+                remaining_requests: Some(2),
+                reset_requests: Some(Duration::from_secs(30)),
+                ..LimitObservation::default()
+            },
+            Duration::from_secs(86_400),
+        );
+        assert!(limits.admit(0).is_some(), "first send");
+        assert!(limits.admit_repair(0), "repair resend");
+        assert_eq!(
+            limits.admit_with_reason(0).err(),
+            Some(AdmissionDenial::ObservedQuota),
+            "the repair spent the second reported request"
+        );
+    }
+
     /// An explicit quota-exhaustion reset is recorded as an error-sourced
     /// empty window, so the window state names why the leg is parked.
     #[tokio::test(start_paused = true)]
