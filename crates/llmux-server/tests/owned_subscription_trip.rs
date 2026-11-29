@@ -40,6 +40,8 @@ struct Upstream {
     refuse_refresh: AtomicBool,
     /// When set, every token request is refused, the first one included.
     refuse_all: AtomicBool,
+    /// Error object the Responses endpoint reports after committing text.
+    responses_error: Mutex<Option<Value>>,
 }
 
 async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
@@ -71,10 +73,18 @@ async fn responses(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) 
         .lock()
         .unwrap()
         .push(body["model"].as_str().unwrap().to_owned());
+    let error = state
+        .responses_error
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(
+            || json!({"code":"usage_limit_reached","message":"The usage limit has been reached"}),
+        );
     let events = [
         json!({"type":"response.created","response":{"id":"resp_1","model":"gpt-5.5"}}),
         json!({"type":"response.output_text.delta","delta":"Hello"}),
-        json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"The usage limit has been reached"}}}),
+        json!({"type":"response.failed","response":{"error":error}}),
     ];
     let body: String = events
         .iter()
@@ -225,6 +235,10 @@ fn seen(state: &Upstream) -> usize {
 
 fn script(state: &Upstream, answers: Vec<(StatusCode, Value)>) {
     *state.script.lock().unwrap() = answers;
+}
+
+fn set_responses_error(state: &Upstream, error: Value) {
+    *state.responses_error.lock().unwrap() = Some(error);
 }
 
 async fn step(secs: u64) {
@@ -495,11 +509,15 @@ async fn rate_limits_spread_over_more_than_a_day_do_not_park_the_account_for_a_d
 }
 
 async fn stream(gateway: &str, model: &str) -> (StatusCode, String) {
+    stream_as(gateway, "ci-key", model).await
+}
+
+async fn stream_as(gateway: &str, key: &str, model: &str) -> (StatusCode, String) {
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let response = client
         .request(
             Request::post(format!("{gateway}/v1/chat/completions"))
-                .header(header::AUTHORIZATION, "Bearer ci-key")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(
                     json!({"model":model,"stream":true,"messages":[{"role":"user","content":"hi"}]})
@@ -512,6 +530,85 @@ async fn stream(gateway: &str, model: &str) -> (StatusCode, String) {
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn an_account_warning_inside_a_committed_responses_stream_trips_the_account() {
+    // The stream commits before the account warning arrives, so the failure
+    // cannot be retried or hidden from the client. It still speaks about the
+    // owned subscription's account.
+    let state = Arc::new(Upstream::default());
+    set_responses_error(
+        &state,
+        json!({"code":"invalid_request_error","message":"Account suspended by upstream policy enforcement"}),
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::ResponsesKey).await;
+    let gateway = gateway.url();
+
+    let (status, body) = stream(&gateway, "gpt-5.5").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hello"), "{body}");
+    assert_eq!(seen(&state), 1);
+
+    let recorded = std::fs::read_to_string(trip_file(dir.path())).expect("trip file written");
+    assert!(recorded.contains("acct"), "{recorded}");
+    assert!(recorded.contains("\"account_warning\""), "{recorded}");
+    assert!(!recorded.contains("Account suspended"), "{recorded}");
+    assert!(!recorded.contains("synthetic-refresh"), "{recorded}");
+
+    let before = seen(&state);
+    for (key, model) in [("ci-key", "gpt-6-sol"), ("owner-key", "gpt-5.5")] {
+        let (status, body) = stream_as(&gateway, key, model).await;
+        assert_ne!(status, StatusCode::OK, "{key} {model}: {body}");
+        assert!(!body.contains("Hello"), "{key} {model}: {body}");
+    }
+    assert_eq!(
+        seen(&state),
+        before,
+        "a tripped account got upstream traffic"
+    );
+
+    // The runtime trip latches even if the marker disappears before a reload.
+    std::fs::remove_file(trip_file(dir.path())).unwrap();
+    let (status, _) = stream(&gateway, "gpt-5.5").await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(
+        seen(&state),
+        before,
+        "a latched trip reopened without a reload"
+    );
+}
+
+#[tokio::test]
+async fn quoted_client_text_inside_a_committed_responses_stream_does_not_trip_the_account() {
+    // A buyer-controlled value quoted back by the provider is not upstream's
+    // own account warning, inside a committed stream either.
+    let state = Arc::new(Upstream::default());
+    set_responses_error(
+        &state,
+        json!({"code":"invalid_request_error","message":"Invalid value for 'tool_choice': \"suspended\"."}),
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::ResponsesKey).await;
+    let gateway = gateway.url();
+
+    let (status, body) = stream(&gateway, "gpt-5.5").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hello"), "{body}");
+    let before = seen(&state);
+
+    let (status, body) = stream(&gateway, "gpt-6-sol").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Hello"), "{body}");
+    assert_eq!(
+        seen(&state),
+        before + 1,
+        "the sibling model did not reach upstream"
+    );
+    assert!(!trip_file(dir.path()).exists());
 }
 
 #[tokio::test]
