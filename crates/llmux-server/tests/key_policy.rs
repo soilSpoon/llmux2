@@ -1178,6 +1178,27 @@ async fn disabling_a_free_legs_credential_removes_it_from_the_free_catalog() {
     assert_eq!(listed(&gateway, "ci-key").await, ["free-cred-model"]);
 }
 
+static FLAKY_REJECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FLAKY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Serves until `FLAKY_REJECTS` is set, then rejects authentication.
+async fn flaky_upstream(Json(_body): Json<Value>) -> Response {
+    FLAKY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if FLAKY_REJECTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":{"message":"bad key"}})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "id":"ok","object":"chat.completion",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+    }))
+    .into_response()
+}
+
 /// The ci seller key as deployed: free-only, no `models` allowlist, only a
 /// `blocked` list. One model per class of the WO-240 "allowed but not
 /// servable" audit, plus a parked leg that must stay requestable.
@@ -1241,7 +1262,7 @@ name = "free-off-cred"
 [[models.deployments]]
 id = "free-off"
 credential = "off-cred"
-base_url = "{url}/v1"
+base_url = "{url}/flaky/v1"
 upstream_model = "up-free-off"
 billing = "free"
 [[models]]
@@ -1290,6 +1311,7 @@ async fn free_only_key_is_offered_exactly_the_models_with_free_capacity() {
     let remote = TestServer::start(
         Router::new()
             .route("/v1/chat/completions", post(upstream))
+            .route("/flaky/v1/chat/completions", post(flaky_upstream))
             .with_state(seen.clone()),
     )
     .await
@@ -1400,6 +1422,17 @@ async fn free_only_key_is_offered_exactly_the_models_with_free_capacity() {
     );
     let (status, body) = chat(&gateway, "ci-key", "free-off-cred").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    // An auth failure then parks that credential. The admin's re-enable still
+    // stands, so the model stays requestable and answers a retryable 429
+    // without another upstream call — not a terminal 404.
+    FLAKY_REJECTS.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = chat(&gateway, "ci-key", "free-off-cred").await;
+    assert_ne!(status, StatusCode::OK);
+    let calls = FLAKY_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = chat(&gateway, "ci-key", "free-off-cred").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(FLAKY_CALLS.load(std::sync::atomic::Ordering::SeqCst), calls);
 
     // Keys without the flag keep routing billed and catch-all names.
     for model in ["billed-only", "unlisted/model"] {
