@@ -164,9 +164,9 @@ marks `billing = "free"` — models with any paid or quota-capped leg
 skipped, derived from each emitted deployment's `billing` marker rather
 than a hand-kept list, so it can never spend on billed routes. Custom
 provider legs bill by default; `--free-providers` marks a provider id or
-host free when the file records evidence for it — for custom nodes, for a
-free plan on a builtin provider (Gemini API free tier), and for Workers AI
-when the entry names `api.cloudflare.com` (Workers Free account). OmniRoute
+host free when the file records evidence for it; a free plan on a builtin
+provider key (Gemini API free tier) needs that key's export connection id,
+and Workers AI legs need the Cloudflare account id (Workers Free account). OmniRoute
 fallback legs are billed (they forward to billed upstreams) but exempt
 from a model's `free` flag; sweep probes send `x-llmux-free-only`, under
 which billed legs are never candidates. Only an upstream's own
