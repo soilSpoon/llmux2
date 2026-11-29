@@ -411,7 +411,11 @@ fn validate_exact_model(value: &str) -> bool {
     opaque_max(value, 512)
 }
 fn validate_server_instance(value: &str) -> bool {
-    opaque_max(value, 256) && !value.contains('/')
+    opaque_max(value, 256)
+        && !value.contains('/')
+        && !value.contains('\\')
+        && value != "."
+        && value != ".."
 }
 fn validate_boot_id(value: &str) -> bool {
     opaque_max(value, 256)
@@ -1214,6 +1218,23 @@ pub enum EvidenceLaneKey {
     },
 }
 
+fn server_deployment_lane_path_matches(
+    logical_path: &LogicalEvidencePath,
+    server_instance_id: &ServerInstanceId,
+) -> bool {
+    let final_component = logical_path
+        .as_str()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .as_bytes();
+    let server_id = server_instance_id.as_str().as_bytes();
+    let suffix = b".jsonl";
+    final_component.len() == server_id.len() + suffix.len()
+        && final_component.starts_with(server_id)
+        && final_component.ends_with(suffix)
+}
+
 impl Serialize for EvidenceLaneKey {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1273,20 +1294,28 @@ impl<'de> Deserialize<'de> for EvidenceLaneKey {
                 if object.len() != 3 {
                     return Err(serde::de::Error::custom("wrong deployment lane fields"));
                 }
+                let logical_path: LogicalEvidencePath = serde_json::from_value(
+                    object
+                        .get("logical_path")
+                        .cloned()
+                        .ok_or_else(|| serde::de::Error::custom("missing logical_path"))?,
+                )
+                .map_err(serde::de::Error::custom)?;
+                let server_instance_id: ServerInstanceId = serde_json::from_value(
+                    object
+                        .get("server_instance_id")
+                        .cloned()
+                        .ok_or_else(|| serde::de::Error::custom("missing server_instance_id"))?,
+                )
+                .map_err(serde::de::Error::custom)?;
+                if !server_deployment_lane_path_matches(&logical_path, &server_instance_id) {
+                    return Err(serde::de::Error::custom(
+                        "deployment lane logical_path final component must equal raw server_instance_id plus .jsonl",
+                    ));
+                }
                 Ok(Self::ServerDeployment {
-                    logical_path: serde_json::from_value(
-                        object
-                            .get("logical_path")
-                            .cloned()
-                            .ok_or_else(|| serde::de::Error::custom("missing logical_path"))?,
-                    )
-                    .map_err(serde::de::Error::custom)?,
-                    server_instance_id: serde_json::from_value(
-                        object.get("server_instance_id").cloned().ok_or_else(|| {
-                            serde::de::Error::custom("missing server_instance_id")
-                        })?,
-                    )
-                    .map_err(serde::de::Error::custom)?,
+                    logical_path,
+                    server_instance_id,
                 })
             }
             _ => Err(serde::de::Error::custom("unknown lane kind")),

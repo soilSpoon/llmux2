@@ -4,7 +4,8 @@ use llmux_types::upstream_expiry::{
     parse_signed_inventory_pr1, render_wire_type_inventory, sha256_hex, to_canonical_json,
     wire_type_inventory, AttestationStatus, CapacitySubject, ConfirmationSatisfaction,
     EvidenceLaneKey, LifecycleState, ObservedDeploymentOutcome, ObservedRegenerationOutcome,
-    RecoveryBlocker, RecoveryOrigin, RegenerationFact, RegenerationInclusionOutcome, WireValidate,
+    RecoveryBlocker, RecoveryOrigin, RegenerationFact, RegenerationInclusionOutcome,
+    ServerInstanceId, WireValidate,
 };
 use serde_json::{json, Value};
 
@@ -33,7 +34,7 @@ fn regeneration_lane() -> Value {
     json!({"kind":"regeneration_importer","logical_path":"/evidence/regeneration.jsonl"})
 }
 fn deployment_lane() -> Value {
-    json!({"kind":"server_deployment","logical_path":"/evidence/deployment.jsonl","server_instance_id":"server-a"})
+    json!({"kind":"server_deployment","logical_path":"/evidence/server-a.jsonl","server_instance_id":"server-a"})
 }
 fn source_cursors() -> Value {
     let lane = regeneration_lane();
@@ -82,6 +83,119 @@ fn mutated(mut value: Value, path: &[&str], f: impl FnOnce(&mut Value)) -> Value
 }
 fn text(value: &Value) -> String {
     serde_json::to_string(value).unwrap()
+}
+
+fn deployment_lane_json(logical_path: &str, server_instance_id: &str) -> String {
+    text(
+        &json!({"kind":"server_deployment","logical_path":logical_path,"server_instance_id":server_instance_id}),
+    )
+}
+
+#[test]
+fn server_deployment_lane_path_final_component_must_match_server_id() {
+    for logical_path in [
+        "/evidence/server-a.jsonl",
+        "/configured-elsewhere/server-a.jsonl",
+    ] {
+        let input = deployment_lane_json(logical_path, "server-a");
+        assert!(
+            serde_json::from_str::<EvidenceLaneKey>(&input).is_ok(),
+            "matching final component parses: {logical_path}"
+        );
+    }
+
+    for (logical_path, reason) in [
+        ("/evidence/other-server.jsonl", "mismatched final component"),
+        ("/evidence/", "missing final component"),
+        ("/evidence/server-a", "missing .jsonl suffix"),
+        ("/evidence/server-a.jsonl/", "empty final component"),
+        ("/evidence/server-a.jsonl.bak", "suffix is not exact"),
+        (
+            "/evidence/prefix-server-a.jsonl",
+            "server id is not the full final component stem",
+        ),
+        (
+            "/evidence/server-a-extra.jsonl",
+            "trailing stem bytes are not exact",
+        ),
+        (
+            "/evidence/server-a.JSONL",
+            "suffix comparison is case sensitive",
+        ),
+    ] {
+        let input = deployment_lane_json(logical_path, "server-a");
+        assert!(
+            serde_json::from_str::<EvidenceLaneKey>(&input).is_err(),
+            "{reason} must reject"
+        );
+    }
+}
+
+#[test]
+fn server_deployment_lane_path_comparison_uses_exact_utf8_bytes() {
+    for (logical_path, server_instance_id) in [
+        ("/evidence/caf\u{e9}.jsonl", "caf\u{e9}"),
+        ("/evidence/서버-a.jsonl", "서버-a"),
+        ("/evidence/🦀.jsonl", "🦀"),
+    ] {
+        let input = deployment_lane_json(logical_path, server_instance_id);
+        assert!(
+            serde_json::from_str::<EvidenceLaneKey>(&input).is_ok(),
+            "matching multibyte UTF-8 final component parses"
+        );
+    }
+
+    let mixed_json_escape = "{\"kind\":\"server_deployment\",\"logical_path\":\"/evidence/caf\u{e9}.jsonl\",\"server_instance_id\":\"caf\\u00e9\"}";
+    assert!(
+        serde_json::from_str::<EvidenceLaneKey>(mixed_json_escape).is_ok(),
+        "JSON string escaping does not change the raw UTF-8 server id bytes"
+    );
+
+    for (logical_path, server_instance_id, reason) in [
+        (
+            "/evidence/cafe\u{301}.jsonl",
+            "caf\u{e9}",
+            "canonically decomposed UTF-8 is not the same bytes",
+        ),
+        (
+            "/evidence/Caf\u{e9}.jsonl",
+            "caf\u{e9}",
+            "case folding must not match",
+        ),
+        (
+            "/evidence/caf%C3%A9.jsonl",
+            "caf\u{e9}",
+            "percent decoding must not match",
+        ),
+        (
+            "/evidence/서버-b.jsonl",
+            "서버-a",
+            "different multibyte UTF-8 must not match",
+        ),
+    ] {
+        let input = deployment_lane_json(logical_path, server_instance_id);
+        assert!(
+            serde_json::from_str::<EvidenceLaneKey>(&input).is_err(),
+            "{reason}"
+        );
+    }
+
+    let escaped_decomposed_mismatch = "{\"kind\":\"server_deployment\",\"logical_path\":\"/evidence/caf\u{e9}.jsonl\",\"server_instance_id\":\"cafe\\u0301\"}";
+    assert!(
+        serde_json::from_str::<EvidenceLaneKey>(escaped_decomposed_mismatch).is_err(),
+        "escaping cannot hide a UTF-8 byte mismatch"
+    );
+}
+
+#[test]
+fn server_instance_id_rejects_backslash_and_dot_components() {
+    assert!(ServerInstanceId::parse("server-a").is_ok());
+    for server_instance_id in ["server\\a", ".", ".."] {
+        assert!(
+            ServerInstanceId::parse(server_instance_id).is_err(),
+            "server instance id {server_instance_id:?} must reject"
+        );
+    }
 }
 
 #[test]
