@@ -334,12 +334,14 @@ impl Executor {
         }
         // The provider reports its budget per upstream account and model;
         // config variants of the route (quota, shared_quota) draw on one
-        // window. A named credential is the account; without one, static
-        // headers are what selects it, so they join the identity.
+        // window. Static headers join the identity: they can select the
+        // account (`Authorization` without a credential) or a budget under
+        // one (`OpenAI-Organization`). Splitting too finely only costs a 429
+        // the gateway then parks on; sharing too broadly blocks an account.
         let same_upstream_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
-                && (!dep.credential.is_empty() || other.headers == dep.headers)
+                && other.headers == dep.headers
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
         };

@@ -2165,12 +2165,16 @@ async fn observed_budget_is_shared_by_siblings_on_one_upstream_route() {
     assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep2"]);
 }
 
-fn route_leg(idx: u32, credential: &str, authorization: &'static str, rpm: u32) -> Deployment {
+/// A leg whose one static header is `Authorization` when no credential is
+/// named, and `OpenAI-Organization` under a named credential.
+fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Deployment {
+    let name = if credential.is_empty() {
+        http::header::AUTHORIZATION
+    } else {
+        http::HeaderName::from_static("openai-organization")
+    };
     let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::AUTHORIZATION,
-        http::HeaderValue::from_static(authorization),
-    );
+    headers.insert(name, http::HeaderValue::from_static(header));
     Deployment {
         headers,
         fallback: false,
@@ -2199,17 +2203,19 @@ fn route_leg(idx: u32, credential: &str, authorization: &'static str, rpm: u32) 
 
 /// Without a named credential, static headers are what pick the upstream
 /// account: legs that authenticate as different accounts keep separate
-/// observed budgets, while legs with the same headers share one. A named
-/// credential is the account, so its legs share one budget whatever other
-/// static headers they declare.
+/// observed budgets, while legs with the same headers share one. Even under
+/// a named credential, static headers such as `OpenAI-Organization` can pick
+/// a different budget, so differing headers keep budgets apart: splitting
+/// too finely only costs one 429, sharing too broadly blocks another account.
 #[test]
 fn observed_budget_is_not_shared_across_static_auth_accounts() {
     let deps = [
         route_leg(0, "", "Bearer account-one", 10),
         route_leg(1, "", "Bearer account-two", 20),
         route_leg(2, "", "Bearer account-one", 30),
-        route_leg(3, "named", "Bearer ignored-one", 10),
-        route_leg(4, "named", "Bearer ignored-two", 20),
+        route_leg(3, "named", "org-one", 10),
+        route_leg(4, "named", "org-two", 20),
+        route_leg(5, "named", "org-one", 30),
     ];
     let (mut shared, mut caps, mut local, mut slots) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2253,8 +2259,12 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
         Duration::from_secs(86_400),
     );
     assert!(
-        limits[4].observed_window(now).is_some(),
-        "a named credential's quota variants share one budget"
+        limits[4].observed_window(now).is_none(),
+        "a different organization header under one credential keeps its budget"
+    );
+    assert!(
+        limits[5].observed_window(now).is_some(),
+        "a named credential's quota variants with the same headers share one budget"
     );
 }
 
