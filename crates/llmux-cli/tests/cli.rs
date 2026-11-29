@@ -385,6 +385,11 @@ priority = 0
     assert_eq!(parked["parked"], true);
     assert_eq!(parked["freeOrMembership"], Value::Null);
     assert_eq!(parked["legs"][0]["billingDeclared"], "billed");
+    assert!(
+        parked["legs"][0].get("billing").is_none(),
+        "unverified billing emitted as plan truth: {}",
+        parked["legs"][0]
+    );
     assert_eq!(parked["legs"][0]["classificationConfidence"], "unknown");
     assert_eq!(parked["legs"][0]["parked"], true);
     assert_eq!(
@@ -420,6 +425,16 @@ priority = 0
 /// Runs `export-upstream-quota` against a written config, an optional request
 /// log (else `--no-request-log`) and an optional `/admin/deployments` snapshot.
 fn export_upstream(config: &str, log: Option<&str>, runtime: Option<&str>, now: &str) -> Output {
+    export_upstream_with(config, log, runtime, now, &[])
+}
+
+fn export_upstream_with(
+    config: &str,
+    log: Option<&str>,
+    runtime: Option<&str>,
+    now: &str,
+    extra: &[&str],
+) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("llmux.toml");
     std::fs::write(&config_path, config).unwrap();
@@ -443,11 +458,22 @@ fn export_upstream(config: &str, log: Option<&str>, runtime: Option<&str>, now: 
         std::fs::write(&path, runtime).unwrap();
         args.extend(["--runtime-deployments".into(), path.display().to_string()]);
     }
+    args.extend(extra.iter().map(ToString::to_string));
     run(&args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 fn export_rows(config: &str, log: Option<&str>, runtime: Option<&str>, now: &str) -> Vec<Value> {
-    let out = export_upstream(config, log, runtime, now);
+    export_rows_with(config, log, runtime, now, &[])
+}
+
+fn export_rows_with(
+    config: &str,
+    log: Option<&str>,
+    runtime: Option<&str>,
+    now: &str,
+    extra: &[&str],
+) -> Vec<Value> {
+    let out = export_upstream_with(config, log, runtime, now, extra);
     assert!(
         out.status.success(),
         "export failed: {}",
@@ -696,14 +722,36 @@ upstream_model = "cooling-upstream"
       {"id":"reenabled-leg","disabled":false,"not_provisioned":false,"expired":false,"cooldown_ms":null},
       {"id":"cooling-leg","disabled":false,"not_provisioned":false,"expired":false,"cooldown_ms":30000}
     ]}"#;
-    let rows = export_rows(config, None, Some(runtime), "2026-11-26T12:00:00Z");
+    let now = "2026-11-26T12:00:00Z";
+    // `cooldown_ms` is remaining at capture; the snapshot carries no capture
+    // time, so without `--snapshot-at` the expiry is unknown, not now+30s.
+    let rows = export_rows(config, None, Some(runtime), now);
     let reenabled = row(&rows, "reenabled-model");
     assert_eq!(reenabled["parked"], false);
     assert_eq!(reenabled["legs"][0]["parkReasons"], json!([]));
     let cooling = row(&rows, "cooling-model");
+    assert_eq!(cooling["parked"], Value::Null);
+    assert_eq!(cooling["legs"][0]["resetAt"], Value::Null);
+    assert_eq!(cooling["resetAt"], Value::Null);
+    assert!(cooling["availability"]["resetAt"]
+        .as_str()
+        .unwrap()
+        .contains("--snapshot-at"));
+
+    let captured = ["--snapshot-at", "2026-11-26T11:59:50Z"];
+    let rows = export_rows_with(config, None, Some(runtime), now, &captured);
+    let cooling = row(&rows, "cooling-model");
     assert_eq!(cooling["parked"], true);
-    assert_eq!(cooling["legs"][0]["resetAt"], "2026-11-26T12:00:30Z");
-    assert_eq!(cooling["resetAt"], "2026-11-26T12:00:30Z");
+    assert_eq!(cooling["legs"][0]["parkReasons"], json!(["cooldown"]));
+    assert_eq!(cooling["legs"][0]["resetAt"], "2026-11-26T12:00:20Z");
+    assert_eq!(cooling["resetAt"], "2026-11-26T12:00:20Z");
+
+    let stale = ["--snapshot-at", "2026-11-26T11:59:00Z"];
+    let rows = export_rows_with(config, None, Some(runtime), now, &stale);
+    let cooling = row(&rows, "cooling-model");
+    assert_eq!(cooling["parked"], false);
+    assert_eq!(cooling["legs"][0]["parkReasons"], json!([]));
+    assert_eq!(cooling["resetAt"], Value::Null);
 }
 
 #[test]
@@ -851,6 +899,10 @@ fn export_upstream_quota_rejects_unusable_inputs() {
     let base = ["export-upstream-quota", "--config", config];
     for (extra, expected) in [
         (vec!["--now", "yesterday"], "--now must be RFC 3339"),
+        (
+            vec!["--no-request-log", "--snapshot-at", "noon"],
+            "--snapshot-at must be RFC 3339",
+        ),
         (vec!["--request-log", &bad_log], "line 2 is invalid JSON"),
         (vec!["--request-log", &missing], "reading request log"),
         (
@@ -905,4 +957,170 @@ fn export_upstream_quota_rejects_unusable_inputs() {
     assert_eq!(body["inputs"]["requestLogState"], "not_configured");
     assert_eq!(body["rows"][0]["attemptedUnits1h"], Value::Null);
     assert_eq!(body["rows"][0]["parked"], Value::Null);
+}
+
+#[test]
+fn export_upstream_quota_charges_sends_at_admission_not_completion() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[shared_quotas]]
+name = "midnight"
+fixed = [ {{ unit = "requests", max = 10, span_secs = 86400, anchor = "2026-11-25T00:00:00Z" }} ]
+
+[[models]]
+name = "boundary-model"
+
+[[models.deployments]]
+id = "boundary-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "boundary-upstream"
+shared_quota = "midnight"
+"#
+    );
+    let send = |ts_ms: u64, latency_ms: u64| {
+        format!(
+            "{{\"ts_ms\":{ts_ms},\"model\":\"boundary-model\",\"attempts\":1,\"legs\":[{{\"deployment\":\"boundary-leg\",\"outcome\":\"routed\"}}],\"latency_ms\":{latency_ms},\"outcome\":\"routed\"}}\n"
+        )
+    };
+    let log = [
+        leg_send(1_795_521_600_000, "boundary-model", "boundary-leg"),
+        // Admitted 2026-11-25T23:59:59Z, completed after midnight.
+        send(1_795_651_203_000, 4_000),
+        // Admitted at 12:00:00, still in flight at 12:00:02.
+        send(1_795_694_405_000, 5_000),
+        send(1_795_694_406_000, 6_000),
+    ]
+    .concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T00:01:00Z");
+    let window = &row(&rows, "boundary-model")["quotaWindows"][0];
+    assert_eq!(window["usedUnits"], 0, "charged to the wrong window");
+    assert_eq!(window["remainingUnits"], 10);
+
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:02Z");
+    let boundary = row(&rows, "boundary-model");
+    assert_eq!(boundary["quotaWindows"][0]["usedUnits"], 2);
+    // Buyer-visible outcomes stay at completion time.
+    assert_eq!(boundary["attemptedUnits1h"], 0);
+}
+
+#[test]
+fn export_upstream_quota_resolves_default_base_url_for_route_identity() {
+    let config = r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[models]]
+name = "implicit-model"
+
+[[models.deployments]]
+id = "implicit-leg"
+auth = "none"
+provider = "opencode"
+upstream_model = "shared-upstream"
+quota = { rpm = 10 }
+
+[[models]]
+name = "explicit-model"
+
+[[models.deployments]]
+id = "explicit-leg"
+auth = "none"
+provider = "opencode"
+base_url = "https://opencode.ai/inference/openai/v1"
+upstream_model = "shared-upstream"
+quota = { rpm = 10 }
+"#;
+    let log = [
+        leg_send(1_795_694_280_000, "implicit-model", "implicit-leg"),
+        leg_send(1_795_694_370_000, "implicit-model", "implicit-leg"),
+        leg_send(1_795_694_371_000, "implicit-model", "implicit-leg"),
+    ]
+    .concat();
+    let rows = export_rows(config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let explicit = row(&rows, "explicit-model");
+    assert_eq!(explicit["quotaWindows"][0]["usedUnits"], 2);
+    assert_eq!(explicit["remainingUnits"], 8);
+    let implicit = row(&rows, "implicit-model");
+    assert_eq!(implicit["legs"][0]["host"], "opencode.ai");
+}
+
+#[test]
+fn export_upstream_quota_row_capacity_ignores_parked_legs() {
+    let config = r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[credentials]]
+id = "cred-off"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_UPSTREAM_KEY"
+disabled = true
+
+[[credentials]]
+id = "cred-on"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_OTHER_KEY"
+
+[[models]]
+name = "mixed-model"
+
+[[models.deployments]]
+id = "leg-off"
+credential = "cred-off"
+base_url = "https://example.com/v1"
+upstream_model = "mixed-upstream"
+quota = { rpd = 90 }
+
+[[models.deployments]]
+id = "leg-on"
+credential = "cred-on"
+base_url = "https://example.com/v1"
+upstream_model = "mixed-upstream"
+quota = { rpd = 5 }
+"#;
+    let log = [
+        leg_send(1_795_521_600_000, "mixed-model", "leg-off"),
+        leg_send(1_795_521_600_000, "mixed-model", "leg-on"),
+        leg_send(1_795_690_800_000, "mixed-model", "leg-on"),
+        leg_send(1_795_690_801_000, "mixed-model", "leg-on"),
+    ]
+    .concat();
+    let rows = export_rows(config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let mixed = row(&rows, "mixed-model");
+    let legs = mixed["legs"].as_array().unwrap();
+    let off = legs.iter().find(|leg| leg["id"] == "leg-off").unwrap();
+    assert_eq!(off["parked"], true);
+    assert_eq!(off["remainingUnits"], 90);
+    assert_eq!(mixed["remainingUnits"], 3);
+    assert_eq!(mixed["capacityUnitsPerWindow"], 5);
+}
+
+#[test]
+fn export_upstream_quota_rejects_unknown_shared_quota() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[shared_quotas]]
+name = "daily-shared"
+rpd = 100
+
+[[models]]
+name = "renamed-model"
+
+[[models.deployments]]
+id = "renamed-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "renamed-upstream"
+shared_quota = "daily-free"
+"#
+    );
+    let out = export_upstream(&config, None, None, "2026-11-26T12:00:00Z");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "dangling shared_quota was accepted");
+    assert!(
+        stderr.contains("unknown shared_quota"),
+        "unexpected error: {stderr}"
+    );
+    assert!(!stderr.contains("LLMUX_TEST_UPSTREAM_KEY"));
 }

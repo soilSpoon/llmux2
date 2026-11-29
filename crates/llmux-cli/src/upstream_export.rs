@@ -2,7 +2,7 @@ use llmux_config::{ConfigInventory, DeploymentInventory, ModelInventory};
 use llmux_types::{Billing, FixedUnit, QuotaSpec};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -17,6 +17,7 @@ pub struct ExportOptions {
     pub runtime_deployments: Option<PathBuf>,
     pub traffic_classes: Option<PathBuf>,
     pub now: Option<String>,
+    pub snapshot_at: Option<String>,
     pub no_request_log: bool,
 }
 
@@ -29,6 +30,14 @@ pub fn run(options: ExportOptions) -> Result<String, String> {
             .map_err(|err| format!("--now must be RFC 3339: {err}"))?,
         None => OffsetDateTime::now_utc(),
     };
+    let snapshot_at = options
+        .snapshot_at
+        .as_deref()
+        .map(|text| {
+            OffsetDateTime::parse(text, &Rfc3339)
+                .map_err(|err| format!("--snapshot-at must be RFC 3339: {err}"))
+        })
+        .transpose()?;
     let explicit_log = options.request_log.is_some();
     let log_path = if options.no_request_log {
         None
@@ -58,6 +67,7 @@ pub fn run(options: ExportOptions) -> Result<String, String> {
             &path,
             unix_ms(now),
             &traffic_classes,
+            demand_models(&inventory),
             UsagePlan::new(&inventory, now),
         )?),
         None => None,
@@ -72,9 +82,23 @@ pub fn run(options: ExportOptions) -> Result<String, String> {
         request_log: request_log_input,
         request_log_state,
         runtime_deployments: runtime_input,
+        runtime_snapshot_at: snapshot_at.map(|at| format_time(system_time(at))),
         traffic_classes: traffic_input,
     };
-    let export = build_export(&inventory, log.as_ref(), runtime.as_ref(), now, inputs);
+    let runtime = RuntimeView {
+        by_id: runtime
+            .as_ref()
+            .map(|runtime| {
+                runtime
+                    .deployments
+                    .iter()
+                    .map(|deployment| (deployment.id.as_str(), deployment))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        captured_at: snapshot_at,
+    };
+    let export = build_export(&inventory, log.as_ref(), &runtime, now, inputs);
     serde_json::to_string_pretty(&export).map_err(|err| format!("serializing export failed: {err}"))
 }
 
@@ -94,6 +118,7 @@ struct ExportInputs {
     request_log: Option<InputProvenance>,
     request_log_state: &'static str,
     runtime_deployments: Option<InputProvenance>,
+    runtime_snapshot_at: Option<String>,
     traffic_classes: Option<InputProvenance>,
 }
 
@@ -143,7 +168,6 @@ struct ExportLeg {
     provider: String,
     upstream_model: String,
     priority: i32,
-    billing: &'static str,
     billing_declared: &'static str,
     free_or_membership: Option<&'static str>,
     classification_source: &'static str,
@@ -207,6 +231,14 @@ struct TrafficClassRule {
 #[derive(Deserialize)]
 struct RuntimeDeployments {
     deployments: Vec<RuntimeDeployment>,
+}
+
+/// An `/admin/deployments` snapshot. Its `cooldown_ms` is the remaining
+/// cooldown when the snapshot was captured, which the payload does not
+/// record, so `captured_at` comes only from `--snapshot-at`.
+struct RuntimeView<'a> {
+    by_id: HashMap<&'a str, &'a RuntimeDeployment>,
+    captured_at: Option<OffsetDateTime>,
 }
 
 #[derive(Deserialize)]
@@ -328,7 +360,7 @@ struct ModelLog {
     served24h: u64,
     zero1h: u64,
     zero24h: u64,
-    failure_latencies24h: Vec<u64>,
+    failure_latencies24h: LatencyHistogram,
     last_error24h: Option<(u64, String)>,
     recent429: BTreeMap<String, (u64, u64)>,
 }
@@ -418,8 +450,10 @@ fn read_request_log(
     path: &PathBuf,
     now_ms: u64,
     traffic_classes: &HashMap<String, TrafficClassRule>,
+    demand_models: HashSet<String>,
     usage: UsagePlan,
 ) -> Result<LogData, String> {
+    let day_start = now_ms.saturating_sub(86_400_000);
     let file = File::open(path)
         .map_err(|err| format!("reading request log {} failed: {err}", path.display()))?;
     let mut data = LogData {
@@ -444,15 +478,27 @@ fn read_request_log(
                 line_no + 1
             )
         })?;
-        // A historical `--now` describes that instant: later records must not
-        // reach demand, failure or quota-window totals.
-        if record.ts_ms > now_ms {
+        // `ts_ms` is written when routing finishes and `latency_ms` measures
+        // from when it started, so quota (charged at admission) is attributed
+        // to the start; the log keeps no per-leg send time, so a failover leg
+        // admitted later in the same request is attributed to the start too.
+        let sent_ms = record.ts_ms.saturating_sub(record.latency_ms);
+        // A historical `--now` describes that instant: sends admitted later
+        // must not reach quota windows, nor outcomes completed later demand.
+        if sent_ms > now_ms {
             continue;
         }
-        let model = data.models.entry(record.model.clone()).or_default();
-        model.ingest(&record, now_ms, traffic_classes);
         for leg in &record.legs {
-            data.usage.record(&leg.deployment, record.ts_ms);
+            data.usage.record(&leg.deployment, sent_ms);
+        }
+        // Only configured names inside the demand day can reach a row, so
+        // nothing else is retained however long the log is.
+        if record.ts_ms <= now_ms
+            && record.ts_ms >= day_start
+            && demand_models.contains(&record.model)
+        {
+            let model = data.models.entry(record.model.clone()).or_default();
+            model.ingest(&record, now_ms, traffic_classes);
         }
     }
     Ok(data)
@@ -465,11 +511,7 @@ impl ModelLog {
         now_ms: u64,
         traffic_classes: &HashMap<String, TrafficClassRule>,
     ) {
-        let day_start = now_ms.saturating_sub(86_400_000);
         let hour_start = now_ms.saturating_sub(3_600_000);
-        if record.ts_ms < day_start {
-            return;
-        }
         let in_hour = record.ts_ms >= hour_start;
         let fingerprint = record.client_key.clone();
         let rule = fingerprint
@@ -499,7 +541,7 @@ impl ModelLog {
             self.zero1h += u64::from(in_hour);
         }
         if record.outcome == "error" {
-            self.failure_latencies24h.push(record.latency_ms);
+            self.failure_latencies24h.record(record.latency_ms);
             if let Some(kind) = &record.error_kind {
                 match self.last_error24h {
                     Some((at, _)) if at > record.ts_ms => {}
@@ -546,24 +588,15 @@ fn read_runtime_deployments(path: &PathBuf) -> Result<RuntimeDeployments, String
 fn build_export(
     inventory: &ConfigInventory,
     log: Option<&LogData>,
-    runtime: Option<&RuntimeDeployments>,
+    runtime: &RuntimeView,
     now: OffsetDateTime,
     inputs: ExportInputs,
 ) -> UpstreamExport {
-    let runtime_by_id: HashMap<&str, &RuntimeDeployment> = runtime
-        .map(|runtime| {
-            runtime
-                .deployments
-                .iter()
-                .map(|deployment| (deployment.id.as_str(), deployment))
-                .collect()
-        })
-        .unwrap_or_default();
     let rows = inventory
         .models
         .iter()
         .filter(|model| model.name.as_ref() != "*")
-        .map(|model| build_row(inventory, model, log, &runtime_by_id, now))
+        .map(|model| build_row(inventory, model, log, runtime, now))
         .collect();
     UpstreamExport {
         generated_at: format_time(system_time(now)),
@@ -577,18 +610,21 @@ fn build_row(
     inventory: &ConfigInventory,
     model: &ModelInventory,
     log: Option<&LogData>,
-    runtime_by_id: &HashMap<&str, &RuntimeDeployment>,
+    runtime: &RuntimeView,
     now: OffsetDateTime,
 ) -> UpstreamRow {
     let mut built_legs = Vec::new();
     let mut all_windows = Vec::new();
     for deployment in &model.deployments {
-        let built = build_leg(inventory, deployment, log, runtime_by_id, now);
+        let built = build_leg(inventory, deployment, log, runtime, now);
         all_windows.extend(built.windows.clone());
         built_legs.push(built);
     }
+    let cooldown_unknown = built_legs.iter().any(|built| built.cooldown_unknown);
+    // The gateway skips parked legs, so their quota cannot serve the row.
     let capacity_leg = built_legs
         .iter()
+        .filter(|built| built.leg.parked != Some(true))
         .filter_map(|built| {
             built
                 .leg
@@ -689,10 +725,21 @@ fn build_row(
             "direct paid prices are not present in llmux2 config, and the free/membership opportunity cost requires cross-model demand and value data outside this export".into(),
         );
     }
+    if cooldown_unknown {
+        availability.insert(
+            "resetAt".into(),
+            "the runtime snapshot reports cooldown_ms remaining at capture but not its capture time; pass --snapshot-at RFC3339 to place the cooldown expiry".into(),
+        );
+    }
     if parked.is_none() {
         availability.insert(
             "parked".into(),
-            "live runtime disable/cooldown state was not supplied".into(),
+            if cooldown_unknown {
+                "a leg's cooldown may have ended since the snapshot; its capture time is unknown"
+            } else {
+                "live runtime disable/cooldown state was not supplied"
+            }
+            .into(),
         );
     }
     if log.is_none() {
@@ -733,7 +780,7 @@ fn build_row(
     );
     field_sources.insert(
         "parked".into(),
-        if runtime_by_id.is_empty() {
+        if runtime.by_id.is_empty() {
             "config disabled only; live runtime missing".into()
         } else {
             "runtime deployments plus config".into()
@@ -741,6 +788,10 @@ fn build_row(
     );
     if log.is_some() {
         field_sources.insert("demandAndFailureFields".into(), "request_log".into());
+        field_sources.insert(
+            "medianFailureLatencyMs".into(),
+            "request_log; exact below 128 ms, otherwise a log-linear histogram bucket midpoint within 1/128".into(),
+        );
     }
 
     let (capacity_units, capacity_saturation) = match capacity {
@@ -804,16 +855,18 @@ fn build_row(
 struct BuiltLeg {
     leg: ExportLeg,
     windows: Vec<QuotaWindowOut>,
+    /// A snapshot cooldown whose expiry cannot be placed without a capture time.
+    cooldown_unknown: bool,
 }
 
 fn build_leg(
     inventory: &ConfigInventory,
     deployment: &DeploymentInventory,
     log: Option<&LogData>,
-    runtime_by_id: &HashMap<&str, &RuntimeDeployment>,
+    runtime_view: &RuntimeView,
     now: OffsetDateTime,
 ) -> BuiltLeg {
-    let runtime = runtime_by_id.get(deployment.id.as_ref()).copied();
+    let runtime = runtime_view.by_id.get(deployment.id.as_ref()).copied();
     let mut windows = effective_windows(inventory, deployment);
     for window in &mut windows {
         fill_window_usage(window, log, now);
@@ -848,19 +901,28 @@ fn build_leg(
     if expired {
         reasons.push("expired");
     }
-    if runtime.and_then(|state| state.cooldown_ms).is_some() {
-        reasons.push("cooldown");
+    let mut cooldown_unknown = false;
+    let mut runtime_reset = None;
+    if let Some(ms) = runtime.and_then(|state| state.cooldown_ms) {
+        let expiry = runtime_view
+            .captured_at
+            .and_then(|at| at.checked_add(time::Duration::milliseconds(i64::try_from(ms).ok()?)));
+        match expiry {
+            Some(expiry) if expiry > now => {
+                reasons.push("cooldown");
+                runtime_reset = Some(format_time(system_time(expiry)));
+            }
+            Some(_) => {}
+            None => cooldown_unknown = true,
+        }
     }
     let parked = if !reasons.is_empty() {
         Some(true)
-    } else if runtime.is_some() {
+    } else if runtime.is_some() && !cooldown_unknown {
         Some(false)
     } else {
         None
     };
-    let runtime_reset = runtime
-        .and_then(|state| state.cooldown_ms)
-        .map(|ms| format_time(system_time(now) + Duration::from_millis(ms)));
     let reset_at = earliest(
         windows
             .iter()
@@ -888,10 +950,6 @@ fn build_leg(
             provider: deployment.provider.0.to_string(),
             upstream_model: deployment.upstream_model.to_string(),
             priority: deployment.priority,
-            billing: match deployment.billing {
-                Billing::Free => "free",
-                Billing::Billed => "billed",
-            },
             billing_declared: match deployment.billing {
                 Billing::Free => "free",
                 Billing::Billed => "billed",
@@ -907,6 +965,7 @@ fn build_leg(
             remaining_units: remaining,
         },
         windows,
+        cooldown_unknown,
     }
 }
 
@@ -1164,7 +1223,7 @@ struct CombinedLog {
     served24h: u64,
     zero1h: u64,
     zero24h: u64,
-    failure_latencies24h: Vec<u64>,
+    failure_latencies24h: LatencyHistogram,
     last_error: Option<String>,
     last_error_ts: u64,
     recent: BTreeMap<String, (u64, u64)>,
@@ -1189,8 +1248,7 @@ impl CombinedLog {
         self.served24h += model.served24h;
         self.zero1h += model.zero1h;
         self.zero24h += model.zero24h;
-        self.failure_latencies24h
-            .extend(model.failure_latencies24h.iter().copied());
+        self.failure_latencies24h.merge(&model.failure_latencies24h);
         if let Some((ts, kind)) = &model.last_error24h {
             if *ts >= self.last_error_ts {
                 self.last_error_ts = *ts;
@@ -1223,13 +1281,7 @@ impl CombinedLog {
     }
 
     fn median_failure_latency(&self) -> Option<u64> {
-        let mut values = self.failure_latencies24h.clone();
-        values.sort_unstable();
-        match values.len() {
-            0 => None,
-            len if len % 2 == 1 => Some(values[len / 2]),
-            len => Some((values[len / 2 - 1] + values[len / 2]) / 2),
-        }
+        self.failure_latencies24h.median()
     }
 
     fn recent429(&self) -> Vec<Recent429> {
@@ -1241,6 +1293,70 @@ impl CombinedLog {
                 kind: kind.clone(),
             })
             .collect()
+    }
+}
+
+/// Names whose demand can reach an exported row: configured models and aliases.
+fn demand_models(inventory: &ConfigInventory) -> HashSet<String> {
+    inventory
+        .models
+        .iter()
+        .flat_map(|model| std::iter::once(&model.name).chain(&model.aliases))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Failure latencies in log-linear buckets: exact below 128 ms, then 64
+/// buckets per power of two. Memory stays under ~3.8k buckets however many
+/// failures the log holds; a reported value is a bucket midpoint within
+/// 1/128 of the observation.
+#[derive(Default)]
+struct LatencyHistogram {
+    buckets: BTreeMap<u64, u64>,
+    count: u64,
+}
+
+impl LatencyHistogram {
+    /// Lower bound and width of the bucket holding `value`.
+    fn bucket(value: u64) -> (u64, u64) {
+        let shift = (u64::BITS - value.leading_zeros()).saturating_sub(7);
+        ((value >> shift) << shift, 1 << shift)
+    }
+
+    fn record(&mut self, value: u64) {
+        *self.buckets.entry(Self::bucket(value).0).or_default() += 1;
+        self.count += 1;
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (lower, count) in &other.buckets {
+            *self.buckets.entry(*lower).or_default() += count;
+        }
+        self.count += other.count;
+    }
+
+    /// The bucket midpoint of the observation at 0-based `rank`.
+    fn at_rank(&self, rank: u64) -> Option<u64> {
+        let mut seen = 0;
+        for (lower, count) in &self.buckets {
+            seen += count;
+            if rank < seen {
+                return Some(lower + Self::bucket(*lower).1 / 2);
+            }
+        }
+        None
+    }
+
+    fn median(&self) -> Option<u64> {
+        match self.count {
+            0 => None,
+            count if count % 2 == 1 => self.at_rank(count / 2),
+            count => {
+                let low = u128::from(self.at_rank(count / 2 - 1)?);
+                let high = u128::from(self.at_rank(count / 2)?);
+                u64::try_from((low + high) / 2).ok()
+            }
+        }
     }
 }
 
@@ -1277,4 +1393,35 @@ fn format_time(time: SystemTime) -> String {
     OffsetDateTime::from(time)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LatencyHistogram;
+
+    #[test]
+    fn failure_latency_histogram_is_bounded_and_close() {
+        let mut small = LatencyHistogram::default();
+        for value in [0, 20, 127] {
+            small.record(value);
+        }
+        assert_eq!(small.median(), Some(20));
+
+        let mut wide = LatencyHistogram::default();
+        for value in 1..=1_000_000 {
+            wide.record(value);
+        }
+        assert!(wide.buckets.len() < 4_000, "{} buckets", wide.buckets.len());
+        let median = wide.median().unwrap();
+        assert!(
+            median.abs_diff(500_000) <= 500_000 / 128,
+            "median {median} too far from 500000"
+        );
+
+        let mut merged = LatencyHistogram::default();
+        merged.merge(&small);
+        merged.merge(&small);
+        assert_eq!(merged.median(), Some(20));
+        assert_eq!(LatencyHistogram::default().median(), None);
+    }
 }

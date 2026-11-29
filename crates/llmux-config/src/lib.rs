@@ -585,7 +585,7 @@ impl RawConfig {
                 },
             );
         }
-        let shared_quotas = raw_shared_quotas
+        let shared_quotas: HashMap<Arc<str>, QuotaSpec> = raw_shared_quotas
             .into_iter()
             .map(|group| (Arc::from(group.name.as_str()), group.quota))
             .collect();
@@ -607,11 +607,22 @@ impl RawConfig {
                     }
                 };
                 let id: Arc<str> = deployment.id.as_str().into();
-                // Same check as the runtime path: a URL with userinfo, a query
-                // or a fragment can carry a secret into the exported host and
-                // anonymous shared-quota scope ids.
-                if let Some(base_url) = deployment.base_url.as_deref() {
-                    upstream_uri(base_url)?;
+                // Resolved and validated as the runtime does: an omitted URL
+                // and its explicit default are one route, and a URL with
+                // userinfo, a query or a fragment could carry a secret into
+                // the exported host and anonymous shared-quota scope ids.
+                let base_url = deployment
+                    .base_url
+                    .as_deref()
+                    .or_else(|| default_base_url(&provider))
+                    .map(|url| upstream_uri(url).map(|uri| uri.to_string()))
+                    .transpose()?;
+                if deployment
+                    .shared_quota
+                    .as_deref()
+                    .is_some_and(|name| !shared_quotas.contains_key(name))
+                {
+                    return Err(invalid("deployment references an unknown shared_quota"));
                 }
                 let expires_at = deployment
                     .expires_at
@@ -625,7 +636,7 @@ impl RawConfig {
                     id,
                     credential,
                     provider,
-                    base_url: deployment.base_url,
+                    base_url,
                     upstream_model: deployment.upstream_model.into(),
                     priority: deployment.priority,
                     quota: deployment.quota,
@@ -1231,26 +1242,7 @@ impl RawConfig {
                 let base_url = dep
                     .base_url
                     .as_deref()
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::OPENAI_RESPONSES)
-                            .then_some("https://api.openai.com/v1")
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::OPENCODE)
-                            .then_some(provider::OPENCODE_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::DEVIN_ACP)
-                            .then_some(provider::DEVIN_ACP_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::ACP_AGENT)
-                            .then_some(provider::ACP_AGENT_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::AWS_QUICK)
-                            .then_some(provider::AWS_QUICK_BASE_URL)
-                    })
+                    .or_else(|| default_base_url(&provider))
                     .ok_or_else(|| invalid("deployment requires base_url"))?;
                 if dep.upstream_model.is_empty() {
                     return Err(invalid("upstream_model must not be empty"));
@@ -1564,6 +1556,18 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
         return Err(invalid("timeouts must be 1 through 86400000 milliseconds"));
     }
     Ok(Duration::from_millis(ms))
+}
+
+/// The endpoint a deployment that omits `base_url` routes to.
+fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
+    match provider.0.as_ref() {
+        provider::OPENAI_RESPONSES => Some("https://api.openai.com/v1"),
+        provider::OPENCODE => Some(provider::OPENCODE_BASE_URL),
+        provider::DEVIN_ACP => Some(provider::DEVIN_ACP_BASE_URL),
+        provider::ACP_AGENT => Some(provider::ACP_AGENT_BASE_URL),
+        provider::AWS_QUICK => Some(provider::AWS_QUICK_BASE_URL),
+        _ => None,
+    }
 }
 
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
