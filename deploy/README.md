@@ -142,9 +142,10 @@ model. `--all-formats` additionally probes `/v1/responses` and `/v1/messages`
 once each with the first model, covering the other inbound wire formats.
 `--models a,b` pins an explicit set instead of rotating.
 
-The shared budget ledger (`probe-budget.json`) also accumulates each lane's
-consecutive failure streak, so the hourly probe's evidence reaches the
-sweep. A lane whose last `--dead-after` probes (default 2) all returned
+The state file also accumulates each lane's consecutive failure streak, and
+each probe publishes its latest observation to the shared budget ledger so a
+unit whose budget skips a lane still follows recoveries and 404s the other
+unit saw. A lane whose last `--dead-after` probes (default 2) all returned
 404 — a deterministic "the upstream cannot serve this" — is listed by its
 canonical name under `dead` in the report, and `--dead-file PATH` writes those names as a JSON
 list that `llmux-import --exclude-models` consumes so the next import drops

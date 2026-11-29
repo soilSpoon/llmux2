@@ -533,20 +533,20 @@ fn routed_since(path: &std::path::Path, since_ms: u64) -> HashMap<String, Vec<u6
     routed
 }
 
-/// Why a lane is left alone this run, if it is.
-fn budget_skip(
-    options: &Options,
-    lane: &Value,
-    routed: Option<&Vec<u64>>,
-    now: u64,
-) -> Option<Value> {
-    let own: Vec<(u64, u64)> = lane["probes"]
+/// Request windows the units sharing the ledger spent on this lane.
+fn probe_windows(lane: &Value) -> Vec<(u64, u64)> {
+    lane["probes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|window| Some((window[0].as_u64()?, window[1].as_u64()?)))
-        .collect();
-    let last_success = routed
+        .collect()
+}
+
+/// The newest routed request for the lane that no probe unit sent.
+fn buyer_success(lane: &Value, routed: Option<&Vec<u64>>) -> Option<u64> {
+    let own = probe_windows(lane);
+    routed
         .into_iter()
         .flatten()
         .copied()
@@ -555,10 +555,20 @@ fn budget_skip(
                 *ts + SELF_MARGIN_MS >= *start && *ts <= end.saturating_add(SELF_MARGIN_MS)
             })
         })
-        .max();
-    if let Some(ts) = last_success {
+        .max()
+}
+
+/// Why a lane is left alone this run, if it is.
+fn budget_skip(
+    options: &Options,
+    lane: &Value,
+    routed: Option<&Vec<u64>>,
+    now: u64,
+) -> Option<Value> {
+    if let Some(ts) = buyer_success(lane, routed) {
         return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
     }
+    let own = probe_windows(lane);
     if let Some(until) = lane["parked_until_ms"]
         .as_u64()
         .filter(|until| *until > now)
@@ -595,43 +605,38 @@ fn budget_skip(
     None
 }
 
-/// The lane's budget entry after a probe ran from `start` to `end`: keeps the
-/// last 24 hours of request windows and the gateway's park deadline.
-fn spend(lane_before: Option<&Value>, start: u64, end: u64, retry_after: Option<u64>) -> Value {
-    let mut probes: Vec<Value> = lane_before
-        .and_then(|lane| lane["probes"].as_array())
+/// Records a probe that ran from `start` to `end` on the lane's ledger entry:
+/// keeps the last 24 hours of request windows and the gateway's park deadline.
+fn spend(lane: &mut Value, start: u64, end: u64, retry_after: Option<u64>) {
+    let mut probes: Vec<Value> = lane["probes"]
+        .as_array()
         .into_iter()
         .flatten()
         .filter(|window| window[0].as_u64().is_some_and(|s| s + DAY_MS > end))
         .cloned()
         .collect();
     probes.push(json!([start, end]));
-    let mut lane = json!({"probes": probes});
-    if let Some(streak) = lane_streak(lane_before) {
-        lane["not_found"] = json!(streak);
-    }
-    if let Some(seconds) = retry_after {
-        lane["parked_until_ms"] = json!(end.saturating_add(seconds.saturating_mul(1000)));
-    }
-    lane
-}
-
-/// The lane's consecutive deterministic-404 count, shared by every unit on
-/// the ledger so any unit's evidence reaches the sweep's dead list.
-fn lane_streak(lane: Option<&Value>) -> Option<u64> {
-    lane.and_then(|lane| lane["not_found"].as_u64())
-        .filter(|count| *count > 0)
-}
-
-fn set_streak(budget: &mut serde_json::Map<String, Value>, lane: String, streak: u64) {
-    let entry = budget.entry(lane).or_insert_with(|| json!({}));
-    if streak == 0 {
-        if let Some(fields) = entry.as_object_mut() {
-            fields.remove("not_found");
+    lane["probes"] = json!(probes);
+    match retry_after {
+        Some(seconds) => {
+            lane["parked_until_ms"] = json!(end.saturating_add(seconds.saturating_mul(1000)))
         }
-    } else {
-        entry["not_found"] = json!(streak);
+        None => {
+            lane.as_object_mut()
+                .map(|fields| fields.remove("parked_until_ms"));
+        }
     }
+}
+
+/// How long a lane's latest observation stays on the ledger for other units to
+/// adopt: longer than the weekly sweep's cadence and its randomized delay.
+const OBSERVATION_TTL_MS: u64 = 8 * DAY_MS;
+
+/// Publishes the lane's latest route evidence for units that cannot probe it
+/// this run: when it was observed and the consecutive-404 count it left.
+fn observe(lane: &mut Value, at: u64, not_found: u64) {
+    lane["observed_ms"] = json!(at);
+    lane["not_found"] = json!(not_found);
 }
 
 /// Exclusive advisory lock on `<ledger>.lock`, released when dropped. Without
@@ -851,17 +856,22 @@ fn run(options: &Options) -> Result<bool> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    // Streaks kept per unit by older binaries move into the shared ledger.
-    if let Some(legacy) = state.as_object_mut().and_then(|s| s.remove("failures")) {
-        for (name, failure) in legacy.as_object().into_iter().flatten() {
-            let lane = lane_of(name);
-            if lane_streak(budget.get(&lane)).is_none() {
-                if let Some(count) = failure["count"].as_u64() {
-                    set_streak(&mut budget, lane, count);
-                }
-            }
+    // Each unit keeps its own consecutive-404 streak, keyed by canonical lane
+    // (older state files keyed it by the advertised spelling), and the time of
+    // the newest shared observation it has folded in.
+    let mut failures = serde_json::Map::new();
+    for (name, failure) in state["failures"].as_object().into_iter().flatten() {
+        let count = failure["count"].as_u64().unwrap_or(0);
+        let lane = lane_of(name);
+        if failures
+            .get(&lane)
+            .and_then(|kept: &Value| kept["count"].as_u64())
+            .is_none_or(|kept| kept < count)
+        {
+            failures.insert(lane, json!({"count": count, "status": 404}));
         }
     }
+    let mut observed = state["observed"].as_object().cloned().unwrap_or_default();
     let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
     if !options.recent_success.is_zero() {
         let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
@@ -903,15 +913,30 @@ fn run(options: &Options) -> Result<bool> {
             continue;
         }
         let now = now_ms();
-        if let Some(skip) = budget_skip(
-            options,
-            budget.get(&lane_of(model)).unwrap_or(&Value::Null),
-            routed.get(&lane_of(model)),
-            now,
-        ) {
+        let lane = lane_of(model);
+        // Another unit's newer evidence supersedes this unit's streak, so a
+        // budget skip still sees recoveries and 404s observed elsewhere.
+        let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
+        if let Some(at) = shared["observed_ms"].as_u64() {
+            if observed
+                .get(&lane)
+                .and_then(Value::as_u64)
+                .is_none_or(|seen| seen < at)
+            {
+                match shared["not_found"].as_u64().unwrap_or(0) {
+                    0 => failures.remove(&lane),
+                    count => failures.insert(lane.clone(), json!({"count": count, "status": 404})),
+                };
+                observed.insert(lane.clone(), json!(at));
+            }
+        }
+        if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now) {
             if skip["skipped"] == "recent_success" {
                 // Live buyer traffic proves the route exists.
-                set_streak(&mut budget, lane_of(model), 0);
+                failures.remove(&lane);
+                let entry = budget.entry(lane.clone()).or_insert_with(|| json!({}));
+                observe(entry, now, 0);
+                observed.insert(lane.clone(), json!(now));
             }
             let mut check = json!({"name": name, "ok": true, "latency_ms": 0});
             check
@@ -942,24 +967,33 @@ fn run(options: &Options) -> Result<bool> {
             .as_ref()
             .map(|r| (200..300).contains(&r.status) && usable("chat", &r.body))
             .unwrap_or(false);
-        let lane = spend(
-            budget.get(&lane_of(model)),
+        let end = now_ms();
+        spend(
+            budget.entry(lane.clone()).or_insert_with(|| json!({})),
             now,
-            now_ms(),
+            end,
             result.as_ref().ok().and_then(retry_after),
         );
-        budget.insert(lane_of(model), lane);
         let entry = entry(&name, start, result, ok, "chat", !explicit);
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
-        } else if ok || entry["status"].as_u64() != Some(404) {
+        } else {
             // Successes and transient failures alike break the consecutive
             // 404 streak; only deterministic 404s accumulate.
-            set_streak(&mut budget, lane_of(model), 0);
-        } else {
-            let lane = lane_of(model);
-            let count = lane_streak(budget.get(&lane)).unwrap_or(0) + 1;
-            set_streak(&mut budget, lane, count);
+            let count = if ok || entry["status"].as_u64() != Some(404) {
+                failures.remove(&lane);
+                0
+            } else {
+                let count = failures
+                    .get(&lane)
+                    .and_then(|failure| failure["count"].as_u64())
+                    .unwrap_or(0)
+                    + 1;
+                failures.insert(lane.clone(), json!({"count": count, "status": 404}));
+                count
+            };
+            observe(budget.get_mut(&lane).unwrap(), end, count);
+            observed.insert(lane.clone(), json!(end));
         }
         checks.push(entry);
     }
@@ -967,10 +1001,18 @@ fn run(options: &Options) -> Result<bool> {
     // transient cooldowns and credit outages never prune an advertised model.
     // Dead routes are named by their canonical lane: the importer drops a
     // model by its own name and its aliases by their target.
-    let mut dead: Vec<String> = budget
+    // A lane buyers just used is alive whatever its streak says, even when
+    // this run never visited it (a sweep skips billed lanes).
+    let mut dead: Vec<String> = failures
         .iter()
-        .filter(|(_, lane)| lane_streak(Some(lane)).unwrap_or(0) >= options.dead_after as u64)
-        .map(|(name, _)| name.clone())
+        .filter(|(_, failure)| {
+            failure["count"].as_u64().unwrap_or(0) >= options.dead_after as u64
+                && failure["status"].as_u64() == Some(404)
+        })
+        .map(|(lane, _)| lane.clone())
+        .filter(|lane| {
+            buyer_success(budget.get(lane).unwrap_or(&Value::Null), routed.get(lane)).is_none()
+        })
         .collect();
     dead.sort();
     if options.all_formats {
@@ -1043,6 +1085,13 @@ fn run(options: &Options) -> Result<bool> {
     if pending_next.is_some() || !selected.is_empty() {
         state["next"] =
             json!(pending_next.unwrap_or_else(|| { state["next"].as_u64().unwrap_or(0) as usize }));
+        state["failures"] = Value::Object(failures);
+        let horizon = now_ms();
+        observed.retain(|_, at| {
+            at.as_u64()
+                .is_some_and(|at| at + OBSERVATION_TTL_MS > horizon)
+        });
+        state["observed"] = Value::Object(observed);
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(
@@ -1063,7 +1112,9 @@ fn run(options: &Options) -> Result<bool> {
         // budget, so the ledger stays bounded by the catalog.
         let horizon = now_ms();
         budget.retain(|_, lane| {
-            lane_streak(Some(lane)).is_some()
+            lane["observed_ms"]
+                .as_u64()
+                .is_some_and(|at| at + OBSERVATION_TTL_MS > horizon)
                 || lane["parked_until_ms"]
                     .as_u64()
                     .is_some_and(|until| until > horizon)
