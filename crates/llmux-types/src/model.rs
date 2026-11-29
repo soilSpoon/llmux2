@@ -212,6 +212,16 @@ pub struct SubscriptionGuard {
     pub trip_file: Option<Arc<str>>,
 }
 
+impl SubscriptionGuard {
+    /// Whether the account's durable trip marker exists. The marker is the
+    /// authority across executors, reloads, restarts and the admin API.
+    pub fn tripped(&self) -> bool {
+        self.trip_file
+            .as_deref()
+            .is_some_and(|path| std::path::Path::new(path).exists())
+    }
+}
+
 /// Default for `trip_429s`: three rate limits in a day is no longer one
 /// person's occasional burst.
 pub const DEFAULT_TRIP_429S: u32 = 3;

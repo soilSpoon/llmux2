@@ -221,6 +221,17 @@ async fn build(
         .transpose()
         .map_err(InitError::RequestLog)?;
     for (id, credential) in std::mem::take(&mut config.oauth) {
+        // A tripped owned subscription starts disabled and must not be asked
+        // for a token: its refresh may be revoked, and a failed start would
+        // take the whole gateway down with it.
+        if config
+            .subscription_guards
+            .get(&id)
+            .is_some_and(|guard| guard.tripped())
+        {
+            sources.insert(id, Arc::new(NoAuthSource));
+            continue;
+        }
         let mut oauth = OAuthConfig::new(
             credential.token_url,
             credential.client_id,

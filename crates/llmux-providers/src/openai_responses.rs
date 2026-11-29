@@ -357,7 +357,12 @@ fn stream_error(value: &Value) -> UpstreamError {
     ) {
         return UpstreamError::QuotaExhausted { reset_at: None };
     }
-    let status = if matches!(code, "rate_limit_exceeded" | "insufficient_quota") {
+    // `usage_limit_reached` is the Codex backend's spent plan window; as a
+    // 429 the shared classifier parks it until its `resets_at`.
+    let status = if matches!(
+        code,
+        "rate_limit_exceeded" | "insufficient_quota" | "usage_limit_reached"
+    ) {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         StatusCode::BAD_GATEWAY

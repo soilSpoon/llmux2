@@ -141,6 +141,12 @@ impl Binding {
         }
     }
 
+    /// Disabled by config or the admin API, or closed by an account trip.
+    fn closed(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+            || self.trip.as_ref().is_some_and(|trip| trip.is_tripped())
+    }
+
     fn skip_reason(
         &self,
         support: Support,
@@ -148,7 +154,7 @@ impl Binding {
         output_fits: bool,
         expires_at: Option<SystemTime>,
     ) -> Option<SkipReason> {
-        if self.disabled.load(Ordering::Relaxed) {
+        if self.closed() {
             Some(SkipReason::Disabled)
         } else if self.limits.not_provisioned() {
             Some(SkipReason::NotProvisioned)
@@ -199,6 +205,8 @@ pub struct Executor {
     bindings: Box<[Binding]>,
     orders: Box<[ModelOrder]>,
     credentials: HashMap<Arc<str>, Arc<AtomicBool>>,
+    /// Account trips of owned subscriptions, by credential id.
+    trips: HashMap<Arc<str>, Arc<trip::AccountTrip>>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
@@ -408,7 +416,10 @@ impl Executor {
         // owned subscription's trip file survives from an earlier trip.
         let starts_disabled = |id: &Arc<str>| {
             cfg.credential_disabled.contains(id)
-                || cfg.subscription_guards.get(id).is_some_and(trip::tripped)
+                || cfg
+                    .subscription_guards
+                    .get(id)
+                    .is_some_and(|guard| guard.tripped())
         };
         let mut bindings = cfg
             .deployments
@@ -524,6 +535,7 @@ impl Executor {
             bindings,
             orders,
             credentials: disabled,
+            trips,
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
             request_log,
@@ -558,7 +570,7 @@ impl Executor {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
-        if binding.disabled.load(Ordering::Relaxed)
+        if binding.closed()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
             || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -594,34 +606,18 @@ impl Executor {
             Err(GatewayError::Client(error)) => Some(error),
             _ => None,
         };
-        let reason = match (outcome, error) {
-            // An expired deployment's auth failure says nothing about the account.
-            (Outcome::AuthFatal, _) if dep.expires_at.is_none_or(|end| SystemTime::now() < end) => {
-                Some("auth_fatal")
-            }
-            (
-                _,
-                Some(
-                    UpstreamError::BadRequest { body, .. }
-                    | UpstreamError::ModelNotFound { body, .. },
-                ),
-            ) if trip::account_warning(body) => Some("account_warning"),
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            trip.trip(&binding.disabled, reason);
-            return;
+        // An expired deployment's auth failure says nothing about the account.
+        let auth_fatal = outcome == Outcome::AuthFatal
+            && dep.expires_at.is_none_or(|end| SystemTime::now() < end);
+        if trip.observe(&binding.disabled, error, auth_fatal) {
+            park_account(&binding.limits, &binding.key_peers);
         }
-        if matches!(
-            error,
-            Some(UpstreamError::RateLimited { .. } | UpstreamError::QuotaExhausted { .. })
-        ) && trip.rate_limited(Instant::now())
-        {
-            binding.limits.cool_down_credential(trip::DAY);
-            for peer in binding.key_peers.iter() {
-                peer.cool_down_credential(trip::DAY);
-            }
-        }
+    }
+
+    /// Whether an owned subscription's credential is closed by an account
+    /// trip; the admin API must not reopen it while the trip stands.
+    pub fn credential_tripped(&self, id: &str) -> bool {
+        self.trips.get(id).is_some_and(|trip| trip.is_tripped())
     }
 
     /// Enable or disable every deployment drawing on this credential.
@@ -650,7 +646,7 @@ impl Executor {
                             &model.name,
                             dep,
                             stats::LiveState {
-                                disabled: binding.disabled.load(Ordering::Relaxed),
+                                disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
                                 cooldown_ms: binding
                                     .limits
@@ -800,7 +796,7 @@ impl Executor {
             for &idx in &model.deployments {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
-                if binding.disabled.load(Ordering::Relaxed)
+                if binding.closed()
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -1297,7 +1293,7 @@ impl Executor {
             })
             .map(|idx| &self.bindings[index(*idx)])
             .filter(|binding| {
-                !binding.disabled.load(Ordering::Relaxed)
+                !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
@@ -1455,9 +1451,13 @@ impl Executor {
                         binding.limits.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
+                        binding
+                            .trip
+                            .clone()
+                            .map(|trip| (trip, binding.disabled.clone())),
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, key_peers, mut idle) = state?;
+                        let (mut events, stats, limits, key_peers, mut idle, trip) = state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
                         idle.as_mut().reset(Instant::now() + idle_timeout);
@@ -1466,7 +1466,7 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, key_peers, idle)),
+                                        Some((events, stats, limits, key_peers, idle, trip)),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1496,6 +1496,15 @@ impl Executor {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}
+                        }
+                        // A committed stream's failure still speaks about an
+                        // owned subscription's account.
+                        if let Some((trip, disabled)) = &trip {
+                            let auth_fatal =
+                                matches!(error, UpstreamError::Auth { refreshable: false });
+                            if trip.observe(disabled, Some(&error), auth_fatal) {
+                                park_account(&limits, &key_peers);
+                            }
                         }
                         Some((Err(error), None))
                     },
@@ -1554,6 +1563,14 @@ fn rate_limited(
         park_credential(limits, peers, retry_after, default, max, quota_max);
     } else {
         limits.limited(retry_after, default, max);
+    }
+}
+
+/// Park every leg on an owned subscription's account for a day.
+fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
+    limits.cool_down_credential(trip::DAY);
+    for peer in peers {
+        peer.cool_down_credential(trip::DAY);
     }
 }
 

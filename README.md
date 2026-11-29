@@ -379,7 +379,9 @@ disables the credential at once. With `trip_file` set, the gateway records
 the trip there and the credential starts disabled on every load until an
 operator removes the file. `trip_429s` (default 3) rate limits within a day
 park the whole account for a day instead; that park lifts on its own. Both
-write one `llmux: owned subscription …` line to stderr for alerting.
+write one `llmux: owned subscription …` line to stderr for alerting. While the
+trip file exists, the admin API refuses to re-enable the credential (409) and
+startup does not contact its token endpoint.
 
 ```toml
 [[subscription_guards]]

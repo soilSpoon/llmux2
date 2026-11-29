@@ -220,6 +220,15 @@ stop all traffic to it. On any deployment whose credential has a
 - Each trip SHALL write one line to stderr naming the credential and the
   reason, for host alerting.
 
+- The trip file SHALL be the authority while it exists, whoever wrote it:
+  routing SHALL refuse the credential in every executor (including one
+  loaded before the trip), the admin API SHALL refuse to re-enable it with
+  409 `credential_tripped`, and startup SHALL NOT contact the credential's
+  OAuth token endpoint, so a revoked account cannot block the gateway.
+- Errors inside an already committed stream SHALL count the same way: a
+  rate-limit or quota failure toward the soft trip, a fatal auth answer or
+  account warning toward the hard trip.
+
 Config SHALL reject `trip_429s = 0` and an empty `trip_file`.
 
 #### Scenario: A 403 trips the account across a restart
@@ -240,6 +249,25 @@ WHEN an owned subscription returns its third 429 within a day
 THEN every model on the credential is refused without an upstream call for a
 day, no trip file is written, and the account then serves again.
 
+#### Scenario: A revoked tripped account does not block startup
+
+WHEN an owned subscription's trip file exists and its token endpoint refuses
+every request
+THEN the gateway starts without calling the token endpoint, and the account's
+models are refused without an upstream call.
+
+#### Scenario: The admin API cannot reopen a tripped account
+
+WHEN the trip file exists and an operator posts `{"disabled": false}` for the
+credential
+THEN the admin API answers 409 and routing still refuses the credential.
+
+#### Scenario: Limits inside committed streams
+
+WHEN three streams on an owned subscription each commit text and then fail
+with `usage_limit_reached` within a day
+THEN every model on the credential is refused for a day.
+
 #### Scenario: Rate limits spread over more than a day
 
 WHEN three 429s arrive more than a day apart from the first
@@ -252,3 +280,5 @@ backend's spent 5-hour or weekly plan window) SHALL be classified as quota
 exhaustion, parked until the error's `resets_at` (unix seconds) when it lies
 in the future and within the reset-hint cap, else until a retry hint or the
 cooldown policy's estimate.
+The same code inside a Responses stream's `response.failed` event SHALL be
+classified the same way.

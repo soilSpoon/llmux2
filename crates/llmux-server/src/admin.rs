@@ -137,6 +137,15 @@ async fn set_disabled(
         return denied;
     }
     let active = state.active.load();
+    // An owned subscription closed by an account trip reopens only when an
+    // operator removes its trip file, never through this toggle.
+    if !body.disabled && active.executor.credential_tripped(&id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"message":"Credential is closed by an account trip; remove its trip file to reopen it","type":"invalid_request_error","param":null,"code":"credential_tripped"}})),
+        )
+            .into_response();
+    }
     if !active.executor.set_credential_disabled(&id, body.disabled) {
         return (
             StatusCode::NOT_FOUND,

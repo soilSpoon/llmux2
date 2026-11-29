@@ -12,7 +12,7 @@
 //!
 //! Both write one line to stderr so the host's alerting can page the operator.
 
-use llmux_types::SubscriptionGuard;
+use llmux_types::{SubscriptionGuard, UpstreamError};
 use std::{
     collections::VecDeque,
     path::Path,
@@ -45,17 +45,12 @@ pub(crate) fn account_warning(body: &[u8]) -> bool {
     ACCOUNT_WARNINGS.iter().any(|marker| text.contains(marker))
 }
 
-/// Whether a guard's trip file marks the account as tripped.
-pub(crate) fn tripped(guard: &SubscriptionGuard) -> bool {
-    guard
-        .trip_file
-        .as_deref()
-        .is_some_and(|path| Path::new(path).exists())
-}
-
 pub(crate) struct AccountTrip {
     credential: Arc<str>,
     file: Option<Arc<str>>,
+    /// Set by a trip in this process; without a trip file it is the only
+    /// record, so it lasts until the process restarts.
+    tripped: AtomicBool,
     threshold: usize,
     rate_limits: Mutex<VecDeque<Instant>>,
 }
@@ -65,6 +60,7 @@ impl AccountTrip {
         Self {
             credential,
             file: guard.trip_file.clone(),
+            tripped: AtomicBool::new(false),
             threshold: guard.trip_429s as usize,
             rate_limits: Mutex::default(),
         }
@@ -72,7 +68,47 @@ impl AccountTrip {
 
     /// Disable the account and persist the trip. `reason` is a fixed label,
     /// never upstream text, so no credential or prompt material is written.
-    pub fn trip(&self, disabled: &AtomicBool, reason: &'static str) {
+    /// Whether the account is closed by a trip: this process recorded one,
+    /// or the trip file exists, whoever wrote it (an executor replaced by a
+    /// reload, an earlier process, an operator).
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::Relaxed)
+            || self
+                .file
+                .as_deref()
+                .is_some_and(|path| Path::new(path).exists())
+    }
+
+    /// React to an upstream error from the account, inside or outside a
+    /// committed stream. Trips on a fatal auth answer or an account warning;
+    /// returns true when the account must be parked for a day.
+    pub fn observe(
+        &self,
+        disabled: &AtomicBool,
+        error: Option<&UpstreamError>,
+        auth_fatal: bool,
+    ) -> bool {
+        if auth_fatal {
+            self.trip(disabled, "auth_fatal");
+            return false;
+        }
+        if let Some(
+            UpstreamError::BadRequest { body, .. } | UpstreamError::ModelNotFound { body, .. },
+        ) = error
+        {
+            if account_warning(body) {
+                self.trip(disabled, "account_warning");
+                return false;
+            }
+        }
+        matches!(
+            error,
+            Some(UpstreamError::RateLimited { .. } | UpstreamError::QuotaExhausted { .. })
+        ) && self.rate_limited(Instant::now())
+    }
+
+    fn trip(&self, disabled: &AtomicBool, reason: &'static str) {
+        self.tripped.store(true, Ordering::Relaxed);
         disabled.store(true, Ordering::Relaxed);
         let credential = &self.credential;
         if let Some(path) = &self.file {
@@ -94,7 +130,7 @@ impl AccountTrip {
 
     /// Count one rate limit; true when it is the account's `trip_429s`-th
     /// within a day. The count restarts after a park.
-    pub fn rate_limited(&self, now: Instant) -> bool {
+    fn rate_limited(&self, now: Instant) -> bool {
         let mut seen = self
             .rate_limits
             .lock()
