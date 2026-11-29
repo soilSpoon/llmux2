@@ -352,10 +352,11 @@ async fn an_ordinary_bad_request_does_not_trip_the_account() {
 
 #[tokio::test]
 async fn an_account_warning_in_a_bare_detail_trips_the_whole_account() {
-    // Backends that answer `{"detail": ...}` or a bare string speak about the
-    // account the same way.
+    // Backends that answer `{"detail": ...}`, an `errors` array, or a bare
+    // string speak about the account the same way.
     for body in [
         json!({"detail":"Your account has been suspended."}),
+        json!({"errors":[{"message":"Your account has been suspended."}]}),
         json!("This account was banned for unusual activity."),
     ] {
         let state = Arc::new(Upstream::default());
