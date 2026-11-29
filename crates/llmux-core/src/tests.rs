@@ -2165,7 +2165,7 @@ async fn observed_budget_is_shared_by_siblings_on_one_upstream_route() {
     assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep2"]);
 }
 
-fn anonymous_route_leg(idx: u32, authorization: &'static str, rpm: u32) -> Deployment {
+fn route_leg(idx: u32, credential: &str, authorization: &'static str, rpm: u32) -> Deployment {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::AUTHORIZATION,
@@ -2177,7 +2177,7 @@ fn anonymous_route_leg(idx: u32, authorization: &'static str, rpm: u32) -> Deplo
         idx: DeploymentIdx(idx),
         id: format!("dep{idx}").into(),
         provider: ProviderKind("fake".into()),
-        credential: "".into(),
+        credential: credential.into(),
         base_url: "http://upstream.test/v1".parse().unwrap(),
         upstream_model: "upstream".into(),
         strip_request_fields: Box::default(),
@@ -2199,13 +2199,17 @@ fn anonymous_route_leg(idx: u32, authorization: &'static str, rpm: u32) -> Deplo
 
 /// Without a named credential, static headers are what pick the upstream
 /// account: legs that authenticate as different accounts keep separate
-/// observed budgets, while legs with the same headers share one.
+/// observed budgets, while legs with the same headers share one. A named
+/// credential is the account, so its legs share one budget whatever other
+/// static headers they declare.
 #[test]
 fn observed_budget_is_not_shared_across_static_auth_accounts() {
     let deps = [
-        anonymous_route_leg(0, "Bearer account-one", 10),
-        anonymous_route_leg(1, "Bearer account-two", 20),
-        anonymous_route_leg(2, "Bearer account-one", 30),
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 20),
+        route_leg(2, "", "Bearer account-one", 30),
+        route_leg(3, "named", "Bearer ignored-one", 10),
+        route_leg(4, "named", "Bearer ignored-two", 20),
     ];
     let (mut shared, mut caps, mut local, mut slots) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2239,6 +2243,18 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
     assert!(
         limits[2].observed_window(now).is_some(),
         "the same account on a quota variant shares the route's budget"
+    );
+    limits[3].observe_window(
+        LimitObservation {
+            remaining_requests: Some(0),
+            reset_requests: Some(Duration::from_secs(60)),
+            ..LimitObservation::default()
+        },
+        Duration::from_secs(86_400),
+    );
+    assert!(
+        limits[4].observed_window(now).is_some(),
+        "a named credential's quota variants share one budget"
     );
 }
 
