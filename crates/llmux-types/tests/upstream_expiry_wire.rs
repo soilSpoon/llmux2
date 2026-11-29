@@ -4,7 +4,7 @@ use llmux_types::upstream_expiry::{
     parse_signed_inventory_pr1, render_wire_type_inventory, sha256_hex, to_canonical_json,
     wire_type_inventory, AttestationStatus, CapacitySubject, ConfirmationSatisfaction,
     EvidenceLaneKey, LifecycleState, ObservedDeploymentOutcome, ObservedRegenerationOutcome,
-    RecoveryBlocker, RecoveryOrigin, RegenerationFact, RegenerationInclusionOutcome,
+    RecoveryBlocker, RecoveryOrigin, RegenerationFact, RegenerationInclusionOutcome, WireValidate,
 };
 use serde_json::{json, Value};
 
@@ -786,7 +786,7 @@ fn deferred_cursor_shape_and_invariants_are_exact() {
     let valid = valid_deferred_inventory();
     assert!(
         parse_signed_inventory_pr1(&text(&valid)).is_ok(),
-        "schema-v8 descriptor shape has no duplicated lane field"
+        "schema-v10 descriptor shape carries its lane coordinate"
     );
 
     let mut quality_valid = valid.clone();
@@ -1183,6 +1183,44 @@ fn deferred_descriptor_lane_is_required_and_matches_owning_cursor() {
 }
 
 #[test]
+fn deferred_byte_ranges_cannot_cross_canonical_integer_boundary() {
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+
+    let mut exact_end_record = deferred_record(1, MAX_SAFE - 1, HASH_A, HASH_A);
+    exact_end_record["byte_len"] = json!(1);
+    let exact_end = inventory_with_deferred_records(vec![exact_end_record], 1, HASH_A);
+    assert!(
+        parse_signed_inventory_pr1(&text(&exact_end)).is_ok(),
+        "a range whose mathematical end is exactly 2^53-1 remains canonical"
+    );
+
+    let mut crossing_record = deferred_record(1, MAX_SAFE, HASH_A, HASH_A);
+    crossing_record["byte_len"] = json!(1);
+    let crossing = inventory_with_deferred_records(vec![crossing_record], 1, HASH_A);
+    assert!(
+        parse_signed_inventory_pr1(&text(&crossing)).is_err(),
+        "byte_start + byte_len = 2^53 is outside the canonical integer range"
+    );
+
+    let mut larger_record = deferred_record(1, MAX_SAFE - 10, HASH_A, HASH_A);
+    larger_record["byte_len"] = json!(20);
+    let larger = inventory_with_deferred_records(vec![larger_record], 1, HASH_A);
+    assert!(
+        parse_signed_inventory_pr1(&text(&larger)).is_err(),
+        "larger endpoints beyond 2^53-1 reject"
+    );
+
+    let parsed = parse_signed_inventory_pr1(&text(&exact_end)).unwrap();
+    let mut cursor = parsed.source_cursors.evidence_lanes[0].cursor.clone();
+    cursor.deferred_records[0].byte_start = u64::MAX;
+    cursor.deferred_records[0].byte_len = 1;
+    assert!(
+        cursor.validate().is_err(),
+        "checked addition rejects u64 overflow without wrapping"
+    );
+}
+
+#[test]
 fn escaped_duplicate_object_names_are_rejected_root_and_nested() {
     let root = text(&signed_inventory()).replacen(
         "\"schema_version\":10",
@@ -1262,6 +1300,21 @@ fn later_pr_legacy_exclusions_root_is_directly_rejected() {
         .unwrap()
         .insert("legacy_exclusions".to_string(), json!([]));
     assert!(parse_signed_inventory_pr1(&text(&value)).is_err());
+}
+
+#[test]
+fn generated_inventory_rows_have_consistent_columns() {
+    let checked_in = include_str!("upstream_expiry_wire_inventory.tsv");
+    for line in checked_in
+        .lines()
+        .chain(render_wire_type_inventory().lines())
+    {
+        assert_eq!(
+            line.split('\t').count(),
+            3,
+            "inventory TSV row must keep type/kind/fields columns without trailing whitespace: {line:?}"
+        );
+    }
 }
 
 #[test]

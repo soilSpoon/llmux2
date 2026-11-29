@@ -1070,6 +1070,11 @@ impl WireValidate for EvidenceLaneCursor {
                 .byte_start
                 .checked_add(record.byte_len)
                 .ok_or_else(|| WireError::new("deferred record byte range overflows"))?;
+            if end > MAX_SAFE_INTEGER {
+                return Err(WireError::new(
+                    "deferred record byte range exceeds canonical integer bound",
+                ));
+            }
             if previous_end.is_some_and(|previous| record.byte_start < previous) {
                 return Err(WireError::new("deferred record byte ranges overlap"));
             }
@@ -2582,8 +2587,10 @@ pub fn render_wire_type_inventory() -> String {
         output.push_str(row.type_name);
         output.push('\t');
         output.push_str(row.kind);
-        if !row.fields.is_empty() {
-            output.push('\t');
+        output.push('\t');
+        if row.fields.is_empty() {
+            output.push('-');
+        } else {
             output.push_str(&row.fields.join(","));
         }
         output.push('\n');
