@@ -510,6 +510,69 @@ async fn verify_free_reads_passive_buyer_evidence_before_any_upstream_call() {
     );
 }
 
+/// The 24h passive window on its own: the config predates both records, so
+/// only the record's age decides whether buyer traffic still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_ignores_buyer_evidence_older_than_the_passive_window() {
+    let (router, seen) = counting_upstream(&[]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let mut deployments = String::new();
+    for leg in ["inside-window", "outside-window"] {
+        deployments.push_str(&format!(
+            "[[models.deployments]]\nid = \"{leg}\"\ncredential = \"upstream\"\nbase_url = \"{base}\"\nupstream_model = \"{leg}\"\nbilling = \"free\"\n\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+    let now = now_ms();
+    let hour = 3_600_000;
+    backdate(&config, now - 3 * 24 * hour);
+    let log = dir.path().join("requests.jsonl");
+    fs::write(
+        &log,
+        [
+            log_line(
+                now - 23 * hour,
+                "inside-window",
+                "routed",
+                Some(200),
+                "ci_buyer_shaped",
+            ),
+            log_line(
+                now - 25 * hour,
+                "outside-window",
+                "routed",
+                Some(200),
+                "ci_buyer_shaped",
+            ),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let report = report_of(run_verify(
+        &config,
+        &["--verify-free-request-log", log.to_str().unwrap()],
+    ));
+
+    let inside = row(&report, "inside-window");
+    assert_eq!(inside["evidence_source"], "passive_buyer");
+    assert_eq!(inside["classification"], "still_free");
+    let outside = row(&report, "outside-window");
+    assert_ne!(outside["evidence_source"], "passive_buyer", "{outside}");
+    assert_ne!(outside["classification"], "still_free", "{outside}");
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("chat")),
+        "default budget must not probe"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_free_judges_each_exact_capacity_ref_once() {
     let (router, seen) = counting_upstream(&["shared"]);
