@@ -32,7 +32,7 @@ fn watch(git_path: &str) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=LLMUX_BUILD_SHA");
-    let explicit = explicit_commit(std::env::var("LLMUX_BUILD_SHA").ok().as_deref())
+    let explicit = explicit_commit_env(std::env::var_os("LLMUX_BUILD_SHA").as_deref())
         .unwrap_or_else(|error| panic!("{error}"));
     let (sha, source) = match explicit {
         Some(sha) => (sha, "env"),

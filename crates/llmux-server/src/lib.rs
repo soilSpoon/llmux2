@@ -1240,7 +1240,7 @@ mod build_commit;
 
 #[cfg(test)]
 mod build_commit_tests {
-    use super::build_commit::{explicit_commit, watch_target};
+    use super::build_commit::{explicit_commit, explicit_commit_env, watch_target};
     use std::fs;
 
     #[test]
@@ -1266,6 +1266,22 @@ mod build_commit_tests {
         ] {
             assert!(explicit_commit(Some(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_non_utf8_override_fails_the_build_instead_of_reading_as_unset() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        assert_eq!(explicit_commit_env(None), Ok(None));
+        assert_eq!(
+            explicit_commit_env(Some(OsStr::new("c46935d"))),
+            Ok(Some("c46935d".into()))
+        );
+        // Environment values are bytes on Unix: an explicit override that is
+        // not UTF-8 is still an explicit (invalid) value, never "not set".
+        let error = explicit_commit_env(Some(OsStr::from_bytes(b"\xff\xfe")))
+            .expect_err("a non-UTF-8 override must fail the build");
+        assert!(error.contains("LLMUX_BUILD_SHA"), "{error}");
+        assert!(error.contains("UTF-8"), "{error}");
     }
 
     #[test]

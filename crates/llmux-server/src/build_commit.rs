@@ -22,6 +22,19 @@ pub fn explicit_commit(raw: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
+/// Read `LLMUX_BUILD_SHA` as the build script receives it: unset, or raw
+/// bytes from the environment. A value that is not UTF-8 is an explicit,
+/// invalid override and fails the build; it never reads as "not set".
+pub fn explicit_commit_env(raw: Option<&std::ffi::OsStr>) -> Result<Option<String>, String> {
+    match raw.map(|value| value.to_str().ok_or(value)) {
+        None => Ok(None),
+        Some(Ok(value)) => explicit_commit(Some(value)),
+        Some(Err(value)) => Err(format!(
+            "LLMUX_BUILD_SHA must be UTF-8 (at most 64 characters of [0-9A-Za-z._+-]), got {value:?}"
+        )),
+    }
+}
+
 /// The path Cargo should watch for a git ref: the ref file itself, or, when
 /// the ref is only packed, the nearest existing ancestor directory, whose
 /// contents change when the next commit writes the loose ref. `None` when
