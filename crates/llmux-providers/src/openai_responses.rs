@@ -541,6 +541,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             for (upstream, expected) in [("fixed", "fixed"), ("*", "vendor/New-ID")] {
                 dep.upstream_model = upstream.into();

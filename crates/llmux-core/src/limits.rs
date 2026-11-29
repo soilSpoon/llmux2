@@ -1,4 +1,4 @@
-use llmux_types::{FixedUnit, LimitObservation, QuotaSpec};
+use llmux_types::{FixedUnit, LimitObservation, QuotaSpec, SubscriptionGuard};
 use std::{
     collections::VecDeque,
     sync::{
@@ -10,6 +10,7 @@ use std::{
 use tokio::time::Instant;
 
 const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3_600);
 const DAY: Duration = Duration::from_secs(86_400);
 const CONCURRENCY_RETRY: Duration = Duration::from_secs(1);
 
@@ -19,6 +20,7 @@ pub(super) enum AdmissionDenial {
     Probe,
     Concurrency,
     RequestsPerMinute,
+    RequestsPerHour,
     RequestsPerDay,
     TokensPerMinute,
     TokensPerDay,
@@ -33,6 +35,7 @@ impl AdmissionDenial {
             Self::Probe => "limit_probe",
             Self::Concurrency => "concurrency_limited",
             Self::RequestsPerMinute => "rpm_limited",
+            Self::RequestsPerHour => "rph_limited",
             Self::RequestsPerDay => "rpd_limited",
             Self::TokensPerMinute => "tpm_limited",
             Self::TokensPerDay => "tpd_limited",
@@ -55,6 +58,9 @@ pub(super) struct DeploymentLimits {
     not_provisioned: AtomicBool,
     concurrent: Option<u32>,
     inflight: AtomicU32,
+    /// Account-wide concurrency shared with every leg on an owned
+    /// subscription's credential.
+    gate: Option<Arc<Gate>>,
     windows: Box<[Arc<Window>]>,
     limit_strikes: AtomicU32,
     /// After a limit, one request at a time probes the deployment until one succeeds.
@@ -77,19 +83,31 @@ impl DeploymentLimits {
             .filter(|window| window.span == MINUTE && matches!(window.unit, Unit::Requests))
             .map(|window| window.max.saturating_sub(window.lock(now).total()))
             .min();
-        let concurrent = self
+        let local = self
             .concurrent
             .map(|max| max.saturating_sub(self.inflight.load(Ordering::Relaxed)));
+        let account = self.gate.as_ref().map(|gate| gate.remaining());
+        let concurrent = match (local, account) {
+            (Some(local), Some(account)) => Some(local.min(account)),
+            (local, account) => local.or(account),
+        };
         crate::request_log::QuotaRemaining { rpm, concurrent }
     }
 
     #[cfg(test)]
     pub fn new(spec: QuotaSpec) -> Self {
-        Self::with_shared(spec, &[])
+        Self::with_gate(spec, &[], None)
     }
 
-    /// `shared` windows, such as a credential's quota, also bound this deployment.
+    #[cfg(test)]
     pub fn with_shared(spec: QuotaSpec, shared: &[Arc<Window>]) -> Self {
+        Self::with_gate(spec, shared, None)
+    }
+
+    /// `shared` windows, such as a credential's quota, also bound this
+    /// deployment; an owned subscription's `gate` caps its account-wide
+    /// concurrency.
+    pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
         Self {
             baseline: Instant::now(),
             cooldown_until_ns: AtomicU64::new(0),
@@ -98,6 +116,7 @@ impl DeploymentLimits {
             not_provisioned: AtomicBool::new(false),
             concurrent: spec.concurrent,
             inflight: AtomicU32::new(0),
+            gate,
             windows: Window::for_quota(spec)
                 .into_iter()
                 .chain(shared.iter().cloned())
@@ -230,6 +249,7 @@ impl DeploymentLimits {
         if self
             .concurrent
             .is_some_and(|max| self.inflight.load(Ordering::Relaxed) >= max)
+            || self.gate.as_ref().is_some_and(|gate| gate.remaining() == 0)
             || (self.limit_strikes.load(Ordering::Relaxed) > 0
                 && self.probe.load(Ordering::Relaxed))
         {
@@ -248,7 +268,7 @@ impl DeploymentLimits {
         if self.cooldown_until(Instant::now()).is_some() {
             return Err(AdmissionDenial::Cooldown);
         }
-        let mut probe = Permit(None, None);
+        let mut probe = Permit(None, None, None);
         if self.limit_strikes.load(Ordering::Relaxed) > 0 {
             if self
                 .probe
@@ -275,10 +295,16 @@ impl DeploymentLimits {
                     Err(actual) => inflight = actual,
                 }
             }
-            Permit(Some(self.clone()), None)
+            Permit(Some(self.clone()), None, None)
         } else {
-            Permit(None, None)
+            Permit(None, None, None)
         };
+        if let Some(gate) = &self.gate {
+            if !gate.acquire() {
+                return Err(AdmissionDenial::Concurrency);
+            }
+            permit.2 = Some(gate.clone());
+        }
         self.charge_windows(tokens, Instant::now())?;
         permit.1 = probe.1.take();
         Ok(permit)
@@ -425,6 +451,7 @@ impl Window {
     fn denial(&self) -> AdmissionDenial {
         match (&self.kind, self.unit, self.span) {
             (WindowKind::Sliding(_), Unit::Requests, MINUTE) => AdmissionDenial::RequestsPerMinute,
+            (WindowKind::Sliding(_), Unit::Requests, HOUR) => AdmissionDenial::RequestsPerHour,
             (WindowKind::Sliding(_), Unit::Requests, DAY) => AdmissionDenial::RequestsPerDay,
             (WindowKind::Sliding(_), Unit::Tokens, MINUTE) => AdmissionDenial::TokensPerMinute,
             (WindowKind::Sliding(_), Unit::Tokens, DAY) => AdmissionDenial::TokensPerDay,
@@ -447,6 +474,23 @@ impl Window {
     /// passed.
     pub fn for_credential(spec: QuotaSpec) -> Vec<Arc<Self>> {
         Self::windows(spec, true)
+    }
+
+    /// An owned subscription's per-minute, per-hour and per-day request
+    /// ceilings: hard, sliding, and shared by every leg on the account.
+    pub fn for_subscription_guard(guard: SubscriptionGuard) -> Vec<Arc<Self>> {
+        [(guard.rpm, MINUTE), (guard.rph, HOUR), (guard.rpd, DAY)]
+            .into_iter()
+            .map(|(max, span)| {
+                Arc::new(Self {
+                    max: u64::from(max),
+                    span,
+                    unit: Unit::Requests,
+                    hard: true,
+                    kind: WindowKind::Sliding(Mutex::default()),
+                })
+            })
+            .collect()
     }
 
     fn windows(spec: QuotaSpec, hard: bool) -> Vec<Arc<Self>> {
@@ -574,7 +618,11 @@ impl Window {
     }
 }
 
-pub(super) struct Permit(Option<Arc<DeploymentLimits>>, Option<Arc<DeploymentLimits>>);
+pub(super) struct Permit(
+    Option<Arc<DeploymentLimits>>,
+    Option<Arc<DeploymentLimits>>,
+    Option<Arc<Gate>>,
+);
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -583,6 +631,47 @@ impl Drop for Permit {
         }
         if let Some(limits) = &self.1 {
             limits.probe.store(false, Ordering::Relaxed);
+        }
+        if let Some(gate) = &self.2 {
+            gate.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// In-flight cap shared by every deployment on one owned subscription.
+pub(super) struct Gate {
+    max: u32,
+    inflight: AtomicU32,
+}
+
+impl Gate {
+    pub fn new(max: u32) -> Self {
+        Self {
+            max,
+            inflight: AtomicU32::new(0),
+        }
+    }
+
+    fn remaining(&self) -> u32 {
+        self.max
+            .saturating_sub(self.inflight.load(Ordering::Relaxed))
+    }
+
+    fn acquire(&self) -> bool {
+        let mut inflight = self.inflight.load(Ordering::Relaxed);
+        loop {
+            if inflight >= self.max {
+                return false;
+            }
+            match self.inflight.compare_exchange_weak(
+                inflight,
+                inflight + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => inflight = actual,
+            }
         }
     }
 }

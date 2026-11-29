@@ -151,3 +151,38 @@ DeepSeek ids load. Although the Ultra prose calls `morph-kimik3` a K3.1
 alias, Morph's machine-readable catalog identifies it as `moonshotai/Kimi-K3`
 rather than `moonshotai/Kimi-K3.1-Pro`; exact whitelisting SHALL prefer the
 canonical `morph-kimik31` id over that ambiguous alias.
+
+### Requirement: Account guard for owned subscriptions
+
+Every credential that an `owned_subscription` deployment uses SHALL have a
+`[[subscription_guards]]` entry naming that `credential`, with positive
+`concurrent`, `rpm`, `rph`, and `rpd`. Config SHALL reject an
+`owned_subscription` deployment without a credential or without a guard for
+its credential, a guard with a missing or zero field, a guard naming an
+unknown credential, and a repeated credential. The guard SHALL bind every
+deployment on the credential, whatever that deployment's own billing and
+whichever key sent the request: they share one in-flight cap and one set of
+hard sliding request windows per minute, hour, and day, and a refused
+request SHALL NOT reach upstream. A rate limit returned by an
+`owned_subscription` leg SHALL park every deployment on its credential until
+the provider's `Retry-After` (capped by `cooldown.quota_max`) or, without a
+hint, the strike backoff — never only the failing leg.
+
+#### Scenario: Concurrency belongs to the account
+
+WHEN an owned subscription's guard sets `concurrent = 1` and one request is
+in flight on one of its models
+THEN a request for another model on the same credential is refused without
+an upstream call.
+
+#### Scenario: Hourly and daily ceilings
+
+WHEN the guard's `rph` or `rpd` window is spent
+THEN requests on any of the credential's deployments are refused until the
+oldest admitted request leaves that window.
+
+#### Scenario: A 429 parks the whole account
+
+WHEN an owned-subscription leg returns 429 with `Retry-After: 120`
+THEN a following request for a sibling model on the same credential is
+refused without an upstream call, and served again after 120 seconds.

@@ -1186,6 +1186,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: false,
+            owned_subscription: false,
         };
         dep.headers
             .insert("x-deployment", HeaderValue::from_static("static-value"));
@@ -1320,6 +1321,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             let request = a
                 .build_request(&req, &dep, &AuthMaterial::None)
@@ -1410,6 +1412,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             let request = a
                 .build_request(&req, &dep, &AuthMaterial::None)

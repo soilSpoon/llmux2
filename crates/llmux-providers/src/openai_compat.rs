@@ -1391,6 +1391,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             let upstream = adapter
                 .build_request(&req, &deployment, &AuthMaterial::None)
@@ -1611,6 +1612,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: false,
+            owned_subscription: false,
         };
         let build = |dep: &Deployment| {
             adapter
@@ -2366,6 +2368,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: false,
+            owned_subscription: false,
         };
         let request = adapter
             .build_request(&req, &dep, &AuthMaterial::None)
@@ -2659,6 +2662,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: true,
+            owned_subscription: false,
         };
         let upstream = adapter
             .build_request(&req, &deployment, &AuthMaterial::None)
@@ -2868,6 +2872,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: false,
+            owned_subscription: false,
         };
         let deployment = |kind: &str, strip: &[ChatRequestField]| Deployment {
             headers: Default::default(),

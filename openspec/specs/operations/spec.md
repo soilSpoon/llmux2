@@ -148,7 +148,7 @@ SHALL distinguish pre-send policy skips (`free_only_billed` and
 `unsupported_format`, `expired`, `context_length`, `unsupported_conversion`,
 `output_token_limit`, and `upstream_unavailable`), cooldowns (`cooldown`),
 and the exact admission
-limit when one is known (`rpm_limited`, `rpd_limited`, `tpm_limited`,
+limit when one is known (`rpm_limited`, `rph_limited`, `rpd_limited`, `tpm_limited`,
 `tpd_limited`, `fixed_request_quota`, `fixed_token_quota`,
 `concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
 with one entry per upstream send, in send order — including each body

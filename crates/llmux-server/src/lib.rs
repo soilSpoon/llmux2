@@ -284,15 +284,17 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         .key_policies
         .get(client_key.index)
         .and_then(Option::as_ref);
-    // A usable free leg is a non-fallback deployment marked free that could
-    // admit an OpenAI chat request right now. Quota, cooldown, parking, expiry,
-    // and stale-catalog state count because ci otherwise keeps buying models
+    // A usable free leg is a non-fallback deployment marked free (or owned
+    // subscription capacity the key opted into) that could admit an OpenAI
+    // chat request right now. Quota, cooldown, parking, expiry, and
+    // stale-catalog state count because ci otherwise keeps buying models
     // whose every free leg can only return all_candidates_exhausted.
+    let owned_subscription = key_policy.is_some_and(|p| p.owned_subscription);
     let has_usable_free_leg = |id: &str| match active.config.model_names.get(id) {
         Some(&index) => active.config.models[index].deployments.iter().any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
-                && dep.billing == Billing::Free
+                && dep.billing.eligible(true, owned_subscription)
                 && active.executor.deployment_available(
                     *idx,
                     InboundFormat::OpenAiChat,
@@ -578,6 +580,9 @@ async fn route_request(
         .get(client_key.index)
         .and_then(Option::as_ref);
     let free_only = free_only || key_policy.is_some_and(|p| p.free_only);
+    // Only the key's own policy opens owned-subscription legs; no request
+    // header can, so probes and sweeps never spend a subscription.
+    let owned_subscription = key_policy.is_some_and(|p| p.owned_subscription);
     if key_policy.is_some_and(|key_policy| !policy::allows_model(key_policy, &model)) {
         return error(
             StatusCode::FORBIDDEN,
@@ -653,6 +658,7 @@ async fn route_request(
             max_output_tokens,
             context_overflow,
             free_only,
+            owned_subscription,
             image_count,
             body,
             anthropic_headers: anthropic_headers.clone(),

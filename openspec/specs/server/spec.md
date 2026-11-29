@@ -133,10 +133,15 @@ THEN it removes the orphan and leaves the live file intact.
 
 `[server]` SHALL accept optional `[[server.key_policies]]` entries, each naming
 one `server.client_keys` secret reference as `key` plus glob lists `models` and
-`blocked`, an optional `free_only` flag, and an optional `traffic_class`.
+`blocked`, an optional `free_only` flag, an optional `owned_subscription`
+flag, and an optional `traffic_class`.
 A client key with no entry SHALL be unrestricted and unclassified. A `free_only = true` entry SHALL force free-leg-only routing for
 that key's requests and SHALL filter `GET /v1/models` to models with a usable
-free leg (see the routing spec's adaptive free-leg advertising). For a listed key,
+free leg (see the routing spec's adaptive free-leg advertising).
+`owned_subscription = true` SHALL widen such a free-only key to
+`owned_subscription` legs (see the routing spec's owned-subscription
+requirement); config SHALL reject it on a key without `free_only = true`.
+Only the key policy sets it — no request header can. For a listed key,
 the requested `model` field — before alias, canonical, or catch-all resolution —
 SHALL match at least one `models` glob (an absent or empty `models` allows every
 name) and no `blocked` glob, on every inbound format that resolves a model;

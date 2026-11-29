@@ -66,6 +66,9 @@ pub struct GatewayRequest {
     /// Probe requests only: billed deployments are never candidates, so a
     /// sweep can test free legs without spending on paid or quota-capped legs.
     pub free_only: bool,
+    /// Set only from the matched client key's policy: a free-only key that
+    /// opted in may also route to `owned_subscription` legs.
+    pub owned_subscription: bool,
 }
 
 pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;

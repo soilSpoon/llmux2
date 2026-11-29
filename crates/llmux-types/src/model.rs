@@ -173,6 +173,35 @@ pub enum Billing {
     #[default]
     Billed,
     Free,
+    /// Capacity of a subscription the operator owns (a flat-rate plan, not
+    /// metered spend). It is not free: probes and plain free-only requests
+    /// never reach it. Only a free-only key that opts in with
+    /// `owned_subscription = true` may route to it, and only under the
+    /// account's `[[subscription_guards]]` entry.
+    OwnedSubscription,
+}
+
+impl Billing {
+    /// Whether a leg billed this way may serve a request. Free-only requests
+    /// see free legs, plus owned-subscription legs when their key opted in.
+    pub fn eligible(self, free_only: bool, owned_subscription: bool) -> bool {
+        match self {
+            Self::Free => true,
+            Self::Billed => !free_only,
+            Self::OwnedSubscription => !free_only || owned_subscription,
+        }
+    }
+}
+
+/// Account-wide ceiling for an owned subscription, sized to one person's use:
+/// every leg on the guarded credential shares one concurrency limit and one
+/// set of per-minute, per-hour and per-day request windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptionGuard {
+    pub concurrent: u32,
+    pub rpm: u32,
+    pub rph: u32,
+    pub rpd: u32,
 }
 
 /// What to do with a request that fits no deployment's context window.

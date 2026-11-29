@@ -418,3 +418,29 @@ WHEN a model's only free deployment cannot admit even a minimal request
 because its quota or cooldown is active
 THEN the model drops out of a free-only key's `/v1/models` list until that
 leg or another usable free leg can admit again.
+
+### Requirement: Owned subscription capacity behind free-only keys
+
+A deployment MAY set `billing = "owned_subscription"` for capacity of a
+flat-rate subscription the operator owns. Such a leg is not free: the
+`x-llmux-free-only` header and a free-only key without the opt-in SHALL skip
+it exactly like a billed leg, and `GET /v1/models` SHALL keep labelling a
+model `billed` unless every non-fallback leg is `free`, so probes and sweeps
+never spend the subscription. A free-only key whose policy sets
+`owned_subscription = true` SHALL treat owned-subscription legs as usable for
+routing and for adaptive free-leg advertising. The opt-in SHALL NOT change
+which canonical model a leg serves: an owned leg configured under one model
+never serves a request for another.
+
+#### Scenario: Probe never reaches an owned leg
+
+WHEN a model's only leg is `owned_subscription`
+THEN a free-only key without the opt-in, and any request carrying
+`x-llmux-free-only: true`, neither sees it in `/v1/models` nor reaches
+upstream, while the opted-in key is advertised and served the model.
+
+#### Scenario: Opt-in does not cross model identity
+
+WHEN the opted-in key requests a model whose only leg is billed, while an
+owned leg exists on a different version of that family
+THEN the request fails without an upstream call.

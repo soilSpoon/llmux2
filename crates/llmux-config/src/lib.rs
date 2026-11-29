@@ -4,7 +4,7 @@ use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
     ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
-    ProviderKind, QuotaSpec, TrafficClass,
+    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
 };
 use serde::Deserialize;
 use std::{
@@ -84,6 +84,9 @@ pub struct KeyPolicy {
     /// Free-only key: requests never route to billed legs, and `/v1/models`
     /// advertises only models with at least one usable free leg.
     pub free_only: bool,
+    /// Opt-in that widens a free-only key to `owned_subscription` legs. Only
+    /// valid together with `free_only`; probes and other keys never get it.
+    pub owned_subscription: bool,
     /// Server-assigned accounting class for requests authenticated by this key.
     pub traffic_class: Option<TrafficClass>,
 }
@@ -128,6 +131,9 @@ pub struct RuntimeConfig {
     /// one set of windows shared within its scope (credential, or provider
     /// plus base URL for anonymous legs).
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// Account-wide guards for owned subscriptions, keyed by credential id.
+    /// Every `owned_subscription` deployment's credential has one.
+    pub subscription_guards: HashMap<Arc<str>, SubscriptionGuard>,
     /// Credentials that start disabled on every load; the admin API can still
     /// toggle the live flag, but the config value re-applies on each reload.
     pub credential_disabled: HashSet<Arc<str>>,
@@ -188,7 +194,23 @@ struct RawConfig {
     /// bind to with `shared_quota`.
     #[serde(default)]
     shared_quotas: Vec<RawSharedQuota>,
+    /// `[[subscription_guards]]` — the conservative account ceiling every
+    /// `owned_subscription` leg's credential must declare.
+    #[serde(default)]
+    subscription_guards: Vec<RawSubscriptionGuard>,
     models: Vec<RawModel>,
+}
+
+/// Every field is required: an owned subscription runs only under an explicit
+/// concurrency, per-minute, per-hour and per-day ceiling.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSubscriptionGuard {
+    credential: String,
+    concurrent: Option<u32>,
+    rpm: Option<u32>,
+    rph: Option<u32>,
+    rpd: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +286,7 @@ struct RawKeyPolicy {
     models: Option<Vec<String>>,
     blocked: Option<Vec<String>>,
     free_only: Option<bool>,
+    owned_subscription: Option<bool>,
     traffic_class: Option<TrafficClass>,
 }
 
@@ -462,6 +485,7 @@ impl RawConfig {
             cooldown,
             credentials,
             shared_quotas: raw_shared_quotas,
+            subscription_guards: raw_subscription_guards,
             models,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
@@ -1096,8 +1120,12 @@ impl RawConfig {
             });
         }
 
+        let subscription_guards =
+            resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
+
         Ok(RuntimeConfig {
             shared_quotas,
+            subscription_guards,
             credential_quotas,
             credential_disabled,
             server: ServerConfig {
@@ -1149,6 +1177,60 @@ fn invalid(message: &str) -> ConfigError {
     ConfigError::Invalid(message.to_owned())
 }
 
+/// Resolve `[[subscription_guards]]` and require one for every credential an
+/// `owned_subscription` deployment draws on. An owned subscription is a
+/// person's account: it is only served under an explicit, complete ceiling.
+fn resolve_subscription_guards(
+    raw: Vec<RawSubscriptionGuard>,
+    credentials: &HashMap<Arc<str>, ProviderKind>,
+    deployments: &[Deployment],
+) -> Result<HashMap<Arc<str>, SubscriptionGuard>, ConfigError> {
+    let mut guards = HashMap::new();
+    for entry in raw {
+        let positive = |value: Option<u32>| value.filter(|value| *value > 0);
+        let (Some(concurrent), Some(rpm), Some(rph), Some(rpd)) = (
+            positive(entry.concurrent),
+            positive(entry.rpm),
+            positive(entry.rph),
+            positive(entry.rpd),
+        ) else {
+            return Err(invalid(
+                "subscription_guards entries need positive concurrent, rpm, rph and rpd",
+            ));
+        };
+        let Some((credential, _)) = credentials.get_key_value(entry.credential.as_str()) else {
+            return Err(invalid(
+                "subscription_guards entries must name a configured credential",
+            ));
+        };
+        let guard = SubscriptionGuard {
+            concurrent,
+            rpm,
+            rph,
+            rpd,
+        };
+        if guards.insert(credential.clone(), guard).is_some() {
+            return Err(invalid("subscription_guards must not repeat a credential"));
+        }
+    }
+    for dep in deployments {
+        if dep.billing != Billing::OwnedSubscription {
+            continue;
+        }
+        if dep.credential.is_empty() {
+            return Err(invalid(
+                "owned_subscription deployments need a credential: an anonymous leg has no account to guard",
+            ));
+        }
+        if !guards.contains_key(&dep.credential) {
+            return Err(invalid(
+                "owned_subscription deployments need a subscription_guards entry for their credential",
+            ));
+        }
+    }
+    Ok(guards)
+}
+
 /// Resolve `[[server.key_policies]]` entries into a `client_keys`-aligned
 /// vector. Each entry must name one configured key; an entry that neither
 /// allows nor blocks anything is meaningless and rejected.
@@ -1170,6 +1252,14 @@ fn resolve_key_policies(
         let models = entry.models.unwrap_or_default();
         let blocked = entry.blocked.unwrap_or_default();
         let free_only = entry.free_only.unwrap_or(false);
+        let owned_subscription = entry.owned_subscription.unwrap_or(false);
+        // The opt-in only widens a free-only key; on any other key it would
+        // be a no-op that hides a misconfiguration.
+        if owned_subscription && !free_only {
+            return Err(invalid(
+                "server.key_policies owned_subscription requires free_only = true",
+            ));
+        }
         if models.is_empty() && blocked.is_empty() && !free_only && entry.traffic_class.is_none() {
             return Err(invalid(
                 "server.key_policies entries need a nonempty models or blocked list, free_only, or traffic_class",
@@ -1187,6 +1277,7 @@ fn resolve_key_policies(
                 models: models.into(),
                 blocked: blocked.into(),
                 free_only,
+                owned_subscription,
                 traffic_class: entry.traffic_class,
             })
             .is_some()
