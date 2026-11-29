@@ -274,11 +274,9 @@ fn copy_missing_credentials(
             .find(|row| row["id"].as_str() == Some(id))
         {
             if current["disabled"].as_bool() == Some(true) {
-                let disable_only = current
-                    .as_object()
-                    .is_some_and(|row| row.keys().all(|key| key == "id" || key == "disabled"));
-                let same_kind = current["kind"] == trusted_row["kind"];
-                if disable_only || same_kind {
+                let compatible_kind =
+                    current.get("kind").is_none() || current["kind"] == trusted_row["kind"];
+                if compatible_kind {
                     if let (Some(current), Some(base)) =
                         (current.as_object_mut(), trusted_row.as_object())
                     {
@@ -393,6 +391,39 @@ fn ensure_header_references(route: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
+    let Some(trusted_headers) = trusted["headers"].as_object() else {
+        return Ok(());
+    };
+    if trusted_headers.is_empty() {
+        return Ok(());
+    }
+    if !current.get("headers").is_some_and(Value::is_object) {
+        current["headers"] = Value::Object(serde_json::Map::new());
+    }
+    let current_headers = current["headers"].as_object_mut().unwrap();
+    for (name, value) in trusted_headers {
+        match current_headers.get(name) {
+            Some(existing) if existing == value => {}
+            Some(_) => {
+                return Err(format!(
+                    "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
+                ));
+            }
+            None => {
+                let reference = value.as_str().unwrap_or_default();
+                if !(reference.starts_with("env:") || reference.starts_with("file:")) {
+                    return Err(format!(
+                        "trusted free route {id} requires literal deployment header {name} missing from regenerated route; use env:/file: references instead of copying possible credential material"
+                    ));
+                }
+                current_headers.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merge_routes(
     config: &mut Value,
     raw_model: &Value,
@@ -414,15 +445,16 @@ fn merge_routes(
             .ok_or_else(|| format!("model {name} deployments must be an array"))?;
         for route in routes {
             let id = route["id"].as_str().unwrap_or_default();
-            if let Some(current) = deployments
+            if let Some(index) = deployments
                 .iter()
-                .find(|current| current["id"].as_str() == Some(id))
+                .position(|current| current["id"].as_str() == Some(id))
             {
-                if !deployment_identity_matches(current, route) {
+                if !deployment_identity_matches(&deployments[index], route) {
                     return Err(format!(
                         "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
                     ));
                 }
+                merge_trusted_headers(&mut deployments[index], route, id)?;
             } else {
                 ensure_header_references(route)?;
                 deployments.push(route.clone());

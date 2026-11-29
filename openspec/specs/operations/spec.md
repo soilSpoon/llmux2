@@ -556,11 +556,15 @@ unchanged, so recurring probes keep their place.
 ### Requirement: Trusted-config regeneration guard
 
 The scheduled import SHALL pass the recorded active slot's config as
-`--trusted-config`. When the export plus overlay lose a model whose trusted
-config carries an eligible non-fallback `billing = "free"` deployment for the
-same model version, the importer SHALL reconstruct that model's trusted free
-deployments, aliases, credential rows, and shared-quota rows needed by those
-deployments before validation. Eligibility is config-structural: the trusted
+`--trusted-config`. A catalog combo can remain present in the export while
+all of its imported legs collapse (for example because their only connection
+is parked or billed-only); without a guard the model shell then disappears
+before overlay-supplied free legs can attach. When the export plus overlay
+lose a model whose trusted config carries an eligible non-fallback
+`billing = "free"` deployment for the same model version, the importer SHALL
+reconstruct the trusted model shell and aliases first, then attach the
+trusted free deployments plus the credential rows and shared-quota rows
+needed by those deployments before validation. Eligibility is config-structural: the trusted
 deployment is unexpired and its credential is not config-disabled. The
 importer SHALL NOT mix model versions, resurrect Antigravity or direct
 Anthropic-provider routes, reactivate user-approved interruptions or names in

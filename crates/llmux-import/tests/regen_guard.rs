@@ -652,3 +652,127 @@ headers = { x-client = "gateway" }
     );
     assert_success(&output);
 }
+
+#[test]
+fn catalog_combos_that_collapse_to_no_deployments_still_restore_trusted_shells() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let collapsed_export = r#"{
+      "provider_nodes": [],
+      "provider_connections": [],
+      "combos": [
+        {"id":"combo-haiku55","name":"claude-haiku-5.5","data":{"name":"claude-haiku-5.5","strategy":"priority","models":[{"kind":"model","providerId":"antigravity","model":"claude-haiku-5-5","connectionId":"parked-antigravity"}]}},
+        {"id":"combo-haiku45","name":"claude-haiku-4.5","data":{"name":"claude-haiku-4.5","strategy":"priority","models":[{"kind":"model","providerId":"antigravity","model":"claude-haiku-4-5","connectionId":"parked-antigravity"}]}},
+        {"id":"combo-fable51","name":"claude-fable-5.1","data":{"name":"claude-fable-5.1","strategy":"priority","models":[{"kind":"model","providerId":"antigravity","model":"claude-fable-5-1","connectionId":"parked-antigravity"}]}}
+      ],
+      "api_keys": [{"id":"client","key":"test-db-client-secret","is_active":1,"allowed_models":[]}],
+      "model_combo_mappings": [],
+      "key_value": {}
+    }"#;
+    let output = run_import_input(dir.path(), collapsed_export, &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    for name in ["claude-haiku-5.5", "claude-haiku-4.5", "claude-fable-5.1"] {
+        assert!(
+            model(&inventory, name).is_some(),
+            "{name} shell was not restored"
+        );
+    }
+}
+
+#[test]
+fn disabled_credential_patch_with_quota_is_completed_without_reactivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+disabled = true
+quota = { rpm = 10 }
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(inventory.credentials["deepai-free"].disabled);
+}
+
+fn retained_route_overlay(extra_deployment_lines: &str) -> String {
+    format!(
+        r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+{extra_deployment_lines}
+"#
+    )
+}
+
+#[test]
+fn missing_reference_headers_are_restored_on_retained_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-tenant = \"env:TRUSTED_TENANT_HEADER\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(dir.path(), "site.toml", &retained_route_overlay(""));
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("x-tenant"));
+    assert!(text.contains("env:TRUSTED_TENANT_HEADER"));
+}
+
+#[test]
+fn missing_literal_headers_on_retained_routes_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-api-key = \"literal-test-token\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(dir.path(), "site.toml", &retained_route_overlay(""));
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires literal deployment header"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("literal-test-token"));
+    assert!(!output_path.exists());
+}

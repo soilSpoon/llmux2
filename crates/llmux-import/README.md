@@ -602,10 +602,13 @@ An import therefore never advertises an embedding or typed-endpoint model as
 a chat route.
 
 `--trusted-config PATH` gives the importer the running slot's validated
-config. If the new export plus overlay lose a model that config serves through
-an unexpired, non-fallback `billing = "free"` same-version deployment, the
-importer restores that deployment with its aliases and the credential and
-shared-quota rows it needs. Only secret references are copied. Cross-version
+config. A combo can still exist in the export but collapse to no deployments
+when its imported connections are parked or billed-only; the importer then
+omits the model shell before site-supplied free legs can attach. If the new
+export plus overlay lose a model that the trusted config serves through an
+unexpired, non-fallback `billing = "free"` same-version deployment, the
+importer reconstructs the model shell and aliases, then attaches that
+deployment with the credential and shared-quota rows it needs. Only secret references are copied. Cross-version
 routes, Antigravity, direct Anthropic-provider routes, config-disabled or
 expired paths, user-approved interruptions, and `--exclude-models` names are
 not restored. Existing credentials must keep the same authentication identity
