@@ -181,7 +181,13 @@ cache reads and cache writes included (the OpenAI `prompt_tokens` meaning), so
 an Anthropic usage object's `input_tokens` SHALL have its cache counters added
 and the same upstream usage logs the same counters whichever client format
 the response was converted to. Missing counters SHALL be omitted rather than
-invented as zero. For a streaming response, usage is only knowable after the
+invented as zero. Known gap: the counters are read from the response as the
+client receives it. Where a provider wire-format conversion withholds usage
+(a Chat Completions stream without `stream_options.include_usage`), drops cache
+details (OpenAI-compatible usage served as Messages or Responses), or fills in
+compatibility zeros (Messages envelopes), the record shows that converted
+usage. Closing the gap needs provider-reported usage carried as adapter
+metadata before conversion. For a streaming response, usage is only knowable after the
 upstream stream is consumed, so the gateway SHALL defer that request record
 until end-of-stream, the first upstream stream error, or cancellation, while
 leaving the response bytes unchanged. Optional fields SHALL be omitted rather than
