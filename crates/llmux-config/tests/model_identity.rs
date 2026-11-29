@@ -104,3 +104,71 @@ fn opaque_or_incomplete_names_are_not_judged() {
         assert_allowed(canonical, upstream);
     }
 }
+
+// WO-306 B1: every numeric version component is identity evidence, not just
+// the first two.
+#[test]
+fn every_numeric_version_component_is_compared() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1.1-flash", "deepseek-v4.1.2-flash"),
+        ("mistral-4.1.0", "mistral-4.1.1"),
+        ("qwen-2.5.1", "qwen/qwen-2-5-3:free"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+    for (canonical, upstream) in [
+        ("deepseek-v4.1.1-flash", "DeepSeek/DeepSeek-V4_1_1-Flash"),
+        ("mistral-4.1.0", "mistral-4-1"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+// WO-306 B2: family/SKU tokens after the version, and extra tokens on either
+// side, are identity evidence.
+#[test]
+fn post_version_and_extra_sku_tokens_are_compared() {
+    for (canonical, upstream) in [
+        (
+            "llama-4-scout-17b-16e-instruct",
+            "@cf/meta/llama-4-maverick-17b-16e-instruct",
+        ),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+        ("deepseek-v4.1-flash", "deepseek-vision-v4.1-flash"),
+        ("deepseek-vision-v4.1-flash", "deepseek-v4.1-flash"),
+        ("gemini-3.1-flash", "google/gemini-3-1-pro"),
+        ("claude-opus-5.5", "claude-fable-5-5"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+// WO-306 B3: generic (non-Claude) family tokens before the version must be
+// compared, so removing the family comparison fails this test.
+#[test]
+fn non_claude_pre_version_family_mismatch_is_rejected() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash", "qwen-v4.1-flash"),
+        ("mistral-large-4", "mistralai/mistral-small-4"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+// Only -low/-high/-thinking may differ; any other trailing token is a SKU.
+#[test]
+fn serving_variant_allowlist_is_exact() {
+    for (canonical, upstream) in [
+        ("gpt-5.1-codex", "openai/gpt-5.1-codex-max"),
+        ("gpt-5.1", "gpt-5-1-mini"),
+        ("claude-sonnet-4.5", "claude-sonnet-4-5-medium"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+// Claude tier tokens conflict even when one name omits the version.
+#[test]
+fn claude_tier_mismatch_without_version_is_rejected() {
+    assert_rejected("claude-sonnet", "claude-opus-4-6");
+}
