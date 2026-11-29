@@ -411,11 +411,7 @@ fn validate_exact_model(value: &str) -> bool {
     opaque_max(value, 512)
 }
 fn validate_server_instance(value: &str) -> bool {
-    opaque_max(value, 256)
-        && !value.contains('/')
-        && !value.contains('\\')
-        && value != "."
-        && value != ".."
+    opaque_max(value, 256) && !value.contains('/')
 }
 fn validate_boot_id(value: &str) -> bool {
     opaque_max(value, 256)

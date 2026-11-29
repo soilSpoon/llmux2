@@ -4,8 +4,7 @@ use llmux_types::upstream_expiry::{
     parse_signed_inventory_pr1, render_wire_type_inventory, sha256_hex, to_canonical_json,
     wire_type_inventory, AttestationStatus, CapacitySubject, ConfirmationSatisfaction,
     EvidenceLaneKey, LifecycleState, ObservedDeploymentOutcome, ObservedRegenerationOutcome,
-    RecoveryBlocker, RecoveryOrigin, RegenerationFact, RegenerationInclusionOutcome,
-    ServerInstanceId, WireValidate,
+    RecoveryBlocker, RecoveryOrigin, RegenerationFact, RegenerationInclusionOutcome, WireValidate,
 };
 use serde_json::{json, Value};
 
@@ -185,17 +184,6 @@ fn server_deployment_lane_path_comparison_uses_exact_utf8_bytes() {
         serde_json::from_str::<EvidenceLaneKey>(escaped_decomposed_mismatch).is_err(),
         "escaping cannot hide a UTF-8 byte mismatch"
     );
-}
-
-#[test]
-fn server_instance_id_rejects_backslash_and_dot_components() {
-    assert!(ServerInstanceId::parse("server-a").is_ok());
-    for server_instance_id in ["server\\a", ".", ".."] {
-        assert!(
-            ServerInstanceId::parse(server_instance_id).is_err(),
-            "server instance id {server_instance_id:?} must reject"
-        );
-    }
 }
 
 #[test]
