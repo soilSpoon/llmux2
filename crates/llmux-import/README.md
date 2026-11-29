@@ -612,10 +612,17 @@ deployment with the credential and shared-quota rows it needs. Only secret refer
 routes, Antigravity, direct Anthropic-provider routes, config-disabled or
 expired paths, user-approved interruptions, and `--exclude-models` names are
 not restored. Existing credentials must keep the same authentication identity
-unless explicitly disabled; disable-only overlay rows are completed without
-clearing that stop. Trusted model `allowed_keys` restrictions are preserved,
-restored free routes are placed ahead of billed routes without erasing priority ties, and literal deployment
-headers fail closed only when they would actually be copied as possible secrets. A
+unless explicitly disabled; disable-only overlay rows are completed only
+with fields structurally required for the credential kind, without copying
+optional policy, allowlist, quota, or agent-environment fields and without
+clearing that stop. Explicitly stopped trusted deployments are not
+reinserted or header-reconciled: the regenerated route state, including an
+intentionally changed or removed header, stays authoritative. Dead aliases do
+not count as same-version evidence. Trusted model `allowed_keys` restrictions
+are preserved, restored free routes are placed ahead of billed routes without
+erasing priority ties, and literal deployment headers fail closed only when
+they would actually be copied as possible secrets. Agent credentials with
+literal environment values fail closed rather than copying them. A
 conflicting or otherwise unsafe loss aborts before the output is written;
 `deploy/prune.sh` passes the recorded active slot config and never mutates the
 running config itself.

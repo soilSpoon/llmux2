@@ -568,12 +568,15 @@ needed by those deployments before validation. Eligibility is config-structural:
 deployment is unexpired and its credential is not config-disabled. The
 importer SHALL NOT mix model versions, resurrect Antigravity or direct
 Anthropic-provider routes, reactivate user-approved interruptions or names in
-`--exclude-models`, or copy credential values (secret references only). A
-regenerated credential naming the same id SHALL retain the trusted
-authentication identity unless it is explicitly disabled; a disable-only
-overlay row MAY be completed from the trusted credential without clearing
-that stop. Trusted model key restrictions SHALL be preserved or the import
-SHALL fail closed. Restored free routes SHALL be ordered ahead of billed
+`--exclude-models`, or copy credential values (secret references only). An
+agent credential whose environment contains literal values SHALL fail closed
+rather than copy those values; disabled completion SHALL copy only fields
+structurally required for the credential kind, not optional policy,
+allowlist, quota, or agent-environment fields. A regenerated credential
+naming the same id SHALL retain the trusted authentication identity unless it
+is explicitly disabled; a disable-only overlay row MAY be completed from the
+trusted credential without clearing that stop. Trusted model key restrictions
+SHALL be preserved or the import SHALL fail closed. Restored free routes SHALL be ordered ahead of billed
 routes for ordinary failover while preserving their existing priority ties and relative rank. Literal deployment header values SHALL NOT be
 copied because they may be credential material; operators must use
 `env:`/`file:` references. When the export contains no importable models,
@@ -584,7 +587,11 @@ If a trusted free route conflicts with a regenerated route identity or no
 eligible same-version free route survives and the loss is not an explicit
 config stop, import SHALL fail before writing the output configuration. A
 credential disabled in the regenerated config or a deployment expiry in the
-regenerated config is an explicit stop and SHALL NOT be reactivated. Repeated
+regenerated config is an explicit stop and SHALL NOT be reactivated. Such a
+stopped trusted deployment SHALL NOT be reinserted or header-reconciled; the
+regenerated route state, including an intentionally changed or removed
+header, remains authoritative. Names in the dead-route exclusion list SHALL
+NOT count as same-version evidence through trusted aliases. Repeated
 regeneration using the previous output as the next trusted config SHALL be
 byte-for-byte idempotent.
 

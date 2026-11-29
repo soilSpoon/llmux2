@@ -333,11 +333,36 @@ disabled = true
     assert_success(&output);
     let inventory = ConfigInventory::load(&output_path).unwrap();
     assert!(inventory.credentials["deepai-free"].disabled);
+    assert!(
+        model(&inventory, "claude-haiku-5.5").is_none(),
+        "an explicitly stopped trusted route must not be reinserted as inert state"
+    );
+}
+
+#[test]
+fn regenerated_deployment_expiry_is_an_intentional_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &retained_route_overlay("expires_at = 2020-01-01T00:00:00Z"),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
     let haiku = model(&inventory, "claude-haiku-5.5").unwrap();
-    assert!(haiku
-        .deployments
-        .iter()
-        .all(|deployment| { deployment.credential.as_deref() == Some("deepai-free") }));
+    assert!(haiku.deployments.iter().all(|deployment| {
+        deployment
+            .expires_at
+            .is_some_and(|expires| expires <= std::time::SystemTime::now())
+    }));
 }
 
 #[test]
@@ -703,19 +728,36 @@ fn explicit_credential_stop_skips_missing_literal_header_restoration() {
             "key = \"env:TRUSTED_DEEPAI_KEY\"\ndisabled = true",
         ),
     );
-    let output_path = dir.path().join("out.toml");
-    let output = run_import(
+    let first_path = dir.path().join("first.toml");
+    let first = run_import(
         dir.path(),
         &trusted,
-        &output_path,
+        &first_path,
+        &[PathBuf::from("--overlay"), overlay.clone()],
+    );
+    assert_success(&first);
+    let inventory = ConfigInventory::load(&first_path).unwrap();
+    assert!(inventory.credentials["deepai-free"].disabled);
+    let text = fs::read_to_string(&first_path).unwrap();
+    assert!(
+        !text.contains("env:TRUSTED_TENANT_HEADER"),
+        "a stopped route must not gain a retired header dependency"
+    );
+    assert!(!text.contains("literal-test-token"));
+
+    let second_path = dir.path().join("second.toml");
+    let second = run_import(
+        dir.path(),
+        &first_path,
+        &second_path,
         &[PathBuf::from("--overlay"), overlay],
     );
-    assert_success(&output);
-    let inventory = ConfigInventory::load(&output_path).unwrap();
-    assert!(inventory.credentials["deepai-free"].disabled);
-    let text = fs::read_to_string(&output_path).unwrap();
-    assert!(text.contains("env:TRUSTED_TENANT_HEADER"));
-    assert!(!text.contains("literal-test-token"));
+    assert_success(&second);
+    assert_eq!(
+        fs::read(&first_path).unwrap(),
+        fs::read(&second_path).unwrap(),
+        "explicit-stop regeneration must be byte-for-byte idempotent"
+    );
 }
 
 #[test]
@@ -886,5 +928,188 @@ fn missing_literal_headers_on_retained_routes_fail_closed() {
         "{stderr}"
     );
     assert!(!stderr.contains("literal-test-token"));
+    assert!(!output_path.exists());
+}
+
+#[test]
+fn stopped_route_changed_header_wins_without_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-tenant = \"env:OLD_TENANT\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &retained_route_overlay("headers = { x-tenant = \"env:NEW_TENANT\" }").replace(
+            "key = \"env:TRUSTED_DEEPAI_KEY\"",
+            "key = \"env:TRUSTED_DEEPAI_KEY\"\ndisabled = true",
+        ),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("env:NEW_TENANT"));
+    assert!(!text.contains("env:OLD_TENANT"));
+}
+
+#[test]
+fn dead_aliases_do_not_match_same_version_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None)
+        .replace(
+            "aliases = [\"haiku-5.5\"]",
+            "aliases = [\"haiku-5.5\", \"retired-alias\"]",
+        )
+        .replace(
+            "upstream_model = \"claude-haiku-5-5\"",
+            "upstream_model = \"retired-alias\"",
+        );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let dead = write(dir.path(), "dead.json", "[\"retired-alias\"]");
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--exclude-models"), dead],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(
+        model(&inventory, "claude-haiku-5.5").is_none(),
+        "a dead alias must not make an unrelated upstream spelling eligible"
+    );
+}
+
+#[test]
+fn complete_disabled_credential_does_not_restore_stale_optional_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "key = \"env:TRUSTED_DEEPAI_KEY\"\n",
+        "key = \"env:TRUSTED_DEEPAI_KEY\"\nallowed_upstream_models = [\"claude-haiku-5-5\"]\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay_text = retained_route_overlay("")
+        .replace(
+            "id = \"deepai-claude-haiku-5-5\"",
+            "id = \"overlay-new-model\"",
+        )
+        .replace(
+            "upstream_model = \"claude-haiku-5-5\"",
+            "upstream_model = \"new-model\"",
+        )
+        .replace(
+            "key = \"env:TRUSTED_DEEPAI_KEY\"",
+            "key = \"env:TRUSTED_DEEPAI_KEY\"\ndisabled = true",
+        );
+    let overlay = write(dir.path(), "site.toml", &overlay_text);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(!text.contains("allowed_upstream_models"));
+}
+
+#[test]
+fn disabled_agent_completion_does_not_copy_literal_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "agent-free"
+kind = "acp_agent"
+provider = "acp_agent"
+command = "/usr/bin/env"
+home = "/tmp/agent-home"
+env = { AGENT_TOKEN = "literal-agent-token" }
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "agent-claude-haiku-5-5"
+credential = "agent-free"
+upstream_model = "claude-haiku-5-5"
+billing = "free"
+priority = 0
+"#,
+    );
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "agent-free"
+disabled = true
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("command = \"/usr/bin/env\""));
+    assert!(
+        !text.contains("literal-agent-token"),
+        "disabled completion must not copy literal agent environment values"
+    );
+}
+
+#[test]
+fn literal_agent_env_fails_closed_when_agent_credential_would_be_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "agent-free"
+kind = "acp_agent"
+provider = "acp_agent"
+command = "/usr/bin/env"
+home = "/tmp/agent-home"
+env = { AGENT_TOKEN = "literal-agent-token" }
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "agent-claude-haiku-5-5"
+credential = "agent-free"
+upstream_model = "claude-haiku-5-5"
+billing = "free"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("literal agent env"), "{stderr}");
+    assert!(!stderr.contains("literal-agent-token"));
     assert!(!output_path.exists());
 }

@@ -253,15 +253,44 @@ fn credential_identity_matches(current: &Value, trusted: &Value) -> bool {
     .all(|field| current[*field] == trusted[*field])
 }
 
+fn structural_credential_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "api_key" => &["kind", "provider", "key"],
+        "oauth" => &[
+            "kind",
+            "provider",
+            "token_url",
+            "client_id",
+            "refresh_token",
+        ],
+        "nous_portal" => &["kind", "provider", "state_file"],
+        "dahl" => &[
+            "kind",
+            "provider",
+            "fingerprint",
+            "state_file",
+            "allocation_tokens",
+            "allocate_entire_pool",
+        ],
+        "acp_agent" => &["kind", "provider", "command", "home"],
+        _ => &[],
+    }
+}
+
 fn complete_disabled_credential_row(current: &mut Value, trusted_row: &Value) {
     let compatible_kind = current.get("kind").is_none() || current["kind"] == trusted_row["kind"];
     if !compatible_kind {
         return;
     }
+    let Some(kind) = trusted_row["kind"].as_str() else {
+        return;
+    };
     if let (Some(current), Some(base)) = (current.as_object_mut(), trusted_row.as_object()) {
-        for (key, value) in base {
-            if key != "disabled" && !current.contains_key(key) {
-                current.insert(key.clone(), value.clone());
+        for field in structural_credential_fields(kind) {
+            if !current.contains_key(*field) {
+                if let Some(value) = base.get(*field) {
+                    current.insert((*field).to_owned(), value.clone());
+                }
             }
         }
     }
@@ -283,6 +312,24 @@ fn complete_disabled_overlay_credentials(config: &mut Value, trusted: &TrustedCo
             complete_disabled_credential_row(current, trusted_row);
         }
     }
+}
+
+fn ensure_agent_env_references(row: &Value, id: &str) -> Result<(), String> {
+    if row["kind"].as_str() != Some("acp_agent") {
+        return Ok(());
+    }
+    if row["env"].as_object().is_some_and(|env| {
+        env.values().any(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| !text.starts_with("env:") && !text.starts_with("file:"))
+        })
+    }) {
+        return Err(format!(
+            "trusted free route credential {id} has literal agent env; use env:/file: references instead of copying possible credential material"
+        ));
+    }
+    Ok(())
 }
 
 fn copy_missing_credentials(
@@ -313,6 +360,7 @@ fn copy_missing_credentials(
                 ));
             }
         } else {
+            ensure_agent_env_references(trusted_row, id)?;
             credentials.push(trusted_row.clone());
         }
     }
@@ -411,12 +459,7 @@ fn ensure_header_references(route: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_trusted_headers(
-    current: &mut Value,
-    trusted: &Value,
-    id: &str,
-    skip_missing_literals: bool,
-) -> Result<(), String> {
+fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
     let Some(trusted_headers) = trusted["headers"].as_object() else {
         return Ok(());
     };
@@ -452,9 +495,6 @@ fn merge_trusted_headers(
             None => {
                 let reference = value.as_str().unwrap_or_default();
                 if !(reference.starts_with("env:") || reference.starts_with("file:")) {
-                    if skip_missing_literals {
-                        continue;
-                    }
                     return Err(format!(
                         "trusted free route {id} requires literal deployment header {name} missing from regenerated route; use env:/file: references instead of copying possible credential material"
                     ));
@@ -466,32 +506,13 @@ fn merge_trusted_headers(
     Ok(())
 }
 
-fn regenerated_route_stopped(
-    current: &Value,
-    disabled_credentials: &HashSet<String>,
-    now: SystemTime,
-) -> bool {
-    current["credential"]
-        .as_str()
-        .is_some_and(|id| disabled_credentials.contains(id))
-        || !unexpired(current["expires_at"].as_str(), now)
-}
-
 fn merge_routes(
     config: &mut Value,
     raw_model: &Value,
     name: &str,
     aliases: &[String],
     routes: &[Value],
-    now: SystemTime,
 ) -> Result<(), String> {
-    let disabled_credentials: HashSet<String> = config["credentials"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| row["disabled"].as_bool() == Some(true))
-        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-        .collect();
     let models = config["models"]
         .as_array_mut()
         .ok_or_else(|| "generated config models must be an array".to_owned())?;
@@ -515,9 +536,7 @@ fn merge_routes(
                         "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
                     ));
                 }
-                let stopped =
-                    regenerated_route_stopped(&deployments[index], &disabled_credentials, now);
-                merge_trusted_headers(&mut deployments[index], route, id, stopped)?;
+                merge_trusted_headers(&mut deployments[index], route, id)?;
             } else {
                 ensure_header_references(route)?;
                 deployments.push(route.clone());
@@ -623,14 +642,13 @@ pub(super) fn restore_free_routes(
             .filter(|alias| !dead.contains(alias))
             .collect();
         let mut names = vec![name.clone()];
-        names.extend(
-            inventory_model
-                .aliases
-                .iter()
-                .map(|alias| alias.to_string()),
-        );
+        names.extend(aliases.iter().cloned());
         let routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)?
             .into_iter()
+            .filter(|route| {
+                !credential_stopped(config, route)
+                    && !deployment_expired_in_final(config, route, now)
+            })
             .cloned()
             .collect();
         if routes.is_empty() {
@@ -645,7 +663,6 @@ pub(super) fn restore_free_routes(
             &name,
             &aliases,
             &routes,
-            now,
         )?;
         warnings.push(format!(
             "model {name}: restored {} trusted same-version free route(s)",
