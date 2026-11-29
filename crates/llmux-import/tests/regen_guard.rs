@@ -692,7 +692,7 @@ fn explicit_credential_stop_skips_missing_literal_header_restoration() {
     let dir = tempfile::tempdir().unwrap();
     let trusted_text = trusted_single(false, None).replace(
         "priority = 0\n",
-        "priority = 0\nheaders = { x-api-key = \"literal-test-token\" }\n",
+        "priority = 0\nheaders = { x-api-key = \"literal-test-token\", x-tenant = \"env:TRUSTED_TENANT_HEADER\" }\n",
     );
     let trusted = write(dir.path(), "trusted.toml", &trusted_text);
     let overlay = write(
@@ -713,6 +713,9 @@ fn explicit_credential_stop_skips_missing_literal_header_restoration() {
     assert_success(&output);
     let inventory = ConfigInventory::load(&output_path).unwrap();
     assert!(inventory.credentials["deepai-free"].disabled);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("env:TRUSTED_TENANT_HEADER"));
+    assert!(!text.contains("literal-test-token"));
 }
 
 #[test]

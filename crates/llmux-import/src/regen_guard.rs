@@ -411,7 +411,12 @@ fn ensure_header_references(route: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
+fn merge_trusted_headers(
+    current: &mut Value,
+    trusted: &Value,
+    id: &str,
+    skip_missing_literals: bool,
+) -> Result<(), String> {
     let Some(trusted_headers) = trusted["headers"].as_object() else {
         return Ok(());
     };
@@ -447,6 +452,9 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
             None => {
                 let reference = value.as_str().unwrap_or_default();
                 if !(reference.starts_with("env:") || reference.starts_with("file:")) {
+                    if skip_missing_literals {
+                        continue;
+                    }
                     return Err(format!(
                         "trusted free route {id} requires literal deployment header {name} missing from regenerated route; use env:/file: references instead of copying possible credential material"
                     ));
@@ -507,9 +515,9 @@ fn merge_routes(
                         "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
                     ));
                 }
-                if !regenerated_route_stopped(&deployments[index], &disabled_credentials, now) {
-                    merge_trusted_headers(&mut deployments[index], route, id)?;
-                }
+                let stopped =
+                    regenerated_route_stopped(&deployments[index], &disabled_credentials, now);
+                merge_trusted_headers(&mut deployments[index], route, id, stopped)?;
             } else {
                 ensure_header_references(route)?;
                 deployments.push(route.clone());
