@@ -30,6 +30,7 @@ id = "freemodel-zero"
 kind = "api_key"
 provider = "openai_compat"
 key = "env:TRUSTED_FREEMODEL_KEY"
+disabled = true
 
 [[shared_quotas]]
 name = "cantrust-free"
@@ -226,6 +227,7 @@ fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen()
         free_upstreams,
         ["anthropic/claude-fable-5.1", "claude-fable-5-1"]
     );
+    assert!(inventory.credentials["freemodel-zero"].disabled);
     let text = fs::read_to_string(&output_path).unwrap();
     assert!(!text.contains("TRUSTED_DEEPAI_KEY-value"));
 }
@@ -775,4 +777,35 @@ fn missing_literal_headers_on_retained_routes_fail_closed() {
     );
     assert!(!stderr.contains("literal-test-token"));
     assert!(!output_path.exists());
+}
+
+#[test]
+fn reenabled_regenerated_credential_does_not_restore_trusted_stopped_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_config());
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "freemodel-zero"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREEMODEL_KEY"
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(!inventory.credentials["freemodel-zero"].disabled);
+    let fable = model(&inventory, "claude-fable-5.1").unwrap();
+    assert!(fable
+        .deployments
+        .iter()
+        .all(|deployment| { deployment.upstream_model.as_ref() != "claude-fable-5-1" }));
 }
