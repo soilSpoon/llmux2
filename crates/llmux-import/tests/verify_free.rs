@@ -795,3 +795,243 @@ billing = "free"
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--verify-free-request-log"));
 }
+
+fn closed_loopback_base() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_keeps_inconclusive_metadata_unknown_and_untombstoned() {
+    let router = Router::new()
+        .route("/bad-json/v1/models", get(|| async { "not json" }))
+        .route(
+            "/not-list/v1/models",
+            get(|| async { Json(json!({"data": {"id": "m"}})) }),
+        )
+        .route(
+            "/meta-500/v1/models",
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let url = server.url();
+    let down = closed_loopback_base();
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "bad-json"
+credential = "upstream"
+base_url = "{url}/bad-json/v1"
+upstream_model = "m"
+billing = "free"
+
+[[models.deployments]]
+id = "not-list"
+credential = "upstream"
+base_url = "{url}/not-list/v1"
+upstream_model = "m"
+billing = "free"
+
+[[models.deployments]]
+id = "meta-500"
+credential = "upstream"
+base_url = "{url}/meta-500/v1"
+upstream_model = "m"
+billing = "free"
+
+[[models.deployments]]
+id = "meta-down"
+credential = "upstream"
+base_url = "{down}"
+upstream_model = "m"
+billing = "free"
+
+[[models.deployments]]
+id = "experiential"
+credential = "upstream"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "some-model:free"
+billing = "free"
+
+[[models.deployments]]
+id = "opencode-anon"
+auth = "none"
+provider = "opencode"
+base_url = "{url}/v1"
+upstream_model = "m"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let report = report_of(verify(&config));
+
+    let expect = [
+        ("bad-json", Some("metadata_malformed")),
+        ("not-list", Some("metadata_malformed")),
+        ("meta-500", Some("metadata_http_error")),
+        ("meta-down", Some("metadata_transport_error")),
+        ("experiential", Some("metadata_policy_unavailable")),
+        ("opencode-anon", None),
+    ];
+    for (leg, error_class) in expect {
+        let row = row(&report, leg);
+        assert_eq!(row["classification"], "unknown", "{row}");
+        assert_eq!(row["tombstone_candidate"], false, "{row}");
+        assert_eq!(row["probed"], false, "{row}");
+        assert_eq!(row["error_class"].as_str(), error_class, "{row}");
+        assert!(row["reason"].is_string(), "{row}");
+    }
+    assert_eq!(row(&report, "meta-500")["http_status"], 500);
+    assert_eq!(
+        row(&report, "opencode-anon")["capacity_ref"]["credential_scope"],
+        "anonymous"
+    );
+    assert!(row(&report, "opencode-anon")["reason"]
+        .as_str()
+        .unwrap()
+        .contains("does not use the OpenAI chat-completions bearer probe"));
+    assert!(row(&report, "experiential")["reason"]
+        .as_str()
+        .unwrap()
+        .contains("active probe not authorized"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_classifies_every_probe_answer_without_tombstoning_transients() {
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|body: Json<Value>| async move {
+                let error = |status: StatusCode, message: &str| {
+                    (status, Json(json!({"error": {"message": message}})))
+                };
+                match body["model"].as_str().unwrap() {
+                    "no-cost" => (StatusCode::OK, Json(json!({"choices": []}))),
+                    "server-error" => {
+                        error(StatusCode::INTERNAL_SERVER_ERROR, "upstream overloaded")
+                    }
+                    "credits" => error(StatusCode::BAD_REQUEST, "insufficient_credits"),
+                    "balance" => error(StatusCode::BAD_REQUEST, "insufficient balance"),
+                    "billing" => error(StatusCode::BAD_REQUEST, "billing account disabled"),
+                    "payment" => error(StatusCode::PAYMENT_REQUIRED, "pay up"),
+                    "not-granted" => error(StatusCode::FORBIDDEN, "model_not_granted"),
+                    "gone" => error(StatusCode::BAD_REQUEST, "model does not exist"),
+                    "anon-free" => (StatusCode::OK, Json(json!({"usage": {"cost": 0}}))),
+                    _ => (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}}))),
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data": [
+                    {"id": "no-cost"}, {"id": "server-error"}, {"id": "credits"},
+                    {"id": "balance"}, {"id": "billing"}, {"id": "payment"},
+                    {"id": "not-granted"}, {"id": "gone"}, {"id": "anon-free"},
+                    {"id": "passive-quota"}, {"id": "passive-5xx"}
+                ]}))
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let down = closed_loopback_base();
+    let mut deployments = String::new();
+    for leg in [
+        "no-cost",
+        "server-error",
+        "credits",
+        "balance",
+        "billing",
+        "payment",
+        "not-granted",
+        "gone",
+        "passive-quota",
+        "passive-5xx",
+    ] {
+        deployments.push_str(&format!(
+            "[[models.deployments]]\nid = \"{leg}\"\ncredential = \"upstream\"\nbase_url = \"{base}\"\nupstream_model = \"{leg}\"\nbilling = \"free\"\n\n"
+        ));
+    }
+    deployments.push_str(&format!(
+        "[[models.deployments]]\nid = \"anon-free\"\nauth = \"none\"\nprovider = \"openai_compat\"\nbase_url = \"{base}\"\nupstream_model = \"anon-free\"\nbilling = \"free\"\n\n\
+         [[models.deployments]]\nid = \"probe-down\"\ncredential = \"upstream\"\nbase_url = \"{down}\"\nupstream_model = \"probe-down\"\nbilling = \"free\"\n"
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+    let now = now_ms();
+    let log = dir.path().join("requests.jsonl");
+    fs::write(
+        &log,
+        [
+            log_line(
+                now - 1_000,
+                "passive-quota",
+                "quota_exhausted",
+                None,
+                "ci_buyer_shaped",
+            ),
+            log_line(
+                now - 1_000,
+                "passive-5xx",
+                "server_error",
+                Some(502),
+                "ci_buyer_shaped",
+            ),
+            json!({"legs": [{"deployment": "no-cost", "outcome": "routed"}]}).to_string(),
+            json!({"ts_ms": now, "outcome": "routed"}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let report = report_of(run_verify(
+        &config,
+        &[
+            "--verify-free-request-log",
+            log.to_str().unwrap(),
+            "--verify-free-probe-budget",
+            "32",
+        ],
+    ));
+
+    let expect = [
+        ("no-cost", "unknown", Some("missing_usage_cost")),
+        ("server-error", "unknown", Some("http_error")),
+        ("probe-down", "unknown", Some("transport_error")),
+        ("credits", "promo_ended", Some("insufficient_credits")),
+        ("balance", "promo_ended", Some("insufficient_balance")),
+        ("billing", "promo_ended", Some("billing_error")),
+        ("payment", "promo_ended", Some("payment_required")),
+        ("not-granted", "promo_ended", Some("model_not_granted")),
+        ("gone", "promo_ended", Some("model_unavailable")),
+        ("passive-quota", "quota_drained", Some("quota_exhausted")),
+        ("passive-5xx", "still_free", None),
+        ("anon-free", "still_free", None),
+    ];
+    for (leg, classification, error_class) in expect {
+        let row = row(&report, leg);
+        assert_eq!(row["classification"], classification, "{row}");
+        assert_eq!(
+            row["tombstone_candidate"],
+            classification == "promo_ended",
+            "{row}"
+        );
+        assert_eq!(row["error_class"].as_str(), error_class, "{row}");
+    }
+    assert_eq!(
+        row(&report, "passive-quota")["evidence_source"],
+        "passive_buyer"
+    );
+    assert_eq!(
+        row(&report, "passive-5xx")["evidence_source"],
+        "active_probe"
+    );
+    assert_eq!(row(&report, "no-cost")["evidence_source"], "active_probe");
+    assert!(row(&report, "no-cost")["reason"]
+        .as_str()
+        .unwrap()
+        .contains("probe inconclusive"));
+}

@@ -317,11 +317,14 @@ pub async fn verify_config(
     Ok(verify_runtime_config(&config, &client, options, &passive).await)
 }
 
-/// Capacity ref plus the configured headers: two rows whose headers select
-/// different organizations are different request contexts even on one key.
+/// Capacity ref plus the base path and configured headers. A path can name
+/// another account or provider on one host, and headers can select another
+/// organization on one key, so both only ever split a capacity ref, never
+/// merge two.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct GroupKey {
     capacity: CapacityRef,
+    base_path: String,
     headers: Vec<(String, Vec<u8>)>,
 }
 
@@ -350,6 +353,7 @@ fn group_key(deployment: &Deployment) -> GroupKey {
     headers.sort();
     GroupKey {
         capacity: capacity_ref(deployment),
+        base_path: deployment.base_url.path().to_string(),
         headers,
     }
 }

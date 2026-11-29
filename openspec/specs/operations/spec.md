@@ -543,8 +543,8 @@ inconclusive or skipped check. Credential values and configured header values
 SHALL never appear in the report.
 
 Lifecycle evidence SHALL be judged once per exact upstream capacity ref, not
-per canonical row: rows that share host, upstream model, credential scope, and
-configured headers SHALL share one verdict and at most one metadata read and
+per canonical row: rows that share host, upstream model, credential scope,
+base path, and configured headers SHALL share one verdict and at most one metadata read and
 one probe, while the same model under another credential is separate
 capacity. A wildcard deployment (`upstream_model = "*"`) has no fixed upstream
 model, so it SHALL be `unknown` with a reason and no upstream request.
