@@ -1360,3 +1360,56 @@ shared_quota = "future-anchor"
     assert_eq!(window["usedUnits"], 1);
     assert_eq!(window["remainingUnits"], 4);
 }
+
+#[test]
+fn export_upstream_quota_lists_dahl_credentials_without_reading_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let fingerprint = dir.path().join("dahl-fingerprint");
+    std::fs::write(&fingerprint, "example-dahl-fingerprint-secret").unwrap();
+    let state = dir.path().join("dahl-state.json");
+    let config = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[credentials]]
+id = "dahl-cred"
+kind = "dahl"
+provider = "openai_compat"
+fingerprint = "file:{}"
+state_file = "{}"
+allocation_tokens = 500000
+quota = {{ rpd = 40 }}
+
+[[models]]
+name = "dahl-model"
+
+[[models.deployments]]
+id = "dahl-leg"
+credential = "dahl-cred"
+base_url = "https://inference.dahl.global/v1"
+upstream_model = "dahl-upstream"
+"#,
+        fingerprint.display(),
+        state.display()
+    );
+    let out = export_upstream(&config, None, None, "2026-11-26T12:00:00Z");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "dahl export failed: {text}");
+    for secret in [
+        "example-dahl-fingerprint-secret",
+        "dahl-fingerprint",
+        "dahl-state",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dahl = row(body["rows"].as_array().unwrap(), "dahl-model");
+    assert_eq!(dahl["legs"][0]["credentialId"], "dahl-cred");
+    assert_eq!(dahl["legs"][0]["provider"], "openai_compat");
+    assert_eq!(dahl["quotaWindows"][0]["scope"], "credential");
+    assert_eq!(dahl["quotaWindows"][0]["max"], 40);
+}
