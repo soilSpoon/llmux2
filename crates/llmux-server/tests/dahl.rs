@@ -207,9 +207,24 @@ upstream_model = "upstream"
         response.into_body().collect().await.unwrap().to_bytes(),
         r#"{"id":"rotated-response"}"#
     );
+    // Old-key cleanup is best effort and runs beside the retry, so it is
+    // checked separately from the ordered rotation sequence.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !calls.entries().iter().any(|entry| entry == "revoke-old") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("owned previous key is revoked");
     let entries = calls.entries();
+    let allocate = entries.iter().position(|entry| entry == "allocate");
+    let revoke = entries.iter().position(|entry| entry == "revoke-old");
+    assert!(allocate < revoke, "{entries:?}");
     assert_eq!(
-        entries,
+        entries
+            .into_iter()
+            .filter(|entry| entry != "revoke-old")
+            .collect::<Vec<_>>(),
         [
             "inference:Bearer old-dahl-key",
             "signin",
@@ -217,7 +232,6 @@ upstream_model = "upstream"
             "account",
             "create",
             "allocate",
-            "revoke-old",
             "inference:Bearer new-dahl-key",
         ]
         .map(str::to_string)

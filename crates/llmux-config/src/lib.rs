@@ -376,6 +376,9 @@ enum RawCredential {
         allocation_tokens: Option<u64>,
         allocate_entire_pool: Option<bool>,
         request_timeout_ms: Option<u64>,
+        /// Exact upstream model ids this credential's plan covers. When set,
+        /// every deployment referencing the credential must name one of them.
+        allowed_upstream_models: Option<Vec<String>>,
         #[serde(default)]
         quota: QuotaSpec,
         /// Start disabled: routing skips every deployment on this credential
@@ -627,6 +630,7 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+                    allowed_upstream_models,
                     ..
                 }
                 | RawCredential::AcpAgent {

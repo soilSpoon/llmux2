@@ -46,6 +46,27 @@ WHEN the Dahl account pool and the owned previous key have no tokens available
 THEN refresh fails without switching credentials or treating rotation as new
 quota.
 
+#### Scenario: Caller cancelled during rotation
+
+WHEN the request that triggered a Dahl refresh is cancelled or hits its
+deadline while rotation is in progress
+THEN the rotation SHALL continue independently of that request, bounded by
+`request_timeout` per account API call, so an allocated replacement is still
+persisted and made current.
+
+#### Scenario: Replacement cannot be persisted
+
+WHEN allocation to the replacement fails or does not complete, or the
+replacement state cannot be persisted
+THEN refresh SHALL revoke the replacement so its allocation returns to the
+shared pool, and SHALL fail without switching credentials.
+
+#### Scenario: Old-key cleanup stalls
+
+WHEN revoking the owned previous key stalls or fails after the replacement is
+persisted and current
+THEN refresh SHALL still succeed; cleanup runs separately and best effort.
+
 ### Requirement: Free and usage-limited providers
 
 The gateway SHALL support providers that are free or carry usage limits
