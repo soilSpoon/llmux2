@@ -42,6 +42,8 @@ struct Upstream {
     refuse_all: AtomicBool,
     /// Error object the Responses endpoint reports after committing text.
     responses_error: Mutex<Option<Value>>,
+    /// Raw HTML page the chat endpoint serves as a firewall-style 403.
+    html_403: Mutex<Option<String>>,
 }
 
 async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
@@ -50,6 +52,15 @@ async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -
         .lock()
         .unwrap()
         .push(body["model"].as_str().unwrap().to_owned());
+    let html = state.html_403.lock().unwrap().take();
+    if let Some(html) = html {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/html")],
+            html,
+        )
+            .into_response();
+    }
     let scripted = {
         let mut script = state.script.lock().unwrap();
         (!script.is_empty()).then(|| script.remove(0))
@@ -239,6 +250,10 @@ fn script(state: &Upstream, answers: Vec<(StatusCode, Value)>) {
 
 fn set_responses_error(state: &Upstream, error: Value) {
     *state.responses_error.lock().unwrap() = Some(error);
+}
+
+fn serve_html_403(state: &Upstream, html: &str) {
+    *state.html_403.lock().unwrap() = Some(html.to_owned());
 }
 
 async fn step(secs: u64) {
@@ -609,6 +624,31 @@ async fn quoted_client_text_inside_a_committed_responses_stream_does_not_trip_th
         "the sibling model did not reach upstream"
     );
     assert!(!trip_file(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn a_firewall_html_error_page_does_not_trip_the_account() {
+    // A firewall block page is transient upstream noise even when its markup
+    // uses warning-shaped words such as a Terms of Service link or "rule
+    // violation". It is not the provider speaking about this account.
+    let state = Arc::new(Upstream::default());
+    serve_html_403(
+        &state,
+        r#"<!doctype html><html><title>Attention required</title><body>The firewall rule violation was blocked. See the host Terms of Service.</body></html>"#,
+    );
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
+    let gateway = gateway.url();
+
+    assert_ne!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+    assert!(!trip_file(dir.path()).exists());
+    assert_eq!(
+        chat(&gateway, "ci-key", "gpt-6-sol").await,
+        StatusCode::OK,
+        "a transient firewall page closed the whole account"
+    );
+    assert_eq!(seen(&state), 2);
 }
 
 #[tokio::test]
