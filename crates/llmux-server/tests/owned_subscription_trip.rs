@@ -38,6 +38,8 @@ struct Upstream {
     token_calls: AtomicUsize,
     /// When set, every token refresh after the first is refused.
     refuse_refresh: AtomicBool,
+    /// When set, every token request is refused, the first one included.
+    refuse_all: AtomicBool,
 }
 
 async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
@@ -61,9 +63,36 @@ async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -
     }
 }
 
+/// A Responses stream that commits a text delta and then fails with the
+/// Codex backend's spent-plan-window code.
+async fn responses(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response {
+    state
+        .seen
+        .lock()
+        .unwrap()
+        .push(body["model"].as_str().unwrap().to_owned());
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_1","model":"gpt-5.5"}}),
+        json!({"type":"response.output_text.delta","delta":"Hello"}),
+        json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"The usage limit has been reached"}}}),
+    ];
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
 async fn token(State(state): State<Arc<Upstream>>) -> Response {
     let call = state.token_calls.fetch_add(1, Ordering::Relaxed);
-    if call > 0 && state.refuse_refresh.load(Ordering::Relaxed) {
+    if state.refuse_all.load(Ordering::Relaxed)
+        || (call > 0 && state.refuse_refresh.load(Ordering::Relaxed))
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"invalid_grant","error_description":"refresh token revoked"})),
@@ -79,6 +108,9 @@ async fn token(State(state): State<Arc<Upstream>>) -> Response {
 enum Auth {
     Oauth,
     Key,
+    /// A key on the Responses API (the Codex backend's wire shape), whose
+    /// streams commit before they can fail.
+    ResponsesKey,
 }
 
 fn config(url: &str, dir: &Path, auth: Auth, extra_guard: &str) -> String {
@@ -86,6 +118,7 @@ fn config(url: &str, dir: &Path, auth: Auth, extra_guard: &str) -> String {
         ("owner", "owner-key"),
         ("ci", "ci-key"),
         ("refresh", "synthetic-refresh"),
+        ("admin", "admin-key"),
     ] {
         std::fs::write(dir.join(file), value).unwrap();
     }
@@ -96,11 +129,13 @@ fn config(url: &str, dir: &Path, auth: Auth, extra_guard: &str) -> String {
             "kind = \"oauth\"\nprovider = \"openai_compat\"\ntoken_url = \"{url}/token\"\nclient_id = \"public-client\"\nrefresh_token = \"file:{dir}/refresh\""
         ),
         Auth::Key => format!("kind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{dir}/refresh\""),
+        Auth::ResponsesKey => format!("kind = \"api_key\"\nprovider = \"openai_responses\"\nkey = \"file:{dir}/refresh\""),
     };
     format!(
         r#"
 [server]
 client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+dashboard_key = "file:{dir}/admin"
 
 [[server.key_policies]]
 key = "file:{dir}/ci"
@@ -150,6 +185,7 @@ async fn remote(state: Arc<Upstream>) -> TestServer {
     TestServer::start(
         Router::new()
             .route("/v1/chat/completions", post(upstream))
+            .route("/v1/responses", post(responses))
             .route("/token", post(token))
             .with_state(state),
     )
@@ -400,6 +436,121 @@ async fn rate_limits_spread_over_more_than_a_day_do_not_park_the_account_for_a_d
         step(13 * 3_600).await;
     }
     assert_eq!(chat(&gateway, "ci-key", "gpt-5.5").await, StatusCode::OK);
+}
+
+async fn stream(gateway: &str, model: &str) -> (StatusCode, String) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{gateway}/v1/chat/completions"))
+                .header(header::AUTHORIZATION, "Bearer ci-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":model,"stream":true,"messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn a_tripped_account_does_not_block_gateway_startup() {
+    // The account's token is revoked and its trip file survives: a restart
+    // must neither ask the token endpoint again nor fail the whole gateway.
+    let state = Arc::new(Upstream::default());
+    state.refuse_all.store(true, Ordering::Relaxed);
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(trip_file(dir.path()), "{}\n").unwrap();
+    let cfg = RuntimeConfig::parse(&config(&remote.url(), dir.path(), Auth::Oauth, "")).unwrap();
+    let app = llmux_server::app(cfg)
+        .await
+        .expect("a tripped owned subscription blocked startup");
+    let gateway = TestServer::start(app).await.unwrap();
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert_eq!(state.token_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(seen(&state), 0);
+}
+
+#[tokio::test]
+async fn the_admin_api_cannot_reopen_a_tripped_account() {
+    let state = Arc::new(Upstream::default());
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
+    std::fs::write(trip_file(dir.path()), "{}\n").unwrap();
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{}/admin/credentials/acct/disabled", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer admin-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(r#"{"disabled":false}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), 0);
+}
+
+#[tokio::test]
+async fn a_trip_recorded_after_load_closes_the_running_gateway() {
+    // A request still running on a replaced executor (a reload) can trip the
+    // account after the new executor loaded. The marker, not a per-executor
+    // flag, decides: the running gateway stops at once.
+    let state = Arc::new(Upstream::default());
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::Key).await;
+    assert_eq!(
+        chat(&gateway.url(), "ci-key", "gpt-5.5").await,
+        StatusCode::OK
+    );
+    std::fs::write(trip_file(dir.path()), "{}\n").unwrap();
+    assert_ne!(
+        chat(&gateway.url(), "ci-key", "gpt-6-sol").await,
+        StatusCode::OK
+    );
+    assert_eq!(seen(&state), 1);
+}
+
+#[tokio::test]
+async fn limits_inside_committed_streams_count_toward_the_day_park() {
+    let state = Arc::new(Upstream::default());
+    let remote = remote(state.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&remote, dir.path(), Auth::ResponsesKey).await;
+    let gateway = gateway.url();
+
+    // Each stream commits text, then reports the spent plan window.
+    for _ in 0..3 {
+        let (status, body) = stream(&gateway, "gpt-5.5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Hello"), "{body}");
+        step(3_700).await;
+    }
+    assert_eq!(seen(&state), 3);
+    // Ordinary cooldowns are over; the day park still holds every model.
+    step(3_600).await;
+    assert_ne!(stream(&gateway, "gpt-6-sol").await.0, StatusCode::OK);
+    assert_eq!(seen(&state), 3, "a parked account got upstream traffic");
+    step(86_400).await;
+    assert_eq!(stream(&gateway, "gpt-6-sol").await.0, StatusCode::OK);
+    assert_eq!(seen(&state), 4);
 }
 
 fn rejected(text: &str) -> String {
