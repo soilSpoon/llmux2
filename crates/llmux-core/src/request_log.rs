@@ -72,10 +72,23 @@ fn parse_usage_object(usage: &serde_json::Value) -> Option<TokenUsage> {
     if !usage.is_object() {
         return None;
     }
+    let cache_read = number(usage, &["cache_read_input_tokens"]);
+    let cache_creation = number(usage, &["cache_creation_input_tokens"]);
+    // `input_tokens` means total input, cache reads and writes included, as
+    // OpenAI's `prompt_tokens` does. Anthropic's own `input_tokens` excludes
+    // its cache counters, so add them back; otherwise the same upstream usage
+    // would log a different input count per client wire format.
+    let input_tokens = number(usage, &["input_tokens"])
+        .map(|input| {
+            input
+                .saturating_add(cache_read.unwrap_or_default())
+                .saturating_add(cache_creation.unwrap_or_default())
+        })
+        .or_else(|| number(usage, &["prompt_tokens"]));
     let parsed = TokenUsage {
-        input_tokens: number(usage, &["input_tokens", "prompt_tokens"]),
+        input_tokens,
         output_tokens: number(usage, &["output_tokens", "completion_tokens"]),
-        cached_input_tokens: number(usage, &["cache_read_input_tokens"])
+        cached_input_tokens: cache_read
             .or_else(|| {
                 usage
                     .get("prompt_tokens_details")
@@ -88,7 +101,7 @@ fn parse_usage_object(usage: &serde_json::Value) -> Option<TokenUsage> {
                     .and_then(|details| details.get("cached_tokens"))
                     .and_then(serde_json::Value::as_u64)
             }),
-        cache_creation_input_tokens: number(usage, &["cache_creation_input_tokens"]),
+        cache_creation_input_tokens: cache_creation,
     };
     (parsed.input_tokens.is_some()
         || parsed.output_tokens.is_some()
@@ -514,6 +527,26 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn anthropic_input_tokens_mean_the_same_for_every_client_format() {
+        // One Anthropic upstream usage, as a Messages client receives it and
+        // as the Chat Completions conversion hands it to a chat client.
+        let native = usage_from_body(
+            br#"{"usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":4}}"#,
+        );
+        let converted = usage_from_body(
+            br#"{"usage":{"prompt_tokens":15,"completion_tokens":4,"total_tokens":19,"prompt_tokens_details":{"cached_tokens":2},"cache_creation_input_tokens":3}}"#,
+        );
+        let expected = serde_json::json!({
+            "input_tokens": 15,
+            "output_tokens": 4,
+            "cached_input_tokens": 2,
+            "cache_creation_input_tokens": 3,
+        });
+        assert_eq!(serde_json::to_value(native).unwrap(), expected);
+        assert_eq!(serde_json::to_value(converted).unwrap(), expected);
     }
 
     #[test]

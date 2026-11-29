@@ -176,7 +176,11 @@ that are actually present: `input_tokens`, `output_tokens`,
 `prompt_tokens`/`completion_tokens` and `prompt_tokens_details.cached_tokens`
 SHALL normalize onto those names, as SHALL Anthropic `input_tokens`,
 `output_tokens`, `cache_read_input_tokens`, and
-`cache_creation_input_tokens`. Missing counters SHALL be omitted rather than
+`cache_creation_input_tokens`. `input_tokens` SHALL mean total input,
+cache reads and cache writes included (the OpenAI `prompt_tokens` meaning), so
+an Anthropic usage object's `input_tokens` SHALL have its cache counters added
+and the same upstream usage logs the same counters whichever client format
+the response was converted to. Missing counters SHALL be omitted rather than
 invented as zero. For a streaming response, usage is only knowable after the
 upstream stream is consumed, so the gateway SHALL defer that request record
 until end-of-stream, the first upstream stream error, or cancellation, while
@@ -201,6 +205,10 @@ contain no credentials, request bodies, prompts, or response bodies. When
 #### Scenario: Completion usage recorded without response content
 - WHEN a successful non-streaming response carries OpenAI-compatible usage with cached-token details
 - THEN the record includes normalized numeric token counters and no prompt or response content.
+
+#### Scenario: Anthropic input counted the same for every client format
+- WHEN one Anthropic upstream usage reaches the record as a native Messages usage object and as its Chat Completions conversion
+- THEN both records carry the same `input_tokens` (input plus cache reads and writes), `cached_input_tokens`, and `cache_creation_input_tokens`.
 
 #### Scenario: Stream usage recorded after consumption
 - WHEN a successful stream emits usage in a final usage event and the client consumes or drops the stream

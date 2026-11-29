@@ -3007,10 +3007,23 @@ async fn request_log_records_stream_usage_after_completion() {
 
     let line = std::fs::read_to_string(&path).unwrap();
     let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(record["usage"]["input_tokens"], 10);
+    // Anthropic-shaped `input_tokens` excludes its cache counters; the
+    // record's `input_tokens` is total input, so 10 + 4 + 3.
+    assert_eq!(record["usage"]["input_tokens"], 17);
     assert_eq!(record["usage"]["output_tokens"], 6);
     assert_eq!(record["usage"]["cached_input_tokens"], 4);
     assert_eq!(record["usage"]["cache_creation_input_tokens"], 3);
+    // The deferred stream record keeps the candidate-selection accounting
+    // that an immediate record carries.
+    assert_eq!(
+        record["candidate_selection"],
+        serde_json::json!({
+            "total": 1,
+            "considered": 1,
+            "max_attempts": 4,
+            "free_only": false,
+        })
+    );
 }
 
 #[tokio::test]
@@ -3100,7 +3113,7 @@ async fn request_log_merges_split_anthropic_stream_usage() {
 
     let line = std::fs::read_to_string(&path).unwrap();
     let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(record["usage"]["input_tokens"], 21);
+    assert_eq!(record["usage"]["input_tokens"], 21 + 8 + 4);
     assert_eq!(record["usage"]["output_tokens"], 9);
     assert_eq!(record["usage"]["cached_input_tokens"], 8);
     assert_eq!(record["usage"]["cache_creation_input_tokens"], 4);
@@ -3140,6 +3153,7 @@ async fn request_log_writes_stream_record_on_first_upstream_error() {
         attempts: 1,
         legs: vec![],
         latency_ms: 0,
+        candidate_selection: None,
         quota_remaining: None,
     };
     let mut events = crate::request_log::UsageCaptureStream::new(inner, pending);
