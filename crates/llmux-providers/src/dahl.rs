@@ -174,17 +174,17 @@ impl CredentialSource for DahlCredentialSource {
                 inner.token.store(Some(Arc::new(token)));
                 return Ok(());
             }
-            // The executor cannot say which key a 401 rejected. A key this
-            // source just installed is not rotated again: the rejection most
-            // likely belongs to a request sent with the previous key.
-            if inner.token.load().as_ref().is_some_and(|token| {
+            // The executor cannot say which key a 401 rejected. For a key this
+            // source just installed, the rejection may belong to a request
+            // sent with the previous key, so rotation first checks the account
+            // key list and keeps the fresh key if Dahl still lists it active.
+            let fresh = inner.token.load().as_ref().and_then(|token| {
                 token
                     .installed_at
                     .is_some_and(|at| at.elapsed() < inner.config.request_timeout)
-            }) {
-                return Ok(());
-            }
-            let rotated = rotate(&inner, before, disk).await;
+                    .then_some(token.key_id)
+            });
+            let rotated = rotate(&inner, before, disk, fresh).await;
             drop(lock);
             rotated
         })
@@ -267,6 +267,8 @@ struct KeySummary {
     id: u64,
     #[serde(default)]
     available_tokens: u64,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -284,12 +286,16 @@ async fn rotate(
     inner: &Arc<Inner>,
     previous_key: Option<(u64, bool)>,
     disk: DahlState,
+    fresh_key: Option<u64>,
 ) -> Result<(), AuthError> {
     let cookie = signin(inner).await?;
     if let Some(pending) = disk.pending_key_id {
         // A replacement an earlier process created but never made current;
-        // revoking it returns whatever was allocated to it.
-        revoke(inner, pending, &cookie).await;
+        // revoking it returns whatever was allocated to it. If that fails,
+        // stop: funding another key would overwrite this recovery record.
+        if !revoke(inner, pending, &cookie).await {
+            return Err(AuthError::RefreshFailed);
+        }
     }
     let (status, body, _) =
         request(inner, Method::GET, "/v1/account/keys", None, Some(&cookie)).await?;
@@ -297,6 +303,18 @@ async fn rotate(
         return Err(AuthError::RefreshFailed);
     }
     let keys: KeysResponse = serde_json::from_slice(&body).map_err(|_| AuthError::RefreshFailed)?;
+    if fresh_key.is_some_and(|id| {
+        keys.keys.iter().any(|key| {
+            key.id == id
+                && key.available_tokens > 0
+                && key
+                    .status
+                    .as_deref()
+                    .is_none_or(|status| status == "active")
+        })
+    }) {
+        return Ok(());
+    }
     let previous_allocated = previous_key
         .filter(|(id, owned)| *owned && keys.keys.iter().any(|key| key.id == *id))
         .and_then(|(id, _)| {
@@ -421,9 +439,17 @@ async fn rotate(
     Ok(())
 }
 
-async fn revoke(inner: &Inner, key_id: u64, cookie: &str) {
+/// Revokes a key; true when Dahl confirms it or it is already gone.
+async fn revoke(inner: &Inner, key_id: u64, cookie: &str) -> bool {
     let path = format!("/v1/account/keys/{key_id}");
-    let _ = request(inner, Method::DELETE, &path, None, Some(cookie)).await;
+    matches!(
+        request(inner, Method::DELETE, &path, None, Some(cookie)).await,
+        Ok((
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND,
+            _,
+            _
+        ))
+    )
 }
 
 async fn signin(inner: &Inner) -> Result<String, AuthError> {
@@ -512,6 +538,10 @@ mod tests {
         balance: u64,
         old_available: u64,
         reject_allocate: bool,
+        /// The account key list omits the replacement, as for a key Dahl
+        /// itself rejects.
+        hide_replacement: bool,
+        fail_delete: Option<u64>,
     }
 
     impl Default for Fake {
@@ -523,6 +553,8 @@ mod tests {
                 balance: 900_000,
                 old_available: 0,
                 reject_allocate: false,
+                hide_replacement: false,
+                fail_delete: None,
             }
         }
     }
@@ -562,7 +594,18 @@ mod tests {
                     "/v1/account/keys",
                     get(|State(fake): State<Fake>| async move {
                         fake.push("keys");
-                        Json(json!({"keys": [{"id": 7, "available_tokens": fake.old_available}]}))
+                        let calls = fake.calls();
+                        let mut keys = Vec::new();
+                        if !calls.iter().any(|call| call == "delete:7") {
+                            keys.push(json!({"id": 7, "status": "active", "available_tokens": fake.old_available}));
+                        }
+                        if !fake.hide_replacement
+                            && calls.iter().any(|call| call.starts_with("allocate:"))
+                            && !calls.iter().any(|call| call == "delete:42")
+                        {
+                            keys.push(json!({"id": 42, "status": "active", "available_tokens": 500_000}));
+                        }
+                        Json(json!({"keys": keys}))
                     })
                     .post(|State(fake): State<Fake>| async move {
                         fake.push("create");
@@ -593,7 +636,11 @@ mod tests {
                             if fake.delete_stalls {
                                 std::future::pending::<()>().await;
                             }
-                            StatusCode::OK
+                            if fake.fail_delete == Some(id) {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            } else {
+                                StatusCode::OK
+                            }
                         },
                     ),
                 )
@@ -871,7 +918,11 @@ mod tests {
 
         assert!(late.is_ok());
         assert_eq!(bearer(&source), format!("Bearer {NEW_KEY}"));
-        assert_eq!(fake.calls().len(), calls, "{:?}", fake.calls());
+        assert_eq!(
+            fake.calls()[calls..],
+            ["signin".to_string(), "keys".to_string()],
+            "the fresh key is listed active with tokens, so it is kept"
+        );
     }
 
     #[tokio::test]
@@ -1037,5 +1088,58 @@ mod tests {
         assert!(refreshed.is_err());
         assert_eq!(bearer(&source), format!("Bearer {OLD_KEY}"));
         assert_eq!(fake.calls().last().map(String::as_str), Some("delete:42"));
+    }
+
+    #[tokio::test]
+    async fn rejected_fresh_key_is_rotated_again() {
+        let fake = Fake {
+            hide_replacement: true,
+            ..Fake::default()
+        };
+        let (first, source, _dir, _server) = refresh_old_owned_key(fake.clone(), false).await;
+        assert!(first.is_ok());
+        wait_for_call(&fake, "delete:7").await;
+        let calls = fake.calls().len();
+
+        // Dahl rejects the replacement itself; its key list no longer shows it.
+        let again = source.refresh().await;
+
+        assert!(again.is_ok());
+        assert!(
+            fake.calls()[calls..].iter().any(|call| call == "create"),
+            "{:?}",
+            fake.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_revoke_keeps_pending_record_and_funds_nothing() {
+        let fake = Fake {
+            fail_delete: Some(42),
+            ..Fake::default()
+        };
+        let server = server(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("dahl-state.json");
+        fs::write(
+            &state,
+            format!(r#"{{"key_id":7,"token":"{OLD_KEY}","owned":true,"pending_key_id":42}}"#),
+        )
+        .unwrap();
+        let source =
+            DahlCredentialSource::start(config(&server, state.clone(), Duration::from_secs(5)))
+                .await
+                .unwrap();
+
+        let refreshed = source.refresh().await;
+
+        assert!(refreshed.is_err());
+        assert_eq!(fake.calls(), ["signin", "delete:42"].map(str::to_string));
+        let after: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert_eq!(
+            after["pending_key_id"], 42,
+            "the recovery record must survive"
+        );
+        assert_eq!(bearer(&source), format!("Bearer {OLD_KEY}"));
     }
 }

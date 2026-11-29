@@ -70,7 +70,8 @@ SHALL count as persisted, so the key the file names is never revoked.
 WHEN a process stops after creating a replacement but before making it current
 THEN the state file SHALL already name it as `pending_key_id` (written before
 allocation), and the next rotation SHALL revoke that pending key first so its
-allocation returns to the pool.
+allocation returns to the pool. If that revoke fails, refresh SHALL fail
+without creating or funding another key, keeping the record for a later retry.
 
 #### Scenario: Gateways sharing one state file
 
@@ -84,7 +85,9 @@ be taken, refresh SHALL fail before creating or funding any key.
 
 WHEN a 401 for a request sent with the previous key arrives after this source
 installed a replacement less than `request_timeout` ago
-THEN refresh SHALL succeed without rotating the fresh replacement.
+THEN refresh SHALL keep the fresh replacement, without creating a key, when
+Dahl's account key list still shows it active with tokens; otherwise it SHALL
+rotate as usual.
 
 #### Scenario: Corrupted state file
 
