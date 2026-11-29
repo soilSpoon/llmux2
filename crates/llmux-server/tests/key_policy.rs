@@ -1284,6 +1284,16 @@ base_url = "{url}/v1"
 upstream_model = "up-free-parked"
 billing = "free"
 [[models]]
+name = "free-fallback-only"
+[[models.deployments]]
+id = "free-fallback"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-free-fallback"
+billing = "free"
+fallback = true
+[[models]]
 name = "vendor/blocked-free"
 [[models.deployments]]
 id = "blocked-free"
@@ -1341,6 +1351,11 @@ async fn free_only_key_is_offered_exactly_the_models_with_free_capacity() {
         ("billed-only", StatusCode::NOT_FOUND, "model_not_found"),
         ("free-off-cred", StatusCode::NOT_FOUND, "model_not_found"),
         ("free-expired", StatusCode::NOT_FOUND, "model_not_found"),
+        (
+            "free-fallback-only",
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+        ),
         ("unlisted/model", StatusCode::NOT_FOUND, "model_not_found"),
         (
             "vendor/blocked-free",
@@ -1359,6 +1374,7 @@ async fn free_only_key_is_offered_exactly_the_models_with_free_capacity() {
         "billed-only",
         "free-off-cred",
         "free-expired",
+        "free-fallback-only",
         "unlisted/model",
     ];
     let mut rows: Vec<Value> = Vec::new();

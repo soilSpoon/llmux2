@@ -186,16 +186,16 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
     ) -> bool {
+        // The catch-all is never a lookup name, so it can never count.
         self.model_names.get(name).is_some_and(|&index| {
-            Some(index) != self.catch_all
-                && self.models[index].deployments.iter().any(|idx| {
-                    let dep = &self.deployments[idx.0 as usize];
-                    !dep.fallback
-                        && dep.billing == Billing::Free
-                        && (!self.credential_disabled.contains(&dep.credential)
-                            || live_enabled(&dep.credential))
-                        && dep.expires_at.is_none_or(|end| now < end)
-                })
+            self.models[index].deployments.iter().any(|idx| {
+                let dep = &self.deployments[idx.0 as usize];
+                !dep.fallback
+                    && dep.billing == Billing::Free
+                    && (!self.credential_disabled.contains(&dep.credential)
+                        || live_enabled(&dep.credential))
+                    && dep.expires_at.is_none_or(|end| now < end)
+            })
         })
     }
 }
@@ -1495,6 +1495,7 @@ billing = "free"
             ),
             leg("billed", "billing = \"billed\""),
             leg("unmarked", ""),
+            leg("fallback-free", "billing = \"free\"\nfallback = true"),
             leg(
                 "dated",
                 "billing = \"free\"\nexpires_at = 2030-01-01T00:00:00Z",
@@ -1511,8 +1512,9 @@ billing = "free"
             ("free", true),
             ("free-alias", true),
             ("billed", false),
-            ("unmarked", false), // a missing billing marker is billed
-            ("off-cred", false), // credential starts disabled
+            ("unmarked", false),      // a missing billing marker is billed
+            ("fallback-free", false), // a free fallback leg is not own capacity
+            ("off-cred", false),      // credential starts disabled
             ("dated", true),
             ("*", false), // the catch-all is never free capacity
             ("unknown", false),
