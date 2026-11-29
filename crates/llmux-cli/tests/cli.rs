@@ -705,3 +705,204 @@ upstream_model = "cooling-upstream"
     assert_eq!(cooling["legs"][0]["resetAt"], "2026-11-26T12:00:30Z");
     assert_eq!(cooling["resetAt"], "2026-11-26T12:00:30Z");
 }
+
+#[test]
+fn export_upstream_quota_reports_parking_tokens_and_inferred_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("configured.jsonl");
+    std::fs::write(
+        &log,
+        [
+            leg_send(1_795_521_600_000, "member-model", "member-a"),
+            leg_send(1_795_690_800_000, "member-model", "member-a"),
+            "{\"ts_ms\":1795690801000,\"model\":\"member-model\",\"attempts\":0,\"legs\":[],\"latency_ms\":5,\"outcome\":\"error\",\"error_kind\":\"quota_exhausted\"}\n".into(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let config = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+request_log = "{}"
+
+[[credentials]]
+id = "cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_UPSTREAM_KEY"
+
+[[shared_quotas]]
+name = "anon-tokens"
+tpm = 1000
+fixed = [ {{ unit = "tokens", max = 5000, span_secs = 3600, anchor = "2026-11-25T00:00:00Z" }} ]
+
+[[models]]
+name = "member-model"
+
+[[models.deployments]]
+id = "member-a"
+credential = "cred"
+base_url = "https://daily-cloudcode-pa.googleapis.com/v1"
+upstream_model = "member-upstream-a"
+quota = {{ rpd = 50 }}
+
+[[models.deployments]]
+id = "member-b"
+credential = "cred"
+base_url = "https://daily-cloudcode-pa.googleapis.com/v1"
+upstream_model = "member-upstream-b"
+expires_at = 2026-01-01T00:00:00Z
+
+[[models]]
+name = "anon-model"
+
+[[models.deployments]]
+id = "anon-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://anon.example.com/v1"
+upstream_model = "anon-upstream"
+shared_quota = "anon-tokens"
+"#,
+        log.display()
+    );
+    let runtime = r#"{"deployments":[
+      {"id":"member-a","disabled":true,"not_provisioned":true,"expired":false,"cooldown_ms":null},
+      {"id":"anon-leg","disabled":false,"not_provisioned":false,"expired":true,"cooldown_ms":null}
+    ]}"#;
+    let config_path = dir.path().join("llmux.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let runtime_path = dir.path().join("deployments.json");
+    std::fs::write(&runtime_path, runtime).unwrap();
+    let traffic_path = dir.path().join("traffic.json");
+    std::fs::write(&traffic_path, r#"{"key_5f6cfe5187aeea01":"internal"}"#).unwrap();
+    let out = run(&[
+        "export-upstream-quota",
+        "--config",
+        config_path.to_str().unwrap(),
+        "--runtime-deployments",
+        runtime_path.to_str().unwrap(),
+        "--traffic-classes",
+        traffic_path.to_str().unwrap(),
+        "--now",
+        "2026-11-26T12:00:00Z",
+    ]);
+    assert!(
+        out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["inputs"]["requestLogState"], "configured_default");
+    let rows = body["rows"].as_array().unwrap();
+
+    let member = row(rows, "member-model");
+    assert_eq!(member["freeOrMembership"], "membership");
+    assert_eq!(member["providerModelId"], Value::Null);
+    assert_eq!(member["parked"], true);
+    assert_eq!(
+        member["legs"][0]["parkReasons"],
+        json!(["disabled_at_runtime", "not_provisioned"])
+    );
+    assert_eq!(member["legs"][1]["parkReasons"], json!(["expired"]));
+    assert_eq!(member["legs"][0]["remainingUnits"], 49);
+    assert_eq!(member["recent429"][0]["kind"], "quota_exhausted");
+    assert_eq!(member["lastErrorKind"], "quota_exhausted");
+
+    let anon = row(rows, "anon-model");
+    assert_eq!(anon["legs"][0]["host"], "anon.example.com");
+    assert_eq!(anon["legs"][0]["parkReasons"], json!(["expired"]));
+    assert_eq!(anon["remainingUnits"], Value::Null);
+    let windows = anon["quotaWindows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert!(windows.iter().all(|window| window["unit"] == "tokens"
+        && window["remainingUnits"] == Value::Null
+        && window["scopeId"] == "anonymous:openai_compat:https://anon.example.com/v1:anon-tokens"));
+    assert!(windows
+        .iter()
+        .any(|window| window["kind"] == "fixed" && window["resetAt"] == "2026-11-26T13:00:00Z"));
+}
+
+#[test]
+fn export_upstream_quota_rejects_unusable_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{EXPORT_CREDENTIAL}\n[[models]]\nname = \"m\"\n\n[[models.deployments]]\nid = \"leg\"\ncredential = \"cred\"\nbase_url = \"https://example.com/v1\"\nupstream_model = \"u\"\n"
+        ),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let bad_log = write("bad.jsonl", "\n{\"ts_ms\":1}\n");
+    let bad_runtime = write("runtime.json", "[]");
+    let numeric_class = write("numeric.json", r#"{"key_5f6cfe5187aeea01":7}"#);
+    let classless = write(
+        "classless.json",
+        r#"{"key_5f6cfe5187aeea01":{"source":"x"}}"#,
+    );
+    let missing = dir.path().join("missing").display().to_string();
+    let base = ["export-upstream-quota", "--config", config];
+    for (extra, expected) in [
+        (vec!["--now", "yesterday"], "--now must be RFC 3339"),
+        (vec!["--request-log", &bad_log], "line 2 is invalid JSON"),
+        (vec!["--request-log", &missing], "reading request log"),
+        (
+            vec!["--no-request-log", "--runtime-deployments", &bad_runtime],
+            "runtime deployments",
+        ),
+        (
+            vec!["--no-request-log", "--runtime-deployments", &missing],
+            "reading runtime deployments",
+        ),
+        (
+            vec!["--no-request-log", "--traffic-classes", &numeric_class],
+            "must be a string or object",
+        ),
+        (
+            vec!["--no-request-log", "--traffic-classes", &classless],
+            "missing trafficClass",
+        ),
+        (
+            vec!["--no-request-log", "--traffic-classes", &missing],
+            "reading traffic classes",
+        ),
+        (
+            vec!["--no-request-log", "--request-log", &bad_log],
+            "conflicts with --request-log",
+        ),
+    ] {
+        let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+        let out = run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{extra:?} succeeded");
+        assert!(stderr.contains(expected), "{extra:?}: {stderr}");
+    }
+    let out = run(&["export-upstream-quota", "--config", &missing]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loading config inventory failed"));
+    let out = run(&["export-upstream-quota"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs --config"));
+    let out = run(&["export-upstream-quota", "extra", "--config", config]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no positional argument"));
+    let out = run(&["status", "--no-request-log"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("require export-upstream-quota"));
+
+    // No `server.request_log` and no flag: demand fields are unknown, not zero.
+    let out = run(&[
+        "export-upstream-quota",
+        "--config",
+        config,
+        "--now",
+        "2026-11-26T12:00:00Z",
+    ]);
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["inputs"]["requestLogState"], "not_configured");
+    assert_eq!(body["rows"][0]["attemptedUnits1h"], Value::Null);
+    assert_eq!(body["rows"][0]["parked"], Value::Null);
+}
