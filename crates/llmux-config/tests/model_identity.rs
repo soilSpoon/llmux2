@@ -1,0 +1,102 @@
+use llmux_config::RuntimeConfig;
+
+fn parse_pair(canonical: &str, upstream: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{canonical}"
+[[models.deployments]]
+id = "deployment"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{upstream}"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+fn assert_allowed(canonical: &str, upstream: &str) {
+    assert!(
+        parse_pair(canonical, upstream).is_ok(),
+        "{canonical} should allow {upstream}"
+    );
+}
+
+fn assert_rejected(canonical: &str, upstream: &str) {
+    let error = parse_pair(canonical, upstream)
+        .err()
+        .unwrap_or_else(|| panic!("{canonical} should reject {upstream}"));
+    let message = error.to_string();
+    assert!(
+        message.contains("model identity mismatch"),
+        "unexpected error for {canonical} -> {upstream}: {message}"
+    );
+    assert!(message.contains(canonical), "{message}");
+    assert!(message.contains(upstream), "{message}");
+}
+
+#[test]
+fn punctuation_case_and_namespace_spellings_are_the_same_version() {
+    for upstream in [
+        "deepseek-v4-1-flash",
+        "DeepSeek/DeepSeek-V4.1-Flash",
+        "deepseek-ai/deepseek-v4.1-flash:free",
+        "deepseek-ai-v4-1-flash",
+    ] {
+        assert_allowed("deepseek-v4.1-flash", upstream);
+    }
+    assert_allowed("4-1-flash", "4.1-flash");
+    assert_allowed("openrouter/mistralai/mistral-large-4-0", "mistral-large-4");
+}
+
+#[test]
+fn numeric_version_mismatch_is_rejected() {
+    for (canonical, upstream) in [
+        ("4-5", "4.6"),
+        ("deepseek-v4.5-flash", "deepseek-v4-6-flash"),
+        ("deepseek-v4-1-flash", "deepseek/deepseek-v4.2-flash:free"),
+        ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-6"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+#[test]
+fn anthropic_family_mismatch_is_rejected() {
+    for (canonical, upstream) in [
+        ("claude-haiku-5.5", "anthropic/claude-sonnet-5-5"),
+        ("claude-sonnet-5.5", "claude-opus-5-5"),
+        ("claude-fable-5.1", "claude-opus-5-1-thinking"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+#[test]
+fn same_version_serving_variants_are_allowed() {
+    for (canonical, upstream) in [
+        ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-5-low"),
+        ("claude-opus-5.5", "claude-opus-5-5-high"),
+        ("claude-fable-5.1", "claude-fable-5-1-thinking"),
+        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("claude-sonnet-4.5-low", "claude-sonnet-4-5-high"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+#[test]
+fn opaque_or_incomplete_names_are_not_judged() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash", "morph-dsv41flash"),
+        ("deepseek-v4.1-flash-1017", "morph-dsv41flash-1017"),
+        ("big-pickle", "big-pickle"),
+        ("claude-sonnet", "claude-sonnet-4-6"),
+        ("swe-2", "swe-2-high"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}

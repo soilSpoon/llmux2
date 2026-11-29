@@ -36,7 +36,7 @@ fn success(output: &std::process::Output) -> String {
 }
 
 #[test]
-fn retired_workers_bridge_models_use_small_current_instruct_for_free_cloudflare() {
+fn retired_workers_bridge_models_never_substitute_across_families() {
     let mut root = fixture();
     root["providerConnections"]
         .as_array_mut()
@@ -44,6 +44,7 @@ fn retired_workers_bridge_models_use_small_current_instruct_for_free_cloudflare(
         .push(json!({"id":"cf","provider":"cloudflare-direct","authType":"none"}));
     root["combos"].as_array_mut().unwrap().extend([
         json!({"name":"free-cloudflare","models":["cloudflare-direct/meta/llama-3.1-8b-instruct"]}),
+        json!({"name":"granite","models":["cfpd/ibm-granite/granite-4.0-h-micro"]}),
         json!({"name":"retired-small","models":["cfpd/meta/llama-3.2-1b-instruct"]}),
     ]);
     let dir = tempfile::tempdir().unwrap();
@@ -60,7 +61,9 @@ fn retired_workers_bridge_models_use_small_current_instruct_for_free_cloudflare(
         ],
     ));
     let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
-    let model = &config.models[config.model_names["free-cloudflare"]];
+    assert!(!config.model_names.contains_key("free-cloudflare"));
+    assert!(!config.model_names.contains_key("retired-small"));
+    let model = &config.models[config.model_names["granite"]];
     assert_eq!(model.deployments.len(), 1);
     assert_eq!(
         config.deployments[model.deployments[0].0 as usize]
@@ -68,7 +71,6 @@ fn retired_workers_bridge_models_use_small_current_instruct_for_free_cloudflare(
             .as_ref(),
         "@cf/ibm-granite/granite-4.0-h-micro"
     );
-    assert!(!config.model_names.contains_key("retired-small"));
     for deployment in &config.deployments {
         assert!(!deployment.upstream_model.contains("llama-3.1-8b-instruct"));
         assert!(!deployment.upstream_model.contains("llama-3.2-1b-instruct"));
@@ -76,7 +78,7 @@ fn retired_workers_bridge_models_use_small_current_instruct_for_free_cloudflare(
 }
 
 #[test]
-fn workers_snapshot_filters_mapped_targets_and_never_expands_the_allowlist() {
+fn workers_snapshot_never_revives_retired_models_or_expands_the_allowlist() {
     for rows in [
         json!([]),
         json!([
@@ -92,6 +94,7 @@ fn workers_snapshot_filters_mapped_targets_and_never_expands_the_allowlist() {
             .push(json!({"id":"cf","provider":"cfpd","authType":"none"}));
         root["combos"].as_array_mut().unwrap().extend([
             json!({"name":"free-cloudflare","models":["cfpd/meta/llama-3.1-8b-instruct"]}),
+            json!({"name":"granite","models":["cfpd/ibm-granite/granite-4.0-h-micro"]}),
             json!({"name":"missing","models":["cfpd/openai/gpt-oss-20b"]}),
             json!({"name":"retired","models":["cfpd/meta/llama-3.2-1b-instruct"]}),
         ]);
@@ -112,8 +115,9 @@ fn workers_snapshot_filters_mapped_targets_and_never_expands_the_allowlist() {
             ],
         ));
         let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+        assert!(!config.model_names.contains_key("free-cloudflare"));
         assert_eq!(
-            config.model_names.contains_key("free-cloudflare"),
+            config.model_names.contains_key("granite"),
             !rows.as_array().unwrap().is_empty()
         );
         assert!(!config.model_names.contains_key("missing"));

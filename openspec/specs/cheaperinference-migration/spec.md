@@ -592,12 +592,14 @@ one oversized request to an idle deployment.
 Documentation warns that these are not account-wide neuron accounting or a
 guarantee against paid overage.
 
-#### Scenario: Retired Llama bridge target
+#### Scenario: Retired Llama bridge target fails closed
 
 WHEN an opted-in Cloudflare bridge leg targets `meta/llama-3.1-8b-instruct`
-THEN it uses the reviewed current 3B `@cf/ibm-granite/granite-4.0-h-micro`
-instead of sending the retired upstream ID. Documentation SHALL disclose the
-checkpoint and size change. Other excluded deprecated models remain excluded.
+THEN no Workers AI deployment is emitted for that leg. The importer SHALL NOT
+substitute `@cf/ibm-granite/granite-4.0-h-micro` under the Llama canonical
+name, because a different family or checkpoint cannot satisfy that model SKU;
+Granite may be emitted only for a canonical Granite route. Other excluded
+deprecated models remain excluded.
 
 #### Scenario: Optional Workers AI snapshot
 

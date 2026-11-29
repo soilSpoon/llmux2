@@ -20,16 +20,63 @@ THEN a client requesting `m` is served by whichever deployment routing selects.
 
 ### Requirement: Same-model serving only
 
-Every deployment under one canonical model SHALL serve that same model.
-Same-family variant upstream IDs (`A-1`, `A-2` under canonical `A`) MAY map to
-it; a different model (`B-1`) SHALL NOT. When no deployment of the requested
-model can serve, the gateway SHALL return the existing exhausted error rather
-than substituting another canonical model — even a stronger one.
+Every deployment under one canonical model SHALL serve that same model. A
+different numeric version is a different model even inside one family, and a
+different family SHALL NOT satisfy the canonical SKU. When no deployment of
+the requested model can serve, the gateway SHALL return the existing exhausted
+error rather than substituting another canonical model — even a stronger one.
 
-#### Scenario: Variant upstream ID serves the canonical
+Config validation SHALL conservatively compare canonical model names with each
+deployment's `upstream_model` before runtime. The comparison SHALL normalize
+ASCII case, `/` provider namespaces, `:` tags, and `-`/`_`/`.` punctuation so
+spellings such as `deepseek-v4.1-flash` and
+`nvidia/DeepSeek-V4-1-Flash-NVFP4` carry the same family and version evidence.
+When both names yield interpretable evidence, different family tokens (for
+example `claude-haiku` versus `claude-sonnet`) or different numeric versions
+(for example `4-5` versus `4.6`) SHALL be rejected. Same-version upstream IDs
+whose trailing serving variant is `-low`, `-high`, or `-thinking` MAY serve.
+Opaque, abbreviated, or incomplete IDs that do not yield comparable evidence
+SHALL remain accepted rather than being forced to fail; the guard disproves
+explicit mismatches but does not prove exact SKU or variant identity.
 
-WHEN canonical `A` maps a deployment whose upstream ID is `A-2`
-THEN a request for `A` may be served by that deployment.
+#### Scenario: Punctuation-only spelling is the same version
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
+`deepseek-v4-1-flash`
+THEN config validation accepts the deployment.
+
+#### Scenario: Cross-version upstream rejected
+
+WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
+`anthropic/claude-sonnet-4-6`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Cross-family upstream rejected
+
+WHEN canonical `claude-haiku-5.5` maps a deployment whose upstream ID is
+`claude-sonnet-5-5`
+THEN config validation rejects the config even though the numeric versions
+match.
+
+#### Scenario: Same-version serving variant accepted
+
+WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
+`claude-sonnet-4-5-low`
+THEN config validation accepts the deployment.
+
+#### Scenario: Opaque upstream alias not judged
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is an
+opaque alias that exposes no comparable family and version
+THEN config validation accepts it and leaves exact identity to operator or
+import review.
+
+#### Scenario: Underdetermined variant upstream ID serves the canonical
+
+WHEN canonical `A` has no interpretable numeric version and maps a deployment
+whose upstream ID is `A-2`
+THEN the conservative guard does not reject the deployment and a request for
+`A` may be served by it.
 
 #### Scenario: Exhausted model never substitutes
 
