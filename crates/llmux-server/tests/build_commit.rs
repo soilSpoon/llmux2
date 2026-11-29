@@ -39,14 +39,23 @@ fn checkout_head() -> String {
 }
 
 #[test]
-fn build_commit_is_the_checked_out_head() {
+fn build_commit_matches_its_source() {
     let commit = llmux_server::BUILD_SHA;
-    assert_eq!(commit.len(), 40, "full SHA, got {commit:?}");
-    assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()), "{commit:?}");
-    // CI and local builds leave LLMUX_BUILD_SHA unset, so the commit comes
-    // from git and must match the checkout these tests were built from.
-    if std::env::var_os("LLMUX_BUILD_SHA").is_none() {
-        assert_eq!(commit, checkout_head());
+    match env!("LLMUX_BUILD_SHA_SOURCE") {
+        "git" => {
+            assert_eq!(commit.len(), 40, "full SHA, got {commit:?}");
+            assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()), "{commit:?}");
+            assert_eq!(commit, checkout_head());
+        }
+        // A tarball build passes the commit explicitly, or reports unknown.
+        "env" => assert!(!commit.is_empty() && commit != "unknown", "{commit:?}"),
+        "unknown" => assert_eq!(commit, "unknown"),
+        other => panic!("unexpected build commit source {other:?}"),
+    }
+    // CI builds from a checkout without an override, so the git path is
+    // the one exercised there.
+    if std::env::var_os("CI").is_some() {
+        assert_eq!(env!("LLMUX_BUILD_SHA_SOURCE"), "git");
     }
 }
 

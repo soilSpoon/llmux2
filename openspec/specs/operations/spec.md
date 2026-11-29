@@ -666,12 +666,17 @@ Morph key is an Ultra-plan key.
 
 `llmux-server` SHALL embed the commit it was built from: an explicit
 `LLMUX_BUILD_SHA` build environment value, otherwise `git rev-parse HEAD` of
-the checkout, otherwise `unknown`. It SHALL expose that value as the
+the checkout, otherwise `unknown`. An explicit value SHALL be at most 64
+characters of `[0-9A-Za-z._+-]`; any other value SHALL fail the build, since
+the commit is sent as a header and an invalid header byte would turn every
+health check into a 500. It SHALL expose that value as the
 `x-llmux-build` header on `/healthz` (the body stays exactly `ok`), as
 `commit` in `GET /admin/status`, and through `llmux-server --version` (or
 `-V`), which prints `llmux-server <version> (<commit>)` and exits 0 without
-loading a config. The build script SHALL watch only git files that exist and
-SHALL NOT include a dirty marker, so builds stay cached between commits.
+loading a config. The build script SHALL watch only git paths that exist (a
+packed-only branch through its nearest existing ref directory, so the next
+commit's loose ref is noticed) and SHALL NOT include a dirty marker, so builds
+stay cached between commits yet never report a stale commit.
 
 #### Scenario: Merged but not deployed is mechanical
 
