@@ -752,6 +752,7 @@ impl Executor {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
                 if binding.disabled.load(Ordering::Relaxed)
+                    || binding.budget_parked_until(SystemTime::now()).is_some()
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -976,7 +977,14 @@ impl Executor {
                             break;
                         }
                         Effect::Admit => {
-                            if binding.limits.cooldown_until(Instant::now()).is_some() {
+                            if binding.budget_parked_until(SystemTime::now()).is_some() {
+                                // A budget park that landed while the body was
+                                // read or the request built also recalls the
+                                // permit: a parked leg is never sent traffic.
+                                permit = None;
+                                skip_reason = Some(SkipReason::BudgetParked);
+                                skip_log_key = Some("budget_parked");
+                            } else if binding.limits.cooldown_until(Instant::now()).is_some() {
                                 // A cooldown that landed during the build
                                 // recalls even a permit granted before it, so
                                 // a cooling deployment is never sent traffic.
@@ -1237,7 +1245,15 @@ impl Executor {
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|binding| binding.limits.available_at(now, needed))
+            .map(|binding| {
+                let ready = binding.limits.available_at(now, needed);
+                match binding.budget_parked_until(SystemTime::now()) {
+                    Some(until) => {
+                        ready.max(now + until.duration_since(SystemTime::now()).unwrap_or_default())
+                    }
+                    None => ready,
+                }
+            })
             .min();
         let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;

@@ -3380,3 +3380,124 @@ async fn budget_park_covers_listed_deployments_and_lapses_at_reset() {
     assert_eq!(executor.budget_parked_until("unknown", now), None);
     assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
 }
+
+#[tokio::test]
+async fn budget_park_landing_during_spool_read_is_honored_before_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = llmux_types::SpoolStore::open(dir.path(), 4096).unwrap();
+    let replay = store
+        .spool_bytes(br#"{"model":"model","messages":[]}"#)
+        .unwrap();
+    let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let executor = Arc::new(executor);
+    let replay_path = replay.path().to_path_buf();
+    let (started, release) = install_materialize_gate(&replay_path);
+    let routing = tokio::spawn({
+        let executor = executor.clone();
+        let mut req = request();
+        req.body = Bytes::new();
+        async move {
+            executor
+                .execute_attributed_with_replay(req, Some(replay))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .unwrap();
+    // dep0 was selected and is reading its body when the guard parks it.
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    release.notify_one();
+    // The fallback leg rereads the spooled body through the same gate.
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("the request moves on to the next leg");
+    release.notify_one();
+    let routed = routing.await.unwrap().unwrap();
+    clear_materialize_gate(&replay_path);
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        1,
+        "only the fallback leg reaches the upstream; the parked leg was built but never sent"
+    );
+}
+
+#[tokio::test]
+async fn budget_parked_legs_do_not_count_as_context_fits() {
+    let (executor, adapter, _, _server) =
+        fixture_with_context(Vec::new(), false, [Some(1000), Some(1000), Some(100_000)]).await;
+    executor.park_budget_guard(
+        &budget_guard("second", &[]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let error = executor
+        .execute(sized_request(5000, None))
+        .await
+        .err()
+        .expect("only the parked leg fits");
+    assert!(
+        matches!(
+            error,
+            GatewayError::ContextLengthExceeded { limit: 1000, .. }
+        ),
+        "the caller needs the context error to truncate for the smaller legs, got {error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn budget_park_sets_the_retry_hint() {
+    // Only leg parked for an hour: the hint is the reset, not "ready now".
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(
+        &budget_guard("first", &[]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let Err(GatewayError::AllCandidatesExhausted {
+        attempts: 0,
+        retry_after: Some(wait),
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(3590), "{wait:?}");
+
+    // A sooner unparked fallback still drives the hint (its cooldown is
+    // capped by the fixture's 5 s `cooldown.max`).
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(
+        wait > Duration::ZERO && wait <= Duration::from_secs(5),
+        "{wait:?}"
+    );
+}

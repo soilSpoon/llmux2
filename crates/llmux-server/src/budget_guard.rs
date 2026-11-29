@@ -52,11 +52,18 @@ pub(crate) trait UsageSource: Send + Sync {
     ) -> UsageFuture<'a>;
 }
 
-/// Parks decided per guard id. Kept outside the executor so a reload, which
-/// rebuilds the executor, gets the same park back on the next tick.
+/// Parks decided per guard id, tagged with the account they were measured
+/// on. Kept outside the executor so a reload, which rebuilds the executor,
+/// gets the same park back on the next tick; a reload that points the guard
+/// id at another account drops it.
 #[derive(Default)]
 pub(crate) struct Parks {
-    until: Mutex<HashMap<Arc<str>, SystemTime>>,
+    until: Mutex<HashMap<Arc<str>, (String, SystemTime)>>,
+}
+
+/// The account a guard measures: its credential and usage endpoint.
+fn account(guard: &BudgetGuard) -> String {
+    format!("{}\n{}", guard.credential, guard.usage_url)
 }
 
 /// One guard's result for one tick, for logging and tests.
@@ -88,12 +95,21 @@ pub(crate) async fn tick(
         let verdict = evaluate(guard, now, usage.as_ref().map_err(String::as_str));
         let parked_until = {
             let mut until = parks.until.lock().expect("budget parks");
-            if let Verdict::Park { until: end, .. } = verdict {
-                let entry = until.entry(guard.id.clone()).or_insert(end);
-                *entry = (*entry).max(end);
+            let account = account(guard);
+            if until
+                .get(&guard.id)
+                .is_some_and(|(measured, _)| *measured != account)
+            {
+                until.remove(&guard.id);
             }
-            until.retain(|_, end| *end > now);
-            until.get(&guard.id).copied()
+            if let Verdict::Park { until: end, .. } = verdict {
+                let entry = until
+                    .entry(guard.id.clone())
+                    .or_insert_with(|| (account, end));
+                entry.1 = entry.1.max(end);
+            }
+            until.retain(|_, (_, end)| *end > now);
+            until.get(&guard.id).map(|(_, end)| *end)
         };
         let parked_deployments =
             parked_until.map_or(0, |end| active.executor.park_budget_guard(guard, end));
@@ -127,8 +143,12 @@ fn describe(report: &TickReport) -> String {
 }
 
 /// Runs guards until the app state is dropped. The poll period is the
-/// shortest configured interval; the first tick runs immediately.
+/// shortest configured interval; the first tick runs immediately, and a
+/// reload wakes the loop at once. With no guards it waits for a reload only.
 pub(crate) fn spawn(state: Weak<AppState>, source: Arc<dyn UsageSource>) {
+    let Some(wake) = state.upgrade().map(|app| Arc::clone(&app.budget_wake)) else {
+        return;
+    };
     tokio::spawn(async move {
         let parks = Parks::default();
         loop {
@@ -143,10 +163,17 @@ pub(crate) fn spawn(state: Weak<AppState>, source: Arc<dyn UsageSource>) {
                 .budget_guards
                 .iter()
                 .map(|guard| guard.poll_interval)
-                .min()
-                .unwrap_or(Duration::from_secs(600));
+                .min();
             drop(app);
-            tokio::time::sleep(period).await;
+            match period {
+                Some(period) => {
+                    tokio::select! {
+                        () = tokio::time::sleep(period) => {}
+                        () = wake.notified() => {}
+                    }
+                }
+                None => wake.notified().await,
+            }
         }
     });
 }
@@ -370,9 +397,31 @@ mod tests {
     }
 
     fn config(usage_url: &str) -> String {
+        config_for(usage_url, Some(("morph", "[\"relay-morph-kimi\"]")))
+    }
+
+    /// `guard` is `(credential, deployments TOML array)`; `None` omits it.
+    fn config_for(usage_url: &str, guard: Option<(&str, &str)>) -> String {
         std::env::set_var("LLMUX_BUDGET_GUARD_TEST_MORPH", "synthetic-morph");
         std::env::set_var("LLMUX_BUDGET_GUARD_TEST_OTHER", "synthetic-other");
         std::env::set_var("LLMUX_BUDGET_GUARD_TEST_CLIENT", "synthetic-client");
+        let guard = guard.map_or(String::new(), |(credential, deployments)| {
+            format!(
+                r#"
+[[budget_guards]]
+id = "morph-internal"
+credential = "{credential}"
+deployments = {deployments}
+usage_url = "{usage_url}"
+internal_budget_usd = 10.0
+external_models = ["DeepSeek V4.1 Flash"]
+poll_interval_secs = 600
+
+[budget_guards.prices]
+"Kimi K3.1 Pro" = {{ input = 2.5, cached_input = 0.29, output = 14.0 }}
+"#
+            )
+        });
         format!(
             r#"
 [server]
@@ -414,17 +463,7 @@ base_url = "https://relay.example/v1"
 upstream_model = "other"
 priority = 2
 
-[[budget_guards]]
-id = "morph-internal"
-credential = "morph"
-deployments = ["relay-morph-kimi"]
-usage_url = "{usage_url}"
-internal_budget_usd = 10.0
-external_models = ["DeepSeek V4.1 Flash"]
-poll_interval_secs = 600
-
-[budget_guards.prices]
-"Kimi K3.1 Pro" = {{ input = 2.5, cached_input = 0.29, output = 14.0 }}
+{guard}
 "#
         )
     }
@@ -644,6 +683,69 @@ poll_interval_secs = 600
         .await
         .expect("the first tick parks without waiting a poll interval");
         assert_eq!(*source.dates.lock().unwrap(), [today]);
+    }
+
+    async fn swap_config(state: &AppState, config: &str) {
+        let rebuilt = app_with_state(RuntimeConfig::parse(config).unwrap(), None, devin())
+            .await
+            .unwrap()
+            .1;
+        state.active.store(rebuilt.active.load_full());
+    }
+
+    #[tokio::test]
+    async fn a_park_does_not_follow_a_guard_id_to_another_account() {
+        let url = "https://usage.example/api/v1/account/usage";
+        let state = state(url).await;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        let source = Scripted::new(vec![
+            Ok(kimi("2026-11-29", 1_000_000)),
+            Err("timeout".into()),
+        ]);
+        tick(&state, &parks, &clock, &source).await;
+        assert!(parked(&state, "morph-kimi", NOON));
+
+        // Same guard id, now guarding the relay account instead.
+        swap_config(&state, &config_for(url, Some(("relay", "[]")))).await;
+        let report = tick(&state, &parks, &clock, &source).await;
+        assert_eq!(report[0].parked_until, None);
+        assert!(!parked(&state, "relay-other", NOON));
+        assert!(!parked(&state, "relay-morph-kimi", NOON));
+    }
+
+    #[tokio::test]
+    async fn guards_added_by_reload_are_polled_promptly() {
+        let url = "https://usage.example/api/v1/account/usage";
+        let state = app_with_state(
+            RuntimeConfig::parse(&config_for(url, None)).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let today = utc_date(SystemTime::now());
+        let source = Arc::new(Scripted::new(vec![Ok(kimi(&today, 1_000_000))]));
+        spawn(Arc::downgrade(&state), source.clone());
+        tokio::task::yield_now().await;
+
+        swap_config(&state, &config(url)).await;
+        state.budget_wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !parked(
+                &state,
+                "morph-kimi",
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a reload that adds a guard is polled without waiting a full period");
     }
 
     #[test]

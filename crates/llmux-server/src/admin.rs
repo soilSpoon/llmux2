@@ -212,6 +212,7 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 executor: Arc::new(executor),
                 guard_auth,
             }));
+            state.budget_wake.notify_one();
             no_store(
                 Json(json!({"reloaded": true, "models": models, "warnings": warnings}))
                     .into_response(),

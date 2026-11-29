@@ -69,6 +69,8 @@ struct AppState {
     config_path: Option<std::path::PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
     catalog: Arc<catalog::Catalog>,
+    /// Wakes the budget-guard poller after a reload so changed guards apply now.
+    budget_wake: Arc<tokio::sync::Notify>,
 }
 
 fn provider_registry(
@@ -154,13 +156,12 @@ async fn app_with(
     devin: DevinAcpConfig,
 ) -> Result<Router, Box<dyn Error + Send + Sync>> {
     let (router, state) = app_with_state(config, config_path, devin).await?;
-    // Guards added later by `/admin/reload` start polling after a restart.
-    if !state.active.load().config.budget_guards.is_empty() {
-        budget_guard::spawn(
-            Arc::downgrade(&state),
-            Arc::new(budget_guard::HttpUsageSource::new()),
-        );
-    }
+    // Always running, so guards added later by `/admin/reload` are polled
+    // too; with no guards configured it only waits for the reload wake-up.
+    budget_guard::spawn(
+        Arc::downgrade(&state),
+        Arc::new(budget_guard::HttpUsageSource::new()),
+    );
     Ok(router)
 }
 
@@ -191,6 +192,7 @@ async fn app_with_state(
         config_path,
         reload_lock: tokio::sync::Mutex::new(()),
         catalog,
+        budget_wake: Arc::default(),
     });
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
