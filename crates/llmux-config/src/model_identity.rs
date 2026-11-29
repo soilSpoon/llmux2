@@ -134,12 +134,11 @@ fn parse(tokens: &[String]) -> Option<Identity> {
     while version.len() > 1 && version.last() == Some(&0) {
         version.pop();
     }
-    let mut identity: BTreeSet<String> = tokens[..start]
+    let before = tokens[..start].iter().filter(|token| !is_ignored(token));
+    let after = tokens[end..]
         .iter()
-        .chain(&tokens[end..])
-        .filter(|token| !is_ignored(token))
-        .cloned()
-        .collect();
+        .filter(|token| !is_ignored(token) && !is_revision_tag(token));
+    let mut identity: BTreeSet<String> = before.chain(after).cloned().collect();
     if !matches!(prefix, "" | "v" | "m" | "k") {
         identity.insert(prefix.to_owned());
     }
@@ -168,14 +167,16 @@ fn version_component(token: &str) -> bool {
 }
 
 /// `MM-DD` release date at `index` that ends the numeric run, e.g. the
-/// `05-28` in `deepseek-r1-05-28`.
+/// `05-28` in `deepseek-r1-05-28`. Trailing `0` components after the day do
+/// not change the answer, matching the version's trailing-zero rule.
 fn split_date_at(tokens: &[String], index: usize) -> bool {
     let (Some(month), Some(day)) = (tokens.get(index), tokens.get(index + 1)) else {
         return false;
     };
-    let terminates = tokens
-        .get(index + 2)
-        .is_none_or(|next| !version_component(next));
+    let terminates = tokens[(index + 2).min(tokens.len())..]
+        .iter()
+        .take_while(|next| version_component(next))
+        .all(|next| next.bytes().all(|byte| byte == b'0'));
     terminates
         && month.len() == 2
         && day.len() == 2
@@ -183,15 +184,20 @@ fn split_date_at(tokens: &[String], index: usize) -> bool {
         && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
 }
 
-/// Serving variants, the `free` pricing tag, all-digit release metadata, and
-/// `v<N>` revision tags outside the version run.
+/// Serving variants, the `free` pricing tag, and all-digit release metadata
+/// outside the version run.
 fn is_ignored(token: &str) -> bool {
     SERVING_VARIANTS.contains(&token)
         || token == "free"
         || token.bytes().all(|byte| byte.is_ascii_digit())
-        || token
-            .strip_prefix('v')
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// `v<N>` revision tag; ignored only after the version run. Before the
+/// version it stays identity evidence (`acme-v10-4.1` vs `acme-v11-4.1`).
+fn is_revision_tag(token: &str) -> bool {
+    token
+        .strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn claude_tier(tokens: &[String]) -> Option<&str> {
