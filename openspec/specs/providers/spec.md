@@ -572,7 +572,10 @@ WHEN an xAI deployment whose base URL host is `cli-chat-proxy.grok.com`
 answers 403
 THEN an HTML body keeps the shared transient (WAF) classification; a body
 naming an account action (`suspend`, `banned`, `terminated`, `deactivated`)
-is a fatal auth failure that disables the credential; a body naming a token
+is a fatal auth failure that disables the credential; otherwise a body naming
+a spent allowance (`limit`, `quota`, `credit`, `usage`, `exceeded`) is
+`QuotaExhausted` without a reset hint even if it also names an auth word; a
+body naming only a token
 rejection (`invalid token`, `token expired`, `session expired`,
 `unauthenticated`, `unauthorized`, …) is a refreshable auth failure (refresh
 once, then fatal); any other 403 is a spent weekly/credit plan allowance

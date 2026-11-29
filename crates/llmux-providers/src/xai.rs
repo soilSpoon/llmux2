@@ -30,6 +30,9 @@ const GROK_SUBSCRIPTION_IDENTITY: &[(&str, &str)] = &[
     ("x-grok-client-version", "1.0.46"),
 ];
 const PROXY_ACCOUNT_ACTION: &[&str] = &["suspend", "banned", "terminated", "deactivated"];
+/// Allowance wording outranks token wording: a refresh cannot refill a spent
+/// plan, and a refreshed-then-repeated 403 would disable the credential.
+const PROXY_ALLOWANCE_SPENT: &[&str] = &["limit", "quota", "credit", "usage", "exceeded"];
 const PROXY_TOKEN_REJECTED: &[&str] = &[
     "invalid token",
     "invalid_token",
@@ -81,8 +84,9 @@ fn subscription_proxy(base_url: &Uri) -> bool {
 /// (the official Grok CLI maps its 402 and 403 to "You hit your weekly limit").
 /// That is a plan allowance that refills, so the credential is parked and
 /// recovers on its own instead of being disabled for the process lifetime.
-/// A body that names a token problem refreshes once; one that names an
-/// account action stays fatal so nothing keeps retrying a suspended account.
+/// A body that names an account action stays fatal so nothing keeps retrying
+/// a suspended account; allowance wording parks; a body that names only a
+/// token problem refreshes once.
 fn proxy_forbidden(headers: &HeaderMap, body: Bytes) -> UpstreamError {
     if body.trim_ascii_start().starts_with(b"<") {
         return classify_error(StatusCode::FORBIDDEN, headers, body, SystemTime::now());
@@ -93,6 +97,11 @@ fn proxy_forbidden(headers: &HeaderMap, body: Bytes) -> UpstreamError {
         .any(|marker| text.contains(marker))
     {
         UpstreamError::Auth { refreshable: false }
+    } else if PROXY_ALLOWANCE_SPENT
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        UpstreamError::QuotaExhausted { reset_at: None }
     } else if PROXY_TOKEN_REJECTED
         .iter()
         .any(|marker| text.contains(marker))
@@ -440,10 +449,13 @@ mod tests {
                 r#"{"error":{"message":"You hit your weekly limit."}}"#,
                 r#"{"error":"forbidden"}"#,
                 "",
+                // Allowance wording wins over a broad auth word in the same body.
+                r#"{"error":{"message":"unauthorized: weekly limit exceeded for this plan"}}"#,
+                r#"{"error":{"message":"Unauthorized - credit limit reached"}}"#,
             ] {
                 let err = parsed_error(model, PROXY, 403, body).await;
                 assert!(
-                    matches!(err, UpstreamError::QuotaExhausted { .. }),
+                    matches!(err, UpstreamError::QuotaExhausted { reset_at: None }),
                     "{model} {body:?} -> {err:?}"
                 );
             }
