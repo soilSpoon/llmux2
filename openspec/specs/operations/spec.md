@@ -413,7 +413,12 @@ fall inside the probe's own recorded request windows; (2) a park the gateway
 announced — a 429 with `Retry-After` recorded as `parked_until_ms` in the
 state file; (3) a per-lane budget of `--daily-cap` probes (default 4; 0
 disables) in any rolling 24 hours, spaced 24h/cap apart with five minutes of
-timer slack. A skipped lane SHALL be reported `ok` with `skipped` set to
+timer slack. A lane is the catalog's canonical `root` (the advertised id when
+`root` is absent), so aliases of one route share its budget and buyer
+evidence. Budgets SHALL live in one ledger (`--budget-file`, default
+`probe-budget.json` beside `--state-file`) held under an exclusive lock for
+the run, so the hourly probe and the sweep share one allowance and neither
+counts the other's requests as buyer evidence. A skipped lane SHALL be reported `ok` with `skipped` set to
 `recent_success`, `parked`, or `daily_cap` and the evidence that decided it
 (`last_success_ms`, `parked_until_ms`, or `probes_24h`/`next_allowed_ms`),
 and SHALL send no request. Recent buyer success SHALL also clear the lane's
@@ -433,6 +438,13 @@ WHEN the hourly unit probes an idle lane under the default cap of 4
 THEN the next run within six hours reports `skipped = "daily_cap"` instead of
 probing, and the lane is probed at most four times in any 24 hours.
 
+#### Scenario: The sweep cannot spend what the hourly probe already spent
+
+WHEN the hourly probe spent a lane's slot and the sweep runs with its own
+state file in the same directory
+THEN the sweep reports `skipped = "daily_cap"` for that lane and does not
+treat the hourly probe's logged request as buyer evidence.
+
 #### Scenario: A parked lane waits for its reset
 
 WHEN a probe receives 429 with `Retry-After: 3600`
@@ -451,7 +463,9 @@ mixed node — and commercial, quota-capped, and OmniRoute fallback legs are
 billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
-`free` only when every non-fallback leg is free. Within each emitted model
+`free` only when every non-fallback leg is free. Each `/v1/models` entry
+SHALL also carry `root`, the canonical model name its id (canonical or alias)
+routes to. Within each emitted model
 the importer SHALL order `billing = "free"` legs ahead of billed legs,
 preserving each group's relative order; reviewed placement passes (Morph
 logprobs order, XPLabs free-route placement, Devin paid-last, and reviewed

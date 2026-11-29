@@ -31,12 +31,13 @@ struct Options {
     sweep: bool,
     probe_scarce: bool,
     request_log: PathBuf,
+    budget_file: PathBuf,
     recent_success: Duration,
     daily_cap: u64,
 }
 
 fn usage() -> &'static str {
-    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--recent-success-minutes N] [--daily-cap N]"
+    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N]"
 }
 fn display_args(args: &[OsString]) -> String {
     args.iter()
@@ -47,7 +48,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -69,6 +70,7 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         sweep: false,
         probe_scarce: false,
         request_log: root.join("logs").join("requests.jsonl"),
+        budget_file: PathBuf::new(),
         recent_success: Duration::from_secs(60 * 60),
         daily_cap: 4,
     };
@@ -158,6 +160,7 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                 options.probe_scarce = true;
             }
             "--request-log" => options.request_log = take(&mut index, flag)?.into(),
+            "--budget-file" => options.budget_file = take(&mut index, flag)?.into(),
             "--recent-success-minutes" => {
                 let minutes: u64 = take(&mut index, flag)?
                     .parse()
@@ -177,6 +180,15 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
             }
         }
         index += 1;
+    }
+    if options.budget_file.as_os_str().is_empty() {
+        // Units whose state files share a directory (the hourly probe and the
+        // sweep) share one ledger, so neither can spend the other's budget.
+        options.budget_file = options
+            .state_file
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("probe-budget.json");
     }
     if options.sweep && options.models.is_some() {
         return Err("unrecognized arguments: --sweep cannot be combined with --models".to_string());
@@ -601,6 +613,23 @@ fn spend(lane: Option<&Value>, start: u64, end: u64, retry_after: Option<u64>) -
     lane
 }
 
+/// Exclusive advisory lock on `<ledger>.lock`, released when dropped. Without
+/// it the ledger is still read and written; only concurrent units may race.
+fn lock_ledger(ledger: &std::path::Path) -> Option<fs::File> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let mut path = ledger.as_os_str().to_owned();
+    path.push(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns for the file's lifetime.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0).then_some(file)
+}
+
 fn retry_after(response: &Response) -> Option<u64> {
     if response.status != 429 {
         return None;
@@ -713,6 +742,8 @@ fn run(options: &Options) -> Result<bool> {
     let models = probe(options, verified, "GET", "/v1/models", Some(key), None);
     let mut listed: Vec<String> = Vec::new();
     let mut free: HashSet<String> = HashSet::new();
+    // Advertised spelling -> canonical route (`root`); aliases share a lane.
+    let mut roots: HashMap<String, String> = HashMap::new();
     let mut catalog_valid = false;
     if let Ok(response) = &models {
         if let Ok(value) = serde_json::from_slice::<Value>(&response.body) {
@@ -728,6 +759,10 @@ fn run(options: &Options) -> Result<bool> {
                     .iter()
                     .filter(|m| m["billing"] == "free")
                     .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .collect();
+                roots = data
+                    .iter()
+                    .filter_map(|m| Some((m["id"].as_str()?.into(), m["root"].as_str()?.into())))
                     .collect();
             }
         }
@@ -788,15 +823,21 @@ fn run(options: &Options) -> Result<bool> {
         }
     };
     let mut failures = state["failures"].as_object().cloned().unwrap_or_default();
-    let mut budget = state["budget"].as_object().cloned().unwrap_or_default();
-    let routed = if options.recent_success.is_zero() {
-        HashMap::new()
-    } else {
-        routed_since(
-            &options.request_log,
-            now_ms().saturating_sub(options.recent_success.as_millis() as u64),
-        )
-    };
+    let lane_of = |name: &str| roots.get(name).cloned().unwrap_or_else(|| name.to_string());
+    // Held until the run ends: concurrent units read and write the ledger
+    // in turn instead of overwriting each other's spend.
+    let _ledger_lock = lock_ledger(&options.budget_file);
+    let mut budget: serde_json::Map<String, Value> = fs::read_to_string(&options.budget_file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
+    if !options.recent_success.is_zero() {
+        let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
+        for (name, stamps) in routed_since(&options.request_log, since) {
+            routed.entry(lane_of(&name)).or_default().extend(stamps);
+        }
+    }
     for model in &selected {
         let name = format!("chat:{model}");
         if options.sweep && !free.contains(model) {
@@ -833,8 +874,8 @@ fn run(options: &Options) -> Result<bool> {
         let now = now_ms();
         if let Some(skip) = budget_skip(
             options,
-            budget.get(model).unwrap_or(&Value::Null),
-            routed.get(model),
+            budget.get(&lane_of(model)).unwrap_or(&Value::Null),
+            routed.get(&lane_of(model)),
             now,
         ) {
             if skip["skipped"] == "recent_success" {
@@ -871,12 +912,12 @@ fn run(options: &Options) -> Result<bool> {
             .map(|r| (200..300).contains(&r.status) && usable("chat", &r.body))
             .unwrap_or(false);
         let lane = spend(
-            budget.get(model),
+            budget.get(&lane_of(model)),
             now,
             now_ms(),
             result.as_ref().ok().and_then(retry_after),
         );
-        budget.insert(model.clone(), lane);
+        budget.insert(lane_of(model), lane);
         let entry = entry(&name, start, result, ok, "chat", !explicit);
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
@@ -982,8 +1023,24 @@ fn run(options: &Options) -> Result<bool> {
         state["next"] =
             json!(pending_next.unwrap_or_else(|| { state["next"].as_u64().unwrap_or(0) as usize }));
         state["failures"] = Value::Object(failures);
+        // A cursor that cannot be saved must not hide this run's results:
+        // report it as its own failed check and still print the report.
+        if let Err(error) = atomic_write(
+            &options.state_file,
+            |file| file.write_all(state.to_string().as_bytes()),
+            0o600,
+        ) {
+            checks.push(record(
+                "rotation-state",
+                Instant::now(),
+                Err(Box::new(error)),
+                false,
+            ));
+        }
+    }
+    if !selected.is_empty() {
         // Lanes with no probe in the last day and no pending park carry no
-        // budget, so the state file stays bounded by the catalog.
+        // budget, so the ledger stays bounded by the catalog.
         let horizon = now_ms();
         budget.retain(|_, lane| {
             lane["parked_until_ms"]
@@ -999,16 +1056,13 @@ fn run(options: &Options) -> Result<bool> {
                             .is_some_and(|start| start + DAY_MS > horizon)
                     })
         });
-        state["budget"] = Value::Object(budget);
-        // A cursor that cannot be saved must not hide this run's results:
-        // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(
-            &options.state_file,
-            |file| file.write_all(state.to_string().as_bytes()),
+            &options.budget_file,
+            |file| file.write_all(Value::Object(budget).to_string().as_bytes()),
             0o600,
         ) {
             checks.push(record(
-                "rotation-state",
+                "probe-budget",
                 Instant::now(),
                 Err(Box::new(error)),
                 false,

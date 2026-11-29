@@ -1130,9 +1130,13 @@ fn unsavable_rotation_cursor_still_reports_probe_results() {
     assert_eq!(output.status.code(), Some(1));
     let report = summary(&output);
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 4);
+    // The budget ledger sits next to the state file, so it is unsavable too
+    // and reported the same way.
+    assert_eq!(checks.len(), 5);
     assert_eq!(checks[3]["name"], "rotation-state");
     assert_eq!(checks[3]["ok"], false);
+    assert_eq!(checks[4]["name"], "probe-budget");
+    assert_eq!(checks[4]["ok"], false);
     assert_eq!(checks[2]["ok"], true);
     stop.send(()).unwrap();
 }
@@ -1165,12 +1169,16 @@ fn routed(model: &str, ts_ms: u64) -> Value {
     json!({"ts_ms": ts_ms, "request_id": "r", "model": model, "client_key": "key_buyer",
            "image_count": 0, "attempts": 1, "legs": [], "latency_ms": 5, "outcome": "routed"})
 }
+/// The budget ledger lives next to the state file, shared by every probe unit
+/// whose state file sits in the same directory.
+fn ledger(home: &Home) -> PathBuf {
+    home.0.join("probe-budget.json")
+}
 fn seed_budget(home: &Home, budget: Value) {
-    fs::write(
-        home.state(),
-        json!({"next": 0, "budget": budget}).to_string(),
-    )
-    .unwrap();
+    fs::write(ledger(home), budget.to_string()).unwrap();
+}
+fn read_ledger(home: &Home) -> Value {
+    serde_json::from_str(&fs::read_to_string(ledger(home)).unwrap()).unwrap()
 }
 fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
     report["checks"]
@@ -1362,9 +1370,11 @@ fn the_daily_cap_counts_probes_in_the_last_24_hours() {
     let report = summary(&output);
     assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
     assert_eq!(check(&report, "chat:alpha")["probes_24h"], 4);
-    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
     assert_eq!(
-        state["budget"]["beta"]["probes"].as_array().unwrap().len(),
+        read_ledger(&home)["beta"]["probes"]
+            .as_array()
+            .unwrap()
+            .len(),
         4
     );
     stop.send(()).unwrap();
@@ -1402,4 +1412,92 @@ fn budget_flags_reject_bad_values() {
     ] {
         assert_eq!(home.run(&args).status.code(), Some(2), "{args:?}");
     }
+}
+
+#[test]
+fn the_hourly_probe_and_the_sweep_share_one_budget_ledger() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+    ]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    // A second unit with its own state file in the same directory (the sweep)
+    // sees the first unit's spend.
+    let sweep_state = home.0.join("probe-sweep-state.json");
+    let sweep_state = sweep_state.to_string_lossy().into_owned();
+    let key = home.key().to_string_lossy().into_owned();
+    let sweep = |extra: &[&str]| {
+        let mut args = vec![
+            "--listen",
+            gateway.listen.as_str(),
+            "--key-file",
+            key.as_str(),
+            "--state-file",
+            sweep_state.as_str(),
+            "--models",
+            "alpha",
+        ];
+        args.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_llmux2-probe"))
+            .args(&args)
+            .env("HOME", &home.0)
+            .output()
+            .unwrap()
+    };
+    let output = sweep(&[]);
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "daily_cap"
+    );
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    // The first unit's own request in the gateway log is synthetic traffic,
+    // not buyer evidence for the second unit either.
+    let window = read_ledger(&home)["alpha"]["probes"][0].clone();
+    let middle = (window[0].as_u64().unwrap() + window[1].as_u64().unwrap()) / 2;
+    write_request_log(&home, &[routed("alpha", middle)]);
+    let output = sweep(&["--daily-cap", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn aliases_of_one_route_share_its_budget_and_evidence() {
+    let home = Home::new();
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","billing":"free","root":"alpha"},
+            {"id":"alpha-alias","billing":"free","root":"alpha"},
+            {"id":"beta","billing":"free","root":"beta"},
+            {"id":"beta-alias","billing":"free","root":"beta"}
+        ]}),
+    );
+    // A buyer used beta under its alias spelling.
+    write_request_log(&home, &[routed("beta-alias", now_ms() - 60_000)]);
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog, ok_chat()]);
+    let output = budgeted(
+        &home,
+        &gateway,
+        &["--models", "alpha,alpha-alias,beta,beta-alias"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha-alias")["skipped"], "daily_cap");
+    assert_eq!(check(&report, "chat:beta")["skipped"], "recent_success");
+    assert_eq!(
+        check(&report, "chat:beta-alias")["skipped"],
+        "recent_success"
+    );
+    assert!(read_ledger(&home).get("alpha-alias").is_none());
+    stop.send(()).unwrap();
 }

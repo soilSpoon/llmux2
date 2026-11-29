@@ -230,7 +230,10 @@ lane with a routed buyer request in `logs/requests.jsonl` within the last
 `--recent-success-minutes` (60) is skipped as `recent_success`, a lane the
 gateway answered with 429 + `Retry-After` is skipped as `parked` until that
 reset, and `--daily-cap` (4) limits each lane to that many probes per rolling
-24 hours, spaced 24h/cap apart (`daily_cap`). Skips report `ok` with their
+24 hours, spaced 24h/cap apart (`daily_cap`). Lanes are the catalog's
+canonical `root`, so aliases share one allowance, and the ledger
+(`probe-budget.json` beside the state file) is shared under a lock by the
+hourly probe and the sweep. Skips report `ok` with their
 reason in the JSON. Pass `--daily-cap 0` or `--recent-success-minutes 0` to
 turn a gate off for a deliberate verification run.
 Claude-family models are scarce by policy and are catalog-only by default: the
