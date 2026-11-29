@@ -832,6 +832,29 @@ mod tests {
     }
 
     #[test]
+    fn glm_47_flash_emits_only_when_the_snapshot_allows_it() {
+        let glm = "cfpd/zai-org/glm-4.7-flash";
+        let mut policy = options_policy(None, None);
+        // Without a snapshot the exact mapping is emitted.
+        assert_eq!(
+            policy.model(ModelPolicy::Workers, glm).as_deref(),
+            Ok("@cf/zai-org/glm-4.7-flash")
+        );
+        // A snapshot that omits the id fails closed.
+        policy.workers_models = Some(HashSet::from(["@cf/openai/gpt-oss-20b".to_string()]));
+        assert_eq!(
+            policy.model(ModelPolicy::Workers, glm),
+            Err("mapped model not present in Workers AI model snapshot")
+        );
+        // A snapshot that lists it emits the exact id.
+        policy.workers_models = Some(HashSet::from(["@cf/zai-org/glm-4.7-flash".to_string()]));
+        assert_eq!(
+            policy.model(ModelPolicy::Workers, glm).as_deref(),
+            Ok("@cf/zai-org/glm-4.7-flash")
+        );
+    }
+
+    #[test]
     fn host_extraction_strips_port_userinfo_and_ipv6_brackets() {
         assert_eq!(host("https://example.com:8443/v1"), "example.com");
         assert_eq!(host("http://[2001:db8::1]:8080/v1"), "2001:db8::1");
@@ -904,8 +927,21 @@ mod tests {
                 "{raw}"
             );
         }
-        // Exact-ID boundary: suffixed, nested, case-variant, and truncated
-        // spellings must not reach the shared capped Workers account.
+        // Recognized Cloudflare prefixes, stacked or not, only name the same
+        // Workers model, so they normalize to the exact ID.
+        for raw in [
+            "cfpd/@cf/zai-org/glm-4.7-flash",
+            "@cf/@cf/zai-org/glm-4.7-flash",
+        ] {
+            assert_eq!(
+                workers_model(raw),
+                Some("@cf/zai-org/glm-4.7-flash"),
+                "{raw}"
+            );
+        }
+        // Exact-ID boundary: suffixed, case-variant, and truncated spellings,
+        // and nesting under an unrecognized namespace (`evil/`), must not
+        // reach the shared capped Workers account.
         for raw in [
             "zai-org/glm-4.7-flash-attacker",
             "cfpd/zai-org/glm-4.7-flash-attacker",

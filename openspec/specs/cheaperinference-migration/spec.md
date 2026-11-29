@@ -579,12 +579,22 @@ the omission, including for `@cf/meta/llama-3.2-1b-instruct`.
 
 #### Scenario: GLM-4.7 Flash maps to its exact Workers AI ID
 
-WHEN an opted-in `cfp`, `cfpd`, or plain leg targets `zai-org/glm-4.7-flash`
-THEN it emits the exact `@cf/zai-org/glm-4.7-flash` (a Workers Free model
+WHEN an opted-in Cloudflare leg targets `zai-org/glm-4.7-flash`, spelled
+bare or behind recognized Cloudflare prefixes (`cfp/`, `cfpd/`,
+`cloudflare-playground/`, `@cf/`, including stacked ones such as
+`cfpd/@cf/`, which all name the same Workers model)
+THEN it maps to the exact `@cf/zai-org/glm-4.7-flash` (a Workers Free model
 with no paid-access notice, rated 5,500 / 36,400 neurons per million input /
-output tokens, so `tpd = 6500` stays under the free daily allowance), while
-suffixed, nested-namespace, case-variant, and truncated spellings emit no
-Workers AI deployment.
+output tokens) and emits that deployment only when no `--workers-ai-models`
+snapshot is given or the snapshot lists the id — a snapshot without it fails
+the mapping with `mapped model not present in Workers AI model snapshot` and
+no deployment is emitted; suffixed, case-variant, and truncated spellings,
+and spellings nested under an unrecognized namespace (`evil/`), map to no
+Workers AI model. This model does not change the free-allowance bound: the
+shared `tpd = 6500` caps estimated input only, and the next scenario's
+5x-output assumption still holds under the costliest allowed model
+(`@cf/qwen/qwen3.8-27b`); GLM-4.7 Flash's own worst case is about 1,219
+neurons per day.
 
 #### Scenario: Workers AI quota is not a spending guarantee
 
