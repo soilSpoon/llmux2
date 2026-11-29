@@ -784,12 +784,21 @@ mod tests {
             ),
             UpstreamError::RateLimited { retry_after: None }
         ));
-        assert!(matches!(
-            stream_error(&json!({"code":"server_error"}), &no_headers, now, now),
-            UpstreamError::Server {
-                status: StatusCode::BAD_GATEWAY
-            }
-        ));
+        let error = stream_error(
+            &json!({"code":"server_error","message":"upstream failed"}),
+            &no_headers,
+            now,
+            now,
+        );
+        let UpstreamError::Server { status, body } = error else {
+            panic!("non-quota stream error was not a server error");
+        };
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":{"code":"server_error","message":"upstream failed"}}),
+            "the upstream-owned error text must survive stream classification"
+        );
     }
 
     #[test]

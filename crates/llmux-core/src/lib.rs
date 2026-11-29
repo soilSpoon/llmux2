@@ -1740,6 +1740,7 @@ impl Executor {
             }
             _ => Err(GatewayError::Client(UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             })),
         };
         response

@@ -1091,7 +1091,7 @@ fn classify_error_details(
                 reset_at: quota_reset(now, false, false, wait_raw),
             }
         }
-        403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server { status },
+        403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server { status, body },
         403 => UpstreamError::Auth { refreshable: false },
         408 => UpstreamError::Timeout,
         400 if message.contains("pass a valid api key")
@@ -1110,7 +1110,7 @@ fn classify_error_details(
             UpstreamError::ContextLength
         }
         _ if is_model_not_found(status, details) => UpstreamError::ModelNotFound { status, body },
-        500..=599 => UpstreamError::Server { status },
+        500..=599 => UpstreamError::Server { status, body },
         400..=499 => UpstreamError::BadRequest { status, body },
         _ => bad_gateway(),
     }
@@ -1358,6 +1358,7 @@ fn explicit_error_status(error: &serde_json::Value) -> Option<StatusCode> {
 pub(crate) fn bad_gateway() -> UpstreamError {
     UpstreamError::Server {
         status: StatusCode::BAD_GATEWAY,
+        body: Bytes::new(),
     }
 }
 
@@ -1673,7 +1674,7 @@ mod tests {
         ] {
             assert!(matches!(
                 classify(403, body),
-                UpstreamError::Server { status } if status == StatusCode::FORBIDDEN
+                UpstreamError::Server { status, .. } if status == StatusCode::FORBIDDEN
             ));
         }
         for body in [r#"{"error":{"message":"forbidden"}}"#, "Forbidden", ""] {
@@ -1769,7 +1770,7 @@ mod tests {
             ));
             for status in [500, 503, 529, 599] {
                 assert!(
-                    matches!(classify(status, body), UpstreamError::Server { status: s } if s.as_u16() == status)
+                    matches!(classify(status, body), UpstreamError::Server { status: s, .. } if s.as_u16() == status)
                 );
             }
             for status in [400, 404, 413, 422] {
@@ -1780,7 +1781,8 @@ mod tests {
             assert!(matches!(
                 classify(302, body),
                 UpstreamError::Server {
-                    status: StatusCode::BAD_GATEWAY
+                    status: StatusCode::BAD_GATEWAY,
+                    ..
                 }
             ));
         }
@@ -2607,7 +2609,8 @@ mod tests {
             )
             .unwrap(),
             UpstreamError::Server {
-                status: StatusCode::BAD_GATEWAY
+                status: StatusCode::BAD_GATEWAY,
+                ..
             }
         ));
         assert!(matches!(

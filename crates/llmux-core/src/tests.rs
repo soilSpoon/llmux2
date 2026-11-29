@@ -988,6 +988,7 @@ async fn transient_errors_fall_back() {
     for error in [
         UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         },
         UpstreamError::Timeout,
         UpstreamError::Connect,
@@ -1006,6 +1007,7 @@ async fn exhausted_transient_errors_return_last_error() {
         vec![
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             },
             UpstreamError::Connect,
             UpstreamError::Timeout,
@@ -3857,6 +3859,7 @@ async fn deployment_stats_count_outgoing_handoffs() {
         vec![
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             },
             UpstreamError::RateLimited {
                 retry_after: Some(Duration::from_secs(1)),

@@ -222,7 +222,9 @@ impl AccountTrip {
             return false;
         }
         if let Some(
-            UpstreamError::BadRequest { body, .. } | UpstreamError::ModelNotFound { body, .. },
+            UpstreamError::BadRequest { body, .. }
+            | UpstreamError::ModelNotFound { body, .. }
+            | UpstreamError::Server { body, .. },
         ) = error
         {
             if account_warning(body) {
@@ -335,5 +337,29 @@ mod tests {
         ] {
             assert!(!account_warning(echoed), "{}", String::from_utf8_lossy(echoed));
         }
+    }
+
+    #[test]
+    fn server_error_bodies_are_scanned_without_turning_every_server_error_into_a_trip() {
+        use bytes::Bytes;
+        use http::StatusCode;
+
+        let warning = UpstreamError::Server {
+            status: StatusCode::BAD_GATEWAY,
+            body: Bytes::from_static(
+                br#"{"error":{"code":"invalid_request_error","message":"Account suspended by upstream policy enforcement"}}"#,
+            ),
+        };
+        let (trip, disabled) = (account(), AtomicBool::new(false));
+        trip.observe(&disabled, Some(&warning), false, None);
+        assert!(trip.is_tripped() && disabled.load(Ordering::Relaxed));
+
+        let ordinary = UpstreamError::Server {
+            status: StatusCode::BAD_GATEWAY,
+            body: Bytes::from_static(br#"{"error":{"message":"upstream exploded"}}"#),
+        };
+        let (trip, disabled) = (account(), AtomicBool::new(false));
+        trip.observe(&disabled, Some(&ordinary), false, None);
+        assert!(!trip.is_tripped() && !disabled.load(Ordering::Relaxed));
     }
 }
