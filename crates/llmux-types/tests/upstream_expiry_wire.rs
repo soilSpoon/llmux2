@@ -1303,6 +1303,112 @@ fn later_pr_legacy_exclusions_root_is_directly_rejected() {
 }
 
 #[test]
+fn malformed_unicode_timestamp_rejects_without_panicking() {
+    let mut timestamp = "0".repeat(18);
+    timestamp.push('é');
+    while timestamp.len() < 29 {
+        timestamp.push('0');
+    }
+    timestamp.push('Z');
+    assert_eq!(
+        timestamp.len(),
+        30,
+        "byte 19 is inside the Unicode character"
+    );
+
+    let mut record = regeneration_record();
+    record["started_at"] = json!(timestamp);
+    let input = text(&record);
+    let outcome = std::panic::catch_unwind(|| parse_regeneration_evidence_record(&input));
+    assert!(
+        matches!(outcome, Ok(Err(_))),
+        "a malformed timestamp must reject as data, not panic or parse"
+    );
+}
+
+#[test]
+fn deeply_nested_json_rejects_without_scanner_recursion_overflow() {
+    let depth = 100_000;
+    let input = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    assert!(
+        parse_regeneration_evidence_record(&input).is_err(),
+        "deeply nested input must be rejected before recursive scanner stack exhaustion"
+    );
+}
+
+#[test]
+fn artifact_wire_shapes_are_not_normalized_before_hashing() {
+    let object_record = regeneration_record();
+    let positional_record = json!([
+        object_record["schema_version"].clone(),
+        object_record["artifact_seq"].clone(),
+        object_record["log_epoch"].clone(),
+        object_record["previous_record_sha256"].clone(),
+        object_record["record_sha256"].clone(),
+        object_record["continuity_reinitialization"].clone(),
+        object_record["import_run_id"].clone(),
+        object_record["started_at"].clone(),
+        object_record["finished_at"].clone(),
+        object_record["input_inventory_generation"].clone(),
+        object_record["input_inventory_sha256"].clone(),
+        object_record["config_generation"].clone(),
+        object_record["config_sha256"].clone(),
+        object_record["fingerprint_algorithm"].clone(),
+        object_record["status"].clone(),
+        object_record["failure_coverage"].clone(),
+        object_record["rows"].clone(),
+    ]);
+    assert!(
+        parse_regeneration_evidence_record(&text(&positional_record)).is_err(),
+        "a positional array must not normalize to the object-shaped evidence record covered by the same hash"
+    );
+
+    let mut unit_object_record = regeneration_record();
+    unit_object_record["fingerprint_algorithm"] = json!({"v1":null});
+    assert!(
+        parse_regeneration_evidence_record(&text(&unit_object_record)).is_err(),
+        "an object-wrapped unit enum must not normalize to the canonical string covered by the same hash"
+    );
+}
+
+#[test]
+fn zero_port_endpoints_reject_in_inventory_and_evidence_rows() {
+    let inventory = mutated(
+        signed_inventory(),
+        &["bindings", "0", "value", "endpoint", "port"],
+        |v| *v = json!(0),
+    );
+    assert!(
+        parse_signed_inventory_pr1(&text(&inventory)).is_err(),
+        "inventory endpoints reject port zero"
+    );
+
+    let mut record = regeneration_record();
+    record["rows"][0]["upstream_ref"]["identity"]["endpoint"]["port"] = json!(0);
+    let record = refresh_record_hash(record);
+    assert!(
+        parse_regeneration_evidence_record(&text(&record)).is_err(),
+        "evidence-row endpoints reject port zero"
+    );
+}
+
+#[test]
+fn scope_resolution_shared_keys_must_match_source_when_source_carries_key() {
+    let target = json!({"tag":"provider_account","payload":{"upstream_account_key":"acct-2"}});
+    let mut edge = scope_resolution();
+    edge["from"] = subject();
+    edge["to"] = target.clone();
+    edge["evidence"]["from_subject"] = subject();
+    edge["evidence"]["to_subject"] = target;
+    edge["evidence"]["shared_account_key"] = json!("acct-2");
+    let inventory = inventory_with_scope_resolutions(vec![edge]);
+    assert!(
+        parse_signed_inventory_pr1(&text(&inventory)).is_err(),
+        "a shared account key belonging only to the target cannot resolve a different source account"
+    );
+}
+
+#[test]
 fn generated_inventory_rows_have_consistent_columns() {
     let checked_in = include_str!("upstream_expiry_wire_inventory.tsv");
     for line in checked_in

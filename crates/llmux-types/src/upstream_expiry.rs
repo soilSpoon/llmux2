@@ -10,6 +10,7 @@ use std::{cmp::Ordering, collections::BTreeMap, error::Error, fmt};
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const SIGNATURE_DOMAIN: &[u8] = b"LLMUX2_INVENTORY_SIGNATURE_V1\0";
+const MAX_JSON_NESTING_DEPTH: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireError(String);
@@ -299,7 +300,7 @@ fn valid_timestamp(value: &str) -> bool {
     fn leap(year: u32) -> bool {
         year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
     }
-    if value.len() != 30 || !value.ends_with('Z') || &value[19..20] != "." {
+    if value.len() != 30 || !value.ends_with('Z') || value.as_bytes()[19] != b'.' {
         return false;
     }
     if !digits(value, 0..4)
@@ -706,13 +707,42 @@ tagged_enum_impl!(CapacitySubject,
     }
 );
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct EndpointKey {
     pub scheme: Https,
     pub host: LowercaseHostname,
     pub port: u16,
     pub base_path: NormalizedPath,
+}
+
+impl<'de> Deserialize<'de> for EndpointKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Repr {
+            scheme: Https,
+            host: LowercaseHostname,
+            port: u16,
+            base_path: NormalizedPath,
+        }
+        let Repr {
+            scheme,
+            host,
+            port,
+            base_path,
+        } = Repr::deserialize(deserializer)?;
+        let endpoint = Self {
+            scheme,
+            host,
+            port,
+            base_path,
+        };
+        endpoint.validate().map_err(serde::de::Error::custom)?;
+        Ok(endpoint)
+    }
 }
 
 impl WireValidate for EndpointKey {
@@ -869,6 +899,45 @@ impl WireValidate for ScopeResolution {
             return Err(WireError::new(
                 "resolution evidence confidence cannot create an edge",
             ));
+        }
+        match &self.from {
+            CapacitySubject::ProviderAccount(payload) => {
+                if self
+                    .evidence
+                    .shared_account_key
+                    .as_ref()
+                    .is_some_and(|shared| shared != &payload.upstream_account_key)
+                {
+                    return Err(WireError::new(
+                        "provider-account source conflicts with the shared account key",
+                    ));
+                }
+            }
+            CapacitySubject::ProviderQuotaScope(payload) => {
+                if self
+                    .evidence
+                    .shared_quota_scope_key
+                    .as_ref()
+                    .is_some_and(|shared| shared != &payload.quota_scope_key)
+                {
+                    return Err(WireError::new(
+                        "provider-quota-scope source conflicts with the shared quota key",
+                    ));
+                }
+                if let Some(account_key) = &payload.upstream_account_key {
+                    if self
+                        .evidence
+                        .shared_account_key
+                        .as_ref()
+                        .is_some_and(|shared| shared != account_key)
+                    {
+                        return Err(WireError::new(
+                            "provider-quota-scope source carries a conflicting account key",
+                        ));
+                    }
+                }
+            }
+            CapacitySubject::AnonymousNetwork(_) | CapacitySubject::UnknownKeyed(_) => {}
         }
         match &self.to {
             CapacitySubject::ProviderAccount(payload) => {
@@ -2282,14 +2351,21 @@ pub struct DeploymentFact {
 
 fn parse_wire<T>(input: &str, surface: &str) -> Result<T, WireError>
 where
-    T: DeserializeOwned + WireValidate,
+    T: DeserializeOwned + WireValidate + Serialize,
 {
     reject_duplicate_object_members(input)?;
     let value: Value = serde_json::from_str(input)
         .map_err(|error| WireError::new(format!("invalid JSON: {error}")))?;
     validate_json_numbers(&value)?;
-    let parsed: T = serde_json::from_value(value)
+    let parsed: T = serde_json::from_value(value.clone())
         .map_err(|error| WireError::new(format!("invalid {surface}: {error}")))?;
+    let normalized = serde_json::to_value(&parsed)
+        .map_err(|error| WireError::new(format!("cannot normalize {surface}: {error}")))?;
+    if normalized != value {
+        return Err(WireError::new(format!(
+            "noncanonical {surface} wire representation"
+        )));
+    }
     parsed.validate()?;
     Ok(parsed)
 }
@@ -2376,11 +2452,14 @@ fn reject_duplicate_object_members(input: &str) -> Result<(), WireError> {
             }
             Err(WireError::new("unterminated string"))
         }
-        fn value(&mut self) -> Result<(), WireError> {
+        fn value(&mut self, depth: usize) -> Result<(), WireError> {
+            if depth > MAX_JSON_NESTING_DEPTH {
+                return Err(WireError::new("JSON nesting depth exceeds parser boundary"));
+            }
             self.ws();
             match self.bytes.get(self.pos).copied() {
-                Some(b'{') => self.object(),
-                Some(b'[') => self.array(),
+                Some(b'{') => self.object(depth),
+                Some(b'[') => self.array(depth),
                 Some(b'"') => self.string_token().map(|_| ()),
                 Some(b't') => self.literal("true"),
                 Some(b'f') => self.literal("false"),
@@ -2405,7 +2484,7 @@ fn reject_duplicate_object_members(input: &str) -> Result<(), WireError> {
             }
             Ok(())
         }
-        fn array(&mut self) -> Result<(), WireError> {
+        fn array(&mut self, depth: usize) -> Result<(), WireError> {
             self.expect(b'[')?;
             self.ws();
             if self.bytes.get(self.pos) == Some(&b']') {
@@ -2413,7 +2492,7 @@ fn reject_duplicate_object_members(input: &str) -> Result<(), WireError> {
                 return Ok(());
             }
             loop {
-                self.value()?;
+                self.value(depth + 1)?;
                 self.ws();
                 match self.bytes.get(self.pos).copied() {
                     Some(b',') => self.pos += 1,
@@ -2425,7 +2504,7 @@ fn reject_duplicate_object_members(input: &str) -> Result<(), WireError> {
                 }
             }
         }
-        fn object(&mut self) -> Result<(), WireError> {
+        fn object(&mut self, depth: usize) -> Result<(), WireError> {
             self.expect(b'{')?;
             let mut keys = std::collections::HashSet::new();
             self.ws();
@@ -2441,7 +2520,7 @@ fn reject_duplicate_object_members(input: &str) -> Result<(), WireError> {
                     return Err(WireError::new("duplicate decoded object member"));
                 }
                 self.expect(b':')?;
-                self.value()?;
+                self.value(depth + 1)?;
                 self.ws();
                 match self.bytes.get(self.pos).copied() {
                     Some(b',') => self.pos += 1,
@@ -2459,7 +2538,7 @@ fn reject_duplicate_object_members(input: &str) -> Result<(), WireError> {
         input,
         pos: 0,
     };
-    scanner.value()?;
+    scanner.value(0)?;
     scanner.ws();
     if scanner.pos == input.len() {
         Ok(())
