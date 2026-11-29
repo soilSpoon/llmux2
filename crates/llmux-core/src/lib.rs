@@ -751,8 +751,12 @@ impl Executor {
             for &idx in &model.deployments {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
+                // Legs routing can never use for this request do not define
+                // its context limit: a parked leg, or a billed leg under
+                // free-only (truncating would not make either usable).
                 if binding.disabled.load(Ordering::Relaxed)
                     || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || (req.free_only && dep.billing == Billing::Billed)
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)

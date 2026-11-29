@@ -748,6 +748,68 @@ priority = 2
         .expect("a reload that adds a guard is polled without waiting a full period");
     }
 
+    #[tokio::test]
+    async fn free_only_request_on_a_parked_free_leg_waits_for_the_reset() {
+        // The free leg fits but is parked; the only other leg is billed and
+        // smaller. Free-only routing can never use it, so it must not turn
+        // the park into a context error.
+        let config = config_for("https://usage.example/api/v1/account/usage", None).replace(
+            "upstream_model = \"morph-kimik31\"\npriority = 0",
+            "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000",
+        ).replace(
+            "upstream_model = \"morph/morph-kimik31\"\npriority = 1",
+            "upstream_model = \"morph/morph-kimik31\"\npriority = 1\nmax_context = 1000",
+        ).replace(
+            "upstream_model = \"other\"\npriority = 2",
+            "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
+        );
+        let state = app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin())
+            .await
+            .unwrap()
+            .1;
+        let active = state.active.load_full();
+        let guard = BudgetGuard {
+            id: "g".into(),
+            credential: "morph".into(),
+            deployments: Box::new([]),
+            usage_url: "https://usage.example/u".parse().unwrap(),
+            usage_format: llmux_config::UsageFormat::Morph,
+            internal_budget_usd: 1.0,
+            external_models: Box::new([]),
+            prices: HashMap::new(),
+            poll_interval: Duration::from_secs(600),
+        };
+        active
+            .executor
+            .park_budget_guard(&guard, SystemTime::now() + Duration::from_secs(3600));
+        let result = active
+            .executor
+            .execute(llmux_types::GatewayRequest {
+                format: llmux_types::InboundFormat::OpenAiChat,
+                model: "kimi".into(),
+                stream: false,
+                body: Bytes::from_static(b"{}"),
+                anthropic_headers: http::HeaderMap::new(),
+                est_input_tokens: 5000,
+                max_output_tokens: None,
+                context_overflow: None,
+                request_id: llmux_types::RequestId("free-only".into()),
+                end_user: None,
+                client_key: None,
+                image_count: 0,
+                free_only: true,
+            })
+            .await;
+        match result {
+            Err(llmux_core::GatewayError::AllCandidatesExhausted {
+                attempts: 0,
+                retry_after: Some(wait),
+            }) => assert!(wait > Duration::from_secs(3590), "{wait:?}"),
+            Err(other) => panic!("expected exhaustion with the park reset, got {other:?}"),
+            Ok(_) => panic!("expected exhaustion with the park reset, got a response"),
+        }
+    }
+
     #[test]
     fn report_lines_name_the_decision_and_never_the_key() {
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
