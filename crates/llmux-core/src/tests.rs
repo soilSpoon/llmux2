@@ -2165,6 +2165,83 @@ async fn observed_budget_is_shared_by_siblings_on_one_upstream_route() {
     assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep2"]);
 }
 
+fn anonymous_route_leg(idx: u32, authorization: &'static str, rpm: u32) -> Deployment {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static(authorization),
+    );
+    Deployment {
+        headers,
+        fallback: false,
+        idx: DeploymentIdx(idx),
+        id: format!("dep{idx}").into(),
+        provider: ProviderKind("fake".into()),
+        credential: "".into(),
+        base_url: "http://upstream.test/v1".parse().unwrap(),
+        upstream_model: "upstream".into(),
+        strip_request_fields: Box::default(),
+        priority: 0,
+        quota: llmux_types::QuotaSpec {
+            rpm: Some(rpm),
+            ..Default::default()
+        },
+        shared_quota: None,
+        timeout: Duration::from_secs(1),
+        max_context: None,
+        nonstream_max_output_tokens: None,
+        expires_at: None,
+        priority_boost: None,
+        priority_boost_until: None,
+        billing: Billing::Billed,
+    }
+}
+
+/// Without a named credential, static headers are what pick the upstream
+/// account: legs that authenticate as different accounts keep separate
+/// observed budgets, while legs with the same headers share one.
+#[test]
+fn observed_budget_is_not_shared_across_static_auth_accounts() {
+    let deps = [
+        anonymous_route_leg(0, "Bearer account-one", 10),
+        anonymous_route_leg(1, "Bearer account-two", 20),
+        anonymous_route_leg(2, "Bearer account-one", 30),
+    ];
+    let (mut shared, mut caps, mut local, mut slots) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let limits: Vec<_> = deps
+        .iter()
+        .map(|dep| {
+            Executor::shared_limits(
+                &mut shared,
+                &mut caps,
+                &mut local,
+                &mut slots,
+                &HashMap::new(),
+                &HashMap::new(),
+                dep,
+            )
+        })
+        .collect();
+    limits[0].observe_window(
+        LimitObservation {
+            remaining_requests: Some(0),
+            reset_requests: Some(Duration::from_secs(60)),
+            ..LimitObservation::default()
+        },
+        Duration::from_secs(86_400),
+    );
+    let now = Instant::now();
+    assert!(
+        limits[1].observed_window(now).is_none(),
+        "another account's report must not spend this account's budget"
+    );
+    assert!(
+        limits[2].observed_window(now).is_some(),
+        "the same account on a quota variant shares the route's budget"
+    );
+}
+
 /// A catch-all leg forwards whatever model the client named, and each
 /// upstream model can have its own budget: one model's reported budget must
 /// not block the others on the same leg.

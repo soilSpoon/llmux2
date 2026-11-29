@@ -203,8 +203,8 @@ THEN new requests are routed elsewhere before a 429 occurs.
 
 WHEN a successful response reports `remaining` requests together with a reset
 THEN the gateway records that window for the upstream route (provider,
-credential, base URL and upstream model — shared by deployments that differ
-only in configured quota bindings), counts each later upstream send it admits
+credential, static headers, base URL and upstream model — shared by
+deployments that differ only in configured quota bindings), counts each later upstream send it admits
 on that route against it,
 and skips the deployment with skip reason `observed_quota` once the
 admissions reach the reported remaining count, until the reported reset

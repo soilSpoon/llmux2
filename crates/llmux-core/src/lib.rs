@@ -332,11 +332,14 @@ impl Executor {
         if let Some(family) = shared_group {
             windows.extend(family);
         }
-        // The provider reports its budget per upstream route; config
-        // variants of the route (quota, shared_quota) draw on one window.
+        // The provider reports its budget per upstream account and model;
+        // config variants of the route (quota, shared_quota) draw on one
+        // window. Static headers are part of the identity because, without
+        // a named credential, they are what selects the upstream account.
         let same_upstream_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
+                && other.headers == dep.headers
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
         };
