@@ -934,8 +934,13 @@ mod tests {
             }
         };
         assert!(
-            matches!(error, UpstreamError::RateLimited { retry_after: None }),
-            "an expired window was restarted: {error:?}"
+            matches!(
+                error,
+                UpstreamError::RateLimited {
+                    retry_after: Some(wait)
+                } if wait.is_zero()
+            ),
+            "an expired window was restarted or became a backoff: {error:?}"
         );
     }
 }

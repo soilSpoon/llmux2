@@ -311,6 +311,15 @@ async fn owned_subscription_legs_serve_only_opted_in_free_only_keys() {
         StatusCode::OK
     );
     assert_eq!(seen(&state), ["claude-opus-5-5-low"]);
+
+    // A plain key may spend the owner's own subscription without an opt-in: an
+    // owned leg is not free capacity, and a plain key may already use billed
+    // legs. The opt-in exists to widen a *free-only* key, not to gate the
+    // owner's own key.
+    assert_eq!(
+        chat(&gateway, "owner-key", "claude-opus-5.5", false).await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

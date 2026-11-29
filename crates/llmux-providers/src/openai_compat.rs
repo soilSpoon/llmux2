@@ -910,10 +910,10 @@ fn classify_error_details(
     let elapsed = now.duration_since(hint_now).unwrap_or_default();
     let header_wait = |wait: Option<Duration>| match late {
         // An absolute value parsed against `hint_now` is the same instant it
-        // names, so subtracting the elapsed time leaves the true remainder.
-        Some(_) => wait
-            .and_then(|wait| wait.checked_sub(elapsed))
-            .filter(|left| !left.is_zero()),
+        // names, so subtracting the elapsed time leaves the true remainder. A
+        // window that already ended leaves zero: the leg is free to retry now,
+        // not unknown, which would start a fresh backoff.
+        Some(_) => wait.map(|wait| wait.saturating_sub(elapsed)),
         None => wait,
     };
     let code = details
@@ -2690,12 +2690,13 @@ mod tests {
             wait >= Duration::from_secs(28) && wait <= Duration::from_secs(30),
             "absolute reset hint lost: {wait:?}"
         );
-        // A window that already ended is not restarted.
+        // A window that already ended is not restarted and does not become a
+        // fresh strike backoff: nothing is left to wait for.
         let mut expired = HeaderMap::new();
         expired.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         assert_eq!(
             late_error_wait(expired, now - Duration::from_secs(65)).await,
-            None
+            Some(Duration::ZERO)
         );
     }
 
