@@ -32,6 +32,7 @@ use llmux_providers::{
     DevinAcpConfig, Freebuff, NoAuthSource, OpenAiCompat, OpenAiResponses, OpenCode,
     RequestMetadata, StaticKey, Xai,
 };
+use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
     provider, AcpAgentSpec, Billing, ContextOverflow, CredentialSource, GatewayRequest,
     GatewayResponse, InboundFormat, ProviderRegistry, RequestId, SpoolStore, TrafficClass,
@@ -39,7 +40,13 @@ use llmux_types::{
 };
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, convert::Infallible, error::Error, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    error::Error,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use subtle::ConstantTimeEq;
 
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-llmux-deployment");
@@ -115,6 +122,7 @@ pub fn validate_startup(mut config: RuntimeConfig) -> Result<(), Box<dyn Error +
         .keys()
         .chain(config.oauth.keys())
         .chain(config.nous.keys())
+        .chain(config.dahl.keys())
         .chain(config.acp_agents.keys())
         .cloned()
         .collect();
@@ -206,6 +214,7 @@ async fn build(
             .keys()
             .chain(config.oauth.keys())
             .chain(config.nous.keys())
+            .chain(config.dahl.keys())
             .chain(config.acp_agents.keys())
             .cloned()
             .collect(),
@@ -244,6 +253,22 @@ async fn build(
         nous.refresh_skew = credential.refresh_skew;
         nous.request_timeout = credential.request_timeout;
         sources.insert(id, Arc::new(NousPortalSource::start(nous).await?));
+    }
+    for (id, credential) in std::mem::take(&mut config.dahl) {
+        sources.insert(
+            id,
+            Arc::new(
+                DahlCredentialSource::start(DahlConfig {
+                    base_url: credential.base_url,
+                    fingerprint: credential.fingerprint,
+                    state_path: credential.state_path,
+                    allocation_tokens: credential.allocation_tokens,
+                    allocate_entire_pool: credential.allocate_entire_pool,
+                    request_timeout: credential.request_timeout,
+                })
+                .await?,
+            ),
+        );
     }
     // acp_agent credentials name a local child process, not remote auth; the
     // executor still requires a source per referenced credential id.
@@ -371,7 +396,13 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 }
                 _ => "billed",
             };
-            json!({"id": id, "object": "model", "created": 0, "owned_by": "llmux2", "billing": billing})
+            let mut entry = json!({"id": id, "object": "model", "created": 0, "owned_by": "llmux2", "billing": billing});
+            // `root` (OpenAI's base-model field) names the canonical model an
+            // alias routes to, so clients can tell spellings of one route apart.
+            if let Some(&index) = active.config.model_names.get(id) {
+                entry["root"] = json!(active.config.models[index].name.as_ref());
+            }
+            entry
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
@@ -690,6 +721,26 @@ async fn route_request(
             client_key: Some(client_key.fingerprint.clone()),
         }
     };
+
+    // A free-only key is offered only models with capacity it may use: a name
+    // with no free leg the config keeps eligible — or no owned-subscription leg
+    // when the key opted into them — is unknown to it, matching `/v1/models`,
+    // instead of a retryable 429 a buyer keeps sweeping. The refusal is still
+    // logged so unserved demand stays visible.
+    if key_policy.is_some_and(|p| p.free_only)
+        && !active.config.has_structural_offered_leg(
+            &model,
+            SystemTime::now(),
+            |id| active.executor.credential_admin_enabled(id),
+            owned_subscription,
+        )
+    {
+        let error = GatewayError::UnknownModel;
+        active
+            .executor
+            .record_refusal(&request(Bytes::new(), prompt_bytes), &error);
+        return gateway_error(error);
+    }
 
     let mut dropped = 0;
     let mut result = active
