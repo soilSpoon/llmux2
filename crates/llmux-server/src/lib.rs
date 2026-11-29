@@ -335,7 +335,13 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 }
                 _ => "billed",
             };
-            json!({"id": id, "object": "model", "created": 0, "owned_by": "llmux2", "billing": billing})
+            let mut entry = json!({"id": id, "object": "model", "created": 0, "owned_by": "llmux2", "billing": billing});
+            // `root` (OpenAI's base-model field) names the canonical model an
+            // alias routes to, so clients can tell spellings of one route apart.
+            if let Some(&index) = active.config.model_names.get(id) {
+                entry["root"] = json!(active.config.models[index].name.as_ref());
+            }
+            entry
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
