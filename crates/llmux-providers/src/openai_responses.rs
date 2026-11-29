@@ -351,6 +351,8 @@ fn stream_error(value: &Value) -> UpstreamError {
         .or_else(|| value.get("error"))
         .unwrap_or(value);
     let code = error["code"].as_str().unwrap_or("");
+    // The Codex backend may name a spent plan window in `type` alone.
+    let usage_limit = [code, error["type"].as_str().unwrap_or("")].contains(&"usage_limit_reached");
     if matches!(
         code,
         "subscription_sharing_usage_limit_exceeded" | "subscription_sharing_usage_unavailable"
@@ -359,10 +361,7 @@ fn stream_error(value: &Value) -> UpstreamError {
     }
     // `usage_limit_reached` is the Codex backend's spent plan window; as a
     // 429 the shared classifier parks it until its `resets_at`.
-    let status = if matches!(
-        code,
-        "rate_limit_exceeded" | "insufficient_quota" | "usage_limit_reached"
-    ) {
+    let status = if usage_limit || matches!(code, "rate_limit_exceeded" | "insufficient_quota") {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         StatusCode::BAD_GATEWAY

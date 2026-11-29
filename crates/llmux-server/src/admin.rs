@@ -142,7 +142,7 @@ async fn set_disabled(
     if !body.disabled && active.executor.credential_tripped(&id) {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error":{"message":"Credential is closed by an account trip; remove its trip file to reopen it","type":"invalid_request_error","param":null,"code":"credential_tripped"}})),
+            Json(json!({"error":{"message":"Credential is closed by an account trip; remove its trip file, then reload or restart the gateway to reopen it","type":"invalid_request_error","param":null,"code":"credential_tripped"}})),
         )
             .into_response();
     }

@@ -607,9 +607,8 @@ impl Executor {
             _ => None,
         };
         // An expired deployment's auth failure says nothing about the account.
-        let auth_fatal = outcome == Outcome::AuthFatal
-            && dep.expires_at.is_none_or(|end| SystemTime::now() < end);
-        if trip.observe(&binding.disabled, error, auth_fatal) {
+        let auth_fatal = outcome == Outcome::AuthFatal;
+        if trip.observe(&binding.disabled, error, auth_fatal, dep.expires_at) {
             park_account(&binding.limits, &binding.key_peers);
         }
     }
@@ -1454,7 +1453,7 @@ impl Executor {
                         binding
                             .trip
                             .clone()
-                            .map(|trip| (trip, binding.disabled.clone())),
+                            .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
                     )),
                     move |state| async move {
                         let (mut events, stats, limits, key_peers, mut idle, trip) = state?;
@@ -1499,10 +1498,10 @@ impl Executor {
                         }
                         // A committed stream's failure still speaks about an
                         // owned subscription's account.
-                        if let Some((trip, disabled)) = &trip {
+                        if let Some((trip, disabled, expires_at)) = &trip {
                             let auth_fatal =
                                 matches!(error, UpstreamError::Auth { refreshable: false });
-                            if trip.observe(disabled, Some(&error), auth_fatal) {
+                            if trip.observe(disabled, Some(&error), auth_fatal, *expires_at) {
                                 park_account(&limits, &key_peers);
                             }
                         }

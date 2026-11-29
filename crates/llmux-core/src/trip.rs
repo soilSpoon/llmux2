@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::time::Instant;
 
@@ -60,7 +60,10 @@ impl AccountTrip {
         Self {
             credential,
             file: guard.trip_file.clone(),
-            tripped: AtomicBool::new(false),
+            // A trip found at load latches for this executor's lifetime:
+            // startup never built a usable credential source for it, so
+            // only a reload or restart (with the marker gone) reopens it.
+            tripped: AtomicBool::new(guard.tripped()),
             threshold: guard.trip_429s as usize,
             rate_limits: Mutex::default(),
         }
@@ -87,9 +90,12 @@ impl AccountTrip {
         disabled: &AtomicBool,
         error: Option<&UpstreamError>,
         auth_fatal: bool,
+        expires_at: Option<SystemTime>,
     ) -> bool {
-        if auth_fatal {
-            self.trip(disabled, "auth_fatal");
+        // An expired deployment's auth failure says nothing about the
+        // account, inside a committed stream or not.
+        if auth_fatal && expires_at.is_none_or(|end| SystemTime::now() < end) {
+            self.trip(disabled, "auth_failure");
             return false;
         }
         if let Some(

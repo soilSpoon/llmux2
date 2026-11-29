@@ -210,9 +210,13 @@ stop all traffic to it. On any deployment whose credential has a
   `unusual activity`, case-insensitive). The credential SHALL be disabled at
   once, and when the guard names a `trip_file` the gateway SHALL write it
   with the credential id, a fixed reason label, and a timestamp, never
-  upstream text or credential material. While that file exists the credential
-  SHALL start disabled on every config load, so a reload, restart, or slot
-  swap does not reopen it; removing the file is the only way back.
+  upstream text or credential material; the label SHALL be `auth_failure` or
+  `account_warning`. While that file exists the credential SHALL start
+  disabled on every config load, so a reload, restart, or slot swap does not
+  reopen it. Reopening SHALL take both steps: remove the file, then reload or
+  restart. A trip seen by an executor (at load or at runtime) SHALL hold for
+  that executor's lifetime, because startup builds no usable credential source
+  for an account tripped at load.
 - A soft trip SHALL follow the guard's `trip_429s`-th (default 3, positive)
   rate-limit or quota answer within a sliding day: every deployment on the
   credential SHALL be parked for one day, after which it reopens without an
@@ -223,11 +227,12 @@ stop all traffic to it. On any deployment whose credential has a
 - The trip file SHALL be the authority while it exists, whoever wrote it:
   routing SHALL refuse the credential in every executor (including one
   loaded before the trip), the admin API SHALL refuse to re-enable it with
-  409 `credential_tripped`, and startup SHALL NOT contact the credential's
+  409 `credential_tripped` naming the reload step, and startup SHALL NOT contact the credential's
   OAuth token endpoint, so a revoked account cannot block the gateway.
 - Errors inside an already committed stream SHALL count the same way: a
   rate-limit or quota failure toward the soft trip, a fatal auth answer or
-  account warning toward the hard trip.
+  account warning toward the hard trip. A fatal auth answer from a deployment
+  that has expired SHALL NOT trip the account, inside a stream or not.
 
 Config SHALL reject `trip_429s = 0` and an empty `trip_file`.
 
@@ -280,5 +285,5 @@ backend's spent 5-hour or weekly plan window) SHALL be classified as quota
 exhaustion, parked until the error's `resets_at` (unix seconds) when it lies
 in the future and within the reset-hint cap, else until a retry hint or the
 cooldown policy's estimate.
-The same code inside a Responses stream's `response.failed` event SHALL be
-classified the same way.
+The same value inside a Responses stream's `response.failed` event, in
+either `code` or `type`, SHALL be classified the same way.
