@@ -146,7 +146,8 @@ is known, and per-request counts of candidate skip reasons. Skip reason keys
 SHALL distinguish pre-send policy skips (`free_only_billed` and
 `terminal_quota_billed`), eligibility skips (`disabled`, `not_provisioned`,
 `unsupported_format`, `expired`, `context_length`, `unsupported_conversion`,
-and `upstream_unavailable`), cooldowns (`cooldown`), and the exact admission
+`output_token_limit`, and `upstream_unavailable`), cooldowns (`cooldown`),
+and the exact admission
 limit when one is known (`rpm_limited`, `rpd_limited`, `tpm_limited`,
 `tpd_limited`, `fixed_request_quota`, `fixed_token_quota`,
 `concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
@@ -168,11 +169,32 @@ authenticated key (`ci_buyer_shaped`, `synthetic_probe`, `internal`, or
 `unknown`; unclassified authenticated keys are `unknown`), the count of image inputs in the inbound
 request, and — when the upstream supplies one — the provider-side request ID
 (such as an Anthropic `msg_`/`req_` ID) so a provider flag can be matched by
-ID rather than timestamp alone. Optional fields SHALL be omitted rather than
+ID rather than timestamp alone. When the selected upstream response supplies
+token accounting, the record SHALL carry a `usage` object with the counters
+that are actually present: `input_tokens`, `output_tokens`,
+`cached_input_tokens`, and `cache_creation_input_tokens`. OpenAI-compatible
+`prompt_tokens`/`completion_tokens` and `prompt_tokens_details.cached_tokens`
+SHALL normalize onto those names, as SHALL Anthropic `input_tokens`,
+`output_tokens`, `cache_read_input_tokens`, and
+`cache_creation_input_tokens`. `input_tokens` SHALL mean total input,
+cache reads and cache writes included (the OpenAI `prompt_tokens` meaning), so
+an Anthropic usage object's `input_tokens` SHALL have its cache counters added
+and the same upstream usage logs the same counters whichever client format
+the response was converted to. Missing counters SHALL be omitted rather than
+invented as zero. Known gap: the counters are read from the response as the
+client receives it. Where a provider wire-format conversion withholds usage
+(a Chat Completions stream without `stream_options.include_usage`), drops cache
+details (OpenAI-compatible usage served as Messages or Responses), or fills in
+compatibility zeros (Messages envelopes), the record shows that converted
+usage. Closing the gap needs provider-reported usage carried as adapter
+metadata before conversion. For a streaming response, usage is only knowable after the
+upstream stream is consumed, so the gateway SHALL defer that request record
+until end-of-stream, the first upstream stream error, or cancellation, while
+leaving the response bytes unchanged. Optional fields SHALL be omitted rather than
 written as null, and the file SHALL be
 created on startup, failing startup when it cannot be opened. Records SHALL
-contain no credentials or request bodies. When `server.request_log` is
-unset, no file is written.
+contain no credentials, request bodies, prompts, or response bodies. When
+`server.request_log` is unset, no file is written.
 
 #### Scenario: Failed request still recorded
 - WHEN a request exhausts every candidate
@@ -185,6 +207,18 @@ unset, no file is written.
 #### Scenario: Provider flag traced by upstream ID
 - WHEN an upstream response carries `anthropic-request-id`, `x-request-id` or `request-id`, or a provider-owned body carries `id` or `request_id` (including in an error body)
 - THEN the record includes it as `upstream_request_id`, on success and on failure, preferring the header id when both differ.
+
+#### Scenario: Completion usage recorded without response content
+- WHEN a successful non-streaming response carries OpenAI-compatible usage with cached-token details
+- THEN the record includes normalized numeric token counters and no prompt or response content.
+
+#### Scenario: Anthropic input counted the same for every client format
+- WHEN one Anthropic upstream usage reaches the record as a native Messages usage object and as its Chat Completions conversion
+- THEN both records carry the same `input_tokens` (input plus cache reads and writes), `cached_input_tokens`, and `cache_creation_input_tokens`.
+
+#### Scenario: Stream usage recorded after consumption
+- WHEN a successful stream emits usage in a final usage event and the client consumes or drops the stream
+- THEN the record is written when the stream ends, errors, or is dropped, merging partial Anthropic usage events and omitting counters the upstream never supplied.
 
 #### Scenario: No attempts made
 - WHEN every candidate is cooling or limited before any attempt
@@ -388,11 +422,18 @@ WHEN healthz, the models route, or a probed model returns a non-2xx answer
 THEN the run exits 1 and the JSON report names the failing check with its
 status, so the failed unit is visible in the journal.
 
-The state file SHALL also accumulate a consecutive-failure streak per probed
-model; a success clears it, and a key-restricted model leaves no evidence
-either way. A model whose streak reaches `--dead-after` (default 2) of status
-404 — a deterministic upstream refusal — SHALL be listed under `dead` in the
-report, and `--dead-file PATH` SHALL write those names as a JSON array for
+Each unit's state file SHALL also accumulate a consecutive-failure streak
+per lane (canonical `root`); a success or recent buyer success clears it, and
+a key-restricted model leaves no evidence either way. Every probe also
+publishes the lane's latest observation (time and resulting 404 count) to the
+shared budget ledger (below), and a unit SHALL adopt an observation newer than
+the last one it folded in, so evidence another unit gathered — a recovery or
+a 404 — reaches a unit whose budget skipped the lane. A streak kept under a
+name the current catalog routes to a different root SHALL be dropped, not
+moved to that root, because it described a route that no longer exists. A lane whose streak
+reaches `--dead-after` (default 2) of status 404 — a deterministic upstream
+refusal — and that buyers have not just used SHALL be listed by its canonical
+name under `dead` in the report, and `--dead-file PATH` SHALL write those names as a JSON array for
 `llmux-import --exclude-models`. Transient statuses such as 429 cooldowns or
 502 upstream errors SHALL never count toward dead.
 
@@ -401,6 +442,61 @@ report, and `--dead-file PATH` SHALL write those names as a JSON array for
 WHEN a model's last `--dead-after` probes all returned 404
 THEN it appears in the report's `dead` list and in `--dead-file`, so the next
 import drops it rather than advertising it in `/v1/models`.
+
+Synthetic inference SHALL be the last resort for liveness evidence, because
+each probe spends the same scarce free quota buyers use. Before each chat
+probe the run SHALL consult, in order: (1) passive buyer evidence — a
+`routed` record for that model in the gateway request log (`--request-log`,
+default `$HOME/llmux2/logs/requests.jsonl`, tail only) within
+`--recent-success-minutes` (default 60; 0 disables), excluding records that
+fall inside the probe's own recorded request windows; (2) a park the gateway
+announced — a 429 with `Retry-After` recorded as `parked_until_ms` in the
+state file; (3) a per-lane budget of `--daily-cap` probes (default 4; 0
+disables) in any rolling 24 hours, spaced 24h/cap apart with five minutes of
+timer slack. A lane is the catalog's canonical `root` (the advertised id when
+`root` is absent), so aliases of one route share its budget and buyer
+evidence. Budgets SHALL live in one ledger (`--budget-file`, default
+`probe-budget.json` beside `--state-file`) held under an exclusive lock for
+the run, so the hourly probe and the sweep share one allowance and neither
+counts the other's requests as buyer evidence. A skipped lane SHALL be reported `ok` with `skipped` set to
+`recent_success`, `parked`, or `daily_cap` and the evidence that decided it
+(`last_success_ms`, `parked_until_ms`, or `probes_24h`/`next_allowed_ms`),
+and SHALL send no request. Recent buyer success SHALL also clear the lane's
+404 streak. The defaults apply without unit changes, so a deployed binary
+honours the budget under the existing timer.
+
+#### Scenario: A lane buyers just used is not probed
+
+WHEN the request log holds a routed buyer request for a pinned model from
+ten minutes ago
+THEN the run sends no chat probe for it and reports
+`skipped = "recent_success"` with that request's timestamp.
+
+#### Scenario: The hourly timer spends at most the daily cap
+
+WHEN the hourly unit probes an idle lane under the default cap of 4
+THEN the next run within six hours reports `skipped = "daily_cap"` instead of
+probing, and the lane is probed at most four times in any 24 hours.
+
+#### Scenario: The sweep cannot spend what the hourly probe already spent
+
+WHEN the hourly probe spent a lane's slot and the sweep runs with its own
+state file in the same directory
+THEN the sweep reports `skipped = "daily_cap"` for that lane and does not
+treat the hourly probe's logged request as buyer evidence.
+
+#### Scenario: A dead alias marks its canonical route dead
+
+WHEN an alias that sorts before its canonical id returns 404 on two sweeps
+and the canonical id is skipped by the shared budget each time
+THEN the dead list names the canonical id, so the importer drops the route
+and its aliases.
+
+#### Scenario: A parked lane waits for its reset
+
+WHEN a probe receives 429 with `Retry-After: 3600`
+THEN later runs report `skipped = "parked"` with the reset time and send no
+request until that time has passed.
 
 A dedicated low-rate sweep SHALL cover the whole catalog: `--sweep` SHALL
 probe every listed model once in a single run without moving the rotation
@@ -414,7 +510,9 @@ mixed node — and commercial, quota-capped, and OmniRoute fallback legs are
 billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
-`free` only when every non-fallback leg is free. Within each emitted model
+`free` only when every non-fallback leg is free. Each `/v1/models` entry
+SHALL also carry `root`, the canonical model name its id (canonical or alias)
+routes to. Within each emitted model
 the importer SHALL order `billing = "free"` legs ahead of billed legs,
 preserving each group's relative order; reviewed placement passes (Morph
 logprobs order, XPLabs free-route placement, Devin paid-last, and reviewed

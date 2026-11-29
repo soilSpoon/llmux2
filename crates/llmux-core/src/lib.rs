@@ -142,6 +142,7 @@ impl Binding {
         &self,
         support: Support,
         fits: bool,
+        output_fits: bool,
         expires_at: Option<SystemTime>,
     ) -> Option<SkipReason> {
         if self.disabled.load(Ordering::Relaxed) {
@@ -154,6 +155,8 @@ impl Binding {
             Some(SkipReason::Expired)
         } else if !fits {
             Some(SkipReason::ContextLength)
+        } else if !output_fits {
+            Some(SkipReason::OutputTokenLimit)
         } else {
             None
         }
@@ -196,12 +199,22 @@ pub struct Executor {
     /// Shared with the server so a refresh is visible without rebuilding the executor.
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
-    request_log: Option<RequestLog>,
+    request_log: Option<Arc<RequestLog>>,
 }
 
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
     dep.max_context
         .is_none_or(|limit| needed <= u64::from(limit))
+}
+
+/// A leg whose upstream deterministically rejects non-stream requests above
+/// an output-token cap is skipped only for those requests: streaming and
+/// uncapped asks never hit the cap.
+fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -> bool {
+    stream
+        || dep
+            .nonstream_max_output_tokens
+            .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
 }
 
 impl Executor {
@@ -470,7 +483,7 @@ impl Executor {
             credentials: disabled,
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
-            request_log,
+            request_log: request_log.map(Arc::new),
         })
     }
 
@@ -599,7 +612,7 @@ impl Executor {
         let client_key = req.client_key.clone();
         let image_count = req.image_count;
         let free_only = req.free_only;
-        let result = self.route(req, replay, &mut trace).await;
+        let mut result = self.route(req, replay, &mut trace).await;
         // A middle-out context rejection is a probe: the server truncates and
         // retries under the same request ID, so logging it would double-count
         // one client request.
@@ -612,27 +625,14 @@ impl Executor {
         );
         if let Some(log) = self.request_log.as_ref().filter(|_| !preliminary) {
             let dep = trace.last_attempted.map(|idx| &self.cfg.deployments[idx]);
-            log.record(&RequestRecord {
-                ts_ms: request_log::now_ms(),
-                request_id: &request_id,
-                model: &model,
-                deployment: dep.map(|dep| dep.id.as_ref()),
-                provider: dep.map(|dep| dep.provider.0.as_ref()),
-                client_key: client_key.as_deref(),
-                image_count,
-                upstream_request_id: trace.upstream_request_id.as_deref(),
-                attempts: trace.attempts,
-                legs: trace.legs,
-                latency_ms: started.elapsed().as_millis() as u64,
-                outcome: if result.is_ok() { "routed" } else { "error" },
-                error_kind: result.as_ref().err().map(request_log::error_kind),
-                last_upstream_error_kind: if result.is_err() {
-                    trace.last_upstream_error_kind
-                } else {
-                    None
-                },
-                candidate_selection: trace.candidates_total.map(|total| {
-                    request_log::CandidateSelection {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let quota_remaining = trace
+                .last_attempted
+                .map(|idx| self.bindings[idx].limits.remaining(Instant::now()));
+            let candidate_selection =
+                trace
+                    .candidates_total
+                    .map(|total| request_log::CandidateSelection {
                         total,
                         considered: trace.candidates_considered,
                         max_attempts: self.cfg.routing.max_attempts,
@@ -641,12 +641,64 @@ impl Executor {
                             .candidate_retry_after
                             .map(|wait| wait.as_millis() as u64),
                         skip_reasons: trace.candidate_skip_reasons,
-                    }
-                }),
-                quota_remaining: trace
-                    .last_attempted
-                    .map(|idx| self.bindings[idx].limits.remaining(Instant::now())),
-            });
+                    });
+            if let Ok(RoutedResponse {
+                response: GatewayResponse::Stream(events),
+                ..
+            }) = &mut result
+            {
+                // A stream's usage arrives in its events, so its record is
+                // written at end-of-stream, first upstream error, or drop.
+                let pending = request_log::PendingStreamRecord {
+                    log: Arc::clone(log),
+                    ts_ms: request_log::now_ms(),
+                    request_id: request_id.as_ref().into(),
+                    model: model.as_ref().into(),
+                    deployment: dep.map(|dep| dep.id.as_ref().into()),
+                    provider: dep.map(|dep| dep.provider.0.as_ref().into()),
+                    client_key: client_key.as_deref().map(Into::into),
+                    image_count,
+                    upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
+                    attempts: trace.attempts,
+                    legs: trace.legs,
+                    latency_ms,
+                    candidate_selection,
+                    quota_remaining,
+                };
+                let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                *events = Box::pin(request_log::UsageCaptureStream::new(inner, pending));
+            } else {
+                let usage = match &result {
+                    Ok(RoutedResponse {
+                        response: GatewayResponse::Complete { body, .. },
+                        ..
+                    }) => request_log::usage_from_body(body),
+                    _ => None,
+                };
+                log.record(&RequestRecord {
+                    ts_ms: request_log::now_ms(),
+                    request_id: &request_id,
+                    model: &model,
+                    deployment: dep.map(|dep| dep.id.as_ref()),
+                    provider: dep.map(|dep| dep.provider.0.as_ref()),
+                    client_key: client_key.as_deref(),
+                    image_count,
+                    upstream_request_id: trace.upstream_request_id.as_deref(),
+                    attempts: trace.attempts,
+                    legs: trace.legs,
+                    latency_ms,
+                    outcome: if result.is_ok() { "routed" } else { "error" },
+                    error_kind: result.as_ref().err().map(request_log::error_kind),
+                    last_upstream_error_kind: if result.is_err() {
+                        trace.last_upstream_error_kind
+                    } else {
+                        None
+                    },
+                    candidate_selection,
+                    quota_remaining,
+                    usage: usage.as_ref(),
+                });
+            }
         }
         result.map_err(|error| RoutedError {
             deployment: trace
@@ -692,6 +744,7 @@ impl Executor {
             u64::from(req.est_input_tokens) + u64::from(req.max_output_tokens.unwrap_or(0));
         let check_context = needed > u64::from(order.min_context);
         let fits = |dep: &Deployment| !check_context || fits_context(dep, needed);
+        let output_fits = |dep: &Deployment| fits_output(dep, req.stream, req.max_output_tokens);
         if check_context {
             let mut limit = None;
             for &idx in &model.deployments {
@@ -716,9 +769,12 @@ impl Executor {
                         let binding = &self.bindings[index(idx)];
                         let dep = &self.cfg.deployments[index(idx)];
                         let support = binding.adapter.supports(req.format);
-                        if let Some(reason) =
-                            binding.skip_reason(support, fits(dep), dep.expires_at)
-                        {
+                        if let Some(reason) = binding.skip_reason(
+                            support,
+                            fits(dep),
+                            output_fits(dep),
+                            dep.expires_at,
+                        ) {
                             binding.record_skip(reason);
                         }
                     }
@@ -808,7 +864,8 @@ impl Executor {
                     continue;
                 }
                 machine.select();
-                let mut skip_reason = binding.skip_reason(support, fits(dep), dep.expires_at);
+                let mut skip_reason =
+                    binding.skip_reason(support, fits(dep), output_fits(dep), dep.expires_at);
                 let mut skip_log_key = skip_reason.map(skip_reason_log_key);
                 let mut event = if skip_reason.is_some() {
                     Event::Ineligible
@@ -1080,10 +1137,20 @@ impl Executor {
                         Effect::Refresh => {
                             drop(permit.take());
                             let refreshed = match binding.auth.as_ref() {
-                                Some(source) => matches!(
-                                    timeout_at(deadline, source.refresh()).await,
-                                    Ok(Ok(()))
-                                ),
+                                Some(source) => {
+                                    match timeout_at(deadline, source.refresh()).await {
+                                        Ok(result) => result.is_ok(),
+                                        // The request ran out of time, not the credential:
+                                        // a refresh cut off here may still finish (Dahl
+                                        // rotation runs detached), so do not latch the
+                                        // credential disabled.
+                                        Err(_) => {
+                                            return Err(GatewayError::Client(
+                                                UpstreamError::Timeout,
+                                            ))
+                                        }
+                                    }
+                                }
                                 None => false,
                             };
                             event = Event::Refreshed(refreshed);
@@ -1398,6 +1465,7 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::UpstreamUnavailable => "upstream_unavailable",
         SkipReason::Expired => "expired",
         SkipReason::NotProvisioned => "not_provisioned",
+        SkipReason::OutputTokenLimit => "output_token_limit",
     }
 }
 

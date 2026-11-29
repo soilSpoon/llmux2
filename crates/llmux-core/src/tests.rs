@@ -38,6 +38,8 @@ struct Adapter {
     observed: Mutex<Option<LimitObservation>>,
     status: Arc<std::sync::atomic::AtomicU16>,
     stream_errors: Mutex<VecDeque<UpstreamError>>,
+    complete_body: Mutex<Option<Bytes>>,
+    stream_events: Mutex<VecDeque<SseEvent>>,
     calls: Mutex<Vec<(Arc<str>, Arc<str>)>>,
     cool_on_build: Mutex<Option<Arc<DeploymentLimits>>>,
     cool_on_repair: Mutex<Option<Arc<DeploymentLimits>>>,
@@ -100,19 +102,33 @@ impl ProviderAdapter for Adapter {
             return Err(error);
         }
         if req.stream {
-            let event = SseEvent {
-                event: None,
-                data: "{}".into(),
-            };
+            let mut events: Vec<_> = self
+                .stream_events
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(Ok)
+                .collect();
+            if events.is_empty() {
+                events.push(Ok(SseEvent {
+                    event: None,
+                    data: "{}".into(),
+                }));
+            }
             let tail = self.stream_errors.lock().unwrap().pop_front();
             return Ok(GatewayResponse::Stream(Box::pin(
-                futures_util::stream::iter(std::iter::once(Ok(event)).chain(tail.map(Err))),
+                futures_util::stream::iter(events.into_iter().chain(tail.map(Err))),
             )));
         }
         Ok(GatewayResponse::Complete {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
-            body: Bytes::new(),
+            body: self
+                .complete_body
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default(),
         })
     }
 
@@ -203,6 +219,8 @@ async fn fixture_full(
         observed: Mutex::new(None),
         status,
         stream_errors: Mutex::new(VecDeque::new()),
+        complete_body: Mutex::new(None),
+        stream_events: Mutex::new(VecDeque::new()),
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
@@ -241,6 +259,7 @@ async fn fixture_full(
             shared_quota: None,
             timeout: Duration::from_secs(1),
             max_context: max_context[i as usize],
+            nonstream_max_output_tokens: None,
             expires_at: expiry[i as usize],
             priority_boost: boost[i as usize].map(|(priority, _)| priority),
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
@@ -286,6 +305,7 @@ async fn fixture_full(
         credential_meta: HashMap::new(),
         oauth: HashMap::new(),
         nous: HashMap::new(),
+        dahl: HashMap::new(),
         acp_agents: HashMap::new(),
         catch_all: None,
         catch_all_exclude: Vec::new(),
@@ -1360,6 +1380,8 @@ async fn fixture_shared_group(
         observed: Mutex::new(None),
         status,
         stream_errors: Mutex::new(VecDeque::new()),
+        complete_body: Mutex::new(None),
+        stream_events: Mutex::new(VecDeque::new()),
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
@@ -1391,6 +1413,7 @@ async fn fixture_shared_group(
                 shared_quota: fams[i as usize].map(Into::into),
                 timeout: Duration::from_secs(1),
                 max_context: None,
+                nonstream_max_output_tokens: None,
                 expires_at: None,
                 priority_boost: None,
                 priority_boost_until: None,
@@ -1440,6 +1463,7 @@ async fn fixture_shared_group(
         credential_meta: HashMap::new(),
         oauth: HashMap::new(),
         nous: HashMap::new(),
+        dahl: HashMap::new(),
         acp_agents: HashMap::new(),
         catch_all: None,
         catch_all_exclude: Vec::new(),
@@ -2910,6 +2934,310 @@ async fn request_log_names_the_admission_window_that_zeroed_attempts() {
     assert!(selection["retry_after_ms"].is_number());
 }
 
+#[tokio::test]
+async fn request_log_records_complete_response_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    *adapter.complete_body.lock().unwrap() = Some(Bytes::from_static(
+        br#"{"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+    ));
+
+    executor.execute(request()).await.unwrap();
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(record["usage"]["input_tokens"], 11);
+    assert_eq!(record["usage"]["output_tokens"], 7);
+    assert_eq!(record["usage"]["cached_input_tokens"], 5);
+}
+
+#[tokio::test]
+async fn request_log_records_stream_usage_after_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter.stream_events.lock().unwrap().extend([
+        SseEvent {
+            event: None,
+            data: r#"{"choices":[{"delta":{"content":"hi"}}]}"#.into(),
+        },
+        SseEvent {
+            event: None,
+            data: r#"{"choices":[],"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":3,"output_tokens":6}}"#.into(),
+        },
+    ]);
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(events.iter().all(Result::is_ok));
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    // Anthropic-shaped `input_tokens` excludes its cache counters; the
+    // record's `input_tokens` is total input, so 10 + 4 + 3.
+    assert_eq!(record["usage"]["input_tokens"], 17);
+    assert_eq!(record["usage"]["output_tokens"], 6);
+    assert_eq!(record["usage"]["cached_input_tokens"], 4);
+    assert_eq!(record["usage"]["cache_creation_input_tokens"], 3);
+    // The deferred stream record keeps the candidate-selection accounting
+    // that an immediate record carries.
+    assert_eq!(
+        record["candidate_selection"],
+        serde_json::json!({
+            "total": 1,
+            "considered": 1,
+            "max_attempts": 4,
+            "free_only": false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn request_log_records_nested_responses_stream_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter.stream_events.lock().unwrap().extend([SseEvent {
+        event: Some("response.completed".into()),
+        data: r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":13,"output_tokens":5,"input_tokens_details":{"cached_tokens":7}}}}"#.into(),
+    }]);
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(events.iter().all(Result::is_ok));
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(record["usage"]["input_tokens"], 13);
+    assert_eq!(record["usage"]["output_tokens"], 5);
+    assert_eq!(record["usage"]["cached_input_tokens"], 7);
+}
+
+#[tokio::test]
+async fn request_log_merges_split_anthropic_stream_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter.stream_events.lock().unwrap().extend([
+        SseEvent {
+            event: Some("message_start".into()),
+            data: r#"{"type":"message_start","message":{"usage":{"input_tokens":21,"cache_read_input_tokens":8,"cache_creation_input_tokens":4}}}"#.into(),
+        },
+        SseEvent {
+            event: Some("message_delta".into()),
+            data: r#"{"type":"message_delta","usage":{"output_tokens":9}}"#.into(),
+        },
+    ]);
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(events.iter().all(Result::is_ok));
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(record["usage"]["input_tokens"], 21 + 8 + 4);
+    assert_eq!(record["usage"]["output_tokens"], 9);
+    assert_eq!(record["usage"]["cached_input_tokens"], 8);
+    assert_eq!(record["usage"]["cache_creation_input_tokens"], 4);
+}
+
+#[tokio::test]
+async fn request_log_writes_stream_record_on_first_upstream_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let log = Arc::new(RequestLog::open(&path).unwrap());
+    let mut step = 0usize;
+    let inner: llmux_types::BoxStream<'static, Result<SseEvent, UpstreamError>> = Box::pin(
+        futures_util::stream::poll_fn(move |_cx| {
+            step += 1;
+            match step {
+                1 => std::task::Poll::Ready(Some(Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[],"usage":{"prompt_tokens":31,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":6}}}"#.into(),
+                }))),
+                2 => std::task::Poll::Ready(Some(Err(UpstreamError::StreamBroken {
+                    bytes_sent: 17,
+                }))),
+                _ => std::task::Poll::Pending,
+            }
+        }),
+    );
+    let pending = crate::request_log::PendingStreamRecord {
+        log: log.clone(),
+        ts_ms: 0,
+        request_id: "test".into(),
+        model: "model".into(),
+        deployment: Some("dep0".into()),
+        provider: Some("test".into()),
+        client_key: None,
+        image_count: 0,
+        upstream_request_id: None,
+        attempts: 1,
+        legs: vec![],
+        latency_ms: 0,
+        candidate_selection: None,
+        quota_remaining: None,
+    };
+    let mut events = crate::request_log::UsageCaptureStream::new(inner, pending);
+
+    assert!(events.next().await.unwrap().is_ok());
+    assert!(matches!(
+        events.next().await,
+        Some(Err(UpstreamError::StreamBroken { bytes_sent: 17 }))
+    ));
+
+    let mut written = String::new();
+    for _ in 0..200 {
+        if let Ok(contents) = std::fs::read_to_string(&path) {
+            if !contents.trim().is_empty() {
+                written = contents;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !written.is_empty(),
+        "first upstream stream error did not durably write the request record"
+    );
+    let record: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+    assert_eq!(record["outcome"], "routed");
+    assert_eq!(record["usage"]["input_tokens"], 31);
+    assert_eq!(record["usage"]["output_tokens"], 8);
+    assert_eq!(record["usage"]["cached_input_tokens"], 6);
+    drop(events);
+    drop(log);
+}
+
+#[tokio::test]
+async fn request_log_writes_partial_stream_record_on_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter.stream_events.lock().unwrap().extend([
+        SseEvent {
+            event: None,
+            data: r#"{"choices":[{"delta":{"content":"hi"}}]}"#.into(),
+        },
+        SseEvent {
+            event: None,
+            data: r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}"#.into(),
+        },
+    ]);
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(mut events) = routed.response else {
+        panic!("expected stream")
+    };
+    assert!(events.next().await.unwrap().is_ok());
+    drop(events);
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(record["outcome"], "routed");
+    assert_eq!(record["deployment"], "dep0");
+    assert!(record.get("usage").is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn request_log_lists_every_attempt_leg() {
     let dir = tempfile::tempdir().unwrap();
@@ -3281,4 +3609,39 @@ async fn passthrough_deployment_cooled_during_build_is_recalled_at_the_gate() {
     *adapter.cool_on_build.lock().unwrap() = Some(executor.bindings[0].limits.clone());
     let result = executor.execute(request()).await.unwrap();
     assert_eq!(result.deployment.as_ref(), "dep2");
+}
+
+struct HangingCredential;
+
+#[async_trait]
+impl CredentialSource for HangingCredential {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(AuthMaterial::Bearer("0".into()))
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn refresh_cut_off_by_request_deadline_does_not_disable_credential() {
+    let (mut executor, _adapter, _credential, _server) =
+        fixture(vec![UpstreamError::Auth { refreshable: true }], false).await;
+    Arc::get_mut(&mut executor.cfg)
+        .expect("fixture owns its config")
+        .server
+        .request_timeout = Duration::from_millis(300);
+    executor.bindings[0].auth = Some(Arc::new(HangingCredential));
+
+    let result = executor.execute(request()).await;
+
+    assert!(
+        matches!(result, Err(GatewayError::Client(UpstreamError::Timeout))),
+        "deadline, not a rejected refresh"
+    );
+    assert!(
+        !executor.bindings[0].disabled.load(Ordering::Relaxed),
+        "a refresh still running when the request deadline passes is not proof the credential is dead"
+    );
 }

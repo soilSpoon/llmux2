@@ -50,38 +50,56 @@ serving on `claude_gpt_weekly` budget.
 
 #### Scenario: Whole-account exhaustion
 
-WHEN a provider's quota is account-wide (Cloudflare daily neurons, morph
-monthly quota)
+WHEN a provider's quota is account-wide (Cloudflare daily neurons, Morph
+Ultra daily allowance)
 THEN the family is the account itself and every leg on the credential cools.
 
 ### Requirement: Authoritative resets may exceed the backoff cap
 
 A provider-reported reset (`reset_at`, reset headers, or a documented fixed
-boundary like Cloudflare's UTC-midnight reset) SHALL be honored up to
-`cooldown.quota_max_ms` (default ~32 days), independent of the exponential
-backoff cap `cooldown.max` that governs unhinted 429s.
+boundary like Cloudflare's or Morph Ultra's UTC-midnight reset) SHALL be
+honored up to `cooldown.quota_max_ms` (default ~32 days), independent of the
+exponential backoff cap `cooldown.max` that governs unhinted 429s.
+
+#### Scenario: Morph Ultra daily allowance
+
+WHEN Morph reports 429 `ultra_daily_budget_exceeded` for the account-wide
+Ultra daily allowance
+THEN the credential's quota scope parks until the next 00:00 UTC instead of
+cooling only one deployment as a transient rate limit.
+
+#### Scenario: Runcrate weekly free allowance
+
+WHEN Runcrate reports 429 `free_allowance_used` without an exact reset
+THEN the credential's workspace quota scope parks until the next Monday
+00:00 UTC; when `error.free_tier.resets_at` is present, that exact provider
+reset is authoritative. A reset already in the past means the allowance is
+immediately available again; a missing or malformed timestamp falls back to
+the weekly boundary.
 
 #### Scenario: Monthly quota
 
-WHEN morph reports monthly quota exhaustion
+WHEN a provider reports monthly quota exhaustion
 THEN the credential parks until the next monthly boundary instead of
 re-probing every `cooldown.max`.
 
 ### Requirement: Provider signature catalog
 
 Each adapter SHALL map its provider's exhaustion signatures to the classes
-above. Current catalog, from observed traffic:
+above. Current catalog, from observed traffic; rows marked legacy are retained
+parser behavior rather than current provider evidence:
 
 | Provider | Signature | Class | Reset |
 | --- | --- | --- | --- |
 | Cloudflare Workers AI | 429 with `errors[].code: 4006` | QuotaExhausted (account) | next UTC midnight |
 | Gemini API | QuotaFailure `perDay` violations | QuotaExhausted | retryInfo delay / daily reset |
-| Morph | "monthly quota exceeded" | QuotaExhausted (account) | next month UTC |
+| Morph | 429 `ultra_daily_budget_exceeded` (Ultra daily allowance) | QuotaExhausted (account) | next UTC midnight |
+| Legacy monthly-plan providers | "monthly quota exceeded" | QuotaExhausted (account) | next month UTC |
 | Morph | "no API allowance" | NotProvisioned | config reload |
 | Antigravity | 429 RESOURCE_EXHAUSTED | QuotaExhausted (family) | weekly window end |
 | Credit relays | `insufficient_credits` / 402 credits | QuotaExhausted (account) | unknown; park to quota_max |
 | IteraCompute | "capacity temporarily exhausted" | RateLimited | backoff |
-| runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted | reported reset hint, else derived wait |
+| runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at`, else next Monday 00:00 UTC |
 | Generic | `Retry-After`, `x-ratelimit-remaining{,-requests}: 0` + reset | RateLimited / QuotaExhausted | header |
 | IETF window | `x-ratelimit-{limit,remaining,reset}` (AI Horde) | RateLimited / parked on `remaining: 0` | epoch or delta-seconds header |
 
