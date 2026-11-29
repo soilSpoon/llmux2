@@ -150,7 +150,7 @@ SHALL distinguish pre-send policy skips (`free_only_billed` and
 and the exact admission
 limit when one is known (`rpm_limited`, `rpd_limited`, `tpm_limited`,
 `tpd_limited`, `fixed_request_quota`, `fixed_token_quota`,
-`concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
+`observed_quota`, `concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
 with one entry per upstream send, in send order — including each body
 repaired and resent to the same deployment — naming that leg's
 deployment ID and provider and its outcome — `routed` when the leg served
