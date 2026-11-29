@@ -1,7 +1,7 @@
 use crate::{
     messages,
     openai_compat::{
-        apply_auth, bad_gateway, classify_error, collect_error, endpoint_uri, late_stream_error,
+        apply_auth, bad_gateway, classify_error, classify_stream_error, collect_error, endpoint_uri,
     },
     sse, OpenAiCompat,
 };
@@ -348,7 +348,12 @@ fn usage(response: &Value) -> Option<Usage> {
     })
 }
 
-fn stream_error(value: &Value, headers: &HeaderMap, now: SystemTime) -> UpstreamError {
+fn stream_error(
+    value: &Value,
+    headers: &HeaderMap,
+    now: SystemTime,
+    received: SystemTime,
+) -> UpstreamError {
     let error = value
         .get("response")
         .and_then(|v| v.get("error"))
@@ -366,11 +371,12 @@ fn stream_error(value: &Value, headers: &HeaderMap, now: SystemTime) -> Upstream
     } else {
         StatusCode::BAD_GATEWAY
     };
-    classify_error(
+    classify_stream_error(
         status,
         headers,
         Bytes::from(json!({"error":error}).to_string()),
         now,
+        received,
     )
 }
 
@@ -385,11 +391,12 @@ fn validated(
             let value: Value = serde_json::from_str(&event.data).map_err(|_| bad_gateway())?;
             let kind = value["type"].as_str().ok_or_else(bad_gateway)?;
             if matches!(kind, "response.failed" | "error") {
-                let now = SystemTime::now();
-                let elapsed = now.duration_since(received).unwrap_or_default();
-                let at_receipt = stream_error(&value, &headers, received);
-                let at_now = stream_error(&value, &headers, now);
-                Err(late_stream_error(at_receipt, at_now, elapsed))?;
+                Err(stream_error(
+                    &value,
+                    &headers,
+                    SystemTime::now(),
+                    received,
+                ))?;
             }
             if kind == "response.incomplete" { Err(bad_gateway())?; }
             let done = kind == "response.completed";
@@ -722,6 +729,7 @@ mod tests {
     #[test]
     fn stream_errors_keep_quota_and_rate_limit_classification() {
         let no_headers = HeaderMap::new();
+        let now = SystemTime::now();
         for code in [
             "subscription_sharing_usage_limit_exceeded",
             "subscription_sharing_usage_unavailable",
@@ -731,7 +739,8 @@ mod tests {
                 stream_error(
                     &json!({"response":{"error":{"code":code}}}),
                     &no_headers,
-                    SystemTime::now()
+                    now,
+                    now
                 ),
                 UpstreamError::QuotaExhausted { .. }
             ));
@@ -740,16 +749,13 @@ mod tests {
             stream_error(
                 &json!({"error":{"code":"rate_limit_exceeded"}}),
                 &no_headers,
-                SystemTime::now()
+                now,
+                now
             ),
             UpstreamError::RateLimited { retry_after: None }
         ));
         assert!(matches!(
-            stream_error(
-                &json!({"code":"server_error"}),
-                &no_headers,
-                SystemTime::now()
-            ),
+            stream_error(&json!({"code":"server_error"}), &no_headers, now, now),
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY
             }
