@@ -473,6 +473,8 @@ const WORKERS: &[&str] = &[
     "@cf/qwen/qwen2.5-coder-32b-instruct",
     // https://developers.cloudflare.com/workers-ai/models/granite-4.0-h-micro/
     "@cf/ibm-granite/granite-4.0-h-micro",
+    // https://developers.cloudflare.com/workers-ai/models/glm-4.7-flash/
+    "@cf/zai-org/glm-4.7-flash",
 ];
 
 /// Upstream model IDs that cannot serve `/v1/chat/completions`: embedding or
@@ -889,6 +891,19 @@ mod tests {
             workers_model("meta-llama/llama-3.3-70b-instruct-fp8-fast"),
             Some("@cf/meta/llama-3.3-70b-instruct-fp8-fast")
         );
+        // OmniRoute's cfp/cfpd spellings of GLM-4.7 Flash, a Workers Free
+        // model (no "Paid access required" notice on its model page).
+        for raw in [
+            "zai-org/glm-4.7-flash",
+            "cfpd/zai-org/glm-4.7-flash",
+            "cloudflare-playground/zai-org/glm-4.7-flash",
+        ] {
+            assert_eq!(
+                workers_model(raw),
+                Some("@cf/zai-org/glm-4.7-flash"),
+                "{raw}"
+            );
+        }
         for model in [
             "",
             "meta/llama-3.2-1b-instruct",
@@ -923,6 +938,7 @@ mod tests {
         ("@cf/meta/llama-4-scout-17b-16e-instruct", 24_545, 77_273),
         ("@cf/qwen/qwen2.5-coder-32b-instruct", 60_000, 90_909),
         ("@cf/ibm-granite/granite-4.0-h-micro", 1_542, 10_158),
+        ("@cf/zai-org/glm-4.7-flash", 5_500, 36_400),
     ];
 
     #[test]
