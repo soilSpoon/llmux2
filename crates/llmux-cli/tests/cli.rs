@@ -422,6 +422,47 @@ priority = 0
     assert_eq!(offline_row["remainingUnits"], Value::Null);
 }
 
+#[test]
+fn export_upstream_quota_reports_an_owned_subscription_leg_by_its_declaration() {
+    // Owned-subscription capacity is neither free nor paid supply, so the
+    // inventory must carry the config's own marker instead of inventing one.
+    let config = r#"[server]
+client_keys = ["env:LLMUX_TEST_CLIENT_KEY"]
+
+[[credentials]]
+id = "ag"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_UPSTREAM_KEY"
+
+[[subscription_guards]]
+credential = "ag"
+concurrent = 1
+rpm = 2
+rph = 3
+rpd = 4
+
+[[models]]
+name = "owned-model"
+
+[[models.deployments]]
+id = "owned-leg"
+credential = "ag"
+base_url = "https://example.com/v1"
+upstream_model = "owned-upstream"
+billing = "owned_subscription"
+"#;
+    let rows = export_rows(config, None, None, "2026-11-26T12:00:00Z");
+    let leg = &row(&rows, "owned-model")["legs"][0];
+    assert_eq!(leg["billingDeclared"], "owned_subscription");
+    assert_eq!(leg["freeOrMembership"], Value::Null);
+    assert_eq!(leg["classificationConfidence"], "unknown");
+    assert!(
+        leg.get("billing").is_none(),
+        "unverified billing emitted as plan truth: {leg}"
+    );
+}
+
 /// Runs `export-upstream-quota` against a written config, an optional request
 /// log (else `--no-request-log`) and an optional `/admin/deployments` snapshot.
 fn export_upstream(config: &str, log: Option<&str>, runtime: Option<&str>, now: &str) -> Output {
