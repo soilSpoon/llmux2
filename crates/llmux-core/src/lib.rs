@@ -224,6 +224,9 @@ pub struct Executor {
     bindings: Box<[Binding]>,
     orders: Box<[ModelOrder]>,
     credentials: HashMap<Arc<str>, Arc<AtomicBool>>,
+    /// Credentials an admin explicitly re-enabled since this executor was
+    /// built. Kept apart from the routing flag, which auth failures also set.
+    admin_enabled: HashMap<Arc<str>, AtomicBool>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
@@ -535,6 +538,10 @@ impl Executor {
             cfg,
             bindings,
             orders,
+            admin_enabled: disabled
+                .keys()
+                .map(|id| (id.clone(), AtomicBool::new(false)))
+                .collect(),
             credentials: disabled,
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
@@ -590,12 +597,23 @@ impl Executor {
             .map(|flag| flag.load(Ordering::Relaxed))
     }
 
+    /// Whether the admin API re-enabled this credential since load and has
+    /// not disabled it again; a later auth-failure park does not clear it.
+    pub fn credential_admin_enabled(&self, id: &str) -> bool {
+        self.admin_enabled
+            .get(id)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// Enable or disable every deployment drawing on this credential.
     /// Returns false for unknown credential ids.
     pub fn set_credential_disabled(&self, id: &str, disabled: bool) -> bool {
         match self.credentials.get(id) {
             Some(flag) => {
                 flag.store(disabled, Ordering::Relaxed);
+                if let Some(admin) = self.admin_enabled.get(id) {
+                    admin.store(!disabled, Ordering::Relaxed);
+                }
                 true
             }
             None => false,
@@ -650,6 +668,32 @@ impl Executor {
         req: GatewayRequest,
     ) -> Result<RoutedResponse, RoutedError> {
         self.execute_attributed_with_replay(req, None).await
+    }
+
+    /// Logs a request the server refused before routing, so the request log
+    /// keeps demand for names a key is not offered.
+    pub fn record_refusal(&self, req: &GatewayRequest, error: &GatewayError) {
+        if let Some(log) = &self.request_log {
+            log.record(&RequestRecord {
+                ts_ms: request_log::now_ms(),
+                request_id: &req.request_id.0,
+                model: &req.model,
+                deployment: None,
+                provider: None,
+                client_key: req.client_key.as_deref(),
+                image_count: req.image_count,
+                upstream_request_id: None,
+                attempts: 0,
+                legs: Vec::new(),
+                latency_ms: 0,
+                outcome: "error",
+                error_kind: Some(request_log::error_kind(error)),
+                last_upstream_error_kind: None,
+                candidate_selection: None,
+                quota_remaining: None,
+                usage: None,
+            });
+        }
     }
 
     /// Executes a request whose canonical ingress body may live in a spool.

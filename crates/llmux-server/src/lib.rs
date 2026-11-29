@@ -40,7 +40,13 @@ use llmux_types::{
 };
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, convert::Infallible, error::Error, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    error::Error,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use subtle::ConstantTimeEq;
 
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-llmux-deployment");
@@ -686,6 +692,24 @@ async fn route_request(
             client_key: Some(client_key.fingerprint.clone()),
         }
     };
+
+    // A free-only key is offered only models with free capacity: a name with
+    // no free leg the config keeps eligible is unknown to it, matching
+    // `/v1/models`, instead of a retryable 429 a buyer keeps sweeping. The
+    // refusal is still logged so unserved demand stays visible.
+    if key_policy.is_some_and(|p| p.free_only)
+        && !active
+            .config
+            .has_structural_free_leg(&model, SystemTime::now(), |id| {
+                active.executor.credential_admin_enabled(id)
+            })
+    {
+        let error = GatewayError::UnknownModel;
+        active
+            .executor
+            .record_refusal(&request(Bytes::new(), prompt_bytes), &error);
+        return gateway_error(error);
+    }
 
     let mut dropped = 0;
     let mut result = active
