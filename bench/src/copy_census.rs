@@ -368,6 +368,7 @@ fn deployment(upstream_model: &str) -> Deployment {
         shared_quota: None,
         timeout: Duration::from_secs(30),
         max_context: None,
+        nonstream_max_output_tokens: None,
         expires_at: None,
         priority_boost: None,
         priority_boost_until: None,

@@ -522,9 +522,25 @@ cache. xtask tests SHALL run in the coverage job rather than again in check.
 ### Requirement: Rust benchmark tools
 
 The non-default `llmux-bench` workspace member SHALL provide `mock-upstream`,
-`compare-gateways`, and `live-reliability` subcommands. `cargo xtask bench` SHALL
-delegate to the release benchmark binary without depending on benchmark or
-gateway crates. Benchmark tests SHALL use local fake upstreams, not providers.
+`copy-census`, `compare-gateways`, and `live-reliability` subcommands.
+`cargo xtask bench` SHALL delegate to the release benchmark binary without
+depending on benchmark or gateway crates. Benchmark tests SHALL use local fake
+upstreams, not providers.
+
+#### Scenario: Copy allocation census
+
+WHEN running `copy-census`
+THEN the harness SHALL use in-process loopback servers and a process-wide
+benchmark allocator, take no options, and report gross allocator requests and
+bytes for paired direct and via-gateway batches plus isolated admission-parse
+and provider-build cases. Allocator bytes SHALL NOT be reported as memcpy
+counts.
+
+#### Scenario: Optional PSS measurement
+
+WHEN `mock-upstream` runs where `/proc/self/smaps_rollup` is unavailable
+THEN it SHALL still run the latency measurements and report the incremental
+PSS row as `n/a` instead of failing; on Linux it SHALL measure PSS.
 
 #### Scenario: Comparable fixed-rate measurements
 
