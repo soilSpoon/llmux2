@@ -376,7 +376,7 @@ Some answers speak about the account rather than the request. A 403, a failed
 token refresh, or an error body that mentions a deactivated, suspended or
 banned account, the terms of service, a violation, or suspicious activity
 disables the credential at once. Only the upstream's own words count: the
-message, detail, code and type fields, minus quoted text, so a rejected
+error(s), message, detail, code and type fields, minus quoted text, so a rejected
 parameter or value that the upstream quotes back (`'banned_tools'`) cannot
 close the account. With `trip_file` set, the gateway records
 the trip there and the credential starts disabled on every load until an

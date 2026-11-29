@@ -76,6 +76,7 @@ fn spoken<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
                 if matches!(
                     key.as_str(),
                     "error"
+                        | "errors"
                         | "message"
                         | "msg"
                         | "detail"

@@ -208,7 +208,7 @@ stop all traffic to it. On any deployment whose credential has a
   speaks about the account (`deactivated`, `suspended`, `banned`,
   `terms of service`, `terms of use`, `violat…`, `suspicious activity`,
   `unusual activity`, case-insensitive). Only the upstream's own words
-  SHALL count: a JSON body's `error`, `message`, `msg`, `detail`, `code`,
+  SHALL count: a JSON body's `error`, `errors`, `message`, `msg`, `detail`, `code`,
   `type`, `reason` and `error_description` strings (a non-JSON body as a
   whole), without spans quoted in `"…"`, `` `…` ``, or `'…'` (an apostrophe
   inside a word does not quote), so a request value the upstream quotes back
