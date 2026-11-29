@@ -395,8 +395,9 @@ a key-restricted model leaves no evidence either way. Every probe also
 publishes the lane's latest observation (time and resulting 404 count) to the
 shared budget ledger (below), and a unit SHALL adopt an observation newer than
 the last one it folded in, so evidence another unit gathered — a recovery or
-a 404 — reaches a unit whose budget skipped the lane. Older state files keyed
-by advertised spelling SHALL be rekeyed by lane in place. A lane whose streak
+a 404 — reaches a unit whose budget skipped the lane. A streak kept under a
+name the current catalog routes to a different root SHALL be dropped, not
+moved to that root, because it described a route that no longer exists. A lane whose streak
 reaches `--dead-after` (default 2) of status 404 — a deterministic upstream
 refusal — and that buyers have not just used SHALL be listed by its canonical
 name under `dead` in the report, and `--dead-file PATH` SHALL write those names as a JSON array for

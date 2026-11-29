@@ -856,21 +856,9 @@ fn run(options: &Options) -> Result<bool> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    // Each unit keeps its own consecutive-404 streak, keyed by canonical lane
-    // (older state files keyed it by the advertised spelling), and the time of
-    // the newest shared observation it has folded in.
-    let mut failures = serde_json::Map::new();
-    for (name, failure) in state["failures"].as_object().into_iter().flatten() {
-        let count = failure["count"].as_u64().unwrap_or(0);
-        let lane = lane_of(name);
-        if failures
-            .get(&lane)
-            .and_then(|kept: &Value| kept["count"].as_u64())
-            .is_none_or(|kept| kept < count)
-        {
-            failures.insert(lane, json!({"count": count, "status": 404}));
-        }
-    }
+    // Each unit keeps its own consecutive-404 streak per canonical lane, and
+    // the time of the newest shared observation it has folded in.
+    let mut failures = state["failures"].as_object().cloned().unwrap_or_default();
     let mut observed = state["observed"].as_object().cloned().unwrap_or_default();
     // Another unit's newer evidence supersedes this unit's streak for every
     // lane, before any gate: a lane this run skips (billed, scarce, budget)
@@ -891,6 +879,10 @@ fn run(options: &Options) -> Result<bool> {
             observed.insert(lane.clone(), json!(at));
         }
     }
+    // A name the current catalog routes to another root is an alias now: its
+    // streak described a route that no longer exists, so it neither prunes
+    // the alias nor carries over to the root.
+    failures.retain(|name, _| lane_of(name) == *name);
     let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
     if !options.recent_success.is_zero() {
         let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);

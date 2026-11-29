@@ -1864,3 +1864,33 @@ fn a_recovery_another_unit_saw_clears_a_lane_the_sweep_skips_as_billed() {
     assert_eq!(dead_file(&home), json!([]));
     stop.send(()).unwrap();
 }
+
+#[test]
+fn old_404s_of_a_name_that_became_an_alias_never_prune_it() {
+    let home = Home::new();
+    // delta was its own route and collected 404s; it is now an alias of the
+    // healthy alpha, and buyers use it.
+    seed_budget(
+        &home,
+        json!({"delta": {"observed_ms": now_ms() - 60_000, "not_found": 2}}),
+    );
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"next": 0, "failures": {"delta": {"count": 2, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    write_request_log(&home, &[routed("delta", now_ms() - 30_000)]);
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","billing":"free","root":"alpha"},
+            {"id":"delta","billing":"free","root":"alpha"}
+        ]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(gateway.chat_models().is_empty());
+    assert_eq!(dead_file(&home), json!([]));
+    stop.send(()).unwrap();
+}
