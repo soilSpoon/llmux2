@@ -1438,7 +1438,6 @@ fn identity_split_date_suffix(tokens: &[String], version_index: usize) -> bool {
         return false;
     };
     month.len() == 2
-        && month.starts_with('0')
         && day.len() == 2
         && month
             .parse::<u64>()

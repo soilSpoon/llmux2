@@ -51,6 +51,7 @@ fn punctuation_case_and_namespace_spellings_are_the_same_version() {
     assert_allowed("4-1-flash", "4.1-flash");
     assert_allowed("openrouter/mistralai/mistral-large-4-0", "mistral-large-4");
     assert_allowed("deepseek-r1-05-28", "deepseek/deepseek-r1-0528");
+    assert_allowed("deepseek-r1-10-28", "deepseek/deepseek-r1-1028");
 }
 
 #[test]
