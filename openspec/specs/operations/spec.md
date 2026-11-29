@@ -544,7 +544,8 @@ SHALL never appear in the report.
 
 Lifecycle evidence SHALL be judged once per exact upstream capacity ref, not
 per canonical row: rows that share host, upstream model, credential scope,
-base path, and configured headers SHALL share one verdict and at most one metadata read and
+base path (ignoring a trailing slash), and configured headers SHALL share one
+verdict and at most one metadata read and
 one probe, while the same model under another credential is separate
 capacity. A wildcard deployment (`upstream_model = "*"`) has no fixed upstream
 model, so it SHALL be `unknown` with a reason and no upstream request.
@@ -555,7 +556,11 @@ then free provider metadata, then an active chat probe. Passive evidence is
 read from the gateway request log given by `--verify-free-request-log PATH`
 (tail only). The newest attempt-leg outcome for any leg on the capacity ref
 within the last 24 hours, from a record whose `traffic_class` is not
-`synthetic_probe`, decides the verdict: `routed` is `still_free`, and
+`synthetic_probe`, decides the verdict. Records older than the config file's
+modification time SHALL be ignored, because the importer assigns leg ids by
+position and an earlier record may describe other capacity under the same id.
+Once a leg's `expires_at` has passed, records from before that expiry SHALL be
+ignored for its capacity ref. Otherwise: `routed` is `still_free`, and
 `rate_limited` or `quota_exhausted` is `quota_drained`. Other outcomes
 (network, 5xx, timeout, auth, not-found) and older records are not lifecycle
 evidence and fall through. When passive evidence decides a capacity ref, the
@@ -575,13 +580,15 @@ capacity ref left without budget SHALL be `unknown` with a reason. The budget
 is for capacity the operator considers important and sparse in buyer
 traffic, because request-capped free tiers count even tiny probes against the
 same quota as buyer traffic. The verifier SHALL NOT blind-probe even within a
-budget. A capacity ref probes only when its provider is in the reviewed
-fail-closed probe-policy table — currently Experiential's API host, for which
-billing failures are explicit and successful responses expose `usage.cost`,
-or a loopback test fixture — and the deployment can use the OpenAI
-chat-completions probe shape with either a static API-key credential or
+budget. A capacity ref probes only when its host is in the reviewed probe-safe
+table and the deployment can use the OpenAI chat-completions probe shape with either a static API-key credential or
 explicit anonymous access. Every other leg SHALL be `unknown` with
-`probed = false` and a reason; no chat request SHALL be made for it. Metadata
+`probed = false` and a reason; no chat request SHALL be made for it. A host
+joins the table only with per-account evidence that a probe cannot spend
+money. Failing closed for a zero-balance account is not enough, because a
+funded account is charged the moment a discount ends and the verifier cannot
+see the balance. The table currently holds loopback test fixtures only, so
+production verification relies on passive and metadata evidence. Metadata
 reads and probes SHALL carry the deployment's configured headers before the
 bearer key, as the gateway adapter does, so they see the buyer's account and
 organization context.
@@ -591,9 +598,11 @@ A probe that returns `usage.cost == 0` (or less) SHALL classify the leg
 402, or payment/credit failure), or provider termination (`model_not_allowed`,
 `model_not_granted`, or 404/not-found) SHALL classify it `promo_ended`. A 429,
 cooldown, quota, or rate-limit class answer, with any status, SHALL classify
-it `quota_drained`, even when the error text also contains billing words. Any
-other result, including network errors, timeouts, and 5xx, SHALL be `unknown`
-with normalized evidence. When the config row's `expires_at` has already
+it `quota_drained`, even when the error text also contains billing words. A
+5xx SHALL be `unknown` with `error_class = "server_error"` even when its text
+names billing ("billing service unavailable"), because it is the upstream
+failing rather than an answer about the offer. Any other result, including
+network errors and timeouts, SHALL be `unknown` with normalized evidence. When the config row's `expires_at` has already
 passed but passive or probe evidence says it still serves free, the
 classification SHALL be `promo_extended`, signalling either an extended
 promotion or stale expiry metadata rather than an end.
@@ -626,10 +635,12 @@ THEN the first row reports `still_free` and the second `quota_drained` with
 `evidence_source = "passive_buyer"`, `tombstone_candidate = false`, and the
 observation time, and the verifier sends no request for either.
 
-#### Scenario: Probe traffic and stale traffic are not buyer evidence
+#### Scenario: Probe, stale, pre-config, and pre-expiry traffic are not buyer evidence
 
 WHEN the only request-log records for a free leg are a `synthetic_probe`
-record or a buyer record older than 24 hours
+record, a buyer record older than 24 hours, a buyer record older than the
+config file, or, for a leg whose `expires_at` has passed, a buyer record from
+before that expiry
 THEN the verifier falls through to metadata and the probe budget for it.
 
 #### Scenario: One verdict per exact capacity ref
@@ -680,10 +691,17 @@ whose text also mentions billing
 THEN its row reports `classification = "quota_drained"` and
 `tombstone_candidate = false`.
 
+#### Scenario: A billing-worded 5xx is not a promo end
+
+WHEN a probe returns 503 with "billing service unavailable"
+THEN its row reports `classification = "unknown"`,
+`error_class = "server_error"`, and `tombstone_candidate = false`.
+
 #### Scenario: Unknown probe policy makes no upstream call
 
-WHEN a probe budget is granted for a configured free leg whose provider
-billing behavior is not in the reviewed fail-closed table
+WHEN a probe budget is granted for a configured free leg whose host is not in
+the reviewed probe-safe table (today, any non-loopback host, Experiential
+included)
 THEN the row reports `classification = "unknown"`, `probed = false`, and the
 reason, and the verifier makes no upstream request for that leg.
 

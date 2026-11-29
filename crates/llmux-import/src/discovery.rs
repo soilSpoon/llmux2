@@ -386,6 +386,16 @@ fn classify(status: StatusCode, bytes: &[u8]) -> ProbeReport {
             Some(status.as_u16()),
             detail,
         )
+    } else if status.is_server_error() {
+        // A 5xx is the upstream failing, not an answer about the offer,
+        // even when its text names billing ("billing service unavailable").
+        ProbeReport::new(
+            ProbeOutcome::Unknown,
+            None,
+            Some("server_error"),
+            Some(status.as_u16()),
+            detail,
+        )
     } else if status == StatusCode::PAYMENT_REQUIRED
         || code.contains("insufficient")
         || code.contains("credit")

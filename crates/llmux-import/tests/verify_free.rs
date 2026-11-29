@@ -98,6 +98,16 @@ fn log_line(ts_ms: u64, leg: &str, outcome: &str, status: Option<u16>, class: &s
     .to_string()
 }
 
+/// Mark when the config took effect; the verifier ignores older records.
+fn backdate(config: &Path, ms: u64) {
+    fs::File::options()
+        .write(true)
+        .open(config)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+        .unwrap();
+}
+
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// Loopback upstream that records every request as `METHOD path model` and
@@ -356,19 +366,43 @@ billing = "free"
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_free_reads_passive_buyer_evidence_before_any_upstream_call() {
-    let (router, seen) =
-        counting_upstream(&["passive-ok", "passive-capped", "probe-only", "stale"]);
+    let (router, seen) = counting_upstream(&[
+        "passive-ok",
+        "passive-capped",
+        "probe-only",
+        "stale",
+        "pre-config",
+        "pre-expiry",
+    ]);
     let server = TestServer::start(router).await.unwrap();
     let base = format!("{}/v1", server.url());
+    let now = now_ms();
+    let expired_at = time::OffsetDateTime::from_unix_timestamp((now / 1000) as i64 - 30 * 60)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
     let mut deployments = String::new();
-    for leg in ["passive-ok", "passive-capped", "probe-only", "stale"] {
+    for leg in [
+        "passive-ok",
+        "passive-capped",
+        "probe-only",
+        "stale",
+        "pre-config",
+        "pre-expiry",
+    ] {
         deployments.push_str(&format!(
-            "[[models.deployments]]\nid = \"{leg}\"\ncredential = \"upstream\"\nbase_url = \"{base}\"\nupstream_model = \"{leg}\"\nbilling = \"free\"\n\n"
+            "[[models.deployments]]\nid = \"{leg}\"\ncredential = \"upstream\"\nbase_url = \"{base}\"\nupstream_model = \"{leg}\"\nbilling = \"free\"\n"
         ));
+        if leg == "pre-expiry" {
+            deployments.push_str(&format!("expires_at = {expired_at}\n"));
+        }
+        deployments.push('\n');
     }
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), &deployments);
-    let now = now_ms();
+    // The config took effect 100 minutes ago; earlier records may describe
+    // whatever an older import mapped these leg ids to.
+    backdate(&config, now - 100 * 60_000);
     let log = dir.path().join("requests.jsonl");
     fs::write(
         &log,
@@ -410,6 +444,22 @@ async fn verify_free_reads_passive_buyer_evidence_before_any_upstream_call() {
                 Some(200),
                 "ci_buyer_shaped",
             ),
+            // Before the current config: the id may have named other capacity.
+            log_line(
+                now - 110 * 60_000,
+                "pre-config",
+                "routed",
+                Some(200),
+                "ci_buyer_shaped",
+            ),
+            // Before the promo expired: says nothing about after expiry.
+            log_line(
+                now - 50 * 60_000,
+                "pre-expiry",
+                "routed",
+                Some(200),
+                "ci_buyer_shaped",
+            ),
             "not json".to_string(),
         ]
         .join("\n")
@@ -438,7 +488,7 @@ async fn verify_free_reads_passive_buyer_evidence_before_any_upstream_call() {
     assert_eq!(capped["tombstone_candidate"], false);
     assert_eq!(capped["error_class"], "rate_limited");
     assert_eq!(capped["http_status"], 429);
-    for leg in ["probe-only", "stale"] {
+    for leg in ["probe-only", "stale", "pre-config", "pre-expiry"] {
         assert_ne!(
             row(&report, leg)["evidence_source"],
             "passive_buyer",
@@ -453,6 +503,11 @@ async fn verify_free_reads_passive_buyer_evidence_before_any_upstream_call() {
     );
     assert!(seen.contains(&"chat probe-only".to_string()), "{seen:?}");
     assert!(seen.contains(&"chat stale".to_string()), "{seen:?}");
+    assert!(seen.contains(&"chat pre-config".to_string()), "{seen:?}");
+    assert_eq!(
+        row(&report, "pre-expiry")["classification"],
+        "promo_extended"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -474,7 +529,7 @@ billing = "free"
 [[models.deployments]]
 id = "alias-b"
 credential = "upstream"
-base_url = "{base}"
+base_url = "{base}/"
 upstream_model = "shared"
 billing = "free"
 
@@ -919,6 +974,10 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
                     "payment" => error(StatusCode::PAYMENT_REQUIRED, "pay up"),
                     "not-granted" => error(StatusCode::FORBIDDEN, "model_not_granted"),
                     "gone" => error(StatusCode::BAD_REQUEST, "model does not exist"),
+                    "billing-outage" => error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "billing service unavailable",
+                    ),
                     "anon-free" => (StatusCode::OK, Json(json!({"usage": {"cost": 0}}))),
                     _ => (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}}))),
                 }
@@ -931,7 +990,8 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
                     {"id": "no-cost"}, {"id": "server-error"}, {"id": "credits"},
                     {"id": "balance"}, {"id": "billing"}, {"id": "payment"},
                     {"id": "not-granted"}, {"id": "gone"}, {"id": "anon-free"},
-                    {"id": "passive-quota"}, {"id": "passive-5xx"}
+                    {"id": "passive-quota"}, {"id": "passive-5xx"},
+                    {"id": "billing-outage"}
                 ]}))
             }),
         );
@@ -948,6 +1008,7 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
         "payment",
         "not-granted",
         "gone",
+        "billing-outage",
         "passive-quota",
         "passive-5xx",
     ] {
@@ -962,6 +1023,7 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), &deployments);
     let now = now_ms();
+    backdate(&config, now - 60_000);
     let log = dir.path().join("requests.jsonl");
     fs::write(
         &log,
@@ -999,7 +1061,8 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
 
     let expect = [
         ("no-cost", "unknown", Some("missing_usage_cost")),
-        ("server-error", "unknown", Some("http_error")),
+        ("server-error", "unknown", Some("server_error")),
+        ("billing-outage", "unknown", Some("server_error")),
         ("probe-down", "unknown", Some("transport_error")),
         ("credits", "promo_ended", Some("insufficient_credits")),
         ("balance", "promo_ended", Some("insufficient_balance")),

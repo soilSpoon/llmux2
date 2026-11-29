@@ -140,6 +140,7 @@ pub struct VerifyOptions {
 #[derive(Clone, Debug, Default)]
 pub struct PassiveEvidence {
     latest: HashMap<String, Observation>,
+    not_before: Option<SystemTime>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +175,10 @@ impl PassiveEvidence {
     /// Read the tail of a gateway request log. Records from synthetic
     /// probes are not buyer evidence and are skipped; malformed lines are
     /// ignored because the writer may be mid-line.
-    pub fn from_request_log(path: &Path) -> Result<Self, String> {
+    /// `not_before` is when the current config took effect: leg ids are
+    /// assigned by import position, so an earlier record may describe the
+    /// capacity an older import gave the same id.
+    pub fn from_request_log(path: &Path, not_before: SystemTime) -> Result<Self, String> {
         let mut file = File::open(path)
             .map_err(|error| format!("could not open --verify-free-request-log: {error}"))?;
         let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -188,7 +192,10 @@ impl PassiveEvidence {
                 .read_until(b'\n', &mut partial)
                 .map_err(|e| e.to_string())?;
         }
-        let mut evidence = Self::default();
+        let mut evidence = Self {
+            latest: HashMap::new(),
+            not_before: Some(not_before),
+        };
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -214,6 +221,9 @@ impl PassiveEvidence {
             return;
         };
         let at = SystemTime::UNIX_EPOCH + Duration::from_millis(ts_ms);
+        if self.not_before.is_some_and(|floor| at < floor) {
+            return;
+        }
         let Some(legs) = record["legs"].as_array() else {
             return;
         };
@@ -235,17 +245,22 @@ impl PassiveEvidence {
         }
     }
 
-    /// Newest conclusive observation within the window across legs.
-    fn latest_for<'a>(
-        &self,
-        legs: impl Iterator<Item = &'a str>,
-        now: SystemTime,
-    ) -> Option<Observation> {
-        legs.filter_map(|leg| self.latest.get(leg).copied())
+    /// Newest conclusive observation within the window across the legs of
+    /// one capacity ref. Once a leg's promo has expired, only traffic after
+    /// the expiry can say whether the offer still serves free.
+    fn latest_for(&self, legs: &[&Deployment], now: SystemTime) -> Option<Observation> {
+        let expired_at = legs
+            .iter()
+            .filter_map(|leg| leg.expires_at)
+            .filter(|expires| *expires < now)
+            .max();
+        legs.iter()
+            .filter_map(|leg| self.latest.get(leg.id.as_ref()).copied())
             .filter(|seen| {
                 now.duration_since(seen.at)
                     .map_or(true, |age| age <= PASSIVE_WINDOW)
             })
+            .filter(|seen| expired_at.is_none_or(|expired| seen.at >= expired))
             .max_by_key(|seen| seen.at)
     }
 }
@@ -267,12 +282,12 @@ pub async fn verify_runtime_config(
         .iter()
         .filter(|deployment| deployment.billing == Billing::Free)
         .collect();
-    let mut groups: HashMap<GroupKey, Vec<&str>> = HashMap::new();
+    let mut groups: HashMap<GroupKey, Vec<&Deployment>> = HashMap::new();
     for deployment in &free {
         groups
             .entry(group_key(deployment))
             .or_default()
-            .push(deployment.id.as_ref());
+            .push(deployment);
     }
     let mut judged: HashMap<GroupKey, Evidence> = HashMap::new();
     let mut budget = ProbeBudget {
@@ -285,7 +300,7 @@ pub async fn verify_runtime_config(
         let evidence = match judged.get(&key) {
             Some(evidence) => evidence.clone(),
             None => {
-                let observation = passive.latest_for(groups[&key].iter().copied(), now);
+                let observation = passive.latest_for(&groups[&key], now);
                 let evidence = judge(config, client, deployment, observation, &mut budget).await;
                 judged.insert(key, evidence.clone());
                 evidence
@@ -310,7 +325,12 @@ pub async fn verify_config(
     let config = RuntimeConfig::load(path)
         .map_err(|error| format!("could not load config for --verify-free: {error}"))?;
     let passive = match request_log {
-        Some(path) => PassiveEvidence::from_request_log(path)?,
+        Some(log) => {
+            let loaded_at = std::fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .map_err(|error| format!("could not stat config for --verify-free: {error}"))?;
+            PassiveEvidence::from_request_log(log, loaded_at)?
+        }
         None => PassiveEvidence::default(),
     };
     let client = discovery::client()?;
@@ -353,7 +373,7 @@ fn group_key(deployment: &Deployment) -> GroupKey {
     headers.sort();
     GroupKey {
         capacity: capacity_ref(deployment),
-        base_path: deployment.base_url.path().to_string(),
+        base_path: deployment.base_url.path().trim_end_matches('/').to_string(),
         headers,
     }
 }
@@ -404,14 +424,15 @@ fn host_is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Whether probing this host can be made fail-closed. Experiential is the
-/// only non-loopback row with reviewed evidence today: a zero-balance org
-/// returns billing errors instead of silently accepting billed models, and
-/// successful responses expose `usage.cost`. Every other host stays unknown
-/// until per-provider evidence is reviewed; in particular a provider's free
-/// allowance returning 402 does not prove paid-only models fail closed.
+/// Whether a probe to this host provably cannot be charged. Only loopback
+/// test fixtures qualify today. A provider that fails closed for a
+/// zero-balance account (Experiential) still charges a funded account the
+/// moment a discount ends, and the verifier cannot see the balance; a free
+/// allowance returning 402 does not prove paid-only models fail closed
+/// either. A real host joins only with per-account evidence that a probe
+/// cannot spend money.
 fn probe_policy(host: &str) -> Result<(), String> {
-    if host_is_loopback(host) || host.eq_ignore_ascii_case("api.experientiallabs.ai") {
+    if host_is_loopback(host) {
         Ok(())
     } else {
         Err(format!(
@@ -701,4 +722,20 @@ fn rfc3339(stamp: SystemTime) -> String {
         .expect("config timestamp out of range")
         .format(&Rfc3339)
         .expect("RFC3339 formatting cannot fail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_policy;
+
+    #[test]
+    fn probe_policy_admits_only_loopback_fixtures() {
+        assert!(probe_policy("127.0.0.1").is_ok());
+        assert!(probe_policy("localhost").is_ok());
+        // A funded account is charged when a discount ends, so a reachable
+        // billing error is not enough: no real host is probe-safe yet.
+        for host in ["api.experientiallabs.ai", "freemodel.in", "openrouter.ai"] {
+            assert!(probe_policy(host).is_err(), "{host} must not be probed");
+        }
+    }
 }
