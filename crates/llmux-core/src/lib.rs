@@ -597,6 +597,31 @@ impl Executor {
         self.execute_attributed_with_replay(req, None).await
     }
 
+    /// Logs a request the server refused before routing, so the request log
+    /// keeps demand for names a key is not offered.
+    pub fn record_refusal(&self, req: &GatewayRequest, error: &GatewayError) {
+        if let Some(log) = &self.request_log {
+            log.record(&RequestRecord {
+                ts_ms: request_log::now_ms(),
+                request_id: &req.request_id.0,
+                model: &req.model,
+                deployment: None,
+                provider: None,
+                client_key: req.client_key.as_deref(),
+                image_count: req.image_count,
+                upstream_request_id: None,
+                attempts: 0,
+                legs: Vec::new(),
+                latency_ms: 0,
+                outcome: "error",
+                error_kind: Some(request_log::error_kind(error)),
+                last_upstream_error_kind: None,
+                candidate_selection: None,
+                quota_remaining: None,
+            });
+        }
+    }
+
     /// Executes a request whose canonical ingress body may live in a spool.
     /// Each deployment candidate receives a freshly materialized copy; the
     /// copy is dropped when that candidate is done so retry memory is not cumulative.

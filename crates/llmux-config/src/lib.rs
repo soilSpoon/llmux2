@@ -172,6 +172,25 @@ impl RuntimeConfig {
         })?;
         raw.into_runtime()
     }
+
+    /// Whether the requested `name` (canonical or alias; never the
+    /// catch-all) has a free, non-fallback leg that config keeps eligible at
+    /// `now`: its credential does not start disabled and it has not expired.
+    /// Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
+    /// credential) does not change the answer, so a parked model stays
+    /// offered and recovers without a config change.
+    pub fn has_structural_free_leg(&self, name: &str, now: SystemTime) -> bool {
+        self.model_names.get(name).is_some_and(|&index| {
+            Some(index) != self.catch_all
+                && self.models[index].deployments.iter().any(|idx| {
+                    let dep = &self.deployments[idx.0 as usize];
+                    !dep.fallback
+                        && dep.billing == Billing::Free
+                        && !self.credential_disabled.contains(&dep.credential)
+                        && dep.expires_at.is_none_or(|end| now < end)
+                })
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -1424,6 +1443,82 @@ fn resolve_reference(reference: &str) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn structural_free_leg_ignores_billed_fallback_disabled_and_expired_legs() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let leg = |name: &str, extra: &str| {
+            format!(
+                r#"
+[[models]]
+name = "{name}"
+[[models.deployments]]
+id = "{name}-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "up"
+{extra}
+"#
+            )
+        };
+        let text = [
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+[[credentials]]
+id = "off"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+disabled = true
+[[models]]
+name = "off-cred"
+[[models.deployments]]
+id = "off-leg"
+credential = "off"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "up"
+billing = "free"
+"#
+            .to_owned(),
+            leg("free", "billing = \"free\"").replace(
+                "name = \"free\"",
+                "name = \"free\"\naliases = [\"free-alias\"]",
+            ),
+            leg("billed", "billing = \"billed\""),
+            leg("unmarked", ""),
+            leg(
+                "dated",
+                "billing = \"free\"\nexpires_at = 2030-01-01T00:00:00Z",
+            ),
+            leg("*", "billing = \"free\"")
+                .replace("upstream_model = \"up\"", "upstream_model = \"*\"")
+                .replace("id = \"*-leg\"", "id = \"catch-all\""),
+        ]
+        .concat();
+        let config = RuntimeConfig::parse(&text).unwrap();
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let after = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        for (name, expected) in [
+            ("free", true),
+            ("free-alias", true),
+            ("billed", false),
+            ("unmarked", false), // a missing billing marker is billed
+            ("off-cred", false), // credential starts disabled
+            ("dated", true),
+            ("*", false), // the catch-all is never free capacity
+            ("unknown", false),
+        ] {
+            assert_eq!(
+                config.has_structural_free_leg(name, before),
+                expected,
+                "{name}"
+            );
+        }
+        assert!(!config.has_structural_free_leg("dated", after), "expired");
+    }
+
     use super::*;
 
     #[test]

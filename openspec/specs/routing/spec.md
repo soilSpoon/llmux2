@@ -394,11 +394,31 @@ be recomputed automatically whenever deployment or runtime eligibility
 changes, never maintained by hand. Keys without the flag see every
 configured name their policy allows.
 
+Requests from such a key SHALL be admitted only for a requested name
+(canonical or alias, never the catch-all) with at least one free,
+non-fallback deployment that config keeps eligible — its credential does not
+start disabled and it has not expired. Any other name, including one that
+would only reach the catch-all, SHALL get the unknown-model 404
+`model_not_found` before any upstream call, so the requestable set matches
+what `/v1/models` can ever advertise and recomputes on every config load.
+The refusal SHALL still be written to the request log as a zero-attempt
+`unknown_model` row so demand for unserved names stays measurable.
+Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
+credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
+while parked, its requests stay retryable (429), and both return without
+a config change once a free leg is usable again.
+
 #### Scenario: Billed-only model hidden from a free-only key
 
 WHEN every deployment of a model is billed
-THEN a free-only key's `/v1/models` omits it and its requests fail without
-an upstream call.
+THEN a free-only key's `/v1/models` omits it and its requests get 404
+`model_not_found` without an upstream call.
+
+#### Scenario: Parked free leg keeps admission
+
+WHEN a model's only free deployment is parked at runtime
+THEN a free-only key's `/v1/models` omits it, its requests get a retryable
+429, and both recover when the leg is usable again.
 
 #### Scenario: One free leg keeps the model listed
 
