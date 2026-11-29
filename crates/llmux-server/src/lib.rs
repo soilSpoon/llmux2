@@ -50,6 +50,13 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+/// The commit this binary was built from (see `build.rs`): a full git SHA,
+/// an explicit `LLMUX_BUILD_SHA`, or `unknown`.
+pub const BUILD_SHA: &str = env!("LLMUX_BUILD_SHA");
+const BUILD_HEADER: HeaderName = HeaderName::from_static("x-llmux-build");
+// Evaluated at compile time: a commit string that is not a valid header
+// value fails the build instead of turning `/healthz` into a 500.
+const BUILD_HEADER_VALUE: HeaderValue = HeaderValue::from_static(BUILD_SHA);
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-llmux-deployment");
 const ATTEMPTS_HEADER: HeaderName = HeaderName::from_static("x-llmux-attempts");
 const CONTEXT_OVERFLOW_HEADER: HeaderName = HeaderName::from_static("x-llmux-context-overflow");
@@ -203,7 +210,12 @@ async fn app_with_state(
         budget_wake: Arc::default(),
     });
     let mut router = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        // The body stays exactly `ok` for deploy, guard, alert and probe; the
+        // header lets a deploy check compare the running commit to main.
+        .route(
+            "/healthz",
+            get(|| async { ([(BUILD_HEADER, BUILD_HEADER_VALUE)], "ok") }),
+        )
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))
@@ -1269,5 +1281,75 @@ priority = 0
         let after = matched_key(&headers, &reordered, InboundFormat::OpenAiChat)
             .map(|matched| matched.fingerprint);
         assert_eq!(before, after);
+    }
+}
+
+#[cfg(test)]
+mod build_commit;
+
+#[cfg(test)]
+mod build_commit_tests {
+    use super::build_commit::{explicit_commit, explicit_commit_env, watch_target};
+    use std::fs;
+
+    #[test]
+    fn explicit_commit_accepts_tokens_and_rejects_header_breaking_bytes() {
+        assert_eq!(explicit_commit(None), Ok(None));
+        assert_eq!(explicit_commit(Some("  ")), Ok(None));
+        assert_eq!(
+            explicit_commit(Some(" c46935d0e9c93be29a2a75adbaf0b4a9099c6deb\n")),
+            Ok(Some("c46935d0e9c93be29a2a75adbaf0b4a9099c6deb".into()))
+        );
+        assert_eq!(
+            explicit_commit(Some("v0.1.0-rc.1+c46935d")),
+            Ok(Some("v0.1.0-rc.1+c46935d".into()))
+        );
+        // Colorized git output, inner whitespace, non-ASCII and oversized
+        // values must fail the build rather than break /healthz.
+        for bad in [
+            "\u{1b}[33mc46935d\u{1b}[m",
+            "c46935d dirty",
+            "c46935d\u{7f}",
+            "c46935dé",
+            &"a".repeat(65),
+        ] {
+            assert!(explicit_commit(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_override_fails_the_build_instead_of_reading_as_unset() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        assert_eq!(explicit_commit_env(None), Ok(None));
+        assert_eq!(
+            explicit_commit_env(Some(OsStr::new("c46935d"))),
+            Ok(Some("c46935d".into()))
+        );
+        // Environment values are bytes on Unix: an explicit override that is
+        // not UTF-8 is still an explicit (invalid) value, never "not set".
+        let error = explicit_commit_env(Some(OsStr::from_bytes(b"\xff\xfe")))
+            .expect_err("a non-UTF-8 override must fail the build");
+        assert!(error.contains("LLMUX_BUILD_SHA"), "{error}");
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn watch_target_falls_back_to_the_nearest_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let heads = root.path().join("refs/heads");
+        fs::create_dir_all(&heads).unwrap();
+        // A packed-only branch in a nested namespace: neither the loose ref
+        // nor `feat/` exists yet, so `refs/heads` is what the next commit
+        // changes.
+        let packed = heads.join("feat/build-sha");
+        assert_eq!(watch_target(&packed), Some(heads.clone()));
+        fs::create_dir_all(heads.join("feat")).unwrap();
+        fs::write(&packed, "c46935d0e9c93be29a2a75adbaf0b4a9099c6deb\n").unwrap();
+        assert_eq!(watch_target(&packed), Some(packed.clone()));
+        // A relative path with no existing ancestor yields nothing to watch.
+        assert_eq!(
+            watch_target(std::path::Path::new("no-such-dir/no-such-ref")),
+            None
+        );
     }
 }

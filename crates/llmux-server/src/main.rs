@@ -12,6 +12,17 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if matches!(
+        first.as_deref().and_then(|a| a.to_str()),
+        Some("--version" | "-V")
+    ) {
+        println!(
+            "llmux-server {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            llmux_server::BUILD_SHA
+        );
+        return Ok(());
+    }
     let check = first.as_deref() == Some(std::ffi::OsStr::new("--check"));
     let path = (if check { args.next() } else { first })
         .map_or_else(|| PathBuf::from("llmux.toml"), PathBuf::from);

@@ -55,6 +55,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Json(json!({
             "uptime_ms": dashboard.uptime_ms(),
             "version": env!("CARGO_PKG_VERSION"),
+            "commit": crate::BUILD_SHA,
             "responses": dashboard.counters(),
         }))
         .into_response(),
