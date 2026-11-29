@@ -590,6 +590,198 @@ WHEN `--scan-free` runs without `--scan-key-file`
 THEN candidates are reported with `verdict=unverified` and no upstream
 request is made.
 
+### Requirement: Free-leg lifecycle verification
+
+`llmux-import --verify-free CONFIG` SHALL re-verify every deployment the
+config explicitly marks `billing = "free"` and SHALL print one JSON report.
+Free is the explicit marker only: quota or expiry metadata without that marker
+SHALL NOT admit a leg into verification, matching free-only routing, and the
+verifier SHALL send no request for a billed or unmarked deployment. Each row
+SHALL identify the deployment (`leg_id`, `canonical_model`, provider kind) and
+its `capacity_ref` (`base_url_host`, `upstream_model`, `credential_scope` —
+the credential id, or `anonymous`), and SHALL report `classification`,
+`tombstone_candidate`, `evidence_source`, `probed`, normalized evidence
+(`cost`, `error_class`, `http_status`, `observed_at`, `probed_at`),
+`expires_at` when present, and a machine-operable `reason` for an
+inconclusive or skipped check. Credential values and configured header values
+SHALL never appear in the report.
+
+Lifecycle evidence SHALL be judged once per exact upstream capacity ref, not
+per canonical row: rows that share host, upstream model, credential scope,
+base path (ignoring a trailing slash), and configured headers SHALL share one
+verdict and at most one metadata read and
+one probe, while the same model under another credential is separate
+capacity. A wildcard deployment (`upstream_model = "*"`) has no fixed upstream
+model, so it SHALL be `unknown` with a reason and no upstream request.
+
+Verification SHALL prefer cheaper evidence in this order, because checking
+must not spend the scarce free quota it protects: passive buyer observations,
+then free provider metadata, then an active chat probe. Passive evidence is
+read from the gateway request log given by `--verify-free-request-log PATH`
+(tail only). The newest attempt-leg outcome for any leg on the capacity ref
+within the last 24 hours, from a record whose `traffic_class` is not
+`synthetic_probe`, decides the verdict. Records older than the config file's
+modification time SHALL be ignored, because the importer assigns leg ids by
+position and an earlier record may describe other capacity under the same id.
+Once a leg's `expires_at` has passed, records from before that expiry SHALL be
+ignored for its capacity ref. Otherwise: `routed` is `still_free`, and
+`rate_limited` or `quota_exhausted` is `quota_drained`. Other outcomes
+(network, 5xx, timeout, auth, not-found) and older records are not lifecycle
+evidence and fall through. When passive evidence decides a capacity ref, the
+verifier SHALL send no metadata or chat request for it. Provider metadata such
+as a model catalog or quota endpoint is the next source. A catalog listing
+SHALL NOT by itself classify a leg `still_free`, because listing does not
+prove servability. Catalog absence MAY classify `promo_ended` only for a
+reviewed metadata adapter whose catalog is known to be complete for the free
+ids. Experiential's catalog is not such evidence for free ids because it omits
+`:free` ids. Providers without a reviewed metadata adapter SHALL remain
+inconclusive rather than using absence as removal evidence.
+
+An active one-token chat probe SHALL run only within the per-run budget the
+operator grants with `--verify-free-probe-budget N`, counted per capacity
+ref. The default budget is 0 and SHALL make no chat-completion request; a
+capacity ref left without budget SHALL be `unknown` with a reason. The budget
+is for capacity the operator considers important and sparse in buyer
+traffic, because request-capped free tiers count even tiny probes against the
+same quota as buyer traffic. The verifier SHALL NOT blind-probe even within a
+budget. A capacity ref probes only when its host is in the reviewed probe-safe
+table and the deployment can use the OpenAI chat-completions probe shape with either a static API-key credential or
+explicit anonymous access. Every other leg SHALL be `unknown` with
+`probed = false` and a reason; no chat request SHALL be made for it. A host
+joins the table only with per-account evidence that a probe cannot spend
+money. Failing closed for a zero-balance account is not enough, because a
+funded account is charged the moment a discount ends and the verifier cannot
+see the balance. The table currently holds loopback test fixtures only, so
+production verification relies on passive and metadata evidence. Metadata
+reads and probes SHALL carry the deployment's configured headers before the
+bearer key, as the gateway adapter does, so they see the buyer's account and
+organization context.
+
+A probe that returns `usage.cost == 0` (or less) SHALL classify the leg
+`still_free`. Positive cost, a billing class answer (`insufficient_credits`,
+402, or payment/credit failure), or provider termination (`model_not_allowed`,
+`model_not_granted`, or 404/not-found) SHALL classify it `promo_ended`. A 429,
+cooldown, quota, or rate-limit class answer, with any status, SHALL classify
+it `quota_drained`, even when the error text also contains billing words. A
+5xx SHALL be `unknown` with `error_class = "server_error"` even when its text
+names billing ("billing service unavailable"), because it is the upstream
+failing rather than an answer about the offer. Any other result, including
+network errors and timeouts, SHALL be `unknown` with normalized evidence. When the config row's `expires_at` has already
+passed but passive or probe evidence says it still serves free, the
+classification SHALL be `promo_extended`, signalling either an extended
+promotion or stale expiry metadata rather than an end.
+
+Only `promo_ended` SHALL set `tombstone_candidate = true`. A tombstone
+suppresses publication — routing, `/v1/models` advertising, and config
+regeneration — and SHALL NOT delete the config or recovery-source row; a later
+`still_free` or `promo_extended` verdict for the same capacity ref is the
+recovery signal that lifts it. `quota_drained` and `unknown` SHALL never set
+it: quota exhaustion, cooldowns, transport failures, and missing traffic park
+capacity and recover automatically, they are not removal evidence.
+
+Lifecycle probes SHALL use the same minimal one-token chat request and safety
+bounds as discovery probes: https or loopback-http base URLs only, a 20-second
+deadline, and a 64 KiB response-body cap. Metadata reads SHALL use the same
+transport policy and deadline, with a 1 MiB catalog cap.
+
+#### Scenario: Default verification does not spend a probe
+
+WHEN a configured free leg has no passive buyer observation and its metadata
+is missing or inconclusive, and no probe budget is granted
+THEN its row reports `classification = "unknown"`, `probed = false`, and the
+reason, and the verifier makes no chat-completion request.
+
+#### Scenario: Buyer traffic decides without an upstream request
+
+WHEN the request log holds a buyer `routed` attempt on a free leg from an hour
+ago, and a later buyer `rate_limited` 429 attempt on another free leg
+THEN the first row reports `still_free` and the second `quota_drained` with
+`evidence_source = "passive_buyer"`, `tombstone_candidate = false`, and the
+observation time, and the verifier sends no request for either.
+
+#### Scenario: Probe, stale, pre-config, and pre-expiry traffic are not buyer evidence
+
+WHEN the only request-log records for a free leg are a `synthetic_probe`
+record, a buyer record older than 24 hours, a buyer record older than the
+config file, or, for a leg whose `expires_at` has passed, a buyer record from
+before that expiry
+THEN the verifier falls through to metadata and the probe budget for it.
+
+#### Scenario: One verdict per exact capacity ref
+
+WHEN two canonical rows route to the same upstream host, upstream model, and
+credential, and a third uses the same model under another credential
+THEN the first two rows share one `capacity_ref` and one probe, and the third
+is judged separately.
+
+#### Scenario: The probe budget caps chat requests per run
+
+WHEN three free capacity refs need a probe and `--verify-free-probe-budget 1`
+is passed
+THEN exactly one chat request is sent and the other two rows are `unknown`
+with a reason naming the exhausted budget.
+
+#### Scenario: Billed and unmarked deployments are never touched
+
+WHEN a config holds an explicitly free, an explicitly billed, and an unmarked
+deployment and a probe budget is granted
+THEN only the free deployment appears in the report and receives requests.
+
+#### Scenario: Metadata absence ends a promo without a probe
+
+WHEN a reviewed metadata catalog no longer lists a configured free model
+THEN its row reports `classification = "promo_ended"`,
+`evidence_source = "free_metadata"`, `tombstone_candidate = true`, and
+`probed = false`.
+
+#### Scenario: Metadata presence is not free evidence
+
+WHEN a reviewed metadata catalog still lists a configured free model but no
+passive or probe evidence is available
+THEN its row reports `classification = "unknown"` rather than `still_free`,
+because a catalog listing does not prove servability.
+
+#### Scenario: Cost-positive free leg becomes a tombstone candidate
+
+WHEN a probe budget is granted and a configured free leg probes successfully
+with `usage.cost > 0`
+THEN its row reports `classification = "promo_ended"`,
+`tombstone_candidate = true`, the observed cost, and the probe time.
+
+#### Scenario: Quota exhaustion and cooldown park, never tombstone
+
+WHEN a probe returns 429 with a quota error, or 403 with a cooldown error
+whose text also mentions billing
+THEN its row reports `classification = "quota_drained"` and
+`tombstone_candidate = false`.
+
+#### Scenario: A billing-worded 5xx is not a promo end
+
+WHEN a probe returns 503 with "billing service unavailable"
+THEN its row reports `classification = "unknown"`,
+`error_class = "server_error"`, and `tombstone_candidate = false`.
+
+#### Scenario: Unknown probe policy makes no upstream call
+
+WHEN a probe budget is granted for a configured free leg whose host is not in
+the reviewed probe-safe table (today, any non-loopback host, Experiential
+included)
+THEN the row reports `classification = "unknown"`, `probed = false`, and the
+reason, and the verifier makes no upstream request for that leg.
+
+#### Scenario: Wildcard deployment is not verified
+
+WHEN a free catch-all deployment has `upstream_model = "*"`
+THEN its row reports `unknown` with a wildcard reason and the verifier sends
+no request for it.
+
+#### Scenario: Expired promo still free signals extension
+
+WHEN a configured free leg with an `expires_at` in the past is still served
+free by buyer traffic or a budgeted probe
+THEN its row reports `classification = "promo_extended"` rather than
+`still_free`, so stale expiry metadata or a real extension can be reviewed.
+
 ### Requirement: Reviewed free-tier conditions
 
 The importer SHALL keep a reviewed table of provider-documented free-tier
