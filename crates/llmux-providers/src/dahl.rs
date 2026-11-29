@@ -288,21 +288,35 @@ async fn rotate(
     disk: DahlState,
     fresh_key: Option<u64>,
 ) -> Result<(), AuthError> {
-    let cookie = signin(inner).await?;
+    // Until the account API shows that a fresh key is gone, a failure is
+    // inconclusive: keep the fresh key rather than report a failed refresh,
+    // which would disable a credential whose current key may work.
+    let stop = |error| {
+        if fresh_key.is_some() {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    };
+    let cookie = match signin(inner).await {
+        Ok(cookie) => cookie,
+        Err(error) => return stop(error),
+    };
     if let Some(pending) = disk.pending_key_id {
         // A replacement an earlier process created but never made current;
         // revoking it returns whatever was allocated to it. If that fails,
         // stop: funding another key would overwrite this recovery record.
         if !revoke(inner, pending, &cookie).await {
-            return Err(AuthError::RefreshFailed);
+            return stop(AuthError::RefreshFailed);
         }
     }
-    let (status, body, _) =
-        request(inner, Method::GET, "/v1/account/keys", None, Some(&cookie)).await?;
-    if status != StatusCode::OK {
-        return Err(AuthError::RefreshFailed);
-    }
-    let keys: KeysResponse = serde_json::from_slice(&body).map_err(|_| AuthError::RefreshFailed)?;
+    let keys = match request(inner, Method::GET, "/v1/account/keys", None, Some(&cookie)).await {
+        Ok((StatusCode::OK, body, _)) => serde_json::from_slice::<KeysResponse>(&body).ok(),
+        _ => None,
+    };
+    let Some(keys) = keys else {
+        return stop(AuthError::RefreshFailed);
+    };
     if fresh_key.is_some_and(|id| {
         keys.keys.iter().any(|key| {
             key.id == id
@@ -542,6 +556,7 @@ mod tests {
         /// itself rejects.
         hide_replacement: bool,
         fail_delete: Option<u64>,
+        account_down: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Default for Fake {
@@ -555,6 +570,7 @@ mod tests {
                 reject_allocate: false,
                 hide_replacement: false,
                 fail_delete: None,
+                account_down: Arc::default(),
             }
         }
     }
@@ -594,6 +610,9 @@ mod tests {
                     "/v1/account/keys",
                     get(|State(fake): State<Fake>| async move {
                         fake.push("keys");
+                        if fake.account_down.load(std::sync::atomic::Ordering::Relaxed) {
+                            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                        }
                         let calls = fake.calls();
                         let mut keys = Vec::new();
                         if !calls.iter().any(|call| call == "delete:7") {
@@ -605,7 +624,7 @@ mod tests {
                         {
                             keys.push(json!({"id": 42, "status": "active", "available_tokens": 500_000}));
                         }
-                        Json(json!({"keys": keys}))
+                        (StatusCode::OK, Json(json!({"keys": keys})))
                     })
                     .post(|State(fake): State<Fake>| async move {
                         fake.push("create");
@@ -1141,5 +1160,26 @@ mod tests {
             "the recovery record must survive"
         );
         assert_eq!(bearer(&source), format!("Bearer {OLD_KEY}"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_account_check_keeps_fresh_replacement() {
+        let fake = Fake::default();
+        let (first, source, _dir, _server) = refresh_old_owned_key(fake.clone(), false).await;
+        assert!(first.is_ok());
+        wait_for_call(&fake, "delete:7").await;
+        fake.account_down
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let calls = fake.calls().len();
+
+        // A late 401 for the old key arrives while Dahl's account API is down.
+        let late = source.refresh().await;
+
+        assert!(
+            late.is_ok(),
+            "an inconclusive check must not disable the fresh key"
+        );
+        assert_eq!(bearer(&source), format!("Bearer {NEW_KEY}"));
+        assert!(!fake.calls()[calls..].iter().any(|call| call == "create"));
     }
 }

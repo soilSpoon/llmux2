@@ -86,8 +86,9 @@ be taken, refresh SHALL fail before creating or funding any key.
 WHEN a 401 for a request sent with the previous key arrives after this source
 installed a replacement less than `request_timeout` ago
 THEN refresh SHALL keep the fresh replacement, without creating a key, when
-Dahl's account key list still shows it active with tokens; otherwise it SHALL
-rotate as usual.
+Dahl's account key list still shows it active with tokens, or when that
+check cannot complete (sign-in or key-list failure); only a successful check
+that no longer shows the key SHALL rotate.
 
 #### Scenario: Corrupted state file
 
