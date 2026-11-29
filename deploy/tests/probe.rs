@@ -276,7 +276,16 @@ fn models_reply() -> Reply {
         ]}),
     )
 }
+/// Probe-mechanics tests rerun the same lane back to back; they switch the
+/// per-lane daily budget off. Budget tests call `budgeted` instead.
 fn listen_flag(home: &Home, gateway: &Gateway, extra: &[&str]) -> Output {
+    let mut args = extra.to_vec();
+    if !args.contains(&"--daily-cap") {
+        args.extend(["--daily-cap", "0"]);
+    }
+    budgeted(home, gateway, &args)
+}
+fn budgeted(home: &Home, gateway: &Gateway, extra: &[&str]) -> Output {
     let mut args = vec![
         "--listen".into(),
         gateway.listen.clone(),
@@ -1121,9 +1130,767 @@ fn unsavable_rotation_cursor_still_reports_probe_results() {
     assert_eq!(output.status.code(), Some(1));
     let report = summary(&output);
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 4);
+    // The budget ledger sits next to the state file, so it is unsavable too
+    // and reported the same way.
+    assert_eq!(checks.len(), 5);
     assert_eq!(checks[3]["name"], "rotation-state");
     assert_eq!(checks[3]["ok"], false);
+    assert_eq!(checks[4]["name"], "probe-budget");
+    assert_eq!(checks[4]["ok"], false);
     assert_eq!(checks[2]["ok"], true);
+    stop.send(()).unwrap();
+}
+
+// --- WO-310: synthetic probes must not spend scarce free quota ---
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+const HOUR_MS: u64 = 3_600_000;
+fn ok_chat() -> Reply {
+    Reply::json(200, json!({"choices":[{"message":{"content":"ok"}}]}))
+}
+fn write_request_log(home: &Home, records: &[Value]) -> PathBuf {
+    let dir = home.0.join("llmux2").join("logs");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("requests.jsonl");
+    let mut text = String::from("{\"truncated\": partial line from a rotated tail\n");
+    for record in records {
+        text += &record.to_string();
+        text.push('\n');
+    }
+    fs::write(&path, text).unwrap();
+    path
+}
+fn routed(model: &str, ts_ms: u64) -> Value {
+    json!({"ts_ms": ts_ms, "request_id": "r", "model": model, "client_key": "key_buyer",
+           "image_count": 0, "attempts": 1, "legs": [], "latency_ms": 5, "outcome": "routed"})
+}
+/// The budget ledger lives next to the state file, shared by every probe unit
+/// whose state file sits in the same directory.
+fn ledger(home: &Home) -> PathBuf {
+    home.0.join("probe-budget.json")
+}
+fn seed_budget(home: &Home, budget: Value) {
+    fs::write(ledger(home), budget.to_string()).unwrap();
+}
+fn read_ledger(home: &Home) -> Value {
+    serde_json::from_str(&fs::read_to_string(ledger(home)).unwrap()).unwrap()
+}
+fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} check in {report}"))
+}
+
+#[test]
+fn recent_buyer_success_in_the_default_request_log_skips_the_probe() {
+    let home = Home::new();
+    let now = now_ms();
+    // The default path is the production request log, so a deployed binary
+    // needs no unit change to see buyer traffic.
+    write_request_log(
+        &home,
+        &[
+            routed("alpha", now - 10 * 60_000),
+            json!({"ts_ms": now - 60_000, "model": "beta", "outcome": "error",
+                   "error_kind": "all_candidates_exhausted"}),
+            routed("gamma", now - 3 * HOUR_MS),
+        ],
+    );
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha,beta,gamma"]);
+    assert_eq!(output.status.code(), Some(0));
+    // A failed buyer request and a success older than the window are not
+    // evidence; only alpha's 10-minute-old success is.
+    assert_eq!(gateway.chat_models(), ["beta", "gamma"]);
+    let report = summary(&output);
+    let alpha = check(&report, "chat:alpha");
+    assert_eq!(alpha["ok"], true);
+    assert_eq!(alpha["skipped"], "recent_success");
+    assert_eq!(alpha["last_success_ms"], now - 10 * 60_000);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn recent_success_window_is_configurable_and_zero_disables_it() {
+    let home = Home::new();
+    let now = now_ms();
+    let log = write_request_log(&home, &[routed("alpha", now - 90 * 60_000)]);
+    let log = log.to_string_lossy().into_owned();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+    ]);
+    let args = [
+        "--models",
+        "alpha",
+        "--request-log",
+        &log,
+        "--daily-cap",
+        "0",
+    ];
+    let wide = [&args[..], &["--recent-success-minutes", "120"]].concat();
+    let output = budgeted(&home, &gateway, &wide);
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "recent_success"
+    );
+    assert!(gateway.chat_models().is_empty());
+    let off = [&args[..], &["--recent-success-minutes", "0"]].concat();
+    let output = budgeted(&home, &gateway, &off);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn the_probes_own_requests_are_not_buyer_evidence() {
+    let home = Home::new();
+    let now = now_ms();
+    // The log line written by this probe's previous call falls inside the
+    // window the probe recorded for itself, so it cannot vouch for the lane.
+    write_request_log(&home, &[routed("alpha", now - 30 * 60_000)]);
+    seed_budget(
+        &home,
+        json!({"alpha": {"probes": [[now - 30 * 60_000 - 800, now - 30 * 60_000 + 50]]}}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha", "--daily-cap", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_parked_lane_is_not_probed_until_its_reset() {
+    let home = Home::new();
+    let mut parked = Reply::json(429, json!({"error":{"message":"quota exhausted"}}));
+    parked.headers.push(("retry-after".into(), "3600".into()));
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        parked,
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let args = ["--models", "alpha", "--daily-cap", "0"];
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(output.status.code(), Some(1));
+    let before = now_ms();
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        gateway.chat_models(),
+        ["alpha"],
+        "the parked lane was re-probed"
+    );
+    let alpha = summary(&output);
+    let alpha = check(&alpha, "chat:alpha");
+    assert_eq!(alpha["skipped"], "parked");
+    let until = alpha["parked_until_ms"].as_u64().unwrap();
+    assert!(
+        until > before + 3_500_000 && until <= before + 3_600_000,
+        "{until}"
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn an_expired_park_probes_again() {
+    let home = Home::new();
+    seed_budget(
+        &home,
+        json!({"alpha": {"parked_until_ms": now_ms() - 1_000}}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha", "--daily-cap", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn the_default_daily_cap_spaces_probes_across_the_day() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    // The default cap of 4 per day allows one probe per lane every ~6 hours,
+    // so the hourly timer's next run leaves the lane alone.
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    let report = summary(&output);
+    let alpha = check(&report, "chat:alpha");
+    assert_eq!(alpha["skipped"], "daily_cap");
+    assert_eq!(alpha["probes_24h"], 1);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn the_daily_cap_counts_probes_in_the_last_24_hours() {
+    let home = Home::new();
+    let now = now_ms();
+    let window =
+        |hours_ago: u64| json!([now - hours_ago * HOUR_MS, now - hours_ago * HOUR_MS + 900]);
+    // Four probes 6+ hours apart: spacing alone would allow a fifth.
+    seed_budget(
+        &home,
+        json!({
+            "alpha": {"probes": [window(23), window(17), window(11), window(7)]},
+            "beta": {"probes": [window(25), window(17), window(11), window(7)]},
+        }),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha,beta"]);
+    assert_eq!(output.status.code(), Some(0));
+    // beta's oldest probe aged out of the 24-hour window.
+    assert_eq!(gateway.chat_models(), ["beta"]);
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
+    assert_eq!(check(&report, "chat:alpha")["probes_24h"], 4);
+    assert_eq!(
+        read_ledger(&home)["beta"]["probes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_recent_success_clears_the_dead_streak_without_a_probe() {
+    let home = Home::new();
+    let dead = || Reply::json(404, json!({"error":{"code":"model_not_found"}}));
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        dead(),
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let args = ["--models", "alpha", "--daily-cap", "0", "--dead-after", "2"];
+    assert_eq!(budgeted(&home, &gateway, &args).status.code(), Some(1));
+    // A buyer success from before this run's own probe window.
+    write_request_log(&home, &[routed("alpha", now_ms() - 5 * 60_000)]);
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(output.status.code(), Some(0));
+    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
+    assert!(state["failures"].get("alpha").is_none(), "{state}");
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn budget_flags_reject_bad_values() {
+    let home = Home::new();
+    for args in [
+        vec!["--daily-cap", "-1"],
+        vec!["--daily-cap", "x"],
+        vec!["--recent-success-minutes", "soon"],
+    ] {
+        assert_eq!(home.run(&args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn the_hourly_probe_and_the_sweep_share_one_budget_ledger() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+    ]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    // A second unit with its own state file in the same directory (the sweep)
+    // sees the first unit's spend.
+    let sweep_state = home.0.join("probe-sweep-state.json");
+    let sweep_state = sweep_state.to_string_lossy().into_owned();
+    let key = home.key().to_string_lossy().into_owned();
+    let sweep = |extra: &[&str]| {
+        let mut args = vec![
+            "--listen",
+            gateway.listen.as_str(),
+            "--key-file",
+            key.as_str(),
+            "--state-file",
+            sweep_state.as_str(),
+            "--models",
+            "alpha",
+        ];
+        args.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_llmux2-probe"))
+            .args(&args)
+            .env("HOME", &home.0)
+            .output()
+            .unwrap()
+    };
+    let output = sweep(&[]);
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "daily_cap"
+    );
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    // The first unit's own request in the gateway log is synthetic traffic,
+    // not buyer evidence for the second unit either.
+    let window = read_ledger(&home)["alpha"]["probes"][0].clone();
+    let middle = (window[0].as_u64().unwrap() + window[1].as_u64().unwrap()) / 2;
+    write_request_log(&home, &[routed("alpha", middle)]);
+    let output = sweep(&["--daily-cap", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn aliases_of_one_route_share_its_budget_and_evidence() {
+    let home = Home::new();
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","billing":"free","root":"alpha"},
+            {"id":"alpha-alias","billing":"free","root":"alpha"},
+            {"id":"beta","billing":"free","root":"beta"},
+            {"id":"beta-alias","billing":"free","root":"beta"}
+        ]}),
+    );
+    // A buyer used beta under its alias spelling.
+    write_request_log(&home, &[routed("beta-alias", now_ms() - 60_000)]);
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog, ok_chat()]);
+    let output = budgeted(
+        &home,
+        &gateway,
+        &["--models", "alpha,alpha-alias,beta,beta-alias"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha-alias")["skipped"], "daily_cap");
+    assert_eq!(check(&report, "chat:beta")["skipped"], "recent_success");
+    assert_eq!(
+        check(&report, "chat:beta-alias")["skipped"],
+        "recent_success"
+    );
+    assert!(read_ledger(&home).get("alpha-alias").is_none());
+    stop.send(()).unwrap();
+}
+
+/// Moves every recorded probe window `hours` into the past, as if the units
+/// had run that long ago; streak evidence is untouched.
+fn age_ledger(home: &Home, hours: u64) {
+    let mut lanes = read_ledger(home);
+    for lane in lanes.as_object_mut().unwrap().values_mut() {
+        for window in lane["probes"].as_array_mut().into_iter().flatten() {
+            for edge in window.as_array_mut().unwrap() {
+                *edge = json!(edge.as_u64().unwrap() - hours * HOUR_MS);
+            }
+        }
+    }
+    fs::write(ledger(home), lanes.to_string()).unwrap();
+}
+fn not_found() -> Reply {
+    Reply::json(404, json!({"error":{"code":"model_not_found"}}))
+}
+
+#[test]
+fn a_dead_alias_marks_its_canonical_route_dead() {
+    let home = Home::new();
+    // `alpha` is an alias of `zeta` and sorts first, so it spends the lane's
+    // slot each sweep; its 404s are the route's 404s.
+    let catalog = || {
+        Reply::json(
+            200,
+            json!({"object":"list","data":[
+                {"id":"alpha","billing":"free","root":"zeta"},
+                {"id":"zeta","billing":"free","root":"zeta"}
+            ]}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        catalog(),
+        not_found(),
+        Reply::text(200, "ok"),
+        catalog(),
+        not_found(),
+    ]);
+    let dead_file = home.0.join("dead-models.json");
+    let dead_arg = dead_file.to_string_lossy().into_owned();
+    let args = ["--sweep", "--dead-file", dead_arg.as_str()];
+    budgeted(&home, &gateway, &args);
+    age_ledger(&home, 7);
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha"]);
+    // The importer drops a model by its own name and its aliases by target,
+    // so the dead list names the canonical route.
+    assert_eq!(summary(&output)["dead"], json!(["zeta"]));
+    let written: Value = serde_json::from_str(&fs::read_to_string(&dead_file).unwrap()).unwrap();
+    assert_eq!(written, json!(["zeta"]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn hourly_404s_reach_the_sweep_dead_file_even_when_the_sweep_skips_the_lane() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    budgeted(&home, &gateway, &["--models", "alpha"]);
+    age_ledger(&home, 7);
+    budgeted(&home, &gateway, &["--models", "alpha"]);
+    // The sweep runs within alpha's spacing window, so it may not probe it,
+    // but the hourly unit's deterministic 404s still count.
+    let dead_file = home.0.join("dead-models.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llmux2-probe"))
+        .args([
+            "--listen",
+            &gateway.listen,
+            "--key-file",
+            &home.key().to_string_lossy(),
+            "--state-file",
+            &home.0.join("probe-sweep-state.json").to_string_lossy(),
+            "--sweep",
+            "--dead-file",
+            &dead_file.to_string_lossy(),
+        ])
+        .env("HOME", &home.0)
+        .output()
+        .unwrap();
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha", "beta", "gamma"]);
+    let written: Value = serde_json::from_str(&fs::read_to_string(&dead_file).unwrap()).unwrap();
+    assert_eq!(written, json!(["alpha"]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_streak_from_an_older_state_file_keeps_counting() {
+    let home = Home::new();
+    // Older binaries kept the streak in each unit's state file.
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {"count": 1, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), not_found()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(summary(&output)["dead"], json!(["alpha"]));
+    // The unit's own streak stays in its own state file.
+    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
+    assert_eq!(state["failures"]["alpha"]["count"], 2, "{state}");
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_streak_outlives_the_24_hour_budget_window() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+    ]);
+    budgeted(&home, &gateway, &["--models", "alpha"]);
+    // A week later (the sweep's cadence) an unrelated run prunes spent windows
+    // but must keep alpha's pending 404 evidence.
+    age_ledger(&home, 7 * 24);
+    budgeted(&home, &gateway, &["--models", "beta", "--daily-cap", "0"]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(summary(&output)["dead"], json!(["alpha"]));
+    stop.send(()).unwrap();
+}
+
+fn sweep_with(home: &Home, gateway: &Gateway, state: &str, extra: &[&str]) -> Output {
+    let state = home.0.join(state);
+    let dead = home.0.join("dead-models.json");
+    Command::new(env!("CARGO_BIN_EXE_llmux2-probe"))
+        .args([
+            "--listen",
+            &gateway.listen,
+            "--key-file",
+            &home.key().to_string_lossy(),
+            "--state-file",
+            &state.to_string_lossy(),
+            "--dead-file",
+            &dead.to_string_lossy(),
+        ])
+        .args(extra)
+        .env("HOME", &home.0)
+        .output()
+        .unwrap()
+}
+fn dead_file(home: &Home) -> Value {
+    serde_json::from_str(&fs::read_to_string(home.0.join("dead-models.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn a_billed_lane_buyers_use_never_reaches_the_dead_file() {
+    let home = Home::new();
+    let catalog = || {
+        Reply::json(
+            200,
+            json!({"object":"list","data":[
+                {"id":"alpha","billing":"free"},
+                {"id":"delta","billing":"billed"}
+            ]}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        catalog(),
+        not_found(),
+        Reply::text(200, "ok"),
+        catalog(),
+        not_found(),
+        Reply::text(200, "ok"),
+        catalog(),
+        ok_chat(),
+    ]);
+    // The routine unit (no --sweep) saw two 404s on the billed route...
+    budgeted(&home, &gateway, &["--models", "delta"]);
+    age_ledger(&home, 7);
+    budgeted(&home, &gateway, &["--models", "delta"]);
+    // ...then, an hour later, it recovered and served a buyer.
+    age_ledger(&home, 1);
+    write_request_log(&home, &[routed("delta", now_ms() - 60_000)]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(check(&summary(&output), "chat:delta")["skipped"], "billed");
+    assert_eq!(gateway.chat_models(), ["delta", "delta", "alpha"]);
+    assert_eq!(dead_file(&home), json!([]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_newer_success_from_another_unit_supersedes_an_older_streak() {
+    let home = Home::new();
+    // The routine unit's state still holds two 404s from before an upgrade.
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {"count": 2, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    // The sweep verifies recovery first.
+    let output = sweep_with(
+        &home,
+        &gateway,
+        "probe-sweep-state.json",
+        &["--models", "alpha"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    // The routine unit is then inside alpha's spacing window, so it cannot
+    // probe; the sweep's newer success must still clear its old streak.
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
+    assert_eq!(report["dead"], json!([]));
+    let output = sweep_with(
+        &home,
+        &gateway,
+        "probe-sweep-state.json",
+        &["--models", "alpha"],
+    );
+    assert_eq!(summary(&output)["dead"], json!([]));
+    assert_eq!(dead_file(&home), json!([]));
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn an_unwritable_ledger_never_loses_the_units_streak() {
+    let home = Home::new();
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {"count": 1, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    let blocked = home.0.join("ledger-dir");
+    fs::create_dir(&blocked).unwrap();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+    ]);
+    let output = budgeted(
+        &home,
+        &gateway,
+        &[
+            "--models",
+            "alpha",
+            "--budget-file",
+            &blocked.to_string_lossy(),
+        ],
+    );
+    assert_eq!(check(&summary(&output), "probe-budget")["ok"], false);
+    // Fixed destination: the streak is still there and keeps counting.
+    let output = budgeted(&home, &gateway, &["--models", "alpha", "--daily-cap", "0"]);
+    assert_eq!(summary(&output)["dead"], json!(["alpha"]));
+    let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
+    assert_eq!(state["failures"]["alpha"]["count"], 3, "{state}");
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_unit_follows_each_newer_observation_it_could_not_probe() {
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+    ]);
+    let sweep = |home: &Home| {
+        sweep_with(
+            home,
+            &gateway,
+            "probe-sweep-state.json",
+            &["--models", "alpha"],
+        )
+    };
+    sweep(&home);
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(summary(&output)["dead"], json!([]));
+    age_ledger(&home, 7);
+    sweep(&home);
+    // The routine unit adopts the sweep's second 404 as well.
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    let report = summary(&output);
+    assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
+    assert_eq!(report["dead"], json!(["alpha"]));
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha"]);
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_stale_streak_on_a_lane_buyers_use_is_not_reported_dead() {
+    let home = Home::new();
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"delta": {"count": 2, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    write_request_log(&home, &[routed("delta", now_ms() - 60_000)]);
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    // This run never visits delta, but buyers just proved it serves.
+    let output = budgeted(&home, &gateway, &["--models", "alpha"]);
+    assert_eq!(summary(&output)["dead"], json!([]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_recovery_another_unit_saw_clears_a_lane_the_sweep_skips_as_billed() {
+    let home = Home::new();
+    // The sweep holds an old streak for delta, which has since become billed;
+    // the routine unit has just seen it serve again.
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"next": 0, "failures": {"delta": {"count": 2, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    seed_budget(
+        &home,
+        json!({"delta": {"observed_ms": now_ms() - 60_000, "not_found": 0}}),
+    );
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","billing":"free"},
+            {"id":"delta","billing":"billed"}
+        ]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog, ok_chat()]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(check(&summary(&output), "chat:delta")["skipped"], "billed");
+    assert_eq!(gateway.chat_models(), ["alpha"]);
+    assert_eq!(dead_file(&home), json!([]));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn old_404s_of_a_name_that_became_an_alias_never_prune_it() {
+    let home = Home::new();
+    // delta was its own route and collected 404s; it is now an alias of the
+    // healthy alpha, and buyers use it.
+    seed_budget(
+        &home,
+        json!({"delta": {"observed_ms": now_ms() - 60_000, "not_found": 2}}),
+    );
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"next": 0, "failures": {"delta": {"count": 2, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    write_request_log(&home, &[routed("delta", now_ms() - 30_000)]);
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","billing":"free","root":"alpha"},
+            {"id":"delta","billing":"free","root":"alpha"}
+        ]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(gateway.chat_models().is_empty());
+    assert_eq!(dead_file(&home), json!([]));
     stop.send(()).unwrap();
 }

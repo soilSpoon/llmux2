@@ -142,10 +142,12 @@ model. `--all-formats` additionally probes `/v1/responses` and `/v1/messages`
 once each with the first model, covering the other inbound wire formats.
 `--models a,b` pins an explicit set instead of rotating.
 
-The state file also accumulates each probed model's consecutive failure
-streak. A model whose last `--dead-after` probes (default 2) all returned
-404 — a deterministic "the upstream cannot serve this" — is listed under
-`dead` in the report, and `--dead-file PATH` writes those names as a JSON
+The state file also accumulates each lane's consecutive failure streak, and
+each probe publishes its latest observation to the shared budget ledger so a
+unit whose budget skips a lane still follows recoveries and 404s the other
+unit saw. A lane whose last `--dead-after` probes (default 2) all returned
+404 — a deterministic "the upstream cannot serve this" — is listed by its
+canonical name under `dead` in the report, and `--dead-file PATH` writes those names as a JSON
 list that `llmux-import --exclude-models` consumes so the next import drops
 them instead of advertising them. Transient failures (429 cooldowns, 502
 upstream errors) never count toward dead.
@@ -225,6 +227,17 @@ journalctl --user -u llmux2-probe.service
 Tune cadence with a timer drop-in and breadth with `--per-run`/`--models` in a
 service drop-in. Probes send real provider traffic (one token per model), so
 keep the total request rate well under the lowest provider RPM limit.
+Each chat probe is budgeted so it does not spend free quota buyers need: a
+lane with a routed buyer request in `logs/requests.jsonl` within the last
+`--recent-success-minutes` (60) is skipped as `recent_success`, a lane the
+gateway answered with 429 + `Retry-After` is skipped as `parked` until that
+reset, and `--daily-cap` (4) limits each lane to that many probes per rolling
+24 hours, spaced 24h/cap apart (`daily_cap`). Lanes are the catalog's
+canonical `root`, so aliases share one allowance, and the ledger
+(`probe-budget.json` beside the state file) is shared under a lock by the
+hourly probe and the sweep. Skips report `ok` with their
+reason in the JSON. Pass `--daily-cap 0` or `--recent-success-minutes 0` to
+turn a gate off for a deliberate verification run.
 Claude-family models are scarce by policy and are catalog-only by default: the
 probe records catalog-present `scarce_claude` evidence without inference; a
 pinned Claude model absent from the authenticated catalog fails instead of

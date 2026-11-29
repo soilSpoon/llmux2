@@ -1,7 +1,7 @@
 use crate::{atomic_write, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     fs,
@@ -30,10 +30,14 @@ struct Options {
     dead_file: Option<PathBuf>,
     sweep: bool,
     probe_scarce: bool,
+    request_log: PathBuf,
+    budget_file: PathBuf,
+    recent_success: Duration,
+    daily_cap: u64,
 }
 
 fn usage() -> &'static str {
-    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce]"
+    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N]"
 }
 fn display_args(args: &[OsString]) -> String {
     args.iter()
@@ -44,7 +48,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -65,6 +69,10 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         dead_file: None,
         sweep: false,
         probe_scarce: false,
+        request_log: root.join("logs").join("requests.jsonl"),
+        budget_file: PathBuf::new(),
+        recent_success: Duration::from_secs(60 * 60),
+        daily_cap: 4,
     };
     let mut index = 0;
     while index < args.len() {
@@ -151,6 +159,19 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                 }
                 options.probe_scarce = true;
             }
+            "--request-log" => options.request_log = take(&mut index, flag)?.into(),
+            "--budget-file" => options.budget_file = take(&mut index, flag)?.into(),
+            "--recent-success-minutes" => {
+                let minutes: u64 = take(&mut index, flag)?
+                    .parse()
+                    .map_err(|_| "argument --recent-success-minutes: invalid value".to_string())?;
+                options.recent_success = Duration::from_secs(minutes.saturating_mul(60));
+            }
+            "--daily-cap" => {
+                options.daily_cap = take(&mut index, flag)?
+                    .parse()
+                    .map_err(|_| "argument --daily-cap: invalid value".to_string())?
+            }
             _ => {
                 return Err(format!(
                     "unrecognized arguments: {}",
@@ -159,6 +180,15 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
             }
         }
         index += 1;
+    }
+    if options.budget_file.as_os_str().is_empty() {
+        // Units whose state files share a directory (the hourly probe and the
+        // sweep) share one ledger, so neither can spend the other's budget.
+        options.budget_file = options
+            .state_file
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("probe-budget.json");
     }
     if options.sweep && options.models.is_some() {
         return Err("unrecognized arguments: --sweep cannot be combined with --models".to_string());
@@ -454,6 +484,189 @@ fn record(name: &str, start: Instant, result: Result<Response>, ok: bool) -> Val
     }
 }
 
+const DAY_MS: u64 = 86_400_000;
+/// Timer jitter tolerated when spacing a lane's probes 24h/cap apart.
+const SPACING_SLACK_MS: u64 = 300_000;
+/// How much of the request log's end is read for buyer evidence.
+const LOG_TAIL_BYTES: u64 = 16 << 20;
+/// Log lines this close to one of the probe's own request windows are the
+/// probe's own traffic.
+const SELF_MARGIN_MS: u64 = 1_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |span| span.as_millis() as u64)
+}
+
+/// Timestamps of routed requests per model at or after `since_ms`, read from
+/// the tail of the gateway request log. An unreadable log is no evidence.
+fn routed_since(path: &std::path::Path, since_ms: u64) -> HashMap<String, Vec<u64>> {
+    use std::io::{Seek, SeekFrom};
+    let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
+    let Ok(mut file) = fs::File::open(path) else {
+        return routed;
+    };
+    let offset = file
+        .metadata()
+        .map_or(0, |meta| meta.len().saturating_sub(LOG_TAIL_BYTES));
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_to_end(&mut tail).is_err() {
+        return routed;
+    }
+    let mut lines = tail.split(|byte| *byte == b'\n');
+    if offset > 0 {
+        // The first line starts mid-record.
+        lines.next();
+    }
+    for line in lines {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let (Some(ts), Some(model)) = (record["ts_ms"].as_u64(), record["model"].as_str()) else {
+            continue;
+        };
+        if record["outcome"] == "routed" && ts >= since_ms {
+            routed.entry(model.to_string()).or_default().push(ts);
+        }
+    }
+    routed
+}
+
+/// Request windows the units sharing the ledger spent on this lane.
+fn probe_windows(lane: &Value) -> Vec<(u64, u64)> {
+    lane["probes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|window| Some((window[0].as_u64()?, window[1].as_u64()?)))
+        .collect()
+}
+
+/// The newest routed request for the lane that no probe unit sent.
+fn buyer_success(lane: &Value, routed: Option<&Vec<u64>>) -> Option<u64> {
+    let own = probe_windows(lane);
+    routed
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|ts| {
+            !own.iter().any(|(start, end)| {
+                *ts + SELF_MARGIN_MS >= *start && *ts <= end.saturating_add(SELF_MARGIN_MS)
+            })
+        })
+        .max()
+}
+
+/// Why a lane is left alone this run, if it is.
+fn budget_skip(
+    options: &Options,
+    lane: &Value,
+    routed: Option<&Vec<u64>>,
+    now: u64,
+) -> Option<Value> {
+    if let Some(ts) = buyer_success(lane, routed) {
+        return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
+    }
+    let own = probe_windows(lane);
+    if let Some(until) = lane["parked_until_ms"]
+        .as_u64()
+        .filter(|until| *until > now)
+    {
+        return Some(json!({"skipped": "parked", "parked_until_ms": until}));
+    }
+    if let Some(spacing) = DAY_MS.checked_div(options.daily_cap) {
+        let recent: Vec<u64> = own
+            .iter()
+            .map(|(start, _)| *start)
+            .filter(|start| start + DAY_MS > now)
+            .collect();
+        let spacing = spacing.saturating_sub(SPACING_SLACK_MS);
+        let next_allowed = recent
+            .iter()
+            .max()
+            .map(|last| last + spacing)
+            .into_iter()
+            .chain(
+                (recent.len() as u64 >= options.daily_cap)
+                    .then(|| recent.iter().min().map(|first| first + DAY_MS))
+                    .flatten(),
+            )
+            .max()
+            .filter(|next| *next > now);
+        if let Some(next) = next_allowed {
+            return Some(json!({
+                "skipped": "daily_cap",
+                "probes_24h": recent.len(),
+                "next_allowed_ms": next,
+            }));
+        }
+    }
+    None
+}
+
+/// Records a probe that ran from `start` to `end` on the lane's ledger entry:
+/// keeps the last 24 hours of request windows and the gateway's park deadline.
+fn spend(lane: &mut Value, start: u64, end: u64, retry_after: Option<u64>) {
+    let mut probes: Vec<Value> = lane["probes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|window| window[0].as_u64().is_some_and(|s| s + DAY_MS > end))
+        .cloned()
+        .collect();
+    probes.push(json!([start, end]));
+    lane["probes"] = json!(probes);
+    match retry_after {
+        Some(seconds) => {
+            lane["parked_until_ms"] = json!(end.saturating_add(seconds.saturating_mul(1000)))
+        }
+        None => {
+            lane.as_object_mut()
+                .map(|fields| fields.remove("parked_until_ms"));
+        }
+    }
+}
+
+/// How long a lane's latest observation stays on the ledger for other units to
+/// adopt: longer than the weekly sweep's cadence and its randomized delay.
+const OBSERVATION_TTL_MS: u64 = 8 * DAY_MS;
+
+/// Publishes the lane's latest route evidence for units that cannot probe it
+/// this run: when it was observed and the consecutive-404 count it left.
+fn observe(lane: &mut Value, at: u64, not_found: u64) {
+    lane["observed_ms"] = json!(at);
+    lane["not_found"] = json!(not_found);
+}
+
+/// Exclusive advisory lock on `<ledger>.lock`, released when dropped. Without
+/// it the ledger is still read and written; only concurrent units may race.
+fn lock_ledger(ledger: &std::path::Path) -> Option<fs::File> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let mut path = ledger.as_os_str().to_owned();
+    path.push(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns for the file's lifetime.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0).then_some(file)
+}
+
+fn retry_after(response: &Response) -> Option<u64> {
+    if response.status != 429 {
+        return None;
+    }
+    response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse().ok())
+}
+
 fn scarce_claude(model: &str) -> bool {
     model.to_ascii_lowercase().contains("claude")
 }
@@ -555,6 +768,8 @@ fn run(options: &Options) -> Result<bool> {
     let models = probe(options, verified, "GET", "/v1/models", Some(key), None);
     let mut listed: Vec<String> = Vec::new();
     let mut free: HashSet<String> = HashSet::new();
+    // Advertised spelling -> canonical route (`root`); aliases share a lane.
+    let mut roots: HashMap<String, String> = HashMap::new();
     let mut catalog_valid = false;
     if let Ok(response) = &models {
         if let Ok(value) = serde_json::from_slice::<Value>(&response.body) {
@@ -570,6 +785,10 @@ fn run(options: &Options) -> Result<bool> {
                     .iter()
                     .filter(|m| m["billing"] == "free")
                     .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .collect();
+                roots = data
+                    .iter()
+                    .filter_map(|m| Some((m["id"].as_str()?.into(), m["root"].as_str()?.into())))
                     .collect();
             }
         }
@@ -629,7 +848,48 @@ fn run(options: &Options) -> Result<bool> {
             }
         }
     };
+    let lane_of = |name: &str| roots.get(name).cloned().unwrap_or_else(|| name.to_string());
+    // Held until the run ends: concurrent units read and write the ledger
+    // in turn instead of overwriting each other's spend.
+    let _ledger_lock = lock_ledger(&options.budget_file);
+    let mut budget: serde_json::Map<String, Value> = fs::read_to_string(&options.budget_file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    // Each unit keeps its own consecutive-404 streak per canonical lane, and
+    // the time of the newest shared observation it has folded in.
     let mut failures = state["failures"].as_object().cloned().unwrap_or_default();
+    let mut observed = state["observed"].as_object().cloned().unwrap_or_default();
+    // Another unit's newer evidence supersedes this unit's streak for every
+    // lane, before any gate: a lane this run skips (billed, scarce, budget)
+    // still follows recoveries and 404s observed elsewhere.
+    for (lane, shared) in &budget {
+        let Some(at) = shared["observed_ms"].as_u64() else {
+            continue;
+        };
+        if observed
+            .get(lane)
+            .and_then(Value::as_u64)
+            .is_none_or(|seen| seen < at)
+        {
+            match shared["not_found"].as_u64().unwrap_or(0) {
+                0 => failures.remove(lane),
+                count => failures.insert(lane.clone(), json!({"count": count, "status": 404})),
+            };
+            observed.insert(lane.clone(), json!(at));
+        }
+    }
+    // A name the current catalog routes to another root is an alias now: its
+    // streak described a route that no longer exists, so it neither prunes
+    // the alias nor carries over to the root.
+    failures.retain(|name, _| lane_of(name) == *name);
+    let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
+    if !options.recent_success.is_zero() {
+        let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
+        for (name, stamps) in routed_since(&options.request_log, since) {
+            routed.entry(lane_of(&name)).or_default().extend(stamps);
+        }
+    }
     for model in &selected {
         let name = format!("chat:{model}");
         if options.sweep && !free.contains(model) {
@@ -663,6 +923,25 @@ fn run(options: &Options) -> Result<bool> {
             }
             continue;
         }
+        let now = now_ms();
+        let lane = lane_of(model);
+        let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
+        if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now) {
+            if skip["skipped"] == "recent_success" {
+                // Live buyer traffic proves the route exists.
+                failures.remove(&lane);
+                let entry = budget.entry(lane.clone()).or_insert_with(|| json!({}));
+                observe(entry, now, 0);
+                observed.insert(lane.clone(), json!(now));
+            }
+            let mut check = json!({"name": name, "ok": true, "latency_ms": 0});
+            check
+                .as_object_mut()
+                .unwrap()
+                .extend(skip.as_object().unwrap().clone());
+            checks.push(check);
+            continue;
+        }
         let start = Instant::now();
         let result = probe(
             options,
@@ -684,38 +963,52 @@ fn run(options: &Options) -> Result<bool> {
             .as_ref()
             .map(|r| (200..300).contains(&r.status) && usable("chat", &r.body))
             .unwrap_or(false);
+        let end = now_ms();
+        spend(
+            budget.entry(lane.clone()).or_insert_with(|| json!({})),
+            now,
+            end,
+            result.as_ref().ok().and_then(retry_after),
+        );
         let entry = entry(&name, start, result, ok, "chat", !explicit);
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
-        } else if ok || entry["status"].as_u64() != Some(404) {
+        } else {
             // Successes and transient failures alike break the consecutive
             // 404 streak; only deterministic 404s accumulate.
-            failures.remove(model);
-        } else {
-            let count = failures
-                .get(model)
-                .and_then(|failure| failure["count"].as_u64())
-                .unwrap_or(0)
-                + 1;
-            failures.insert(
-                model.clone(),
-                json!({
-                    "count": count,
-                    "status": 404,
-                }),
-            );
+            let count = if ok || entry["status"].as_u64() != Some(404) {
+                failures.remove(&lane);
+                0
+            } else {
+                let count = failures
+                    .get(&lane)
+                    .and_then(|failure| failure["count"].as_u64())
+                    .unwrap_or(0)
+                    + 1;
+                failures.insert(lane.clone(), json!({"count": count, "status": 404}));
+                count
+            };
+            observe(budget.get_mut(&lane).unwrap(), end, count);
+            observed.insert(lane.clone(), json!(end));
         }
         checks.push(entry);
     }
     // A route is dead only after consecutive deterministic 404 failures:
     // transient cooldowns and credit outages never prune an advertised model.
+    // Dead routes are named by their canonical lane: the importer drops a
+    // model by its own name and its aliases by their target.
+    // A lane buyers just used is alive whatever its streak says, even when
+    // this run never visited it (a sweep skips billed lanes).
     let mut dead: Vec<String> = failures
         .iter()
         .filter(|(_, failure)| {
             failure["count"].as_u64().unwrap_or(0) >= options.dead_after as u64
                 && failure["status"].as_u64() == Some(404)
         })
-        .map(|(name, _)| name.clone())
+        .map(|(lane, _)| lane.clone())
+        .filter(|lane| {
+            buyer_success(budget.get(lane).unwrap_or(&Value::Null), routed.get(lane)).is_none()
+        })
         .collect();
     dead.sort();
     if options.all_formats {
@@ -789,6 +1082,12 @@ fn run(options: &Options) -> Result<bool> {
         state["next"] =
             json!(pending_next.unwrap_or_else(|| { state["next"].as_u64().unwrap_or(0) as usize }));
         state["failures"] = Value::Object(failures);
+        let horizon = now_ms();
+        observed.retain(|_, at| {
+            at.as_u64()
+                .is_some_and(|at| at + OBSERVATION_TTL_MS > horizon)
+        });
+        state["observed"] = Value::Object(observed);
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(
@@ -798,6 +1097,40 @@ fn run(options: &Options) -> Result<bool> {
         ) {
             checks.push(record(
                 "rotation-state",
+                Instant::now(),
+                Err(Box::new(error)),
+                false,
+            ));
+        }
+    }
+    if !selected.is_empty() {
+        // Lanes with no probe in the last day and no pending park carry no
+        // budget, so the ledger stays bounded by the catalog.
+        let horizon = now_ms();
+        budget.retain(|_, lane| {
+            lane["observed_ms"]
+                .as_u64()
+                .is_some_and(|at| at + OBSERVATION_TTL_MS > horizon)
+                || lane["parked_until_ms"]
+                    .as_u64()
+                    .is_some_and(|until| until > horizon)
+                || lane["probes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|window| {
+                        window[0]
+                            .as_u64()
+                            .is_some_and(|start| start + DAY_MS > horizon)
+                    })
+        });
+        if let Err(error) = atomic_write(
+            &options.budget_file,
+            |file| file.write_all(Value::Object(budget).to_string().as_bytes()),
+            0o600,
+        ) {
+            checks.push(record(
+                "probe-budget",
                 Instant::now(),
                 Err(Box::new(error)),
                 false,
