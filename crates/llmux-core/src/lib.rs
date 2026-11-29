@@ -17,7 +17,7 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{DeploymentLimits, Permit, Window};
+use limits::{DeploymentLimits, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
@@ -130,12 +130,49 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it.
     budget_parked_until: AtomicU64,
     limits: Arc<DeploymentLimits>,
+    /// The upstream route's provider-reported request budget.
+    observed: ObservedSlot,
     /// Other routes on the same credential, cooled together when its quota runs out.
     key_peers: Arc<[Arc<DeploymentLimits>]>,
     stats: Option<Arc<AttemptStats>>,
 }
 
 impl Binding {
+    /// When the leg can take a request of `tokens`: its limits, and the
+    /// observed budget's reset when that budget is spent.
+    /// When this binding can take another send: the later of the provider
+    /// limits, the observed upstream budget, and a budget-guard park. All
+    /// three have to be carried into every wait, or the retry hint silently
+    /// loses one of them.
+    fn available_at(&self, now: Instant, tokens: u64) -> Instant {
+        let ready = self.limits.available_at(now, tokens);
+        let ready = self
+            .observed
+            .spent_until(now)
+            .map_or(ready, |reset| ready.max(reset));
+        let wall = SystemTime::now();
+        match self.budget_parked_until(wall) {
+            Some(until) => ready.max(now + until.duration_since(wall).unwrap_or_default()),
+            None => ready,
+        }
+    }
+
+    fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
+        self.observed
+            .admit(|| self.limits.admit_with_reason(tokens))
+    }
+
+    fn admit_repair(&self, tokens: u64) -> bool {
+        self.observed
+            .admit(|| {
+                self.limits
+                    .admit_repair(tokens)
+                    .then_some(())
+                    .ok_or(limits::AdmissionDenial::Cooldown)
+            })
+            .is_ok()
+    }
+
     fn record_skip(&self, reason: SkipReason) {
         if let Some(stats) = &self.stats {
             stats.record_skip(reason);
@@ -207,6 +244,9 @@ pub struct Executor {
     bindings: Box<[Binding]>,
     orders: Box<[ModelOrder]>,
     credentials: HashMap<Arc<str>, Arc<AtomicBool>>,
+    /// Credentials an admin explicitly re-enabled since this executor was
+    /// built. Kept apart from the routing flag, which auth failures also set.
+    admin_enabled: HashMap<Arc<str>, AtomicBool>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
@@ -355,6 +395,31 @@ impl Executor {
         limits
     }
 
+    /// The provider reports its budget per upstream account and model, so
+    /// config variants of a route (quota, shared_quota) draw on one observed
+    /// window. Static headers join the identity: they can select the account
+    /// (`Authorization` without a credential) or a budget under one
+    /// (`OpenAI-Organization`). Splitting too finely only costs a 429 the
+    /// gateway then parks on; sharing too broadly blocks an account.
+    fn observed_slot<'a>(
+        slots: &mut Vec<(&'a Deployment, ObservedSlot)>,
+        dep: &'a Deployment,
+    ) -> ObservedSlot {
+        let same_upstream_route = |other: &&Deployment| {
+            other.provider == dep.provider
+                && other.credential == dep.credential
+                && other.headers == dep.headers
+                && other.base_url == dep.base_url
+                && other.upstream_model == dep.upstream_model
+        };
+        if let Some((_, slot)) = slots.iter().find(|(other, _)| same_upstream_route(other)) {
+            return slot.clone();
+        }
+        let slot = ObservedSlot::default();
+        slots.push((dep, slot.clone()));
+        slot
+    }
+
     /// `request_log` must already be open: the server opens it before starting
     /// credential sources so a bad path fails the build before they can rotate
     /// refresh tokens.
@@ -372,6 +437,7 @@ impl Executor {
         let mut shared_caps = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
         // Route-local quota windows are shared across bindings on one route.
         let mut local_windows = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
+        let mut observed_slots = Vec::new();
         // A credential's quota is one set of windows shared by all of its deployments.
         let key_windows: HashMap<Arc<str>, Vec<Arc<Window>>> = cfg
             .credential_quotas
@@ -419,6 +485,7 @@ impl Executor {
                         &key_windows,
                         dep,
                     ),
+                    observed: Self::observed_slot(&mut observed_slots, dep),
                     key_peers: Arc::default(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
                 })
@@ -492,6 +559,10 @@ impl Executor {
             cfg,
             bindings,
             orders,
+            admin_enabled: disabled
+                .keys()
+                .map(|id| (id.clone(), AtomicBool::new(false)))
+                .collect(),
             credentials: disabled,
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
@@ -538,7 +609,7 @@ impl Executor {
             return false;
         }
         let now = Instant::now();
-        binding.limits.available_at(now, needed) == now
+        binding.available_at(now, needed) == now
     }
 
     /// Park every deployment on the guard's credential plus its listed extra
@@ -575,12 +646,23 @@ impl Executor {
             .map(|flag| flag.load(Ordering::Relaxed))
     }
 
+    /// Whether the admin API re-enabled this credential since load and has
+    /// not disabled it again; a later auth-failure park does not clear it.
+    pub fn credential_admin_enabled(&self, id: &str) -> bool {
+        self.admin_enabled
+            .get(id)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// Enable or disable every deployment drawing on this credential.
     /// Returns false for unknown credential ids.
     pub fn set_credential_disabled(&self, id: &str, disabled: bool) -> bool {
         match self.credentials.get(id) {
             Some(flag) => {
                 flag.store(disabled, Ordering::Relaxed);
+                if let Some(admin) = self.admin_enabled.get(id) {
+                    admin.store(!disabled, Ordering::Relaxed);
+                }
                 true
             }
             None => false,
@@ -635,6 +717,32 @@ impl Executor {
         req: GatewayRequest,
     ) -> Result<RoutedResponse, RoutedError> {
         self.execute_attributed_with_replay(req, None).await
+    }
+
+    /// Logs a request the server refused before routing, so the request log
+    /// keeps demand for names a key is not offered.
+    pub fn record_refusal(&self, req: &GatewayRequest, error: &GatewayError) {
+        if let Some(log) = &self.request_log {
+            log.record(&RequestRecord {
+                ts_ms: request_log::now_ms(),
+                request_id: &req.request_id.0,
+                model: &req.model,
+                deployment: None,
+                provider: None,
+                client_key: req.client_key.as_deref(),
+                image_count: req.image_count,
+                upstream_request_id: None,
+                attempts: 0,
+                legs: Vec::new(),
+                latency_ms: 0,
+                outcome: "error",
+                error_kind: Some(request_log::error_kind(error)),
+                last_upstream_error_kind: None,
+                candidate_selection: None,
+                quota_remaining: None,
+                usage: None,
+            });
+        }
     }
 
     /// Executes a request whose canonical ingress body may live in a spool.
@@ -979,7 +1087,7 @@ impl Executor {
                             permit = if support == Support::Convert {
                                 None
                             } else {
-                                match binding.limits.admit_with_reason(needed) {
+                                match binding.admit(needed) {
                                     Ok(permit) => Some(permit),
                                     Err(denial) => {
                                         skip_reason = Some(deny_reason(denial));
@@ -1037,7 +1145,7 @@ impl Executor {
                             } else if permit.is_none() {
                                 // Convert deployments admit here, after a
                                 // successful conversion build.
-                                permit = match binding.limits.admit_with_reason(needed) {
+                                permit = match binding.admit(needed) {
                                     Ok(permit) => Some(permit),
                                     Err(denial) => {
                                         skip_reason = Some(deny_reason(denial));
@@ -1241,6 +1349,7 @@ impl Executor {
                                 ) => {
                                     cool_credential(
                                         &binding.limits,
+                                        &binding.observed,
                                         &binding.key_peers,
                                         reset_at,
                                         self.cfg.cooldown.default,
@@ -1298,15 +1407,7 @@ impl Executor {
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|binding| {
-                let ready = binding.limits.available_at(now, needed);
-                match binding.budget_parked_until(SystemTime::now()) {
-                    Some(until) => {
-                        ready.max(now + until.duration_since(SystemTime::now()).unwrap_or_default())
-                    }
-                    None => ready,
-                }
-            })
+            .map(|binding| binding.available_at(now, needed))
             .min();
         let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;
@@ -1381,6 +1482,11 @@ impl Executor {
                         binding
                             .limits
                             .observe(observed, self.cfg.cooldown.quota_max);
+                        if dep.upstream_model.as_ref() != "*" {
+                            binding
+                                .observed
+                                .observe(observed, self.cfg.cooldown.quota_max);
+                        }
                     }
                     let upstream_status = response.status().as_u16();
                     trace.current_leg_status = Some(upstream_status);
@@ -1397,7 +1503,7 @@ impl Executor {
                             else {
                                 return Err(GatewayError::Client(error));
                             };
-                            if !binding.limits.admit_repair(needed) {
+                            if !binding.admit_repair(needed) {
                                 return Err(GatewayError::Client(error));
                             }
                             // The rejected send already reached upstream; the
@@ -1457,11 +1563,12 @@ impl Executor {
                         events,
                         binding.stats.clone(),
                         binding.limits.clone(),
+                        binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, key_peers, mut idle) = state?;
+                        let (mut events, stats, limits, observed, key_peers, mut idle) = state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
                         idle.as_mut().reset(Instant::now() + idle_timeout);
@@ -1470,7 +1577,7 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, key_peers, idle)),
+                                        Some((events, stats, limits, observed, key_peers, idle)),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1490,8 +1597,8 @@ impl Executor {
                             }
                             UpstreamError::QuotaExhausted { reset_at } => {
                                 cool_credential(
-                                    &limits, &key_peers, *reset_at, cooldown.0, cooldown.1,
-                                    cooldown.2,
+                                    &limits, &observed, &key_peers, *reset_at, cooldown.0,
+                                    cooldown.1, cooldown.2,
                                 );
                             }
                             UpstreamError::NotProvisioned => {
@@ -1550,6 +1657,7 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
 
 fn cool_credential(
     limits: &DeploymentLimits,
+    observed: &ObservedSlot,
     peers: &[Arc<DeploymentLimits>],
     reset_at: Option<SystemTime>,
     default: Duration,
@@ -1558,6 +1666,11 @@ fn cool_credential(
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
     let until = limits.quota_limited(hint, default, max, quota_max);
+    if hint.is_some() {
+        // An explicit reset is a known, empty window; an unhinted backoff is
+        // only an estimate and records none.
+        observed.record(0, until, WindowSource::QuotaError);
+    }
     for peer in peers {
         match hint {
             // An explicit reset is authoritative: the peers' cooldowns follow
