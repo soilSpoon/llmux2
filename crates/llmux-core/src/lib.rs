@@ -636,6 +636,7 @@ impl Executor {
                 last_upstream_error_kind: None,
                 candidate_selection: None,
                 quota_remaining: None,
+                usage: None,
             });
         }
     }
