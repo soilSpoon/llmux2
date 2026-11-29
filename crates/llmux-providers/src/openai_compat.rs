@@ -908,13 +908,25 @@ fn classify_error_details(
     // A late frame's header hints count from when the headers arrived.
     let hint_now = late.unwrap_or(now);
     let elapsed = now.duration_since(hint_now).unwrap_or_default();
-    let header_wait = |wait: Option<Duration>| match late {
-        // An absolute value parsed against `hint_now` is the same instant it
-        // names, so subtracting the elapsed time leaves the true remainder. A
-        // window that already ended leaves zero: the leg is free to retry now,
-        // not unknown, which would start a fresh backoff.
-        Some(_) => wait.map(|wait| wait.saturating_sub(elapsed)),
-        None => wait,
+    // An absolute value parsed against `hint_now` names the same instant, so
+    // subtracting the elapsed time leaves the true remainder. A family whose
+    // window already ended is skipped in favour of a later one that still
+    // runs, and leaves zero only when no family has anything left: zero means
+    // free to retry now, while no hint at all would start a fresh backoff.
+    let header_hint = |waits: [Option<Duration>; 4]| {
+        let mut expired = false;
+        for raw in waits {
+            let left = raw.map(|wait| match late {
+                Some(_) => wait.saturating_sub(elapsed),
+                None => wait,
+            });
+            match left {
+                Some(left) if !left.is_zero() => return Some(left),
+                Some(_) => expired = true,
+                None => {}
+            }
+        }
+        expired.then_some(Duration::ZERO)
     };
     let code = details
         .get("code")
@@ -969,35 +981,22 @@ fn classify_error_details(
         None
     };
     let wait_raw = free_allowance_reset.or(gemini_wait).or_else(|| {
-        header_wait(retry_after_cap(headers, hint_now))
-            .or_else(|| {
-                header_wait(
-                    header_text(headers, "retry-after-ms")?
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite() && *n >= 0.0)
-                        .map(|n| {
-                            Duration::from_secs_f64((n / 1000.0).min(MAX_RESET_HINT.as_secs_f64()))
-                        }),
-                )
-            })
-            .or_else(|| {
-                header_wait(match scope {
-                    Scope::Requests => {
-                        header_text(headers, LIMIT_RESET_REQUESTS).and_then(parse_duration)
-                    }
-                    Scope::Tokens => {
-                        header_text(headers, LIMIT_RESET_TOKENS).and_then(parse_duration)
-                    }
-                    Scope::Unknown => None,
-                })
-            })
-            .or_else(|| {
-                header_wait(
-                    header_text(headers, GENERIC_RESET)
-                        .and_then(|value| parse_reset_value(value, hint_now)),
-                )
-            })
+        header_hint([
+            retry_after_cap(headers, hint_now),
+            header_text(headers, "retry-after-ms")
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| Duration::from_secs_f64((n / 1000.0).min(MAX_RESET_HINT.as_secs_f64()))),
+            match scope {
+                Scope::Requests => {
+                    header_text(headers, LIMIT_RESET_REQUESTS).and_then(parse_duration)
+                }
+                Scope::Tokens => header_text(headers, LIMIT_RESET_TOKENS).and_then(parse_duration),
+                Scope::Unknown => None,
+            },
+            header_text(headers, GENERIC_RESET)
+                .and_then(|value| parse_reset_value(value, hint_now)),
+        ])
     });
     // For Runcrate's weekly allowance, only the exact free_tier.resets_at
     // timestamp is quota evidence. Generic retry hints belong to transient
@@ -2697,6 +2696,37 @@ mod tests {
         assert_eq!(
             late_error_wait(expired, now - Duration::from_secs(65)).await,
             Some(Duration::ZERO)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_hint_does_not_mask_a_live_one() {
+        let now = SystemTime::now();
+        // `Retry-After` has run out, but the scoped request window has not:
+        // the live reset must still park the account.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+        headers.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("40s"),
+        );
+        // The body names the requests scope, which is what selects the scoped
+        // reset header.
+        let error = late_error(
+            headers,
+            now - Duration::from_secs(30),
+            r#"{"choices":[],"error":{"message":"requests per minute exceeded","type":"rate_limit_error","code":429}}"#,
+        )
+        .await;
+        let UpstreamError::RateLimited {
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected the live reset, got {error:?}");
+        };
+        assert!(
+            wait >= Duration::from_secs(8) && wait <= Duration::from_secs(10),
+            "a live reset was masked by an expired hint: {wait:?}"
         );
     }
 
