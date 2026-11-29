@@ -652,6 +652,23 @@ THEN the request carries `x-xai-token-auth: xai-grok-cli`,
 unless the deployment's `headers` already set the same header, and no other
 host receives those identity headers.
 
+#### Scenario: xAI subscription proxy 403
+
+WHEN an xAI deployment whose base URL host is `cli-chat-proxy.grok.com`
+answers 403
+THEN an HTML body keeps the shared transient (WAF) classification; a body
+naming an account action (`suspend`, `banned`, `terminated`, `deactivated`)
+is a fatal auth failure that disables the credential; otherwise a body naming
+a spent allowance (`limit`, `quota`, `credit`, `usage`, `exceeded`) is
+`QuotaExhausted` without a reset hint even if it also names an auth word; a
+body naming only a token
+rejection (`invalid token`, `token expired`, `session expired`,
+`unauthenticated`, `unauthorized`, …) is a refreshable auth failure (refresh
+once, then fatal); any other 403 is a spent weekly/credit plan allowance
+(`QuotaExhausted` without a reset hint), so the credential is parked and
+recovers without operator action. Other statuses and other hosts keep the
+shared classification.
+
 #### Scenario: Nous Portal subscription deployment
 
 WHEN a deployment uses a `nous_portal` credential created by `llmux-login nous`
