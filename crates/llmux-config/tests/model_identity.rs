@@ -480,6 +480,10 @@ supply = "{supply}"
         ("muse-spark-1.2", "muse-spark-1.3-preview"),
         ("muse-spark-1.2", "muse-spark-1.3.1"),
         ("muse-spark-1.2-8", "muse-spark-1.3-8"),
+        ("muse-spark-1.2-128", "muse-spark-1.3-128"),
+        ("muse-spark-1.2-12345", "muse-spark-1.3-12345"),
+        ("muse-spark-1.2-preview", "muse-spark-1.3-preview"),
+        ("muse-spark-1.2-instruct", "muse-spark-1.3-instruct"),
     ] {
         let error = parse_upgrade(request, supply)
             .err()
@@ -488,6 +492,110 @@ supply = "{supply}"
         assert!(
             message.contains("model upgrade") || message.contains("globally unique"),
             "{request} -> {supply}: {message}"
+        );
+    }
+}
+
+fn parse_upgrade_pair(
+    request: &str,
+    supply: &str,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{supply}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+fn parse_upgrade_with_keys(
+    request_keys: Option<&[&str]>,
+    supply_keys: Option<&[&str]>,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_UPGRADE_KEY_A", "key-a");
+    std::env::set_var("LLMUX_UPGRADE_KEY_B", "key-b");
+    let keys = |keys: Option<&[&str]>| match keys {
+        Some(keys) => format!(
+            "allowed_keys = [{}]\n",
+            keys.iter()
+                .map(|key| format!("\"env:LLMUX_UPGRADE_KEY_{key}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => String::new(),
+    };
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_UPGRADE_KEY_A", "env:LLMUX_UPGRADE_KEY_B"]
+[[models]]
+name = "muse-spark-1.2"
+{}[[models]]
+name = "muse-spark-1.3"
+{}[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        keys(request_keys),
+        keys(supply_keys)
+    );
+    RuntimeConfig::parse(&input)
+}
+
+// 2026-11-30 review blocker: an upgrade must not expose a restricted supply to
+// keys that only the request model allows.
+#[test]
+fn explicit_upgrade_requires_the_supply_allowed_keys_to_cover_the_request() {
+    assert!(parse_upgrade_with_keys(Some(&["A"]), Some(&["A", "B"])).is_ok());
+    assert!(parse_upgrade_with_keys(Some(&["A"]), None).is_ok());
+    for (request, supply) in [
+        (Some(&["A"]), Some(&["B"])),
+        (Some(&["A", "B"]), Some(&["A"])),
+        (None, Some(&["A"])),
+    ] {
+        let error = parse_upgrade_with_keys(request, supply)
+            .err()
+            .unwrap_or_else(|| panic!("{request:?} -> {supply:?} must be rejected"));
+        assert!(
+            error.to_string().contains("allowed_keys"),
+            "{request:?} -> {supply:?}: {error}"
+        );
+    }
+}
+
+// 2026-11-30 review: a two-part version with a prefixed major or a zero minor
+// is still the same two-part shape the rule accepts.
+#[test]
+fn explicit_upgrade_accepts_two_part_versions_with_prefix_or_zero_minor() {
+    for (request, supply) in [
+        ("muse-spark-1.0", "muse-spark-1.1"),
+        ("muse-spark-1.9", "muse-spark-2.0"),
+        ("vendor-muse-spark-v1.0", "vendor-muse-spark-v1.1"),
+        ("muse-spark-1.2", "muse-spark-1.10"),
+    ] {
+        assert!(
+            parse_upgrade_pair(request, supply).is_ok(),
+            "{request} -> {supply} must be accepted: {:?}",
+            parse_upgrade_pair(request, supply).err()
         );
     }
 }

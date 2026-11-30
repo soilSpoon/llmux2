@@ -129,3 +129,193 @@ supply = "muse-spark-1.3"
     assert_eq!(rows[0]["legs"][0]["upstream_model"], "muse-spark-1.2");
     assert_eq!(rows[0]["legs"][1]["upstream_model"], "muse-spark-1.3");
 }
+
+// 2026-11-30 review blocker: eligible free candidates, exact then upgrade,
+// must precede billed candidates of either class.
+#[tokio::test]
+async fn free_exact_then_free_upgrade_then_billed_exact_then_billed_upgrade() {
+    use axum::extract::OriginalUri;
+    async fn limited(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        OriginalUri(uri): OriginalUri,
+        Json(_body): Json<Value>,
+    ) -> impl IntoResponse {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":{"message":"synthetic capacity"}})),
+        )
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = TestServer::start(
+        Router::new()
+            .fallback(post(limited))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "exact-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/exact-free"
+upstream_model = "muse-spark-1.2"
+billing = "free"
+priority = 5
+[[models.deployments]]
+id = "exact-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/exact-billed"
+upstream_model = "muse-spark-1.2"
+billing = "billed"
+priority = 0
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "upgrade-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/upgrade-free"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+priority = -10
+[[models.deployments]]
+id = "upgrade-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/upgrade-billed"
+upstream_model = "muse-spark-1.3"
+billing = "billed"
+priority = -20
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        dir = dir.path().display(),
+        url = upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    response.into_body().collect().await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "/exact-free/chat/completions",
+            "/upgrade-free/chat/completions",
+            "/exact-billed/chat/completions",
+            "/upgrade-billed/chat/completions",
+        ]
+    );
+}
+
+// 2026-11-30 review: discovery and free-only admission must see an upgrade-only
+// model, not just routing.
+#[tokio::test]
+async fn upgrade_only_model_is_listed_and_admitted_for_a_free_only_key() {
+    async fn ok(Json(body): Json<Value>) -> impl IntoResponse {
+        Json(
+            json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+        )
+    }
+    let upstream = TestServer::start(Router::new().route("/v1/chat/completions", post(ok)))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+[[server.key_policies]]
+key = "file:{dir}/client"
+free_only = true
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "upgrade"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        dir = dir.path().display(),
+        url = upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let listed = client
+        .request(
+            Request::get(format!("{}/v1/models", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = listed.into_body().collect().await.unwrap().to_bytes();
+    let models: Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"muse-spark-1.2"), "{ids:?}");
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+}
