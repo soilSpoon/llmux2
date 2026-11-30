@@ -1058,6 +1058,19 @@ fn classify_error_details(
     // until the config reloads rather than retried as a transient limit.
     let not_provisioned =
         [code, kind].contains(&"no_api_allowance") || message.contains("no api allowance");
+    // OrcaRouter's free tier stamps every rejection with the same
+    // `code=free_rate_limited` and puts the real cause in `metadata.reason`;
+    // the message is localized, so only that structured field is stable
+    // (docs.orcarouter.ai/routing/free-models). The guard on the envelope code
+    // keeps another provider's `metadata.reason` on the generic path.
+    let free_reason = (normalized_code(code) == "free_rate_limited")
+        .then(|| {
+            details
+                .pointer("/metadata/reason")?
+                .as_str()
+                .map(normalized_code)
+        })
+        .flatten();
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
         402 => UpstreamError::QuotaExhausted {
@@ -1079,6 +1092,32 @@ fn classify_error_details(
         429 if usage_limit => UpstreamError::QuotaExhausted {
             reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
         },
+        429 if free_reason.as_deref() == Some("err_free_rate") => {
+            // Only the free window's own end parks the credential: the body's
+            // `retry_after_seconds` or the standard `Retry-After`. Generic
+            // reset headers describe a per-minute throttle, so they must not
+            // turn a transient limit into a credential-wide quarantine.
+            match orca_free_wait(details).or_else(|| {
+                retry_after_cap(headers, hint_now).map(|wait| wait.saturating_sub(elapsed))
+            }) {
+                // The stated seconds end the window that tripped, so this is a
+                // spent window rather than a throttle: `cooldown.max` must not
+                // shorten it and retry while the window is still closed.
+                Some(wait) => UpstreamError::QuotaExhausted {
+                    reset_at: now.checked_add(wait),
+                },
+                // No window end means free capacity is saturated upstream, not
+                // that our window is full: stay a deployment-local limit, but
+                // keep a generic reset hint rather than discarding it.
+                None => UpstreamError::RateLimited { retry_after: wait },
+            }
+        }
+        // `retryable: false` — the workspace is not eligible for free access,
+        // so retrying the same request on this leg fails identically. Park the
+        // leg only; the credential keeps serving sibling quotas and paid legs.
+        429 if free_reason.as_deref() == Some("err_free_access_denied") => {
+            UpstreamError::NotProvisioned
+        }
         429 => UpstreamError::RateLimited { retry_after: wait },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -1168,6 +1207,18 @@ fn free_tier_reset_at(details: &serde_json::Value, now: SystemTime) -> Option<Du
         Ok(wait) => Some(wait.min(MAX_RESET_HINT)),
         Err(_) => Some(Duration::ZERO),
     }
+}
+
+/// OrcaRouter carries the seconds left in the free window that tripped in
+/// `error.metadata.retry_after_seconds`. Only a positive number is a window
+/// end; a missing, zero, or non-numeric value means no hint was given.
+fn orca_free_wait(details: &serde_json::Value) -> Option<Duration> {
+    let value = details.pointer("/metadata/retry_after_seconds")?;
+    let seconds = match value.as_u64() {
+        Some(seconds) => seconds,
+        None => value.as_f64().filter(|value| value.is_finite())?.ceil() as u64,
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds).min(MAX_RESET_HINT))
 }
 
 /// Runcrate's free allowance resets every Monday at 00:00 UTC. Start from the
@@ -1617,6 +1668,179 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
+    /// and puts the distinct cause in `metadata.reason`; the message is
+    /// localized, so only that field is stable.
+    #[test]
+    fn orcarouter_free_window_parks_until_the_stated_reset() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let body = r#"{"error":{"message":"Free model capacity is limited right now.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate","retry_after_seconds":28800,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
+        // A daily window with eight hours left must survive the one-hour
+        // backoff cap, or the leg is retried while its window is still full.
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(28_800)
+        ));
+
+        // The same value is also sent as the Retry-After header; when the body
+        // omits it the header is still authoritative.
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("37"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(37)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_rate_keeps_a_scoped_throttle_transient() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        // An exhausted scoped window (`x-ratelimit-reset-requests`) describes a
+        // per-minute throttle, not the free window's end, so it must not park
+        // the credential. The hint survives on the deployment-local limit.
+        let mut headers = HeaderMap::new();
+        headers.insert(LIMIT_REMAINING_REQUESTS, HeaderValue::from_static("0"));
+        headers.insert(LIMIT_RESET_REQUESTS, HeaderValue::from_static("6m"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::RateLimited {
+                retry_after: Some(wait)
+            } if wait == Duration::from_secs(360)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_late_free_rate_frame_keeps_only_the_remaining_header_wait() {
+        let received = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let now = received + Duration::from_secs(30);
+        let body = r#"{"choices":[],"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        // `Retry-After` counts from when the headers arrived; 30s are already
+        // spent when the error frame lands, so only the remaining 30s may be
+        // parked. Restarting the full minute over-parks every peer leg.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        assert!(matches!(
+            classify_stream_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now,
+                received
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_rate_keeps_a_generic_reset_transient() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        // The IETF `x-ratelimit-reset` window hint does not end OrcaRouter's
+        // free window either; only the body value or `Retry-After` can.
+        let mut headers = HeaderMap::new();
+        headers.insert(GENERIC_RESET, HeaderValue::from_static("90"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::RateLimited {
+                retry_after: Some(wait)
+            } if wait == Duration::from_secs(90)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_saturation_without_a_wait_is_a_transient_limit() {
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        assert!(matches!(
+            classify(429, body),
+            UpstreamError::RateLimited { retry_after: None }
+        ));
+        // A zero or malformed wait carries no window end, so it is the same
+        // saturation case rather than an immediate retry.
+        for body in [
+            r#"{"error":{"code":"free_rate_limited","metadata":{"reason":"err_free_rate","retry_after_seconds":0}}}"#,
+            r#"{"error":{"code":"free_rate_limited","metadata":{"reason":"err_free_rate","retry_after_seconds":"37"}}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify(429, body),
+                    UpstreamError::RateLimited { retry_after: None }
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn orcarouter_free_access_denial_parks_only_that_leg() {
+        // retryable: false — the workspace is not eligible for free access at
+        // all, so this leg never serves until the config changes. Parking the
+        // leg (not the credential) keeps sibling quotas and paid legs alive.
+        let body = r#"{"error":{"message":"Free access denied.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_access_denied","retryable":false,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
+        assert!(matches!(classify(429, body), UpstreamError::NotProvisioned));
+    }
+
+    #[test]
+    fn orcarouter_free_prompt_cap_is_a_non_retryable_bad_request() {
+        // A 400, deliberately: the same oversized prompt fails identically
+        // forever, so it must not enter the 429 retry path.
+        let body = r#"{"error":{"message":"Prompt exceeds the free tier limit.","type":"invalid_request_error","code":"free_rate_limited","metadata":{"reason":"err_free_prompt_cap","retryable":false}}}"#;
+        assert!(matches!(
+            classify(400, body),
+            UpstreamError::BadRequest { status, .. } if status == StatusCode::BAD_REQUEST
+        ));
+    }
+
+    #[test]
+    fn orcarouter_unknown_reason_keeps_generic_429_behaviour() {
+        // Only `metadata.reason` decides; an unrecognized value, or another
+        // provider that happens to use `metadata.reason`, keeps the generic
+        // retry-hint path instead of being parked or denied.
+        let body = r#"{"error":{"code":"free_rate_limited","metadata":{"reason":"err_free_something_new"}}}"#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                SystemTime::UNIX_EPOCH
+            ),
+            UpstreamError::RateLimited {
+                retry_after: Some(wait)
+            } if wait == Duration::from_secs(5)
+        ));
+        let other = r#"{"error":{"code":"provider_specific","metadata":{"reason":"err_free_rate","retry_after_seconds":60}}}"#;
+        assert!(matches!(
+            classify(429, other),
+            UpstreamError::RateLimited { retry_after: None }
+        ));
     }
 
     #[test]
