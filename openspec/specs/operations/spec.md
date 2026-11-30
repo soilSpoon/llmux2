@@ -553,6 +553,81 @@ THEN every listed non-scarce model marked `free` is probed exactly once, billed
 models are skipped without an upstream call, scarce Claude-family models are catalog-only unless `--probe-scarce` is present, and the rotation cursor is
 unchanged, so recurring probes keep their place.
 
+### Requirement: Trusted-config regeneration guard
+
+The scheduled import SHALL pass the recorded active slot's config as
+`--trusted-config`. A catalog combo can remain present in the export while
+all of its imported legs collapse (for example because their only connection
+is parked or billed-only); without a guard the model shell then disappears
+before overlay-supplied free legs can attach. When the export plus overlay
+lose a model whose trusted config carries an eligible non-fallback
+`billing = "free"` deployment for the same model version, the importer SHALL
+reconstruct the trusted model shell and aliases first, then attach the
+trusted free deployments plus the credential rows and shared-quota rows
+needed by those deployments before validation. Eligibility is config-structural: the trusted
+deployment is unexpired and its credential is not config-disabled. The
+importer SHALL NOT mix model versions, resurrect Antigravity or direct
+Anthropic-provider routes, reactivate user-approved interruptions or names in
+`--exclude-models`, or copy credential values (secret references only). The
+direct-Anthropic host check SHALL parse the URL host and compare the exact
+canonical host case-insensitively, with a trailing root dot treated as the
+same host; lookalike suffix hosts SHALL NOT be blocked merely for containing
+the Anthropic host as a substring. An
+agent credential whose environment contains literal values SHALL fail closed
+rather than copy those values; disabled completion SHALL copy only fields
+structurally required for the credential kind, not optional policy,
+allowlist, quota, or agent-environment fields. A regenerated credential
+naming the same id SHALL retain the trusted authentication identity unless it
+is explicitly disabled. For an ACP agent that identity includes the command,
+args, environment, working directory, home directory, and authentication
+method: `home` selects the CLI config/credential directory, `env` can carry
+credential references, and `args`, `cwd`, and `auth_method` affect what
+authenticates and how. Identity comparison SHALL use runtime defaults:
+omitted empty `args`/`env` equal explicit empty collections, and omitted `cwd`
+uses the row's `home`. A disable-only overlay row MAY be completed from the
+trusted credential without clearing that stop. Trusted model key restrictions
+SHALL be preserved whenever the regenerated config contains the model, even
+when every trusted free route is explicitly stopped, or the import SHALL fail
+closed. Restored free routes SHALL be ordered ahead of billed
+routes for ordinary failover while preserving their existing priority ties and relative rank. Literal deployment header values SHALL NOT be
+copied because they may be credential material; operators must use
+`env:`/`file:` references. When the export contains no importable models,
+the empty-catalog failure SHALL be evaluated only after overlay and trusted
+restoration.
+
+If a trusted free route conflicts with a regenerated route identity or no
+eligible same-version free route survives and the loss is not an explicit
+config stop, import SHALL fail before writing the output configuration. A
+credential disabled in the regenerated config or a deployment expiry in the
+regenerated config is an explicit stop and SHALL NOT be reactivated. Such a
+stopped trusted deployment SHALL NOT be reinserted or header-reconciled; the
+regenerated route state, including an intentionally changed or removed
+header, remains authoritative. Names in the dead-route exclusion list SHALL
+NOT count as same-version evidence through trusted aliases. Repeated
+regeneration using the previous output as the next trusted config SHALL be
+byte-for-byte idempotent.
+
+#### Scenario: Lost approved free route survives regeneration
+
+WHEN the running config serves `claude-haiku-5.5` through an unexpired free
+same-version deployment and a later export plus overlay omit that model
+THEN regeneration restores the model, its aliases, free deployment,
+credential reference, key restriction, and shared-quota dependency before
+validation, with free capacity ordered ahead of billed capacity.
+
+#### Scenario: Unsafe regeneration fails closed
+
+WHEN regeneration would drop such a model or a regenerated deployment id
+conflicts with the trusted free route's upstream identity
+THEN import fails and writes no regressed output configuration.
+
+#### Scenario: Intentional stop stays stopped
+
+WHEN the trusted route is expired, its credential is disabled, the model is
+in the dead-route exclusion list, or the regenerated config explicitly
+disables or expires every restored path
+THEN regeneration proceeds without making that model available again.
+
 ### Requirement: Free-model discovery scan
 
 `llmux-import --scan-free PROVIDER` SHALL list candidate free-model ids

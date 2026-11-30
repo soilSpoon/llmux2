@@ -31,19 +31,28 @@ IMPORT_FLAGS=()
 # one; read the deployed address back from active.json instead of hardcoding.
 listen="$(grep -o '"listen": *"[^"]*"' "$dir/active.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')"
 [[ -n "$listen" ]] || { echo "llmux2-prune: no deployed listen in $dir/active.json" >&2; exit 1; }
+slot="$(grep -o '"slot": *"[ab]"' "$dir/active.json" | head -1 | sed 's/.*"\([ab]\)"$/\1/')"
+[[ -n "$slot" ]] || { echo "llmux2-prune: no deployed slot in $dir/active.json" >&2; exit 1; }
+trusted="$dir/llmux-$slot.toml"
+[[ -f "$trusted" ]] || { echo "llmux2-prune: no active slot config at $trusted" >&2; exit 1; }
 
 # Only the candidate config is removed: deploy atomically copies it to the
 # idle slot, and the shared secrets directory stays live — the importer
 # reuses identical secret files and aborts on any that differ.
 rm -f "$dir/llmux-next.toml"
-"$dir/bin/llmux-import" \
-    --input "$dir/export.json" \
-    --output "$dir/llmux-next.toml" \
-    --secrets-dir "$dir/secrets" \
-    --exclude-models "$dir/dead-models.json" \
-    --listen "$listen" \
-    --overlay "$dir/site.toml" \
-    "${IMPORT_FLAGS[@]}"
+import_args=(
+    --input "$dir/export.json"
+    --output "$dir/llmux-next.toml"
+    --secrets-dir "$dir/secrets"
+    --exclude-models "$dir/dead-models.json"
+    --listen "$listen"
+    --overlay "$dir/site.toml"
+    --trusted-config "$trusted"
+)
+if ((${#IMPORT_FLAGS[@]})); then
+    import_args+=("${IMPORT_FLAGS[@]}")
+fi
+"$dir/bin/llmux-import" "${import_args[@]}"
 # A short canary window keeps the old slot sharing the port while the new
 # slot proves stable; a bad regenerated config never takes the port alone.
 "$dir/bin/llmux2-deploy" deploy --binary "$dir/bin/llmux-server" --config "$dir/llmux-next.toml" --canary 300

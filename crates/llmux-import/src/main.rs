@@ -19,6 +19,7 @@ fn run() -> Result<(), String> {
     let mut excluded = None;
     let mut listen = None;
     let mut overlay = None;
+    let mut trusted_config = None;
     let mut free_providers = None;
     let mut deepai_code_state = None;
     let mut deepai_code_token = None;
@@ -91,6 +92,7 @@ fn run() -> Result<(), String> {
             Some("--exclude-models") => &mut excluded,
             Some("--listen") => &mut listen,
             Some("--overlay") => &mut overlay,
+            Some("--trusted-config") => &mut trusted_config,
             Some("--free-providers") => &mut free_providers,
             Some("--deepai-code-state") => &mut deepai_code_state,
             Some("--deepai-code-token-file") => &mut deepai_code_token,
@@ -102,7 +104,7 @@ fn run() -> Result<(), String> {
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -150,6 +152,7 @@ fn run() -> Result<(), String> {
         listen: listen.as_deref().and_then(|p| p.to_str()),
         exclude_models: excluded.as_deref(),
         overlay: overlay.as_deref(),
+        trusted_config: trusted_config.as_deref(),
         free_providers: free_providers.as_deref(),
         deepai_code_state: deepai_code_state.as_deref(),
         deepai_code_token_file: deepai_code_token.as_deref(),
