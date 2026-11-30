@@ -302,3 +302,162 @@ fn a_tagged_undated_combo_gets_the_dated_tagged_canonical() {
     );
     assert!(!config.model_names.contains_key("deepseek-v4.1-flash:free"));
 }
+
+#[test]
+fn an_overlay_merge_keeps_both_sides_aliases_and_drops_duplicate_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("site.toml");
+    std::fs::write(
+        &overlay,
+        r#"[[models]]
+name = "deepseek-v4.1-flash-1017"
+aliases = ["site-dated"]
+
+[[models.deployments]]
+id = "site-dated-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+
+[[models.deployments]]
+id = "site-numes-repeat"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+"#,
+    )
+    .unwrap();
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash","models":["numes/deepseek-v4-1-flash-1017"]},
+        {"name":"deepseek-v4.1-flash-1017","aliases":["exported-dated"],"models":["vibe/deepseek-v4-1-flash-1017"]}
+    ]);
+    root["modelAliases"] = json!({"buyer-alias":"deepseek-v4.1-flash-1017"});
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            overlay: Some(overlay.as_path()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let index = *config.model_names.get("buyer-alias").unwrap();
+    // Exported and site aliases both resolve to the merged model.
+    assert_eq!(config.model_names.get("site-dated"), Some(&index));
+    let model = &config.models[index];
+    // The overlay repeats the numes route verbatim: it is not served twice.
+    let repeated = model
+        .deployments
+        .iter()
+        .filter(|deployment| {
+            let dep = &config.deployments[deployment.0 as usize];
+            let base = dep.base_url.to_string();
+            base == "https://example.com/v1"
+        })
+        .count();
+    assert_eq!(repeated, 1);
+}
+
+#[test]
+fn malformed_overlay_deployments_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("site.toml");
+    std::fs::write(
+        &overlay,
+        r#"[[models]]
+name = "deepseek-v4.1-flash-1017"
+
+[models.deployments]
+id = "site-dated-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+"#,
+    )
+    .unwrap();
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash-1017","models":["vibe/deepseek-v4-1-flash-1017"]}
+    ]);
+    let output = dir.path().join("out.toml");
+    let error = llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            overlay: Some(overlay.as_path()),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("[[models.deployments]]"), "{error}");
+    assert!(!output.exists());
+}
+
+#[test]
+fn a_renamed_overlay_deployment_keeps_its_budget_guard_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("site.toml");
+    // The overlay reuses the id the exporter generates for the dated model's
+    // first leg, so the merge must rename it and follow the guard.
+    std::fs::write(
+        &overlay,
+        r#"[[models]]
+name = "deepseek-v4.1-flash-1017"
+
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-0"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+
+[[budget_guards]]
+id = "site-budget"
+credential = "upstream-numes"
+deployments = ["deepseek-v4.1-flash-1017-0"]
+usage_url = "https://api.numes.ai/usage"
+internal_budget_usd = 1.0
+"#,
+    )
+    .unwrap();
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash-1017","models":["vibe/deepseek-v4-1-flash-1017"]}
+    ]);
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            overlay: Some(overlay.as_path()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let guard = config
+        .budget_guards
+        .iter()
+        .find(|guard| guard.id.as_ref() == "site-budget")
+        .unwrap();
+    let references: Vec<_> = guard.deployments.iter().map(|id| id.as_ref()).collect();
+    assert_eq!(references.len(), 1);
+    assert_ne!(references[0], "deepseek-v4.1-flash-1017-0");
+    assert!(config.deployments.iter().any(|deployment| {
+        let base = deployment.base_url.to_string();
+        deployment.id.as_ref() == references[0] && base == "https://site.example/v1"
+    }));
+}

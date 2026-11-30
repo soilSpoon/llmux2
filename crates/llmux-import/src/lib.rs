@@ -1107,10 +1107,25 @@ fn merge_credentials(existing: &mut Vec<Value>, extra: &[Value]) {
     }
 }
 
+/// Merge two string lists without losing either side's entries.
+fn union_strings(existing: &Value, extra: &Value) -> Value {
+    let mut merged: Vec<Value> = existing.as_array().cloned().unwrap_or_default();
+    for item in extra.as_array().into_iter().flatten() {
+        if !merged.iter().any(|current| current == item) {
+            merged.push(item.clone());
+        }
+    }
+    Value::Array(merged)
+}
+
 /// Upsert overlay models by name: an overlay row for a model the export already
 /// emits (or that snapshot relocation created) merges its deployments into that
 /// row instead of defining the name twice.
-fn merge_overlay_models(existing: &mut Vec<Value>, extra: &[Value]) {
+fn merge_overlay_models(
+    existing: &mut Vec<Value>,
+    extra: &[Value],
+    renamed: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     let mut ids: HashSet<String> = existing
         .iter()
         .flat_map(|model| array(model, "deployments").iter())
@@ -1118,11 +1133,19 @@ fn merge_overlay_models(existing: &mut Vec<Value>, extra: &[Value]) {
         .collect();
     for row in extra {
         let name = string(row, "name");
+        if let Some(deployments) = row.get("deployments") {
+            if !deployments.is_array() {
+                return Err(format!(
+                    "site overlay model {name}: deployments must be an array of tables ([[models.deployments]])"
+                ));
+            }
+        }
+        let deployments = array(row, "deployments");
         let target = existing
             .iter_mut()
             .find(|model| string(model, "name") == name);
         let Some(target) = target else {
-            for deployment in array(row, "deployments") {
+            for deployment in deployments {
                 ids.insert(string(deployment, "id").to_owned());
             }
             existing.push(row.clone());
@@ -1130,23 +1153,66 @@ fn merge_overlay_models(existing: &mut Vec<Value>, extra: &[Value]) {
         };
         if let (Some(fields), Some(row)) = (target.as_object_mut(), row.as_object()) {
             for (field, value) in row {
-                if field != "deployments" && field != "name" {
-                    fields.insert(field.clone(), value.clone());
+                if field == "name" || field == "deployments" {
+                    continue;
                 }
+                // Aliases and catch-all exclusions are access surfaces: merge
+                // them so neither the export nor the site loses a name.
+                let merged = if field == "aliases" || field == "exclude" {
+                    Some(union_strings(
+                        fields.get(field).unwrap_or(&Value::Null),
+                        value,
+                    ))
+                } else {
+                    None
+                };
+                fields.insert(field.clone(), merged.unwrap_or_else(|| value.clone()));
             }
         }
-        let Some(deployments) = target["deployments"].as_array_mut() else {
+        let Some(target_deployments) = target["deployments"].as_array_mut() else {
             continue;
         };
-        for deployment in array(row, "deployments") {
+        for deployment in deployments {
             let mut deployment = deployment.clone();
             let id = string(&deployment, "id").to_owned();
             if ids.contains(&id) {
-                deployment["id"] = unique(&format!("{name}-overlay"), &mut ids).into();
+                let renamed_id = unique(&format!("{name}-overlay"), &mut ids);
+                deployment["id"] = renamed_id.clone().into();
+                renamed.push((id, renamed_id));
             } else {
                 ids.insert(id);
             }
-            deployments.push(deployment);
+            let duplicate = target_deployments
+                .iter()
+                .any(|current| deployment_identity(current) == deployment_identity(&deployment));
+            if duplicate {
+                continue;
+            }
+            target_deployments.push(deployment);
+        }
+    }
+    Ok(())
+}
+
+/// A renamed overlay deployment keeps its budget-guard reference in step.
+fn rewrite_guard_ids(config: &mut serde_json::Map<String, Value>, renamed: &[(String, String)]) {
+    let Some(guards) = config
+        .get_mut("budget_guards")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for guard in guards {
+        let Some(deployments) = guard.get_mut("deployments").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for deployment in deployments {
+            let Some(current) = deployment.as_str() else {
+                continue;
+            };
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| old == current) {
+                *deployment = new.clone().into();
+            }
         }
     }
 }
@@ -1156,13 +1222,14 @@ fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
         (Some(config), Some(overlay)) => (config, overlay),
         _ => return Err("site overlay must be a TOML table".to_owned()),
     };
+    let mut renamed = Vec::new();
     for (key, value) in overlay {
         if key == "models" {
             if let (Some(existing), Value::Array(extra)) = (
                 config.get_mut("models").and_then(Value::as_array_mut),
                 &value,
             ) {
-                merge_overlay_models(existing, extra);
+                merge_overlay_models(existing, extra, &mut renamed)?;
                 continue;
             }
         }
@@ -1183,6 +1250,9 @@ fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
                 config.insert(key.clone(), value.clone());
             }
         }
+    }
+    if !renamed.is_empty() {
+        rewrite_guard_ids(config, &renamed);
     }
     Ok(())
 }
