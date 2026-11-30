@@ -30,6 +30,7 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
+use llmux_config::snapshot_retarget;
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -365,6 +366,64 @@ fn renumber_deployments(deployments: &mut [Value], name: &str, ids: &mut HashSet
         if !uniform {
             dep["priority"] = json!(sequential);
             sequential += 1;
+        }
+    }
+}
+
+/// Merge legs evicted from undated combos into their dated canonical. A leg
+/// that already serves that canonical wins, so a free route is neither
+/// duplicated nor deleted; a new free leg is placed ahead of billed legs.
+fn merge_relocated(
+    models: &mut Vec<Value>,
+    relocated: BTreeMap<String, Vec<Value>>,
+    deployment_ids: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    for (target, legs) in relocated {
+        let index = match models
+            .iter()
+            .position(|model| string(model, "name") == target)
+        {
+            Some(index) => index,
+            None => {
+                warnings.push(format!(
+                    "canonical {target}: created for legs moved out of undated combos"
+                ));
+                models.push(json!({"name":target,"aliases":[],"deployments":[]}));
+                models.len() - 1
+            }
+        };
+        let Some(deployments) = models[index]["deployments"].as_array_mut() else {
+            continue;
+        };
+        for leg in legs {
+            let duplicate = deployments.iter().any(|existing| {
+                string(existing, "base_url") == string(&leg, "base_url")
+                    && string(existing, "upstream_model") == string(&leg, "upstream_model")
+                    && existing.get("credential") == leg.get("credential")
+            });
+            if duplicate {
+                warnings.push(format!(
+                    "canonical {target}: kept its existing {} leg instead of duplicating the moved one",
+                    string(&leg, "upstream_model")
+                ));
+                continue;
+            }
+            let free = string(&leg, "billing") == "free";
+            let position = if free {
+                deployments
+                    .iter()
+                    .position(|existing| string(existing, "billing") != "free")
+                    .unwrap_or(deployments.len())
+            } else {
+                deployments.len()
+            };
+            let mut leg = leg;
+            leg["id"] = unique(&format!("{target}-{position}"), deployment_ids).into();
+            deployments.insert(position, leg);
+        }
+        for (position, dep) in deployments.iter_mut().enumerate() {
+            dep["priority"] = position.into();
         }
     }
 }
@@ -1748,6 +1807,8 @@ pub fn import_with_options(
     let mut shared_quotas: BTreeMap<&'static str, &'static [(&'static str, u32)]> = BTreeMap::new();
     context.reset_usage();
     let mut deployment_ids = HashSet::new();
+    // Dated legs evicted from undated combos, keyed by their dated canonical.
+    let mut relocated: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for name in order {
         if dead.contains(&name) {
             if let Some(drop) = approved_drops::lookup(&name) {
@@ -1914,6 +1975,23 @@ pub fn import_with_options(
                 "combo {name}: dropped non-chat model {model} (no chat endpoint)"
             ));
         }
+        // A leg whose upstream names a release-date snapshot cannot serve an
+        // undated canonical (config validation rejects the mix). Move it to the
+        // same-version dated canonical instead of dropping the supply; the
+        // merge below keeps an identical leg that already lives there.
+        deployments.retain(|dep| {
+            let upstream = string(dep, "upstream_model");
+            match snapshot_retarget(&name, &upstream) {
+                Some(target) => {
+                    warnings.push(format!(
+                        "combo {name}: moved dated leg {upstream} to canonical {target}"
+                    ));
+                    relocated.entry(target).or_default().push(dep.clone());
+                    false
+                }
+                None => true,
+            }
+        });
         if deployments.is_empty() {
             warnings.push(format!("combo {name}: skipped: no deployments"));
             // A combo that collapsed entirely into dead references is dead
@@ -1929,6 +2007,7 @@ pub fn import_with_options(
         }
         models.push(json!({"name":name,"aliases":[],"deployments":deployments}));
     }
+    merge_relocated(&mut models, relocated, &mut deployment_ids, &mut warnings);
     // Combos that collapsed during emit can leave aliases pointing at them:
     // sweep again so those names also join the catch-all exclusion set.
     aliases.retain(|alias, target| {

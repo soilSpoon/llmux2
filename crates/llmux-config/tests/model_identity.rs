@@ -326,13 +326,37 @@ fn snapshot_retarget_names_the_dated_canonical() {
         snapshot_retarget("deepseek-v4-flash", "deepseek-ai/DeepSeek-V4-Flash-0731").as_deref(),
         Some("deepseek-v4-flash-0731")
     );
+    // An undated upstream inside a dated canonical keeps the undated supply on
+    // its own canonical instead of claiming a snapshot it does not serve.
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash").as_deref(),
+        Some("deepseek-v4.1-flash")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek/deepseek-v4.1-flash"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-fast")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-ai/DeepSeek-V4.1-Flash:free"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-ultrafast")
+    );
     for (canonical, upstream) in [
-        // Already dated: no second snapshot is composed onto it.
+        // Two different snapshots never mix.
         ("deepseek-v4.1-flash-1017", "deepseek-v4-1-flash-1028"),
         // Different numeric version or family.
         ("deepseek-v4.1-flash", "deepseek-v4-flash-0731"),
         ("deepseek-v4.1-flash", "deepseek-v4-1-pro-1017"),
-        // Upstream carries no snapshot of its own.
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-flash"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-1-pro"),
+        // Nothing to retarget: no snapshot on either side.
         ("deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"),
         // Eight-digit revision pins and opaque names stay release metadata.
         ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),

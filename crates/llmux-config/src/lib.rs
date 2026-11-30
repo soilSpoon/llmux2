@@ -2,7 +2,9 @@
 
 mod model_identity;
 
-pub use model_identity::{model_identity_conflict, IdentityConflict, SERVING_VARIANTS, SKU_TOKENS};
+pub use model_identity::{
+    model_identity_conflict, snapshot_retarget, IdentityConflict, SERVING_VARIANTS, SKU_TOKENS,
+};
 
 use http::{HeaderName, Uri};
 use llmux_types::{

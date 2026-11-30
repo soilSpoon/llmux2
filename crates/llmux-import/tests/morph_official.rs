@@ -80,6 +80,22 @@ fn reviewed_morph_precedes_bridge_replacements_but_base_keeps_declared_numes_fir
                 "last",
             ]
         };
+        // An undated canonical cannot keep the 1017 leg, and a dated canonical
+        // cannot keep the undated bridge leg: each moves to its own snapshot.
+        let dated = name.contains("1017");
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter(|model| {
+                if name == "plain" {
+                    return true;
+                }
+                if dated {
+                    *model != "deepseek/deepseek-v4.1-flash"
+                } else {
+                    *model != "deepseek-v4-1-flash-1017"
+                }
+            })
+            .collect();
         assert_eq!(actual, expected, "{name}");
         assert!(!std::fs::read_to_string(out)
             .unwrap()
@@ -177,6 +193,11 @@ fn reviewed_flash_combos_move_only_verified_morph_ahead_of_mistral() {
                 );
             }
             expected.push("last");
+            // The undated canonical must not keep a 1017 leg; the importer
+            // moves it to the same-snapshot dated canonical instead.
+            expected.retain(|model| {
+                *model != "deepseek-v4-1-flash-1017" || name.contains("1017") || name == "plain"
+            });
             assert_eq!(actual, expected, "{name}");
             assert_eq!(
                 config.model_names.get("public-alias"),

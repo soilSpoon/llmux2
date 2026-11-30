@@ -98,9 +98,13 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
     if canonical.version != upstream.version || canonical.snapshots != upstream.snapshots {
         return Some(IdentityConflict::Version);
     }
-    // Family evidence lives before the version run and is compared per
-    // position: a vendor prefix on one side (`nvidia-`) does not conflict
-    // with post-version packaging tokens (`-1t-a52b`) on the other.
+    family_conflict(&canonical, &upstream).then_some(IdentityConflict::Family)
+}
+
+/// Family evidence lives before the version run and is compared per position:
+/// a vendor prefix on one side (`nvidia-`) does not conflict with post-version
+/// packaging tokens (`-1t-a52b`) on the other.
+fn family_conflict(canonical: &Identity, upstream: &Identity) -> bool {
     let family_both_differ = has_excess(&canonical.family, &upstream.family)
         && has_excess(&upstream.family, &canonical.family);
     let post_both_differ =
@@ -111,7 +115,73 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
         .difference(&upstream_tokens)
         .chain(upstream_tokens.difference(&canonical_tokens))
         .any(|token| SKU_TOKENS.contains(&token.as_str()));
-    (family_both_differ || post_both_differ || one_sided_sku).then_some(IdentityConflict::Family)
+    family_both_differ || post_both_differ || one_sided_sku
+}
+
+/// Returns the canonical spelling a deployment leg belongs to when the only
+/// identity difference is the release-date snapshot. An undated canonical
+/// (`deepseek-v4.1-flash`) retargets a dated upstream to its dated canonical
+/// (`deepseek-v4.1-flash-1017`), and a dated canonical retargets an undated
+/// upstream to the undated one. A trailing serving variant stays last
+/// (`deepseek-v4.1-flash-1017-fast` / `deepseek-v4.1-flash-fast`).
+///
+/// A different version, family, or SKU, two different snapshots, or a snapshot
+/// this name cannot express is not retargeted: that leg stays where it is so
+/// configuration validation reports the real mismatch instead of the importer
+/// inventing a model or mixing `1017` with `0731`.
+pub fn snapshot_retarget(canonical: &str, upstream: &str) -> Option<String> {
+    let canonical_tokens = normalized_tokens(canonical);
+    let upstream_tokens = normalized_tokens(upstream);
+    if claude_tier_conflict(&canonical_tokens, &upstream_tokens) {
+        return None;
+    }
+    let canonical_identity = parse(&canonical_tokens)?;
+    let upstream_identity = parse(&upstream_tokens)?;
+    if canonical_identity.version != upstream_identity.version
+        || family_conflict(&canonical_identity, &upstream_identity)
+    {
+        return None;
+    }
+    match (
+        canonical_identity.snapshots.len(),
+        upstream_identity.snapshots.len(),
+    ) {
+        // Undated canonical, dated upstream: name the dated canonical.
+        (0, 1) => {
+            let snapshot = upstream_identity.snapshots.iter().next()?;
+            Some(with_snapshot(canonical, snapshot))
+        }
+        // Dated canonical, undated upstream: the undated supply keeps its own
+        // canonical rather than claiming a snapshot it does not serve.
+        (1, 0) => {
+            let snapshot = canonical_identity.snapshots.iter().next()?;
+            without_snapshot(canonical, snapshot)
+        }
+        _ => None,
+    }
+}
+
+/// Append the snapshot before a trailing serving variant so the speed grade
+/// survives. `deepseek-v4.1-flash-fast` → `deepseek-v4.1-flash-1017-fast`.
+fn with_snapshot(canonical: &str, snapshot: &str) -> String {
+    for variant in SERVING_VARIANTS {
+        if let Some(base) = canonical.strip_suffix(&format!("-{variant}")) {
+            return format!("{base}-{snapshot}-{variant}");
+        }
+    }
+    format!("{canonical}-{snapshot}")
+}
+
+/// Drop a trailing `-<snapshot>` selector, keeping a serving variant last:
+/// `deepseek-v4.1-flash-1017-fast` → `deepseek-v4.1-flash-fast`. A selector
+/// this name cannot drop whole (no token boundary) yields `None`.
+fn without_snapshot(canonical: &str, snapshot: &str) -> Option<String> {
+    let (base, tail) = canonical.rsplit_once(&format!("-{snapshot}"))?;
+    let keep_tail = tail.is_empty()
+        || tail
+            .strip_prefix('-')
+            .is_some_and(|variant| SERVING_VARIANTS.contains(&variant));
+    keep_tail.then(|| format!("{base}{tail}"))
 }
 
 fn has_excess(own: &BTreeSet<String>, other: &BTreeSet<String>) -> bool {
