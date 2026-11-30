@@ -537,15 +537,16 @@ gateway SHALL preserve upstream `cache_read_input_tokens`,
 upstream does not provide `cache_read_input_tokens`, the gateway SHALL use the
 cached-token count from `prompt_tokens_details` or `input_tokens_details`.
 If the upstream does not provide `cache_creation_input_tokens`, the gateway
-SHALL use `prompt_tokens_details.cache_write_tokens` when present.
+SHALL use the cache-write count from `prompt_tokens_details` or
+`input_tokens_details` when present.
 Messages `input_tokens` SHALL count only uncached input, excluding reported
 cache reads and writes. OpenAI `prompt_tokens` is total input, so reported
 cache reads and writes SHALL be subtracted from it. An already Messages-shaped
 `input_tokens` accompanying Messages cache counters is already uncached and
 SHALL NOT be reduced again; a Responses-shaped `input_tokens` with
 `input_tokens_details` and no Messages cache counters is total input, so its
-cached-token count SHALL be subtracted. Missing cache counts SHALL remain
-absent unless already reported in an earlier usage frame of the same stream.
+reported cache reads and writes SHALL be subtracted. Missing cache counts
+SHALL remain absent unless already reported in an earlier frame of the same stream.
 Later frames SHALL retain previously reported cache counts when omitted and
 use them to calculate uncached input.
 

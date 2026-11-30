@@ -155,6 +155,7 @@ impl MessageUsage {
         let cache_creation_input_tokens = value["cache_creation_input_tokens"]
             .as_u64()
             .or_else(|| value["prompt_tokens_details"]["cache_write_tokens"].as_u64())
+            .or_else(|| value["input_tokens_details"]["cache_write_tokens"].as_u64())
             .or_else(|| previous.and_then(|usage| usage.cache_creation_input_tokens));
         let anthropic_input = value.get("cache_read_input_tokens").is_some()
             || value.get("cache_creation_input_tokens").is_some()
