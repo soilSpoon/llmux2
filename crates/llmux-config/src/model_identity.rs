@@ -243,6 +243,12 @@ fn compact_snapshot(token: &str) -> bool {
     bytes.len() == 4 && valid_month_day_bytes(bytes[0], bytes[1], bytes[2], bytes[3])
 }
 
+fn valid_month_day_bytes(month_tens: u8, month_ones: u8, day_tens: u8, day_ones: u8) -> bool {
+    let month = (month_tens - b'0') * 10 + (month_ones - b'0');
+    let day = (day_tens - b'0') * 10 + (day_ones - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
 fn valid_month_day(month: &str, day: &str) -> bool {
     month.len() == 2
         && day.len() == 2
