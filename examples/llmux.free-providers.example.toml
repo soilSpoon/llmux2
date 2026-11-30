@@ -132,7 +132,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 10
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 max_context = 200000
 
 [[models]]
@@ -178,7 +177,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-seaglass-alpha-free"
@@ -193,7 +191,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-iceman-free"
@@ -208,7 +205,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-beam-free"
@@ -223,7 +219,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-flint-40b-free"
@@ -238,7 +233,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "hy4-flash"
@@ -253,7 +247,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-mimo-v2.6-flash-free"
@@ -268,7 +261,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-nemotron-3.5-lightning-free"
@@ -283,7 +275,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "opencode-nemotron-3.5-super-vl-free"
@@ -298,7 +289,6 @@ billing = "free"
 shared_quota = "opencode-free"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
 name = "nvidia-kimi-k3.1-pro"
