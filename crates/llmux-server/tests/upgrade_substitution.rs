@@ -641,3 +641,89 @@ supply = "muse-spark-1.3"
     assert_eq!(rows[0]["model"], "muse-spark-1.2");
     assert_eq!(rows[0]["upstream_model"], "muse-spark-1.3");
 }
+
+// 2026-11-30 review: a free-only key whose billed_allow names the upgrade-only
+// request model reaches its billed supply, and listing follows the same rule.
+#[tokio::test]
+async fn billed_allow_admits_an_upgrade_only_model_through_a_billed_supply() {
+    async fn ok(Json(body): Json<Value>) -> impl IntoResponse {
+        assert_eq!(body["model"], "muse-spark-1.3");
+        Json(
+            json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+        )
+    }
+    let upstream = TestServer::start(Router::new().route("/v1/chat/completions", post(ok)))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+[[server.key_policies]]
+key = "file:{dir}/client"
+free_only = true
+billed_allow = ["muse-spark-1.2"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "upgrade-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "muse-spark-1.3"
+billing = "billed"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        dir = dir.path().display(),
+        url = upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let listed = client
+        .request(
+            Request::get(format!("{}/v1/models", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = listed.into_body().collect().await.unwrap().to_bytes();
+    let models: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "muse-spark-1.2"),
+        "{models}"
+    );
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+}
