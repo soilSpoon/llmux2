@@ -1135,20 +1135,23 @@ fn overlay_field_matches(existing: &Value, overlay: &Value, field: &str) -> bool
     match overlay.get(field) {
         None | Some(Value::Null) => true,
         Some(value) => match field {
-            "priority" => {
+            // A default spelled out is the same route. A value of the wrong
+            // type is not a default: keep the leg so config validation rejects
+            // the overlay instead of silently merging it away.
+            "priority" => value.as_i64().is_some_and(|priority| {
                 existing
                     .get("priority")
                     .and_then(Value::as_i64)
                     .unwrap_or(0)
-                    == value.as_i64().unwrap_or(0)
-            }
-            "fallback" => {
+                    == priority
+            }),
+            "fallback" => value.as_bool().is_some_and(|fallback| {
                 existing
                     .get("fallback")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
-                    == value.as_bool().unwrap_or(false)
-            }
+                    == fallback
+            }),
             _ => existing.get(field) == Some(value),
         },
     }
