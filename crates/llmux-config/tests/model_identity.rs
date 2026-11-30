@@ -405,3 +405,31 @@ fn full_split_dates_are_revision_pins_not_mmdd_selectors() {
     assert_allowed("claude-3-haiku-20240307", "claude-3-haiku-2024-03-07");
     assert_rejected("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-2025-10-17");
 }
+
+// A retargeted leg must satisfy the same guard the importer validates the
+// emitted canonical with; otherwise the import emits a config that cannot load.
+#[test]
+fn every_retarget_target_passes_the_identity_guard() {
+    let pairs = [
+        ("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017"),
+        ("deepseek-v4.1-flash-fast", "deepseek-v4-1-flash-1017"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-1-flash"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4-1-flash"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4-1-flash-1017"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4-1-flash-1017-ultrafast",
+        ),
+        ("deepseek-v4.1-flash:free", "deepseek-v4-1-flash-1017"),
+        ("deepseek-v4.1-flash-1017:free", "deepseek-v4-1-flash"),
+    ];
+    for (canonical, upstream) in pairs {
+        let Some(target) = snapshot_retarget(canonical, upstream) else {
+            continue;
+        };
+        assert!(
+            model_identity_conflict(&target, upstream).is_none(),
+            "retarget {canonical} -> {target} is rejected by the guard for {upstream}"
+        );
+    }
+}

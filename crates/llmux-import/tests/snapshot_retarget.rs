@@ -678,3 +678,53 @@ fallback = false
         "an explicit default created a duplicate route"
     );
 }
+
+#[test]
+fn an_overlay_default_with_the_wrong_type_is_not_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("site.toml");
+    // `priority = "1"` is not a default: it must reach config validation and
+    // fail the import rather than be silently merged away.
+    std::fs::write(
+        &overlay,
+        r#"[[models]]
+name = "deepseek-v4.1-flash-1017"
+
+[[models.deployments]]
+id = "site-route"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+
+[[models.deployments]]
+id = "site-typed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+priority = "1"
+"#,
+    )
+    .unwrap();
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash-1017","models":["vibe/deepseek-v4-1-flash-1017"]}
+    ]);
+    let output = dir.path().join("out.toml");
+    let result = llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            overlay: Some(overlay.as_path()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        result.is_err(),
+        "a string priority was accepted: {result:?}"
+    );
+    assert!(!output.exists());
+}
