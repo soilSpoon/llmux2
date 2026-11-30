@@ -146,6 +146,22 @@ struct MessageUsage {
 }
 
 impl MessageUsage {
+    fn output_tokens(value: &Value) -> Option<u32> {
+        let count = value["completion_tokens"]
+            .as_u64()
+            .or_else(|| value["output_tokens"].as_u64())?;
+        u32::try_from(count).ok()
+    }
+
+    fn update_from_chat(&mut self, value: &Value) {
+        if let Some(usage) = Self::from_chat(value, Some(self)) {
+            *self = usage;
+        } else if value.get("prompt_tokens").is_none() && value.get("input_tokens").is_none() {
+            self.tokens.output_tokens =
+                Self::output_tokens(value).unwrap_or(self.tokens.output_tokens);
+        }
+    }
+
     fn from_chat(value: &Value, previous: Option<&Self>) -> Option<Self> {
         let cache_read_input_tokens = value["cache_read_input_tokens"]
             .as_u64()
@@ -176,13 +192,10 @@ impl MessageUsage {
                 .saturating_sub(cache_read_input_tokens.unwrap_or_default())
                 .saturating_sub(cache_creation_input_tokens.unwrap_or_default())
         };
-        let output_tokens = value["completion_tokens"]
-            .as_u64()
-            .or_else(|| value["output_tokens"].as_u64())?;
         Some(Self {
             tokens: Usage {
                 input_tokens: u32::try_from(input_tokens).ok()?,
-                output_tokens: u32::try_from(output_tokens).ok()?,
+                output_tokens: Self::output_tokens(value)?,
             },
             input_is_uncached,
             cache_read_input_tokens,
@@ -321,9 +334,7 @@ pub(crate) fn stream(
             if chat.get("error").is_some() {
                 Err(bad_gateway())?;
             }
-            if let Some(value) = MessageUsage::from_chat(&chat["usage"], Some(&usage)) {
-                usage = value;
-            }
+            usage.update_from_chat(&chat["usage"]);
             let Some(choice) = chat["choices"].get(0) else { continue };
             if !started {
                 yield event("message_start", json!({"message":envelope(&chat, Vec::new(), Value::Null, usage.to_json())}));
@@ -462,6 +473,11 @@ mod tests {
                 json!({"input_tokens":15,"output_tokens":1,"cache_read_input_tokens":40,
                     "cache_creation_input_tokens":5}),
                 json!({"input_tokens":15,"output_tokens":5}),
+            ),
+            (
+                json!({"input_tokens":15,"output_tokens":1,"cache_read_input_tokens":40,
+                    "cache_creation_input_tokens":5}),
+                json!({"output_tokens":5}),
             ),
             (
                 json!({"input_tokens":60,"output_tokens":1,"input_tokens_details":{"cached_tokens":40}}),

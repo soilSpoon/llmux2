@@ -549,6 +549,8 @@ reported cache reads and writes SHALL be subtracted. Missing cache counts
 SHALL remain absent unless already reported in an earlier frame of the same stream.
 Later frames SHALL retain previously reported cache counts when omitted and
 use them to calculate uncached input.
+A usage frame reporting only output tokens SHALL update the streamed output
+count without changing the accumulated input or cache counts.
 
 #### Scenario: JSON and streaming Messages cache accounting
 
