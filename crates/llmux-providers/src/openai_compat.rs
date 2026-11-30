@@ -1093,16 +1093,21 @@ fn classify_error_details(
             reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
         },
         429 if free_reason.as_deref() == Some("err_free_rate") => {
-            match orca_free_wait(details).or(wait_raw) {
+            // Only the free window's own end parks the credential: the body's
+            // `retry_after_seconds` or the standard `Retry-After`. Generic
+            // reset headers describe a per-minute throttle, so they must not
+            // turn a transient limit into a credential-wide quarantine.
+            match orca_free_wait(details).or_else(|| retry_after_cap(headers, hint_now)) {
                 // The stated seconds end the window that tripped, so this is a
                 // spent window rather than a throttle: `cooldown.max` must not
                 // shorten it and retry while the window is still closed.
                 Some(wait) => UpstreamError::QuotaExhausted {
                     reset_at: now.checked_add(wait),
                 },
-                // No wait value means free capacity is saturated upstream, not
-                // that our window is full: keep the short unhinted backoff.
-                None => UpstreamError::RateLimited { retry_after: None },
+                // No window end means free capacity is saturated upstream, not
+                // that our window is full: stay a deployment-local limit, but
+                // keep a generic reset hint rather than discarding it.
+                None => UpstreamError::RateLimited { retry_after: wait },
             }
         }
         // `retryable: false` — the workspace is not eligible for free access,
@@ -1673,6 +1678,50 @@ mod tests {
             ),
             UpstreamError::QuotaExhausted { reset_at: Some(reset) }
                 if reset == now + Duration::from_secs(37)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_rate_keeps_a_scoped_throttle_transient() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        // An exhausted scoped window (`x-ratelimit-reset-requests`) describes a
+        // per-minute throttle, not the free window's end, so it must not park
+        // the credential. The hint survives on the deployment-local limit.
+        let mut headers = HeaderMap::new();
+        headers.insert(LIMIT_REMAINING_REQUESTS, HeaderValue::from_static("0"));
+        headers.insert(LIMIT_RESET_REQUESTS, HeaderValue::from_static("6m"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::RateLimited {
+                retry_after: Some(wait)
+            } if wait == Duration::from_secs(360)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_rate_keeps_a_generic_reset_transient() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        // The IETF `x-ratelimit-reset` window hint does not end OrcaRouter's
+        // free window either; only the body value or `Retry-After` can.
+        let mut headers = HeaderMap::new();
+        headers.insert(GENERIC_RESET, HeaderValue::from_static("90"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::RateLimited {
+                retry_after: Some(wait)
+            } if wait == Duration::from_secs(90)
         ));
     }
 

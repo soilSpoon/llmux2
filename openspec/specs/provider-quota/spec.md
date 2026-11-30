@@ -54,6 +54,13 @@ WHEN a provider's quota is account-wide (Cloudflare daily neurons, Morph
 Ultra daily allowance)
 THEN the family is the account itself and every leg on the credential cools.
 
+A `QuotaExhausted` from a signature with no quota family (OrcaRouter's free
+window) falls back to the credential scope, so the credential and every leg
+sharing it — its other quota families and paid legs included — park until the
+reset. A deployment only moves on to its next priority group when its
+`fallback_on` lists the resulting error kind (here `QuotaExhausted`); the
+default configuration is unchanged.
+
 ### Requirement: Authoritative resets may exceed the backoff cap
 
 A provider-reported reset (`reset_at`, reset headers, or a documented fixed
@@ -89,9 +96,13 @@ WHEN OrcaRouter answers 429 `code: free_rate_limited` with
 `metadata.reason: err_free_rate` and `retry_after_seconds` naming the seconds
 left in a per-minute or UTC-daily free window
 THEN the leg parks until exactly that instant, even when it lies beyond
-`cooldown.max`, rather than retrying inside the still-closed window. A 429 with
-the same reason and no wait value is upstream free-capacity saturation and
-cools only that deployment with the unhinted backoff. `metadata.reason:
+`cooldown.max`, rather than retrying inside the still-closed window. Only
+`metadata.retry_after_seconds` or a standard `Retry-After` ends that window;
+generic reset hints (`x-ratelimit-reset`, `x-ratelimit-reset-requests`,
+`x-ratelimit-reset-tokens`, `retry-after-ms`) describe a transient throttle and
+never park the credential. A 429 with the same reason and no window-end value
+is upstream free-capacity saturation and cools only that deployment, keeping
+any generic hint as its backoff. `metadata.reason:
 err_free_access_denied` parks only that leg as `NotProvisioned`, so the
 credential's other quotas and paid legs keep serving, and
 `metadata.reason: err_free_prompt_cap` on a 400 stays a non-retryable bad
@@ -114,8 +125,8 @@ parser behavior rather than current provider evidence:
 | Credit relays | `insufficient_credits` / 402 credits | QuotaExhausted (account) | unknown; park to quota_max |
 | IteraCompute | "capacity temporarily exhausted" | RateLimited | backoff |
 | runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at`, else next Monday 00:00 UTC |
-| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, plus `metadata.retry_after_seconds` or `Retry-After` | QuotaExhausted (free window) | stated seconds, up to `quota_max` |
-| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, no wait value | RateLimited | backoff |
+| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, plus `metadata.retry_after_seconds` or standard `Retry-After` | QuotaExhausted (free window) | stated seconds, up to `quota_max`; generic reset headers stay transient |
+| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, without either window-end value | RateLimited | backoff, keeping any generic reset hint |
 | OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_access_denied` (`retryable: false`) | NotProvisioned | config reload |
 | OrcaRouter (free tier) | 400 code `free_rate_limited`, `metadata.reason: err_free_prompt_cap` | BadRequest, never retried | n/a |
 | Generic | `Retry-After`, `x-ratelimit-remaining{,-requests}: 0` + reset | RateLimited / QuotaExhausted | header |
