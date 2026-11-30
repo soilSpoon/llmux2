@@ -529,6 +529,23 @@ WHEN an OpenAI Chat deployment is configured to strip an unsupported field
 THEN only the configured field is dropped, including only the `effort` member
 for `reasoning.effort` unless the enclosing object becomes empty.
 
+### Requirement: Chat Completions cache usage translated to Anthropic Messages
+
+When converting Chat Completions responses into Anthropic Messages, the
+gateway SHALL preserve upstream `cache_read_input_tokens`,
+`cache_creation_input_tokens`, and `cache_creation` when present. If the
+upstream does not provide `cache_read_input_tokens`, the gateway SHALL use the
+cached-token count from `prompt_tokens_details` or `input_tokens_details`.
+Messages `input_tokens` SHALL count only uncached input, excluding reported
+cache reads and writes. Missing cache counts SHALL remain absent.
+
+#### Scenario: JSON and streaming Messages cache accounting
+
+WHEN an OpenAI-compatible upstream reports 4,081 prompt tokens, including
+3,840 cached tokens, in a completion or a final stream usage event
+THEN the Messages usage reports `input_tokens = 241` and
+`cache_read_input_tokens = 3840`.
+
 ### Requirement: Anthropic sampling parameter compatibility
 
 Current Claude models (Claude 5 generation, Fable 5, Opus 4.8) reject

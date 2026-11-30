@@ -136,11 +136,49 @@ pub(crate) fn chat_request(body: &[u8], model: &str) -> Result<Value, BuildError
     Ok(out)
 }
 
-fn usage(value: &Value) -> Option<Usage> {
-    Some(Usage {
-        input_tokens: u32::try_from(value["prompt_tokens"].as_u64()?).ok()?,
-        output_tokens: u32::try_from(value["completion_tokens"].as_u64()?).ok()?,
-    })
+#[derive(Default)]
+struct MessageUsage {
+    tokens: Usage,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<Value>,
+}
+
+impl MessageUsage {
+    fn from_chat(value: &Value) -> Option<Self> {
+        Some(Self {
+            tokens: Usage {
+                input_tokens: u32::try_from(value["prompt_tokens"].as_u64()?).ok()?,
+                output_tokens: u32::try_from(value["completion_tokens"].as_u64()?).ok()?,
+            },
+            cache_read_input_tokens: value["cache_read_input_tokens"]
+                .as_u64()
+                .or_else(|| value["prompt_tokens_details"]["cached_tokens"].as_u64())
+                .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64()),
+            cache_creation_input_tokens: value["cache_creation_input_tokens"].as_u64(),
+            cache_creation: value["cache_creation"]
+                .as_object()
+                .map(|_| value["cache_creation"].clone()),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let input_tokens = u64::from(self.tokens.input_tokens)
+            .saturating_sub(self.cache_read_input_tokens.unwrap_or_default())
+            .saturating_sub(self.cache_creation_input_tokens.unwrap_or_default());
+        let mut usage =
+            json!({"input_tokens":input_tokens,"output_tokens":self.tokens.output_tokens});
+        if let Some(read) = self.cache_read_input_tokens {
+            usage["cache_read_input_tokens"] = json!(read);
+        }
+        if let Some(created) = self.cache_creation_input_tokens {
+            usage["cache_creation_input_tokens"] = json!(created);
+        }
+        if let Some(details) = &self.cache_creation {
+            usage["cache_creation"] = details.clone();
+        }
+        usage
+    }
 }
 
 fn stop(reason: &Value) -> &'static str {
@@ -152,10 +190,10 @@ fn stop(reason: &Value) -> &'static str {
     }
 }
 
-fn envelope(chat: &Value, content: Vec<Value>, reason: Value, usage: Usage) -> Value {
+fn envelope(chat: &Value, content: Vec<Value>, reason: Value, usage: Value) -> Value {
     json!({"id":chat["id"],"model":chat["model"],"type":"message","role":"assistant",
         "content":content,"stop_reason":reason,"stop_sequence":null,
-        "usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens}
+        "usage":usage
     })
 }
 
@@ -206,7 +244,9 @@ pub(crate) fn complete_chat(chat: &Value) -> Result<Value, UpstreamError> {
         } else {
             finish
         }),
-        usage(&chat["usage"]).unwrap_or_default(),
+        MessageUsage::from_chat(&chat["usage"])
+            .unwrap_or_default()
+            .to_json(),
     ))
 }
 
@@ -230,7 +270,7 @@ pub(crate) fn stream(
         let mut text = None;
         let mut tools = BTreeMap::new();
         let mut next = 0;
-        let mut tokens = Usage::default();
+        let mut usage = MessageUsage::default();
         let mut reason = None;
         let mut refusal = false;
         while let Some(chunk) = input.next().await {
@@ -245,7 +285,7 @@ pub(crate) fn stream(
                     yield block_stop(index);
                 }
                 yield event("message_delta", json!({"delta":{"stop_reason":finish,"stop_sequence":null},
-                    "usage":{"input_tokens":tokens.input_tokens,"output_tokens":tokens.output_tokens}}));
+                    "usage":usage.to_json()}));
                 yield event("message_stop", json!({}));
                 return;
             }
@@ -253,12 +293,12 @@ pub(crate) fn stream(
             if chat.get("error").is_some() {
                 Err(bad_gateway())?;
             }
-            if let Some(value) = usage(&chat["usage"]) {
-                tokens = value;
+            if let Some(value) = MessageUsage::from_chat(&chat["usage"]) {
+                usage = value;
             }
             let Some(choice) = chat["choices"].get(0) else { continue };
             if !started {
-                yield event("message_start", json!({"message":envelope(&chat, Vec::new(), Value::Null, tokens)}));
+                yield event("message_start", json!({"message":envelope(&chat, Vec::new(), Value::Null, usage.to_json())}));
                 started = true;
             }
             let delta = &choice["delta"];
@@ -312,6 +352,54 @@ pub(crate) fn stream(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test]
+    async fn messages_conversion_preserves_cache_usage() {
+        for (upstream, expected) in [
+            (
+                json!({"prompt_tokens":4081,"completion_tokens":5,
+                    "prompt_tokens_details":{"cached_tokens":3840}}),
+                json!({"input_tokens":241,"output_tokens":5,"cache_read_input_tokens":3840}),
+            ),
+            (
+                json!({"prompt_tokens":60,"completion_tokens":5,
+                    "input_tokens_details":{"cached_tokens":40},"cache_creation_input_tokens":10,
+                    "cache_creation":{"ephemeral_5m_input_tokens":10}}),
+                json!({"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,
+                    "cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":10}}),
+            ),
+            (
+                json!({"prompt_tokens":60,"completion_tokens":5,
+                    "prompt_tokens_details":{"cached_tokens":40},"cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":0}),
+                json!({"input_tokens":60,"output_tokens":5,"cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":0}),
+            ),
+        ] {
+            let chat = json!({"id":"chat","model":"model","choices":[
+                {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
+            assert_eq!(
+                complete_chat(&chat).unwrap()["usage"],
+                expected,
+                "JSON usage"
+            );
+
+            let input = [
+                json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+                json!({"choices":[],"usage":upstream}).to_string(),
+                "[DONE]".into(),
+            ];
+            let events: Vec<_> = super::stream(Box::pin(stream::iter(
+                input
+                    .into_iter()
+                    .map(|data| Ok(SseEvent { event: None, data })),
+            )))
+            .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+            .collect()
+            .await;
+            assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+        }
+    }
 
     #[tokio::test]
     async fn messages_conversion_preserves_refusals() {
