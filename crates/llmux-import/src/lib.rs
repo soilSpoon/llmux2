@@ -1121,15 +1121,37 @@ const OVERLAY_ROUTING_FIELDS: [&str; 7] = [
 ];
 
 /// True when the overlay leg adds no route the survivor does not already serve.
-/// Absent routing fields mean "no opinion", so a verbatim repeat still merges.
+/// Absent routing fields mean "no opinion", so a verbatim repeat still merges,
+/// and a field spelled out with its default value (`priority = 0`,
+/// `fallback = false`) is the same as leaving it out.
 fn overlay_leg_matches(existing: &Value, overlay: &Value) -> bool {
     deployment_identity(existing) == deployment_identity(overlay)
         && OVERLAY_ROUTING_FIELDS
             .iter()
-            .all(|field| match overlay.get(*field) {
-                None | Some(Value::Null) => true,
-                Some(value) => existing.get(*field) == Some(value),
-            })
+            .all(|field| overlay_field_matches(existing, overlay, field))
+}
+
+fn overlay_field_matches(existing: &Value, overlay: &Value, field: &str) -> bool {
+    match overlay.get(field) {
+        None | Some(Value::Null) => true,
+        Some(value) => match field {
+            "priority" => {
+                existing
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    == value.as_i64().unwrap_or(0)
+            }
+            "fallback" => {
+                existing
+                    .get("fallback")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    == value.as_bool().unwrap_or(false)
+            }
+            _ => existing.get(field) == Some(value),
+        },
+    }
 }
 
 /// `aliases` and `exclude` must be string lists; a scalar would otherwise be
