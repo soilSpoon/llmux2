@@ -28,8 +28,7 @@ use std::collections::BTreeSet;
 
 /// Trailing serving variants that may differ between canonical and upstream
 /// names of the same model. Nothing else is ignored.
-pub const SERVING_VARIANTS: [&str; 5] =
-    ["low", "high", "thinking", "fast", "ultrafast"];
+pub const SERVING_VARIANTS: [&str; 5] = ["low", "high", "thinking", "fast", "ultrafast"];
 
 /// Words that name a distinct model tier, size, modality, or line. One of
 /// these on only one side is an explicit SKU mismatch.
@@ -206,7 +205,12 @@ fn snapshot_tokens(tokens: &[String]) -> BTreeSet<String> {
             && index + 2 < tokens.len()
             && valid_month_day(&tokens[index + 1], &tokens[index + 2])
         {
-            snapshots.insert(format!("{}{}{}", token, tokens[index + 1], tokens[index + 2]));
+            snapshots.insert(format!(
+                "{}{}{}",
+                token,
+                tokens[index + 1],
+                tokens[index + 2]
+            ));
             index += 3;
             continue;
         }
