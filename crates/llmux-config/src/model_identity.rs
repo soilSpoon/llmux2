@@ -90,7 +90,7 @@ impl IdentityConflict {
 pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<IdentityConflict> {
     let canonical = normalized_tokens(canonical);
     let upstream = normalized_tokens(upstream);
-    if claude_tier_conflict(&canonical, &upstream) || speed_tier_conflict(&canonical, &upstream) {
+    if claude_tier_conflict(&canonical, &upstream) {
         return Some(IdentityConflict::Family);
     }
     let canonical = parse(&canonical)?;
@@ -262,22 +262,6 @@ fn valid_month_day(month: &str, day: &str) -> bool {
         && day.bytes().all(|byte| byte.is_ascii_digit())
         && month.parse::<u64>().is_ok_and(|m| (1..=12).contains(&m))
         && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
-}
-
-fn speed_tiers(tokens: &[String]) -> BTreeSet<&str> {
-    tokens
-        .iter()
-        .map(String::as_str)
-        .filter(|token| matches!(*token, "fast" | "ultrafast"))
-        .collect()
-}
-
-/// Fast and ultrafast may each fall back to the same-version base model, but
-/// they are different speed grades and never satisfy one another.
-fn speed_tier_conflict(canonical: &[String], upstream: &[String]) -> bool {
-    let canonical = speed_tiers(canonical);
-    let upstream = speed_tiers(upstream);
-    !canonical.is_empty() && !upstream.is_empty() && canonical != upstream
 }
 
 /// Serving variants, the `free` pricing tag, and all-digit release metadata
