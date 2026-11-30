@@ -446,7 +446,8 @@ leg or another usable free leg can admit again.
 An exact, case-sensitive requested name in a free-only key's `billed_allow`
 list SHALL be advertised and may route to billed legs when the name is
 configured and has a billed deployment. Aliases SHALL require separate list
-entries. The exception SHALL NOT override normal access rules or deployment
+entries. Routing SHALL try eligible free legs before billed legs, preserving
+priority within each group. The exception SHALL NOT override normal access rules or deployment
 eligibility checks, allow the catch-all to match an unknown name, or opt the
 key into owned-subscription legs. An explicit `x-llmux-free-only: true` SHALL
 disable the exception for that request, including model listing.

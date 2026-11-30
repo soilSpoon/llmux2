@@ -1060,28 +1060,33 @@ impl Executor {
                 .is_some()
         });
         let ordered;
-        let (deployments, groups): (&[DeploymentIdx], &[Range<usize>]) = if boosted {
-            let now = SystemTime::now();
-            let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
-            legs.sort_by_key(|idx| effective_priority(&self.cfg.deployments[index(*idx)], now));
-            let mut start = 0;
-            let groups: Vec<Range<usize>> = legs
-                .chunk_by(|a, b| {
-                    effective_priority(&self.cfg.deployments[index(*a)], now)
-                        == effective_priority(&self.cfg.deployments[index(*b)], now)
-                })
-                .map(|group| {
-                    let end = start + group.len();
-                    let range = start..end;
-                    start = end;
-                    range
-                })
-                .collect();
-            ordered = (legs, groups);
-            (&ordered.0[..], &ordered.1[..])
-        } else {
-            (&model.deployments[..], &order.groups[..])
-        };
+        let (deployments, groups): (&[DeploymentIdx], &[Range<usize>]) =
+            if boosted || billed_allowed {
+                let now = SystemTime::now();
+                let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+                let rank = |idx: DeploymentIdx| {
+                    let dep = &self.cfg.deployments[index(idx)];
+                    (
+                        billed_allowed && dep.billing == Billing::Billed,
+                        effective_priority(dep, now),
+                    )
+                };
+                legs.sort_by_key(|idx| rank(*idx));
+                let mut start = 0;
+                let groups: Vec<Range<usize>> = legs
+                    .chunk_by(|a, b| rank(*a) == rank(*b))
+                    .map(|group| {
+                        let end = start + group.len();
+                        let range = start..end;
+                        start = end;
+                        range
+                    })
+                    .collect();
+                ordered = (legs, groups);
+                (&ordered.0[..], &ordered.1[..])
+            } else {
+                (&model.deployments[..], &order.groups[..])
+            };
         trace.candidates_total = Some(deployments.len());
         let deadline = Instant::now() + self.cfg.server.request_timeout;
         let sequence = if groups.iter().any(|group| group.len() > 1) {

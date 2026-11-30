@@ -397,12 +397,13 @@ async fn free_only_key_billed_allow_is_scoped_to_exact_configured_names() {
     let config = free_only_config(&remote.url(), dir.path())
         .replace(
             "free_only = true",
-            "free_only = true\nbilled_allow = [\"billed-only\", \"not-configured\"]",
+            "free_only = true\nbilled_allow = [\"billed-only\", \"not-configured\", \"listed-mixed\"]",
         )
         .replace(
             "name = \"billed-only\"",
             "name = \"billed-only\"\naliases = [\"billed-alias\"]",
         )
+        .replace("name = \"mixed\"", "name = \"mixed\"\naliases = [\"listed-mixed\"]")
         + &format!(
             r#"
 [[models]]
@@ -427,13 +428,15 @@ upstream_model = "*"
 
     assert_eq!(
         listed(&gateway, "ci-key").await,
-        ["billed-only", "free-servable", "mixed"]
+        ["billed-only", "free-servable", "listed-mixed", "mixed"]
     );
     for (model, expected) in [
         ("billed-only", StatusCode::OK),
         ("billed-alias", StatusCode::NOT_FOUND),
         ("not-configured", StatusCode::NOT_FOUND),
         ("mixed", StatusCode::OK),
+        ("listed-mixed", StatusCode::OK),
+        ("listed-mixed", StatusCode::OK),
     ] {
         assert_eq!(chat(&gateway, "ci-key", model).await.0, expected, "{model}");
     }
@@ -453,7 +456,15 @@ upstream_model = "*"
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(seen_models(&seen), ["up-billed", "up-mixed-free"]);
+    assert_eq!(
+        seen_models(&seen),
+        [
+            "up-billed",
+            "up-mixed-free",
+            "up-mixed-free",
+            "up-mixed-free"
+        ]
+    );
 }
 
 #[test]
