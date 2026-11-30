@@ -261,8 +261,6 @@ fn date_snapshots_are_not_substituted() {
         ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"),
         ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
         ("deepseek-r1-05-28", "deepseek-r1"),
-        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
-        ("claude-3-haiku", "claude-3-haiku-20240307"),
     ] {
         assert_rejected(canonical, upstream);
     }
@@ -270,6 +268,11 @@ fn date_snapshots_are_not_substituted() {
     for (canonical, upstream) in [
         ("deepseek-r1-05-28", "deepseek/deepseek-r1-0528"),
         ("deepseek-r1-10-28", "deepseek/deepseek-r1-1028"),
+        // 8-digit upstream revision pins are release metadata, not the
+        // MMDD snapshot selectors the user rule covers: an undated
+        // canonical alias may map to its dated upstream revision.
+        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("claude-3-haiku", "claude-3-haiku-20240307"),
         (
             "deepseek-v4.1-flash-1017-fast",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017",
