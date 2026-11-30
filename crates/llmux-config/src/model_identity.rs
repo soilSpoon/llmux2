@@ -98,20 +98,31 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
     if canonical.version != upstream.version || canonical.snapshots != upstream.snapshots {
         return Some(IdentityConflict::Version);
     }
-    let only_canonical: Vec<&String> = canonical.identity.difference(&upstream.identity).collect();
-    let only_upstream: Vec<&String> = upstream.identity.difference(&canonical.identity).collect();
-    let both_sides_differ = !only_canonical.is_empty() && !only_upstream.is_empty();
-    let one_sided_sku = only_canonical
-        .iter()
-        .chain(&only_upstream)
+    // Family evidence lives before the version run and is compared per
+    // position: a vendor prefix on one side (`nvidia-`) does not conflict
+    // with post-version packaging tokens (`-1t-a52b`) on the other.
+    let family_both_differ = has_excess(&canonical.family, &upstream.family)
+        && has_excess(&upstream.family, &canonical.family);
+    let post_both_differ =
+        has_excess(&canonical.post, &upstream.post) && has_excess(&upstream.post, &canonical.post);
+    let canonical_tokens: BTreeSet<&String> = canonical.family.union(&canonical.post).collect();
+    let upstream_tokens: BTreeSet<&String> = upstream.family.union(&upstream.post).collect();
+    let one_sided_sku = canonical_tokens
+        .difference(&upstream_tokens)
+        .chain(upstream_tokens.difference(&canonical_tokens))
         .any(|token| SKU_TOKENS.contains(&token.as_str()));
-    (both_sides_differ || one_sided_sku).then_some(IdentityConflict::Family)
+    (family_both_differ || post_both_differ || one_sided_sku).then_some(IdentityConflict::Family)
+}
+
+fn has_excess(own: &BTreeSet<String>, other: &BTreeSet<String>) -> bool {
+    own.iter().any(|token| !other.contains(token))
 }
 
 struct Identity {
     version: Vec<u64>,
     snapshots: BTreeSet<String>,
-    identity: BTreeSet<String>,
+    family: BTreeSet<String>,
+    post: BTreeSet<String>,
 }
 
 fn normalized_tokens(raw: &str) -> Vec<String> {
@@ -137,19 +148,25 @@ fn parse(tokens: &[String]) -> Option<Identity> {
     while version.len() > 1 && version.last() == Some(&0) {
         version.pop();
     }
-    let before = tokens[..start].iter().filter(|token| !is_ignored(token));
-    let after = tokens[end..]
+    let mut family: BTreeSet<String> = tokens[..start]
         .iter()
-        .filter(|token| !is_ignored(token) && !is_revision_tag(token));
-    let mut identity: BTreeSet<String> = before.chain(after).cloned().collect();
+        .filter(|token| !is_ignored(token))
+        .cloned()
+        .collect();
     if !matches!(prefix, "" | "v" | "m" | "k") {
-        identity.insert(prefix.to_owned());
+        family.insert(prefix.to_owned());
     }
+    let post: BTreeSet<String> = tokens[end..]
+        .iter()
+        .filter(|token| !is_ignored(token) && !is_revision_tag(token))
+        .cloned()
+        .collect();
     let snapshots = snapshot_tokens(&tokens[end..]);
     Some(Identity {
         version,
         snapshots,
-        identity,
+        family,
+        post,
     })
 }
 
