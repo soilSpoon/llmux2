@@ -549,10 +549,12 @@ SHALL NOT be reduced again; a Responses-shaped `input_tokens` with
 `input_tokens_details` and no Messages cache counters is total input, so its
 reported cache reads and writes SHALL be subtracted. Missing cache counts
 SHALL remain absent unless already reported in an earlier frame of the same stream.
-Later frames SHALL retain previously reported cache counts when omitted and
-use them to calculate uncached input.
-A usage frame reporting only output tokens SHALL update the streamed output
-count without changing the accumulated input or cache counts.
+Each usage frame SHALL update only the counts and breakdown it reports;
+omitted or null fields SHALL retain their last reported values. For
+total-input usage, the gateway SHALL calculate uncached input from the
+accumulated input total and cache counts, even if they arrive in separate
+frames. The same field rules apply to complete JSON usage, with missing token
+counts defaulting to zero and missing cache fields omitted.
 
 #### Scenario: JSON and streaming Messages cache accounting
 
