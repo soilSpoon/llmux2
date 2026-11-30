@@ -376,6 +376,7 @@ fn renumber_deployments(deployments: &mut [Value], name: &str, ids: &mut HashSet
 fn merge_relocated(
     models: &mut Vec<Value>,
     relocated: BTreeMap<String, Vec<Value>>,
+    round_robin: &HashSet<String>,
     deployment_ids: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) {
@@ -396,12 +397,13 @@ fn merge_relocated(
         let Some(deployments) = models[index]["deployments"].as_array_mut() else {
             continue;
         };
+        let mut added = false;
         for leg in legs {
-            let duplicate = deployments.iter().any(|existing| {
-                string(existing, "base_url") == string(&leg, "base_url")
-                    && string(existing, "upstream_model") == string(&leg, "upstream_model")
-                    && existing.get("credential") == leg.get("credential")
-            });
+            // Full deployment identity, so two anonymous legs that differ only
+            // by headers are distinct routes and neither is dropped.
+            let duplicate = deployments
+                .iter()
+                .any(|existing| deployment_identity(existing) == deployment_identity(&leg));
             if duplicate {
                 warnings.push(format!(
                     "canonical {target}: kept its existing {} leg instead of duplicating the moved one",
@@ -420,10 +422,18 @@ fn merge_relocated(
             };
             let mut leg = leg;
             leg["id"] = unique(&format!("{target}-{position}"), deployment_ids).into();
+            if round_robin.contains(&target) {
+                leg["priority"] = 0.into();
+            }
             deployments.insert(position, leg);
+            added = true;
         }
-        for (position, dep) in deployments.iter_mut().enumerate() {
-            dep["priority"] = position.into();
+        // Round-robin encodes its strategy as equal priorities; never rewrite
+        // them, and leave priorities alone when nothing was added.
+        if added && !round_robin.contains(&target) {
+            for (position, dep) in deployments.iter_mut().enumerate() {
+                dep["priority"] = position.into();
+            }
         }
     }
 }
@@ -1097,12 +1107,65 @@ fn merge_credentials(existing: &mut Vec<Value>, extra: &[Value]) {
     }
 }
 
+/// Upsert overlay models by name: an overlay row for a model the export already
+/// emits (or that snapshot relocation created) merges its deployments into that
+/// row instead of defining the name twice.
+fn merge_overlay_models(existing: &mut Vec<Value>, extra: &[Value]) {
+    let mut ids: HashSet<String> = existing
+        .iter()
+        .flat_map(|model| array(model, "deployments").iter())
+        .map(|deployment| string(deployment, "id").to_owned())
+        .collect();
+    for row in extra {
+        let name = string(row, "name");
+        let target = existing
+            .iter_mut()
+            .find(|model| string(model, "name") == name);
+        let Some(target) = target else {
+            for deployment in array(row, "deployments") {
+                ids.insert(string(deployment, "id").to_owned());
+            }
+            existing.push(row.clone());
+            continue;
+        };
+        if let (Some(fields), Some(row)) = (target.as_object_mut(), row.as_object()) {
+            for (field, value) in row {
+                if field != "deployments" && field != "name" {
+                    fields.insert(field.clone(), value.clone());
+                }
+            }
+        }
+        let Some(deployments) = target["deployments"].as_array_mut() else {
+            continue;
+        };
+        for deployment in array(row, "deployments") {
+            let mut deployment = deployment.clone();
+            let id = string(&deployment, "id").to_owned();
+            if ids.contains(&id) {
+                deployment["id"] = unique(&format!("{name}-overlay"), &mut ids).into();
+            } else {
+                ids.insert(id);
+            }
+            deployments.push(deployment);
+        }
+    }
+}
+
 fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
     let (config, overlay) = match (config.as_object_mut(), overlay.as_object()) {
         (Some(config), Some(overlay)) => (config, overlay),
         _ => return Err("site overlay must be a TOML table".to_owned()),
     };
     for (key, value) in overlay {
+        if key == "models" {
+            if let (Some(existing), Value::Array(extra)) = (
+                config.get_mut("models").and_then(Value::as_array_mut),
+                &value,
+            ) {
+                merge_overlay_models(existing, extra);
+                continue;
+            }
+        }
         match (config.get_mut(key), value) {
             (Some(Value::Object(existing)), Value::Object(extra)) => {
                 for (inner, inner_value) in extra {
@@ -1810,6 +1873,8 @@ pub fn import_with_options(
     let mut deployment_ids = HashSet::new();
     // Dated legs evicted from undated combos, keyed by their dated canonical.
     let mut relocated: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    // Canonicals emitted with round-robin keep equal priorities after a merge.
+    let mut round_robin: HashSet<String> = HashSet::new();
     for name in order {
         if dead.contains(&name) {
             if let Some(drop) = approved_drops::lookup(&name) {
@@ -2006,9 +2071,18 @@ pub fn import_with_options(
             dep["id"] = unique(&format!("{name}-{i}"), &mut deployment_ids).into();
             dep["priority"] = if strategy == "round-robin" { 0 } else { i }.into();
         }
+        if strategy == "round-robin" {
+            round_robin.insert(name.to_string());
+        }
         models.push(json!({"name":name,"aliases":[],"deployments":deployments}));
     }
-    merge_relocated(&mut models, relocated, &mut deployment_ids, &mut warnings);
+    merge_relocated(
+        &mut models,
+        relocated,
+        &round_robin,
+        &mut deployment_ids,
+        &mut warnings,
+    );
     // Combos that collapsed during emit can leave aliases pointing at them:
     // sweep again so those names also join the catch-all exclusion set.
     aliases.retain(|alias, target| {
@@ -2111,7 +2185,7 @@ pub fn import_with_options(
         .iter()
         .map(|model| array(model, "deployments").len())
         .sum();
-    if models.is_empty() && trusted.is_none() {
+    if models.is_empty() && trusted.is_none() && overlay.is_none() {
         return Err(no_importable_models_error(&warnings));
     }
     let mut client_keys = Vec::new();

@@ -161,27 +161,47 @@ pub fn snapshot_retarget(canonical: &str, upstream: &str) -> Option<String> {
     }
 }
 
+/// Split a `:tag` off the final name component. Identity parsing ignores the
+/// tag, so a snapshot must be inserted into the untagged name and the tag
+/// reattached: `deepseek-v4.1-flash:free` → `deepseek-v4.1-flash-1017:free`.
+fn split_tag(canonical: &str) -> (&str, &str) {
+    match canonical.rsplit_once(':') {
+        Some((base, tag)) => (base, tag),
+        None => (canonical, ""),
+    }
+}
+
+fn join_tag(base: String, tag: &str) -> String {
+    if tag.is_empty() {
+        base
+    } else {
+        format!("{base}:{tag}")
+    }
+}
+
 /// Append the snapshot before a trailing serving variant so the speed grade
 /// survives. `deepseek-v4.1-flash-fast` → `deepseek-v4.1-flash-1017-fast`.
 fn with_snapshot(canonical: &str, snapshot: &str) -> String {
+    let (name, tag) = split_tag(canonical);
     for variant in SERVING_VARIANTS {
-        if let Some(base) = canonical.strip_suffix(&format!("-{variant}")) {
-            return format!("{base}-{snapshot}-{variant}");
+        if let Some(base) = name.strip_suffix(&format!("-{variant}")) {
+            return join_tag(format!("{base}-{snapshot}-{variant}"), tag);
         }
     }
-    format!("{canonical}-{snapshot}")
+    join_tag(format!("{name}-{snapshot}"), tag)
 }
 
 /// Drop a trailing `-<snapshot>` selector, keeping a serving variant last:
 /// `deepseek-v4.1-flash-1017-fast` → `deepseek-v4.1-flash-fast`. A selector
 /// this name cannot drop whole (no token boundary) yields `None`.
 fn without_snapshot(canonical: &str, snapshot: &str) -> Option<String> {
-    let (base, tail) = canonical.rsplit_once(&format!("-{snapshot}"))?;
+    let (name, tag) = split_tag(canonical);
+    let (base, tail) = name.rsplit_once(&format!("-{snapshot}"))?;
     let keep_tail = tail.is_empty()
         || tail
             .strip_prefix('-')
             .is_some_and(|variant| SERVING_VARIANTS.contains(&variant));
-    keep_tail.then(|| format!("{base}{tail}"))
+    keep_tail.then(|| join_tag(format!("{base}{tail}"), tag))
 }
 
 fn has_excess(own: &BTreeSet<String>, other: &BTreeSet<String>) -> bool {
@@ -290,6 +310,16 @@ fn snapshot_tokens(tokens: &[String]) -> BTreeSet<String> {
     let mut index = 0;
     while index < tokens.len() {
         let token = &tokens[index];
+        // A full split date (`2025-04-14`) is a revision pin, not an `MM-DD`
+        // selector: consume the whole group so its month/day are not read as a
+        // standalone selector against a compact `YYYYMMDD` spelling.
+        if full_date_year(token)
+            && index + 2 < tokens.len()
+            && valid_month_day(&tokens[index + 1], &tokens[index + 2])
+        {
+            index += 3;
+            continue;
+        }
         if compact_snapshot(token) {
             snapshots.insert(token.clone());
             index += 1;
@@ -303,6 +333,13 @@ fn snapshot_tokens(tokens: &[String]) -> BTreeSet<String> {
         index += 1;
     }
     snapshots
+}
+
+/// A four-digit `YYYY` year token that opens a full split date.
+fn full_date_year(token: &str) -> bool {
+    token.len() == 4
+        && token.bytes().all(|byte| byte.is_ascii_digit())
+        && (token.starts_with("19") || token.starts_with("20"))
 }
 
 fn compact_snapshot(token: &str) -> bool {

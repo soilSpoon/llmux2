@@ -148,3 +148,157 @@ fn moving_dated_legs_out_of_an_undated_combo_can_empty_it() {
         ["deepseek-v4-1-flash-1017"]
     );
 }
+
+#[test]
+fn round_robin_destination_keeps_equal_priorities_after_a_merge() {
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash-1017","strategy":"round-robin","models":["vibe/deepseek-v4-1-flash-1017"]},
+        {"name":"deepseek-v4.1-flash","models":["numes/deepseek-v4-1-flash-1017"]}
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let model = &config.models[*config.model_names.get("deepseek-v4.1-flash-1017").unwrap()];
+    assert_eq!(model.deployments.len(), 2, "the moved leg should join");
+    for index in &model.deployments {
+        assert_eq!(config.deployments[index.0 as usize].priority, 0);
+    }
+}
+
+#[test]
+fn anonymous_legs_with_different_headers_survive_the_move() {
+    let mut root = fixture();
+    root["providerConnections"] = json!([
+        {"id":"a","provider":"kilo","authType":"none","providerSpecificData":{"customHeaders":{"X-Route":"a"}}},
+        {"id":"b","provider":"kilo","authType":"none","providerSpecificData":{"customHeaders":{"X-Route":"b"}}}
+    ]);
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash-1017","models":[
+            {"providerId":"kilo","model":"deepseek-v4-1-flash-1017","connectionId":"a"}
+        ]},
+        {"name":"deepseek-v4.1-flash","models":[
+            {"providerId":"kilo","model":"deepseek-v4-1-flash-1017","connectionId":"b"}
+        ]}
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let model = &config.models[*config.model_names.get("deepseek-v4.1-flash-1017").unwrap()];
+    let mut routes: Vec<String> = model
+        .deployments
+        .iter()
+        .map(|index| {
+            config.deployments[index.0 as usize]
+                .headers
+                .get("x-route")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    routes.sort();
+    assert_eq!(routes, ["a", "b"]);
+}
+
+#[test]
+fn a_site_overlay_model_absorbs_moved_legs_instead_of_colliding() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("site.toml");
+    std::fs::write(
+        &overlay,
+        r#"[[models]]
+name = "deepseek-v4.1-flash-1017"
+aliases = ["site-dated"]
+
+[[models.deployments]]
+id = "site-dated-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+"#,
+    )
+    .unwrap();
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash","models":["numes/deepseek-v4-1-flash-1017"]}
+    ]);
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            overlay: Some(overlay.as_path()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let model = &config.models[*config.model_names.get("deepseek-v4.1-flash-1017").unwrap()];
+    let upstreams: Vec<_> = model
+        .deployments
+        .iter()
+        .map(|index| {
+            config.deployments[index.0 as usize]
+                .upstream_model
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        upstreams,
+        ["deepseek-v4-1-flash-1017", "deepseek-v4-1-flash-1017"]
+    );
+    assert_eq!(
+        config.model_names.get("site-dated"),
+        config.model_names.get("deepseek-v4.1-flash-1017")
+    );
+}
+
+#[test]
+fn a_tagged_undated_combo_gets_the_dated_tagged_canonical() {
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash:free","models":["numes/deepseek-v4-1-flash-1017"]}
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    assert_eq!(
+        upstreams(&config, "deepseek-v4.1-flash-1017:free"),
+        ["deepseek-v4-1-flash-1017"]
+    );
+    assert!(!config.model_names.contains_key("deepseek-v4.1-flash:free"));
+}

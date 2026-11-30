@@ -369,3 +369,39 @@ fn snapshot_retarget_names_the_dated_canonical() {
         );
     }
 }
+
+// A `:tag` is stripped from identity, so a snapshot must land inside the name
+// and outside the tag or the generated canonical still reads as undated.
+#[test]
+fn snapshot_retarget_keeps_the_pricing_tag_outside_the_snapshot() {
+    use llmux_config::snapshot_retarget;
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash:free", "deepseek-v4-1-flash-1017").as_deref(),
+        Some("deepseek-v4.1-flash-1017:free")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017:free",
+            "deepseek/deepseek-v4.1-flash"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash:free")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017-fast:free",
+            "deepseek/deepseek-v4.1-flash"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-fast:free")
+    );
+}
+
+// The same release written `YYYYMMDD` and `YYYY-MM-DD` is one revision pin,
+// not an `MM-DD` selector: the year group is consumed whole.
+#[test]
+fn full_split_dates_are_revision_pins_not_mmdd_selectors() {
+    assert_allowed("gpt-4.1-mini-20250414", "gpt-4.1-mini-2025-04-14");
+    assert_allowed("claude-3-haiku-20240307", "claude-3-haiku-2024-03-07");
+    assert_rejected("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-2025-10-17");
+}
