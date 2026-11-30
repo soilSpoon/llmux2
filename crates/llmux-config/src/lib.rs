@@ -1,5 +1,11 @@
 //! Parse and validate an immutable MVP routing configuration.
 
+mod model_identity;
+
+pub use model_identity::{
+    model_identity_conflict, snapshot_retarget, IdentityConflict, SERVING_VARIANTS, SKU_TOKENS,
+};
+
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
@@ -1413,6 +1419,15 @@ impl RawConfig {
                     return Err(invalid(
                         "upstream_model must be * exactly for catch-all deployments",
                     ));
+                }
+                if !is_catch_all {
+                    if let Some(conflict) = model_identity_conflict(&name, &dep.upstream_model) {
+                        return Err(invalid(&format!(
+                            "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({})",
+                            dep.upstream_model,
+                            conflict.reason()
+                        )));
+                    }
                 }
                 if let Some(credential) = dep.credential.as_deref() {
                     if let Some(allowed) = credential_upstream_models.get(credential) {

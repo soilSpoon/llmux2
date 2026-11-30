@@ -15,30 +15,156 @@ pub(super) struct TrustedConfig {
     inventory: ConfigInventory,
 }
 
-pub(super) fn load(path: &Path, validation_dir: &Path) -> Result<TrustedConfig, String> {
+pub(super) fn load(
+    path: &Path,
+    validation_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<TrustedConfig>, String> {
     let text = fs::read_to_string(path).map_err(|error| {
         format!(
             "could not read --trusted-config {}: {error}",
             path.display()
         )
     })?;
-    let inventory = ConfigInventory::parse(&text).map_err(|error| {
+    let mut document = toml::from_str::<toml::Value>(&text)
+        .map_err(|_| "--trusted-config must be valid TOML".to_owned())?;
+    let had_models = document
+        .get("models")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|models| !models.is_empty());
+    strip_identity_conflicts(&mut document, warnings)?;
+    if had_models
+        && document
+            .get("models")
+            .and_then(toml::Value::as_array)
+            .is_none_or(|models| models.is_empty())
+    {
+        warnings.push(format!(
+            "--trusted-config {}: no model survives the identity guard; regenerating without trusted history",
+            path.display()
+        ));
+        return Ok(None);
+    }
+    let sanitized =
+        toml::to_string(&document).map_err(|_| "--trusted-config must be valid TOML".to_owned())?;
+    let inventory = ConfigInventory::parse(&sanitized).map_err(|error| {
         format!(
             "--trusted-config {} failed llmux config validation: {error}",
             path.display()
         )
     })?;
-    let raw = overlay_value(
-        toml::from_str::<toml::Value>(&text)
-            .map_err(|_| "--trusted-config must be valid TOML".to_owned())?,
-    )?;
+    let raw = overlay_value(document)?;
     crate::validation::validate(&raw, validation_dir).map_err(|error| {
         format!(
             "--trusted-config {} failed runtime validation: {error}",
             path.display()
         )
     })?;
-    Ok(TrustedConfig { raw, inventory })
+    Ok(Some(TrustedConfig { raw, inventory }))
+}
+
+/// A trusted config is the previous output: regeneration must not fail because
+/// that history still carries a leg the identity guard rejects, and it must not
+/// restore the leg either. Drop such deployments (and a model left with none)
+/// before any validation or restore path sees them.
+fn strip_identity_conflicts(
+    document: &mut toml::Value,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(toml::Value::Array(models)) = document.get_mut("models") else {
+        return Err("trusted config needs a [[models]] entry".to_owned());
+    };
+    let mut removed: HashSet<String> = HashSet::new();
+    let mut restricted_dropped: Vec<String> = Vec::new();
+    models.retain_mut(|model| {
+        let toml::Value::Table(fields) = model else {
+            return true;
+        };
+        let name = fields
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let Some(toml::Value::Array(deployments)) = fields.get_mut("deployments") else {
+            return true;
+        };
+        let had_deployments = !deployments.is_empty();
+        deployments.retain(|deployment| {
+            let toml::Value::Table(deployment) = deployment else {
+                return true;
+            };
+            let upstream = deployment
+                .get("upstream_model")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let conflict = llmux_config::model_identity_conflict(&name, upstream);
+            if let Some(conflict) = conflict {
+                if let Some(id) = deployment.get("id").and_then(toml::Value::as_str) {
+                    removed.insert(id.to_owned());
+                }
+                warnings.push(format!(
+                    "trusted model {name}: dropped upstream {upstream} ({})",
+                    conflict.reason()
+                ));
+            }
+            conflict.is_none()
+        });
+        if deployments.is_empty() && had_deployments {
+            // Dropping a restricted model would silently widen who may call
+            // that name if the overlay or export rebuilds it: refuse instead.
+            let restricted = fields
+                .get("allowed_keys")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|keys| !keys.is_empty());
+            if restricted {
+                restricted_dropped.push(name);
+                return true;
+            }
+            warnings.push(format!(
+                "trusted model {name}: dropped after removing every upstream that names another model version"
+            ));
+            return false;
+        }
+        true
+    });
+    if let Some(name) = restricted_dropped.first() {
+        return Err(format!(
+            "trusted model {name}: every upstream names another model version and the model restricts allowed_keys; remove it explicitly before regenerating"
+        ));
+    }
+    if !removed.is_empty() {
+        prune_guard_deployments(document, &removed, warnings);
+    }
+    Ok(())
+}
+
+/// A budget guard parks extra deployments by id. Removing one of those legs
+/// leaves a dangling id that fails validation, so drop exactly those references
+/// from the trusted copy and keep every other guard entry.
+fn prune_guard_deployments(
+    document: &mut toml::Value,
+    removed: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(toml::Value::Array(guards)) = document.get_mut("budget_guards") else {
+        return;
+    };
+    for guard in guards {
+        let toml::Value::Table(fields) = guard else {
+            continue;
+        };
+        let Some(toml::Value::Array(deployments)) = fields.get_mut("deployments") else {
+            continue;
+        };
+        let before = deployments.len();
+        deployments.retain(|deployment| deployment.as_str().is_none_or(|id| !removed.contains(id)));
+        if deployments.len() != before {
+            warnings.push(format!(
+                "trusted budget guard: dropped {} removed deployment reference(s)",
+                before - deployments.len()
+            ));
+        }
+    }
 }
 
 fn normalized_leaf(id: &str) -> String {

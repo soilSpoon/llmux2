@@ -442,12 +442,6 @@ pub(super) fn workers_model(raw: &str) -> Option<&'static str> {
     if model == "meta-llama/llama-3.3-70b-instruct-fp8-fast" {
         model = "meta/llama-3.3-70b-instruct-fp8-fast";
     }
-    // https://developers.cloudflare.com/workers-ai/changelog/#2026-05-08
-    // https://developers.cloudflare.com/workers-ai/models/granite-4.0-h-micro/
-    // https://developers.cloudflare.com/workers-ai/platform/pricing/
-    if model == "meta/llama-3.1-8b-instruct" {
-        model = "ibm-granite/granite-4.0-h-micro";
-    }
     WORKERS
         .iter()
         .find(|id| id.strip_prefix("@cf/") == Some(model))

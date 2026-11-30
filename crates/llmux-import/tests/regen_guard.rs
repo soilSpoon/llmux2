@@ -1507,3 +1507,56 @@ priority = 0
     );
     assert!(text.contains("env:TRUSTED_CLIENT_KEY"));
 }
+
+#[test]
+fn trusted_file_without_models_is_rejected_instead_of_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        "[server]\nlisten = \"127.0.0.1:8090\"\nclient_keys = [\"env:TRUSTED_CLIENT_KEY\"]\n",
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("[[models]]"));
+    assert!(!output_path.exists());
+}
+
+#[test]
+fn budget_guard_references_to_removed_legs_are_pruned() {
+    let trusted_text = format!(
+        "{}\n[[budget_guards]]\nid = \"guard\"\ncredential = \"deepai-free\"\ndeployments = [\"deepai-claude-haiku-5-5\"]\nusage_url = \"https://deepai.example/usage\"\ninternal_budget_usd = 1.0\n",
+        trusted_single(false, None).replace(
+            "upstream_model = \"claude-haiku-5-5\"",
+            "upstream_model = \"claude-haiku-4-5\"",
+        )
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(model(&inventory, "claude-haiku-5.5").is_none());
+}
+
+#[test]
+fn a_restricted_model_dropped_by_the_identity_guard_fails_closed() {
+    let trusted_text = trusted_single(false, None)
+        .replace(
+            "upstream_model = \"claude-haiku-5-5\"",
+            "upstream_model = \"claude-haiku-4-5\"",
+        )
+        .replace(
+            "aliases = [\"haiku-5.5\"]",
+            "aliases = [\"haiku-5.5\"]\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("allowed_keys"));
+    assert!(!output_path.exists());
+}

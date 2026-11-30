@@ -20,16 +20,134 @@ THEN a client requesting `m` is served by whichever deployment routing selects.
 
 ### Requirement: Same-model serving only
 
-Every deployment under one canonical model SHALL serve that same model.
-Same-family variant upstream IDs (`A-1`, `A-2` under canonical `A`) MAY map to
-it; a different model (`B-1`) SHALL NOT. When no deployment of the requested
-model can serve, the gateway SHALL return the existing exhausted error rather
-than substituting another canonical model — even a stronger one.
+Every deployment under one canonical model SHALL serve that same model. A
+different numeric version is a different model even inside one family, and a
+different family SHALL NOT satisfy the canonical SKU. When no deployment of
+the requested model can serve, the gateway SHALL return the existing exhausted
+error rather than substituting another canonical model — even a stronger one.
 
-#### Scenario: Variant upstream ID serves the canonical
+Config validation SHALL conservatively compare canonical model names with each
+deployment's `upstream_model` before runtime. The comparison SHALL normalize
+ASCII case, `/` provider namespaces, `:` tags, and `-`/`_`/`.` punctuation so
+spellings such as `deepseek-v4.1-flash` and
+`nvidia/DeepSeek-V4-1-Flash-NVFP4` carry the same family and version evidence.
+When both names yield interpretable evidence, the comparison SHALL reject the
+deployment if any numeric version component differs after trailing `.0`
+components are dropped (for example `4-5` versus `4.6`, or `4.1.1` versus
+`4.1.2`). It SHALL also reject the deployment when a valid release-date
+snapshot differs or appears on only one side (for example `1017` versus
+`1028`, `0731`, or no snapshot). Split month/day spellings and compact MMDD
+spellings of the same date carry the same snapshot evidence. It SHALL reject
+the deployment as a family/SKU mismatch when
+each name carries an identity token the other lacks, wherever the token
+appears (for example `llama-4-scout` versus `llama-4-maverick`, `flash` versus
+`pro`, or `deepseek` versus `qwen`), or when a known SKU token such as
+`vision`, `pro`, `flash`, `mini`, `max`, `medium`, `coder`, `codex`, or a Claude
+tier (`haiku`, `sonnet`, `opus`, `fable`) appears on only one side. Differing
+Claude tier tokens SHALL be rejected even when one name omits the version.
+Only these tokens SHALL be ignored: the serving variants `low`, `high`, and
+`thinking`; the `free` pricing tag; non-date numeric release metadata outside
+the version run; and `v<N>` revision tags after the version run. The speed
+grades `fast` and `ultrafast` are serving-speed grades of the same version:
+they SHALL be ignored when the rest of the version and snapshot evidence
+matches, whether the other side is the base model or the other speed grade.
+An unknown token on only one side, such
+as a vendor prefix or a packaging word like `preview` or `instruct`, is not
+explicit evidence of another model and SHALL NOT by itself reject the
+deployment. Opaque, abbreviated, or incomplete IDs that do not yield
+comparable evidence SHALL remain accepted rather than being forced to fail;
+the guard disproves explicit mismatches but does not prove exact SKU or
+variant identity.
 
-WHEN canonical `A` maps a deployment whose upstream ID is `A-2`
-THEN a request for `A` may be served by that deployment.
+#### Scenario: Punctuation-only spelling is the same version
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
+`deepseek-v4-1-flash`
+THEN config validation accepts the deployment.
+
+#### Scenario: Cross-version upstream rejected
+
+WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
+`anthropic/claude-sonnet-4-6`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Cross-family upstream rejected
+
+WHEN canonical `claude-haiku-5.5` maps a deployment whose upstream ID is
+`claude-sonnet-5-5`
+THEN config validation rejects the config even though the numeric versions
+match.
+
+#### Scenario: Version-first Claude tier mismatch rejected
+
+WHEN canonical `claude-3-haiku` maps a deployment whose upstream ID is
+`claude-3-opus-20240229`
+THEN config validation rejects the config even though both numeric versions are
+3.
+
+#### Scenario: Split and compact release dates are equivalent
+
+WHEN canonical `deepseek-r1-05-28` maps a deployment whose upstream ID is
+`deepseek/deepseek-r1-0528`
+THEN config validation accepts the deployment.
+
+#### Scenario: Same-version serving variant accepted
+
+WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
+`claude-sonnet-4-5-low`
+THEN config validation accepts the deployment.
+
+#### Scenario: Same-snapshot speed grade falls back to base model
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` or
+`deepseek-v4.1-flash-1017-ultrafast` maps a deployment whose upstream ID is
+`deepseek-v4.1-flash-1017`
+THEN config validation accepts the deployment.
+
+#### Scenario: Speed grade cannot cross snapshots or omit the snapshot
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
+upstream ID is `deepseek-v4.1-flash-1028`, `deepseek-v4.1-flash-0731`, or
+`deepseek-v4.1-flash`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Fast and ultrafast satisfy one another at the same snapshot
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
+upstream ID is `deepseek-v4.1-flash-1017-ultrafast`
+THEN config validation accepts the deployment.
+
+#### Scenario: Third version component compared
+
+WHEN canonical `deepseek-v4.1.1-flash` maps a deployment whose upstream ID is
+`deepseek-v4.1.2-flash`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Post-version SKU mismatch rejected
+
+WHEN canonical `llama-4-scout-17b-16e-instruct` maps a deployment whose
+upstream ID is `@cf/meta/llama-4-maverick-17b-16e-instruct`
+THEN config validation rejects the config even though both versions are 4.
+
+#### Scenario: One-sided SKU token rejected
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
+`deepseek-vision-v4.1-flash`
+THEN config validation rejects the config.
+
+#### Scenario: Opaque upstream alias not judged
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is an
+opaque alias that exposes no comparable family and version
+THEN config validation accepts it and leaves exact identity to operator or
+import review.
+
+#### Scenario: Underdetermined variant upstream ID serves the canonical
+
+WHEN canonical `A` has no interpretable numeric version and maps a deployment
+whose upstream ID is `A-2`
+THEN the conservative guard does not reject the deployment and a request for
+`A` may be served by it.
 
 #### Scenario: Exhausted model never substitutes
 
