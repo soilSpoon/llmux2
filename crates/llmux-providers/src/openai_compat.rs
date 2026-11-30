@@ -1097,7 +1097,9 @@ fn classify_error_details(
             // `retry_after_seconds` or the standard `Retry-After`. Generic
             // reset headers describe a per-minute throttle, so they must not
             // turn a transient limit into a credential-wide quarantine.
-            match orca_free_wait(details).or_else(|| retry_after_cap(headers, hint_now)) {
+            match orca_free_wait(details).or_else(|| {
+                retry_after_cap(headers, hint_now).map(|wait| wait.saturating_sub(elapsed))
+            }) {
                 // The stated seconds end the window that tripped, so this is a
                 // spent window rather than a throttle: `cooldown.max` must not
                 // shorten it and retry while the window is still closed.
@@ -1701,6 +1703,29 @@ mod tests {
             UpstreamError::RateLimited {
                 retry_after: Some(wait)
             } if wait == Duration::from_secs(360)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_late_free_rate_frame_keeps_only_the_remaining_header_wait() {
+        let received = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let now = received + Duration::from_secs(30);
+        let body = r#"{"choices":[],"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        // `Retry-After` counts from when the headers arrived; 30s are already
+        // spent when the error frame lands, so only the remaining 30s may be
+        // parked. Restarting the full minute over-parks every peer leg.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        assert!(matches!(
+            classify_stream_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now,
+                received
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(30)
         ));
     }
 
