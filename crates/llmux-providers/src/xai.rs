@@ -14,7 +14,7 @@ use llmux_types::{
     LimitObservation, ProviderAdapter, ProviderKind, Support, UpstreamError,
 };
 use serde_json::{json, Value};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 const EFFORTS: &[&str] = &["xhigh", "high", "medium", "low"];
 const RESPONSES: &[&str] = &[
@@ -166,6 +166,10 @@ impl ProviderAdapter for Xai {
 
     fn supports(&self, inbound: InboundFormat) -> Support {
         OpenAiCompat::new(provider::XAI).supports(inbound)
+    }
+
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        stripped(crate::upstream_model(req, dep)).0.into()
     }
 
     async fn build_request(

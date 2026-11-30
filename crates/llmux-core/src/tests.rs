@@ -45,6 +45,7 @@ struct Adapter {
     cool_on_repair: Mutex<Option<Arc<DeploymentLimits>>>,
     park_on_repair: Mutex<Option<Arc<AtomicU64>>>,
     wire_calls: Arc<AtomicUsize>,
+    wire_model: Mutex<Option<Arc<str>>>,
 }
 
 #[async_trait]
@@ -62,6 +63,14 @@ impl ProviderAdapter for Adapter {
             InboundFormat::AnthropicMessages => Support::Convert,
             _ => Support::Passthrough,
         }
+    }
+
+    fn upstream_model_for_attempt(&self, _req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        self.wire_model
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| dep.upstream_model.clone())
     }
 
     async fn build_request(
@@ -233,6 +242,7 @@ async fn fixture_full(
         cool_on_repair: Mutex::new(None),
         park_on_repair: Mutex::new(None),
         wire_calls,
+        wire_model: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -1439,6 +1449,7 @@ async fn fixture_shared_group(
         cool_on_repair: Mutex::new(None),
         park_on_repair: Mutex::new(None),
         wire_calls,
+        wire_model: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -3849,6 +3860,39 @@ async fn request_log_lists_repair_resends_for_one_attempt() {
             {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200},
         ])
     );
+}
+
+#[tokio::test]
+async fn request_log_uses_adapter_attempt_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    *adapter.wire_model.lock().unwrap() = Some("adapter-wire".into());
+
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["upstream_model"], "adapter-wire");
+    assert_eq!(lines[0]["legs"][0]["upstream_model"], "adapter-wire");
 }
 
 #[tokio::test]

@@ -420,6 +420,17 @@ impl ProviderAdapter for DevinAcp {
         }
     }
 
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        let configured = crate::upstream_model(req, dep);
+        serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|body| effort_tier(&body))
+            .map_or_else(
+                || configured.into(),
+                |tier| model_for(configured, Some(tier)).into(),
+            )
+    }
+
     /// The executor requires a request; this one is never sent because `invoke` answers.
     async fn build_request(
         &self,

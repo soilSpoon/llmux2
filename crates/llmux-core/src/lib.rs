@@ -103,6 +103,8 @@ struct RouteTrace {
     attempts: usize,
     /// Provider-side request id from the last attempt, for flag tracing.
     upstream_request_id: Option<Arc<str>>,
+    /// Provider-native model id the adapter put on the latest upstream send.
+    upstream_model: Option<Arc<str>>,
     /// Every upstream send, in send order — failover hides the losing legs
     /// from `last_attempted`, so they are kept here for the request record.
     legs: Vec<request_log::AttemptLeg>,
@@ -931,7 +933,10 @@ impl Executor {
                     model: model.as_ref().into(),
                     deployment: dep.map(|dep| dep.id.as_ref().into()),
                     provider: dep.map(|dep| dep.provider.0.as_ref().into()),
-                    upstream_model: dep.map(|dep| upstream_model_for_log(&model, dep).into()),
+                    upstream_model: trace
+                        .upstream_model
+                        .as_ref()
+                        .map(|model| model.as_ref().into()),
                     client_key: client_key.as_deref().map(Into::into),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
@@ -957,7 +962,7 @@ impl Executor {
                     model: &model,
                     deployment: dep.map(|dep| dep.id.as_ref()),
                     provider: dep.map(|dep| dep.provider.0.as_ref()),
-                    upstream_model: dep.map(|dep| upstream_model_for_log(&model, dep)),
+                    upstream_model: trace.upstream_model.as_deref(),
                     client_key: client_key.as_deref(),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref(),
@@ -1332,6 +1337,11 @@ impl Executor {
                             ) {
                                 return Err(GatewayError::InvalidRequest);
                             }
+                            let attempt_model = binding.adapter.upstream_model_for_attempt(
+                                attempt_request.as_ref().expect("attempt request"),
+                                dep,
+                            );
+                            trace.upstream_model = Some(attempt_model.clone());
                             trace.attempts = machine.attempts as _;
                             // A retry on the same deployment after a refresh
                             // is not a failover; moving to another one is.
@@ -1373,7 +1383,7 @@ impl Executor {
                                 trace.legs.push(request_log::AttemptLeg {
                                     deployment: dep.id.as_ref().into(),
                                     provider: dep.provider.0.as_ref().into(),
-                                    upstream_model: upstream_model_for_log(&req.model, dep).into(),
+                                    upstream_model: attempt_model.as_ref().into(),
                                     outcome: result
                                         .as_ref()
                                         .map_or_else(request_log::error_kind, |_| "routed"),
@@ -1718,7 +1728,12 @@ impl Executor {
                             trace.legs.push(request_log::AttemptLeg {
                                 deployment: dep.id.as_ref().into(),
                                 provider: dep.provider.0.as_ref().into(),
-                                upstream_model: upstream_model_for_log(&req.model, dep).into(),
+                                upstream_model: trace
+                                    .upstream_model
+                                    .as_ref()
+                                    .expect("attempt model before send")
+                                    .as_ref()
+                                    .into(),
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
@@ -1977,17 +1992,6 @@ fn hold_permit(response: GatewayResponse, permit: Permit) -> GatewayResponse {
             })))
         }
         complete => complete,
-    }
-}
-
-/// The model id the provider is actually asked for on a leg. The catch-all
-/// deployment carries `*` and the adapter substitutes the requested name, so
-/// the log records the resolved name instead of the sentinel.
-fn upstream_model_for_log<'a>(requested: &'a str, dep: &'a Deployment) -> &'a str {
-    if dep.upstream_model.as_ref() == "*" {
-        requested
-    } else {
-        &dep.upstream_model
     }
 }
 

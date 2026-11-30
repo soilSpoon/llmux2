@@ -19,7 +19,7 @@ use llmux_types::{
     ProviderAdapter, ProviderKind, Support, UpstreamError,
 };
 use serde_json::{json, Value};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 /// Where the plugin's gateway listens; deployments usually name it as their
 /// base URL, and this is the fallback when they do not.
@@ -139,6 +139,10 @@ impl ProviderAdapter for AwsQuick {
             InboundFormat::OpenAiChat => Support::Passthrough,
             InboundFormat::OpenAiResponses | InboundFormat::AnthropicMessages => Support::Convert,
         }
+    }
+
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        agent_mode(crate::upstream_model(req, dep)).into()
     }
 
     async fn build_request(

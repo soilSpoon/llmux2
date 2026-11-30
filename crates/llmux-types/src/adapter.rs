@@ -90,6 +90,17 @@ pub trait ProviderAdapter: Send + Sync + 'static {
     fn upstream_request_id(&self, headers: &HeaderMap, body: Option<&Bytes>) -> Option<Arc<str>> {
         header_request_id(headers).or_else(|| body.and_then(body_request_id))
     }
+
+    /// Provider-native model id this adapter puts on one upstream attempt.
+    /// Adapters that transform the configured id override this; the default is
+    /// the deployment id, resolving the catch-all wildcard to the request model.
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        if dep.upstream_model.as_ref() == "*" {
+            req.model.clone()
+        } else {
+            dep.upstream_model.clone()
+        }
+    }
 }
 
 /// Request id carried in upstream response headers.
