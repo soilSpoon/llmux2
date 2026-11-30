@@ -2327,7 +2327,7 @@ billing = "billed"
                     assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
                 }
                 id if id.starts_with("opencode-") => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_796_256_000)), "{}", dep.id);
+                    assert_eq!(dep.expires_at, None, "{}", dep.id);
                     assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);
                     assert!(dep.credential.is_empty());
                     assert_eq!(dep.base_url.to_string(), provider::OPENCODE_BASE_URL);
