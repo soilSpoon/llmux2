@@ -195,7 +195,7 @@ pub fn upgrade_substitution_conflict(
     if request_tokens
         .iter()
         .chain(&supply_tokens)
-        .any(|token| PACKAGING_TOKENS.contains(&token.as_str()))
+        .any(|token| is_packaging_token(token))
     {
         return Some(UpgradeSubstitutionConflict::Packaging);
     }
@@ -224,6 +224,11 @@ pub fn upgrade_substitution_conflict(
     if version_start != supply_start {
         return Some(UpgradeSubstitutionConflict::AmbiguousShape);
     }
+    if version_prefix(&request_tokens[version_start])
+        != version_prefix(&supply_tokens[version_start])
+    {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
     // Exact same token shape outside the two version components, and no extra
     // all-digit token at any length: `-128` or `-12345` is ambiguity, not
     // release metadata, in this strict lane.
@@ -244,6 +249,27 @@ pub fn upgrade_substitution_conflict(
         return Some(UpgradeSubstitutionConflict::NotStrictUpgrade);
     }
     None
+}
+
+/// Packaging word, including one attached to the version (`beta1`, `rc2`),
+/// which marks a different offering even inside one model line.
+fn is_packaging_token(token: &str) -> bool {
+    PACKAGING_TOKENS.iter().any(|packaging| {
+        token == *packaging
+            || (token.starts_with(packaging)
+                && token[packaging.len()..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// The alphabetic marker of a version token (`v4` -> `v`); empty for a bare
+/// number. Two paired names must carry the same marker, so `v1.2` never pairs
+/// with `k1.3`.
+fn version_prefix(token: &str) -> &str {
+    version_start(token)
+        .map(|(prefix, _)| prefix)
+        .unwrap_or_default()
 }
 
 /// The raw two-part numeric version run of an upgrade pair, read from the

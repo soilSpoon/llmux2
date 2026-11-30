@@ -1104,13 +1104,16 @@ impl Executor {
                     // Without an upgrade pair the previous ordering is kept
                     // exactly: billed is the free-only `billed_allow`
                     // exception and the exact flag is constant.
-                    let billed = if has_upgrades {
-                        dep.billing == Billing::Billed
+                    // Free capacity first; among the rest, a same-version leg
+                    // still precedes an upgrade leg, so an owned-subscription
+                    // or billed upgrade never displaces an exact deployment.
+                    let paid = if has_upgrades {
+                        dep.billing != Billing::Free
                     } else {
                         billed_allowed && dep.billing == Billing::Billed
                     };
                     (
-                        billed,
+                        paid,
                         has_upgrades && !exact.contains(&idx),
                         effective_priority(dep, now),
                     )
