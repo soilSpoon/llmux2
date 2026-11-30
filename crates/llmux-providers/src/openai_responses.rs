@@ -447,7 +447,18 @@ fn chat_complete(response: &Value) -> Result<Value, UpstreamError> {
 }
 
 fn chat_usage(response: &Value) -> Value {
-    usage(response).map(|u| json!({"prompt_tokens":u.input_tokens,"completion_tokens":u.output_tokens,"total_tokens":u64::from(u.input_tokens)+u64::from(u.output_tokens)})).unwrap_or(Value::Null)
+    let Some(u) = usage(response) else {
+        return Value::Null;
+    };
+    let mut chat = json!({
+        "prompt_tokens": u.input_tokens,
+        "completion_tokens": u.output_tokens,
+        "total_tokens": u64::from(u.input_tokens) + u64::from(u.output_tokens),
+    });
+    if let Some(cached) = response["usage"]["input_tokens_details"]["cached_tokens"].as_u64() {
+        chat["prompt_tokens_details"] = json!({"cached_tokens": cached});
+    }
+    chat
 }
 
 fn chunk(response: &Value, delta: Value, finish: Value) -> Value {
