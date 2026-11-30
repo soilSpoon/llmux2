@@ -156,6 +156,15 @@ struct Fixture {
 }
 
 async fn start_fixture(mode: Mode, free_only: bool, request_log: bool) -> Fixture {
+    start_fixture_with_billed_allow(mode, free_only, request_log, false).await
+}
+
+async fn start_fixture_with_billed_allow(
+    mode: Mode,
+    free_only: bool,
+    request_log: bool,
+    billed_allow: bool,
+) -> Fixture {
     let capture = Arc::new(Capture {
         requests: Mutex::new(Vec::new()),
         disconnected: Arc::new(AtomicBool::new(false)),
@@ -189,11 +198,14 @@ async fn start_fixture(mode: Mode, free_only: bool, request_log: bool) -> Fixtur
     fs::write(dir.path().join("client"), "synthetic-client-key\n").unwrap();
     fs::write(dir.path().join("billed"), "synthetic-upstream-key\n").unwrap();
     let base = dir.path().display();
-    let policy = if free_only {
+    let mut policy = if free_only {
         format!("\n[[server.key_policies]]\nkey = \"file:{base}/client\"\nfree_only = true\n")
     } else {
         String::new()
     };
+    if billed_allow {
+        policy.push_str("billed_allow = [\"big-pickle\"]\n");
+    }
     let log_path = dir.path().join("requests.jsonl");
     let log = if request_log {
         format!("request_log = \"{}\"", log_path.display())
@@ -476,6 +488,27 @@ async fn gv5_unrestricted_quota_errors_never_fall_through_to_billed() {
         );
         assert_eq!(fixture.billed_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn billed_allow_retry_after_waits_for_terminal_quota() {
+    let fixture = start_fixture_with_billed_allow(Mode::Error(429), true, false, true).await;
+    for _ in 0..2 {
+        let response = post_chat(&fixture, payload(false)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            retry_after > 0,
+            "blocked billed leg is not immediately usable"
+        );
+        drop(body_string(response).await);
+    }
+    assert_eq!(fixture.capture.requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.billed_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

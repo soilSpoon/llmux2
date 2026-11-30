@@ -383,6 +383,109 @@ async fn free_only_key_sees_no_billed_only_models() {
     assert_eq!(seen_models(&seen), ["up-mixed-free"]);
 }
 
+#[tokio::test]
+async fn free_only_key_billed_allow_is_scoped_to_exact_configured_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let config = free_only_config(&remote.url(), dir.path())
+        .replace(
+            "free_only = true",
+            "free_only = true\nbilled_allow = [\"billed-only\", \"not-configured\", \"listed-mixed\"]",
+        )
+        .replace(
+            "name = \"billed-only\"",
+            "name = \"billed-only\"\naliases = [\"billed-alias\"]",
+        )
+        .replace("name = \"mixed\"", "name = \"mixed\"\naliases = [\"listed-mixed\"]")
+        + &format!(
+            r#"
+[[models]]
+name = "*"
+[[models.deployments]]
+id = "billed-catch-all"
+auth = "none"
+provider = "openai_compat"
+base_url = "{}/v1"
+upstream_model = "*"
+"#,
+            remote.url()
+        );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        ["billed-only", "free-servable", "listed-mixed", "mixed"]
+    );
+    for (model, expected) in [
+        ("billed-only", StatusCode::OK),
+        ("billed-alias", StatusCode::NOT_FOUND),
+        ("not-configured", StatusCode::NOT_FOUND),
+        ("mixed", StatusCode::OK),
+        ("listed-mixed", StatusCode::OK),
+        ("listed-mixed", StatusCode::OK),
+    ] {
+        assert_eq!(chat(&gateway, "ci-key", model).await.0, expected, "{model}");
+    }
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{gateway}/v1/chat/completions"))
+                .header(header::AUTHORIZATION, "Bearer ci-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-llmux-free-only", "true")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"model":"billed-only","messages":[{"role":"user","content":"hi"}]}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        seen_models(&seen),
+        [
+            "up-billed",
+            "up-mixed-free",
+            "up-mixed-free",
+            "up-mixed-free"
+        ]
+    );
+}
+
+#[test]
+fn billed_allow_requires_free_only_and_exact_model_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = free_only_config("http://127.0.0.1:1234", dir.path());
+    for policy in [
+        "billed_allow = [\"billed-only\"]",
+        "free_only = true\nbilled_allow = [\"\"]",
+        "free_only = true\nbilled_allow = [\"vendor/*\"]",
+        "free_only = true\nbilled_allow = [\"gpt-?\"]",
+    ] {
+        let config = config.replace("free_only = true", policy);
+        let error = RuntimeConfig::parse(&config)
+            .err()
+            .expect("accepted invalid billed_allow policy")
+            .to_string();
+        assert!(error.contains("billed_allow"), "{error}");
+    }
+}
+
 fn free_only_quota_config(url: &str, dir: &std::path::Path) -> String {
     for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
         std::fs::write(dir.join(file), value).unwrap();

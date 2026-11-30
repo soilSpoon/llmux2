@@ -846,6 +846,18 @@ impl Executor {
         req: GatewayRequest,
         replay: Option<Arc<SpooledBody>>,
     ) -> Result<RoutedResponse, RoutedError> {
+        self.execute_attributed_with_billing(req, replay, false)
+            .await
+    }
+
+    /// Like `execute_attributed_with_replay`, with a model-specific billed
+    /// exception from the authenticated key policy.
+    pub async fn execute_attributed_with_billing(
+        &self,
+        req: GatewayRequest,
+        replay: Option<Arc<SpooledBody>>,
+        billed_allowed: bool,
+    ) -> Result<RoutedResponse, RoutedError> {
         let mut trace = RouteTrace::default();
         let started = Instant::now();
         let request_id = req.request_id.0.clone();
@@ -853,7 +865,7 @@ impl Executor {
         let client_key = req.client_key.clone();
         let image_count = req.image_count;
         let free_only = req.free_only;
-        let mut result = self.route(req, replay, &mut trace).await;
+        let mut result = self.route(req, replay, billed_allowed, &mut trace).await;
         // A middle-out context rejection is a probe: the server truncates and
         // retries under the same request ID, so logging it would double-count
         // one client request.
@@ -954,6 +966,7 @@ impl Executor {
         &self,
         req: GatewayRequest,
         replay: Option<Arc<SpooledBody>>,
+        billed_allowed: bool,
         trace: &mut RouteTrace,
     ) -> Result<RoutedResponse, GatewayError> {
         let model_idx = self
@@ -986,6 +999,10 @@ impl Executor {
         let check_context = needed > u64::from(order.min_context);
         let fits = |dep: &Deployment| !check_context || fits_context(dep, needed);
         let output_fits = |dep: &Deployment| fits_output(dep, req.stream, req.max_output_tokens);
+        let billing_eligible = |billing: Billing| {
+            (billing == Billing::Billed && billed_allowed)
+                || billing.eligible(req.free_only, req.owned_subscription)
+        };
         if check_context {
             let mut limit = None;
             for &idx in &model.deployments {
@@ -996,7 +1013,7 @@ impl Executor {
                 // free-only (truncating would not make either usable).
                 if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
-                    || (req.free_only && dep.billing == Billing::Billed)
+                    || (dep.billing == Billing::Billed && !billing_eligible(dep.billing))
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -1043,28 +1060,33 @@ impl Executor {
                 .is_some()
         });
         let ordered;
-        let (deployments, groups): (&[DeploymentIdx], &[Range<usize>]) = if boosted {
-            let now = SystemTime::now();
-            let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
-            legs.sort_by_key(|idx| effective_priority(&self.cfg.deployments[index(*idx)], now));
-            let mut start = 0;
-            let groups: Vec<Range<usize>> = legs
-                .chunk_by(|a, b| {
-                    effective_priority(&self.cfg.deployments[index(*a)], now)
-                        == effective_priority(&self.cfg.deployments[index(*b)], now)
-                })
-                .map(|group| {
-                    let end = start + group.len();
-                    let range = start..end;
-                    start = end;
-                    range
-                })
-                .collect();
-            ordered = (legs, groups);
-            (&ordered.0[..], &ordered.1[..])
-        } else {
-            (&model.deployments[..], &order.groups[..])
-        };
+        let (deployments, groups): (&[DeploymentIdx], &[Range<usize>]) =
+            if boosted || billed_allowed {
+                let now = SystemTime::now();
+                let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+                let rank = |idx: DeploymentIdx| {
+                    let dep = &self.cfg.deployments[index(idx)];
+                    (
+                        billed_allowed && dep.billing == Billing::Billed,
+                        effective_priority(dep, now),
+                    )
+                };
+                legs.sort_by_key(|idx| rank(*idx));
+                let mut start = 0;
+                let groups: Vec<Range<usize>> = legs
+                    .chunk_by(|a, b| rank(*a) == rank(*b))
+                    .map(|group| {
+                        let end = start + group.len();
+                        let range = start..end;
+                        start = end;
+                        range
+                    })
+                    .collect();
+                ordered = (legs, groups);
+                (&ordered.0[..], &ordered.1[..])
+            } else {
+                (&model.deployments[..], &order.groups[..])
+            };
         trace.candidates_total = Some(deployments.len());
         let deadline = Instant::now() + self.cfg.server.request_timeout;
         let sequence = if groups.iter().any(|group| group.len() > 1) {
@@ -1078,7 +1100,14 @@ impl Executor {
         let mut incompatible = Vec::new();
         let mut unavailable = false;
         let mut machine = State::new(self.cfg.routing.max_attempts as u32);
-        let mut block_billed_after_terminal_quota = false;
+        let mut terminal_quota_until = None;
+        let terminal_quota_cooldown = |binding: &Binding, now| {
+            (!binding.adapter.fallback_on_quota_exhausted())
+                .then(|| binding.limits.quota_cooldown_until(now))
+                .flatten()
+        };
+        let blocked_by_terminal_quota =
+            |dep: &Deployment| dep.billing != Billing::Free || dep.fallback;
         'groups: for group in groups {
             let shift = sequence % group.len();
             let (before, after) = deployments[group.clone()].split_at(shift);
@@ -1089,24 +1118,15 @@ impl Executor {
                 let binding = &self.bindings[idx];
                 let support = binding.adapter.supports(req.format);
                 let now = Instant::now();
-                if !binding.adapter.fallback_on_quota_exhausted()
-                    && binding.limits.quota_cooldown_until(now).is_some()
-                {
-                    block_billed_after_terminal_quota = true;
-                }
-                // A free-only probe never routes to a billed leg, so a sweep
-                // cannot spend on paid or quota-capped legs — including billed
-                // fallback legs a dying free leg would otherwise fall through
-                // to. Skipping is not dead evidence: only an upstream's own
-                // model-not-found counts, so exhaustion stays a retryable 429.
-                // Owned-subscription legs open only to keys that opted in.
-                if !dep.billing.eligible(req.free_only, req.owned_subscription) {
+                terminal_quota_until =
+                    terminal_quota_until.max(terminal_quota_cooldown(binding, now));
+                // Skipping a leg for billing is not dead evidence: only an
+                // upstream's own model-not-found counts.
+                if !billing_eligible(dep.billing) {
                     trace.record_candidate_skip("free_only_billed");
                     continue;
                 }
-                if block_billed_after_terminal_quota
-                    && (dep.billing != Billing::Free || dep.fallback)
-                {
+                if terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
                     trace.record_candidate_skip("terminal_quota_billed");
                     continue;
                 }
@@ -1464,6 +1484,8 @@ impl Executor {
                                         self.cfg.cooldown.max,
                                         self.cfg.cooldown.quota_max,
                                     );
+                                    terminal_quota_until = terminal_quota_until
+                                        .max(terminal_quota_cooldown(binding, Instant::now()));
                                 }
                                 (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                                     // The credential itself works: only this
@@ -1494,7 +1516,8 @@ impl Executor {
         if machine.attempts == 0 && !unavailable && !incompatible.is_empty() {
             return Err(GatewayError::InvalidRequest);
         }
-        // The next request can use any compatible deployment, even if retries stopped early.
+        // The next request can use any compatible deployment, subject to a
+        // terminal-quota cooldown that still blocks paid and fallback legs.
         let now = Instant::now();
         let earliest = model
             .deployments
@@ -1502,20 +1525,30 @@ impl Executor {
             .filter(|idx| !incompatible.contains(&index(**idx)))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[index(**idx)];
-                // Billed legs are never eligible under free_only, so they
-                // must not drive the retry delay either.
-                dep.billing.eligible(req.free_only, req.owned_subscription)
+                billing_eligible(dep.billing)
                     && fits(dep)
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
-            .map(|idx| &self.bindings[index(*idx)])
-            .filter(|binding| {
+            .map(|idx| {
+                (
+                    &self.cfg.deployments[index(*idx)],
+                    &self.bindings[index(*idx)],
+                )
+            })
+            .filter(|(_, binding)| {
                 !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|binding| binding.available_at(now, needed))
+            .map(|(dep, binding)| {
+                let ready = binding.available_at(now, needed);
+                if blocked_by_terminal_quota(dep) {
+                    ready.max(terminal_quota_until.unwrap_or(now))
+                } else {
+                    ready
+                }
+            })
             .min();
         let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;
