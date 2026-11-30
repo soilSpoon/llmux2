@@ -299,3 +299,49 @@ fn vendor_prefix_and_packaging_across_positions_are_not_family_conflicts() {
         "llama-4-scout-70b-16e-instruct",
     );
 }
+
+// The importer must place a dated upstream under its dated canonical. The
+// retarget helper is the single place that decides the dated spelling, so it
+// also has to refuse every mix the guard rejects for another reason.
+#[test]
+fn snapshot_retarget_names_the_dated_canonical() {
+    use llmux_config::snapshot_retarget;
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017").as_deref(),
+        Some("deepseek-v4.1-flash-1017")
+    );
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash-fast", "deepseek-v4-1-flash-1017").as_deref(),
+        Some("deepseek-v4.1-flash-1017-fast")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-ultrafast",
+            "deepseek-v4-1-flash-1017-fast"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-1017-ultrafast")
+    );
+    assert_eq!(
+        snapshot_retarget("deepseek-v4-flash", "deepseek-ai/DeepSeek-V4-Flash-0731").as_deref(),
+        Some("deepseek-v4-flash-0731")
+    );
+    for (canonical, upstream) in [
+        // Already dated: no second snapshot is composed onto it.
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-1-flash-1028"),
+        // Different numeric version or family.
+        ("deepseek-v4.1-flash", "deepseek-v4-flash-0731"),
+        ("deepseek-v4.1-flash", "deepseek-v4-1-pro-1017"),
+        // Upstream carries no snapshot of its own.
+        ("deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"),
+        // Eight-digit revision pins and opaque names stay release metadata.
+        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("plain", "vendor/anything-1017"),
+    ] {
+        assert_eq!(
+            snapshot_retarget(canonical, upstream),
+            None,
+            "{canonical} -> {upstream}"
+        );
+    }
+}
