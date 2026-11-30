@@ -146,16 +146,36 @@ struct MessageUsage {
 
 impl MessageUsage {
     fn from_chat(value: &Value) -> Option<Self> {
+        let cache_read_input_tokens = value["cache_read_input_tokens"]
+            .as_u64()
+            .or_else(|| value["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64());
+        let cache_creation_input_tokens = value["cache_creation_input_tokens"].as_u64();
+        let anthropic_input = value.get("cache_read_input_tokens").is_some()
+            || value.get("cache_creation_input_tokens").is_some()
+            || value.get("cache_creation").is_some();
+        let input_tokens = if let Some(total) = value["prompt_tokens"].as_u64() {
+            total
+                .saturating_sub(cache_read_input_tokens.unwrap_or_default())
+                .saturating_sub(cache_creation_input_tokens.unwrap_or_default())
+        } else {
+            let input = value["input_tokens"].as_u64()?;
+            if anthropic_input {
+                input
+            } else {
+                input.saturating_sub(cache_read_input_tokens.unwrap_or_default())
+            }
+        };
+        let output_tokens = value["completion_tokens"]
+            .as_u64()
+            .or_else(|| value["output_tokens"].as_u64())?;
         Some(Self {
             tokens: Usage {
-                input_tokens: u32::try_from(value["prompt_tokens"].as_u64()?).ok()?,
-                output_tokens: u32::try_from(value["completion_tokens"].as_u64()?).ok()?,
+                input_tokens: u32::try_from(input_tokens).ok()?,
+                output_tokens: u32::try_from(output_tokens).ok()?,
             },
-            cache_read_input_tokens: value["cache_read_input_tokens"]
-                .as_u64()
-                .or_else(|| value["prompt_tokens_details"]["cached_tokens"].as_u64())
-                .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64()),
-            cache_creation_input_tokens: value["cache_creation_input_tokens"].as_u64(),
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
             cache_creation: value["cache_creation"]
                 .as_object()
                 .map(|_| value["cache_creation"].clone()),
@@ -163,11 +183,8 @@ impl MessageUsage {
     }
 
     fn to_json(&self) -> Value {
-        let input_tokens = u64::from(self.tokens.input_tokens)
-            .saturating_sub(self.cache_read_input_tokens.unwrap_or_default())
-            .saturating_sub(self.cache_creation_input_tokens.unwrap_or_default());
         let mut usage =
-            json!({"input_tokens":input_tokens,"output_tokens":self.tokens.output_tokens});
+            json!({"input_tokens":self.tokens.input_tokens,"output_tokens":self.tokens.output_tokens});
         if let Some(read) = self.cache_read_input_tokens {
             usage["cache_read_input_tokens"] = json!(read);
         }
