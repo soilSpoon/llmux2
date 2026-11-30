@@ -1064,7 +1064,12 @@ fn classify_error_details(
     // (docs.orcarouter.ai/routing/free-models). The guard on the envelope code
     // keeps another provider's `metadata.reason` on the generic path.
     let free_reason = (normalized_code(code) == "free_rate_limited")
-        .then(|| details.pointer("/metadata/reason")?.as_str().map(normalized_code))
+        .then(|| {
+            details
+                .pointer("/metadata/reason")?
+                .as_str()
+                .map(normalized_code)
+        })
         .flatten();
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
@@ -1676,9 +1681,7 @@ mod tests {
         let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
         assert!(matches!(
             classify(429, body),
-            UpstreamError::RateLimited {
-                retry_after: None
-            }
+            UpstreamError::RateLimited { retry_after: None }
         ));
         // A zero or malformed wait carries no window end, so it is the same
         // saturation case rather than an immediate retry.
@@ -1689,9 +1692,7 @@ mod tests {
             assert!(
                 matches!(
                     classify(429, body),
-                    UpstreamError::RateLimited {
-                        retry_after: None
-                    }
+                    UpstreamError::RateLimited { retry_after: None }
                 ),
                 "{body}"
             );
@@ -1704,10 +1705,7 @@ mod tests {
         // all, so this leg never serves until the config changes. Parking the
         // leg (not the credential) keeps sibling quotas and paid legs alive.
         let body = r#"{"error":{"message":"Free access denied.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_access_denied","retryable":false,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
-        assert!(matches!(
-            classify(429, body),
-            UpstreamError::NotProvisioned
-        ));
+        assert!(matches!(classify(429, body), UpstreamError::NotProvisioned));
     }
 
     #[test]
@@ -1743,9 +1741,7 @@ mod tests {
         let other = r#"{"error":{"code":"provider_specific","metadata":{"reason":"err_free_rate","retry_after_seconds":60}}}"#;
         assert!(matches!(
             classify(429, other),
-            UpstreamError::RateLimited {
-                retry_after: None
-            }
+            UpstreamError::RateLimited { retry_after: None }
         ));
     }
 
