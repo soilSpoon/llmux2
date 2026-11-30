@@ -433,3 +433,49 @@ fn every_retarget_target_passes_the_identity_guard() {
         );
     }
 }
+
+
+// 2026-11-30 user decision: explicitly configured higher versions only.
+#[test]
+fn explicit_upgrade_substitution_is_validated_narrowly() {
+    fn parse_upgrade(request: &str, supply: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+        std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+        let input = format!(
+            r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{supply}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+"#
+        );
+        RuntimeConfig::parse(&input)
+    }
+    assert!(parse_upgrade("muse-spark-1.2", "muse-spark-1.3").is_ok());
+    assert!(parse_upgrade("muse-spark-1.2", "meta/muse-spark-1.3").is_err());
+    for (request, supply) in [
+        ("muse-spark-1.3", "muse-spark-1.2"),
+        ("muse-spark-1.2", "muse-spark-1.2"),
+        ("muse-spark-1.2", "other-spark-1.3"),
+        ("muse-spark-1.2", "muse-spark-pro-1.3"),
+        ("claude-haiku-4.5", "claude-sonnet-4.5"),
+        ("sonnet-4.5", "sonnet-4.6"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1028"),
+        ("muse-spark-1.2-fast", "muse-spark-1.3-fast"),
+        ("muse-spark-1.2", "muse-spark-1.3-preview"),
+        ("muse-spark-1.2", "muse-spark-1.3.1"),
+        ("muse-spark-1.2-8", "muse-spark-1.3-8"),
+    ] {
+        let error = parse_upgrade(request, supply).err().unwrap_or_else(|| panic!("{request} -> {supply} must be rejected"));
+        assert!(error.to_string().contains("model upgrade"), "{request} -> {supply}: {error}");
+    }
+}
