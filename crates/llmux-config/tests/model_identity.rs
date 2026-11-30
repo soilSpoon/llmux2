@@ -1,4 +1,4 @@
-use llmux_config::RuntimeConfig;
+use llmux_config::{model_identity_conflict, snapshot_retarget, RuntimeConfig};
 
 fn parse_pair(canonical: &str, upstream: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
