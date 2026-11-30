@@ -198,6 +198,20 @@ and DeepAI returns a string `output`
 THEN the gateway returns the output as assistant text and identifies the
 configured upstream model in the response.
 
+### Requirement: OpenAI Responses cached-token usage
+
+When converting native OpenAI Responses usage to Chat Completions usage,
+including before Anthropic Messages conversion, the adapter SHALL map a
+nonnegative integer `usage.input_tokens_details.cached_tokens` to
+`usage.prompt_tokens_details.cached_tokens`. It SHALL NOT add token details
+when the count is absent or invalid.
+
+#### Scenario: Responses completion has cached input
+
+WHEN an upstream `response.completed` reports a cached-token count
+THEN the converted non-streaming usage and the terminal streaming usage,
+when emitted, include that count without changing the token totals.
+
 ### Requirement: Freebuff via Codebuff Chat Completions
 
 A deployment with a `freebuff` API key credential SHALL use the Codebuff

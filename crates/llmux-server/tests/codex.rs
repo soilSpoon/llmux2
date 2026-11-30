@@ -143,10 +143,14 @@ async fn fixture(
 }
 
 fn events() -> String {
+    events_for(completed())
+}
+
+fn events_for(response: Value) -> String {
     format!(
         "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
         json!({"type":"response.output_text.delta","delta":"Hello","output_index":0,"content_index":0}),
-        json!({"type":"response.completed","response":completed()})
+        json!({"type":"response.completed","response":response})
     )
 }
 
@@ -618,14 +622,49 @@ async fn chat_duplicate_stream_usage_keys_use_the_last_value() {
 }
 
 #[tokio::test]
-async fn chat_usage_is_opt_in_and_separate_from_finish() {
+async fn chat_usage_preserves_only_valid_cached_tokens() {
+    for (upstream_count, expected_count) in [
+        (None, None),
+        (Some(json!("2")), None),
+        (Some(json!(0)), Some(0)),
+        (Some(json!(2)), Some(2)),
+    ] {
+        let mut response = completed();
+        if let Some(count) = upstream_count {
+            response["usage"]["input_tokens_details"] =
+                json!({"cached_tokens":count,"other_tokens":1});
+        }
+        response["usage"]["output_tokens_details"] = json!({"reasoning_tokens":1});
+        let (_dir, _upstream, gateway, _) = fixture(events_for(response), false).await;
+        let (status, body) = send(
+            &gateway.url(),
+            "chat/completions",
+            "owner-key",
+            json!({"model":"codex","messages":[]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let mut expected = json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5});
+        if let Some(count) = expected_count {
+            expected["prompt_tokens_details"] = json!({"cached_tokens":count});
+        }
+        assert_eq!(body["usage"], expected);
+    }
+}
+
+#[tokio::test]
+async fn chat_usage_stream_preserves_cached_tokens_only_when_requested() {
     let prefix = [
         json!({"type":"response.created","response":{"id":"resp_test","model":"upstream"}}),
         json!({"type":"response.refusal.delta","delta":"No"}),
         json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"test","arguments":""}}),
         json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}),
     ].iter().map(|value| format!("data: {value}\n\n")).collect::<String>();
-    let (_dir, _upstream, gateway, _) = fixture(format!("{prefix}{}", events()), false).await;
+    let mut response = completed();
+    response["usage"]["input_tokens_details"] = json!({"cached_tokens":2});
+    let (_dir, _upstream, gateway, _) =
+        fixture(format!("{prefix}{}", events_for(response)), false).await;
     for include in [None, Some(false), Some(true)] {
         let mut request = json!({"model":"codex","stream":true,"messages":[]});
         if let Some(include) = include {
@@ -659,7 +698,8 @@ async fn chat_usage_is_opt_in_and_separate_from_finish() {
             assert_eq!(chunks[finish + 1]["choices"], json!([]));
             assert_eq!(
                 chunks[finish + 1]["usage"],
-                json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5})
+                json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,
+                    "prompt_tokens_details":{"cached_tokens":2}})
             );
         }
         assert!(body.trim_end().ends_with("data: [DONE]"));
