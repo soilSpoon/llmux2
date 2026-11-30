@@ -109,6 +109,11 @@ struct RouteTrace {
     /// Last upstream failure kind reached by a send, even when the terminal
     /// routing error hides it behind an aggregate kind.
     last_upstream_error_kind: Option<&'static str>,
+    /// Why the adapter could not build the upstream request, when a send
+    /// failed before anything went out. Collapsed into `internal` at the
+    /// response surface; kept here so the log can tell a credential or
+    /// conversion failure from a gateway bug.
+    build_error: Option<&'static str>,
     current_leg_status: Option<u16>,
     candidates_total: Option<usize>,
     candidates_considered: usize,
@@ -852,6 +857,7 @@ impl Executor {
                 outcome: "error",
                 error_kind: Some(request_log::error_kind(error)),
                 last_upstream_error_kind: None,
+                build_error: None,
                 candidate_selection: None,
                 quota_remaining: None,
                 usage: None,
@@ -965,6 +971,11 @@ impl Executor {
                     error_kind: result.as_ref().err().map(request_log::error_kind),
                     last_upstream_error_kind: if result.is_err() {
                         trace.last_upstream_error_kind
+                    } else {
+                        None
+                    },
+                    build_error: if result.is_err() {
+                        trace.build_error
                     } else {
                         None
                     },
@@ -1330,7 +1341,11 @@ impl Executor {
                                 )
                                 .await
                                 .unwrap_or(timed_out),
-                                Ok(Err(_)) => Err(GatewayError::Internal),
+                                Ok(Err(build_error)) => {
+                                    trace.build_error =
+                                        Some(request_log::build_error_kind(&build_error));
+                                    Err(GatewayError::Internal)
+                                }
                                 Err(_) => timed_out,
                             };
                             if let Err(GatewayError::Client(error)) = &result {

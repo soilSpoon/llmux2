@@ -161,7 +161,12 @@ broad outcome is `bad_request` because the upstream reported that the model
 is absent SHALL also carry `error_detail: "model_not_found"`; the broad
 outcome remains unchanged for backward compatibility. Local provider
 invocations and sends that never receive a response SHALL omit `status`. An
-attempt whose request could not be built SHALL leave no leg. Each record
+attempt whose request could not be built SHALL leave no leg and the record
+SHALL carry `build_error` naming the build failure kind — `invalid_auth`,
+`invalid_uri`, `invalid_request`, `unsupported_conversion`,
+`unsupported_format`, `invalid_body`, or `provider_contract_violation` — so a
+credential or conversion failure is not indistinguishable from a gateway bug
+under the `internal` failure kind the response surface keeps. Each record
 SHALL also carry a fingerprint of
 the gateway client key used (a `key_<16 hex>` hash keyed by the configured
 key set, never the key itself), the server-assigned `traffic_class` for that
@@ -203,6 +208,10 @@ contain no credentials, request bodies, prompts, or response bodies. When
 #### Scenario: Failover legs recorded
 - WHEN a request fails over from one deployment to another
 - THEN `legs` lists both sends in order — the failed leg's deployment, provider and failure kind, then the serving leg's with `routed`.
+
+#### Scenario: Build failure attributed without a leg
+- WHEN a send fails because the adapter cannot build the upstream request (for example an `invalid_auth` credential failure)
+- THEN the record keeps `error_kind: "internal"`, carries `build_error` with the build failure kind (such as `"invalid_auth"`), and lists no leg.
 
 #### Scenario: Provider flag traced by upstream ID
 - WHEN an upstream response carries `anthropic-request-id`, `x-request-id` or `request-id`, or a provider-owned body carries `id` or `request_id` (including in an error body)
