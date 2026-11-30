@@ -1183,7 +1183,7 @@ fn merge_overlay_models(
         let deployments = array(row, "deployments");
         for field in ["aliases", "exclude"] {
             if let Some(value) = row.get(field) {
-                overlay_string_list(&name, field, value)?;
+                overlay_string_list(name, field, value)?;
             }
         }
         let target = existing
