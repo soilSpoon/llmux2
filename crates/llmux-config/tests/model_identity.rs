@@ -646,3 +646,34 @@ fn explicit_upgrade_rejects_a_non_streaming_supply_for_a_streaming_request() {
     assert!(parse_upgrade_stream(false, true).is_ok());
     assert!(parse_upgrade_stream(false, false).is_ok());
 }
+
+// 2026-11-30 review: a pair may not feed another pair.
+#[test]
+fn explicit_upgrade_rejects_chains() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models]]
+name = "muse-spark-1.4"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.4"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.3"
+supply = "muse-spark-1.4"
+"#;
+    let error = RuntimeConfig::parse(input)
+        .err()
+        .unwrap_or_else(|| panic!("a chained upgrade must be rejected"));
+    assert!(error.to_string().contains("chain"), "{error}");
+}
