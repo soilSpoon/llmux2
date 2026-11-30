@@ -84,8 +84,6 @@ fn same_version_serving_variants_are_allowed() {
         ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-5-low"),
         ("claude-opus-5.5", "claude-opus-5-5-high"),
         ("claude-fable-5.1", "claude-fable-5-1-thinking"),
-        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
-        ("claude-3-haiku", "claude-3-haiku-20240307"),
         ("claude-sonnet-4.5-low", "claude-sonnet-4-5-high"),
     ] {
         assert_allowed(canonical, upstream);
@@ -209,11 +207,104 @@ fn one_sided_vendor_and_packaging_tokens_are_not_judged() {
 #[test]
 fn split_date_detection_ignores_trailing_zero_components() {
     assert_allowed("acme-4.1.10.12", "acme-4.1.10.12.0");
-    assert_allowed("deepseek-r1-05-28", "deepseek-r1");
+    assert_rejected("deepseek-r1-05-28", "deepseek-r1");
 }
 
 #[test]
 fn revision_tags_are_ignored_only_after_the_version() {
     assert_allowed("acme-4.1", "acme-4.1-v2");
     assert_rejected("acme-v10-4.1", "acme-v11-4.1");
+}
+
+// 2026-11-30 user decision: fast/ultrafast are serving-speed grades of the
+// same version. They may fall back to the base model only when every version
+// and date-snapshot token still matches; they never substitute across numeric
+// versions, snapshots, families, or each other.
+#[test]
+fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
+    for (canonical, upstream) in [
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek/deepseek-v4.1-flash-1017-free",
+        ),
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017-fast",
+        ),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+
+    for (canonical, upstream) in [
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1028",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-0731",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-v4.1-flash",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.2-flash-1017",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "qwen-v4.1-flash-1017",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017-ultrafast",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-v4.1-flash-1017-fast",
+        ),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+#[test]
+fn date_snapshots_are_not_substituted() {
+    for (canonical, upstream) in [
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1028",
+        ),
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-0731",
+        ),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+        ("deepseek-r1-05-28", "deepseek-r1"),
+        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("claude-3-haiku", "claude-3-haiku-20240307"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+
+    for (canonical, upstream) in [
+        ("deepseek-r1-05-28", "deepseek/deepseek-r1-0528"),
+        ("deepseek-r1-10-28", "deepseek/deepseek-r1-1028"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
 }
