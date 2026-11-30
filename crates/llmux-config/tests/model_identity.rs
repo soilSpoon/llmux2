@@ -462,7 +462,11 @@ supply = "{supply}"
         );
         RuntimeConfig::parse(&input)
     }
-    assert!(parse_upgrade("muse-spark-1.2", "muse-spark-1.3").is_ok());
+    assert!(
+        parse_upgrade("muse-spark-1.2", "muse-spark-1.3").is_ok(),
+        "muse-spark-1.2 -> muse-spark-1.3 must be accepted: {:?}",
+        parse_upgrade("muse-spark-1.2", "muse-spark-1.3").err()
+    );
     assert!(parse_upgrade("muse-spark-1.2", "meta/muse-spark-1.3").is_err());
     for (request, supply) in [
         ("muse-spark-1.3", "muse-spark-1.2"),
