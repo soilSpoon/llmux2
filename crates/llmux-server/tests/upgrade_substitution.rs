@@ -496,6 +496,10 @@ provider = "openai_compat"
 key = "file:{dir}/ag"
 [[subscription_guards]]
 credential = "ag"
+concurrent = 1
+rpm = 60
+rph = 600
+rpd = 1000
 [[models]]
 name = "muse-spark-1.2"
 [[models.deployments]]
