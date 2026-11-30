@@ -1379,7 +1379,7 @@ impl RawConfig {
                 }
                 if !dep.strip_request_fields.is_empty() {
                     match provider.0.as_ref() {
-                        provider::OPENAI | provider::OPENAI_COMPAT => {}
+                        provider::OPENAI | provider::OPENAI_COMPAT | provider::DEEPAI_CODE => {}
                         provider::ANTHROPIC
                             if dep.strip_request_fields.iter().all(|field| {
                                 matches!(
@@ -1396,7 +1396,7 @@ impl RawConfig {
                         }
                         _ => {
                             return Err(invalid(
-                                "strip_request_fields requires openai, openai_compat or anthropic",
+                                "strip_request_fields requires openai, openai_compat, deepai_code or anthropic",
                             ))
                         }
                     }
@@ -1969,7 +1969,8 @@ pub fn validate_deployment_header(
     ) || (!anonymous
         && (name == http::header::AUTHORIZATION
             || (provider == provider::ANTHROPIC && name == provider::ANTHROPIC_KEY_HEADER)
-            || (provider == provider::DEEPAI && name == provider::DEEPAI_KEY_HEADER)))
+            || ((provider == provider::DEEPAI || provider == provider::DEEPAI_CODE)
+                && name == provider::DEEPAI_KEY_HEADER)))
     {
         return Err(invalid("forbidden deployment header"));
     }
@@ -2166,6 +2167,9 @@ billing = "billed"
             validate_deployment_header("x-api-key", "value", false, provider::ANTHROPIC).is_err()
         );
         assert!(validate_deployment_header("Api-Key", "value", false, provider::DEEPAI).is_err());
+        assert!(
+            validate_deployment_header("Api-Key", "value", false, provider::DEEPAI_CODE).is_err()
+        );
         assert!(validate_deployment_header(
             "authorization",
             "value",
@@ -3064,6 +3068,7 @@ strip_request_fields = {fields}
         assert!(RuntimeConfig::parse(&base("anthropic", r#"["temperature", "seed"]"#)).is_err());
         assert!(RuntimeConfig::parse(&base("xai", r#"["temperature"]"#)).is_err());
         assert!(RuntimeConfig::parse(&base("openai", r#"["seed", "temperature"]"#)).is_ok());
+        assert!(RuntimeConfig::parse(&base("deepai_code", r#"["seed", "temperature"]"#)).is_ok());
     }
 
     #[test]

@@ -158,12 +158,11 @@ impl ObservedSlot {
 
 pub(super) struct DeploymentLimits {
     baseline: Instant,
-    cooldown_until_ns: AtomicU64,
+    deployment_cooldown_until_ns: AtomicU64,
+    credential_cooldown_until_ns: AtomicU64,
     /// Serializes admission with cooldown registration: a request either
     /// charges before the cooldown lands or is refused by it, never after it.
     admission: Mutex<()>,
-    /// Whether the current cooldown is a credential-shared quota reset.
-    credential_cooldown: AtomicBool,
     /// The provider does not provision this deployment at all: it stays
     /// parked until a config reload replaces this `DeploymentLimits`.
     not_provisioned: AtomicBool,
@@ -221,9 +220,9 @@ impl DeploymentLimits {
     pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
         Self {
             baseline: Instant::now(),
-            cooldown_until_ns: AtomicU64::new(0),
+            deployment_cooldown_until_ns: AtomicU64::new(0),
+            credential_cooldown_until_ns: AtomicU64::new(0),
             admission: Mutex::new(()),
-            credential_cooldown: AtomicBool::new(false),
             not_provisioned: AtomicBool::new(false),
             concurrent: spec.concurrent,
             inflight: AtomicU32::new(0),
@@ -263,6 +262,24 @@ impl DeploymentLimits {
         self.cool_down_with_scope(wait, true)
     }
 
+    /// Cools down after a quota refusal that belongs only to this deployment.
+    /// It uses the same authoritative-reset policy as credential quota, but the
+    /// cooldown scope remains deployment-local.
+    pub fn deployment_quota_limited(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+        quota_max: Duration,
+    ) -> Instant {
+        let backoff = self.strike_backoff(default);
+        let wait = match hint {
+            Some(reset) => reset.min(quota_max),
+            None => backoff.min(max),
+        };
+        self.cool_down_with_scope(wait, false)
+    }
+
     fn strike_backoff(&self, default: Duration) -> Duration {
         let counted = self.limit_strikes.load(Ordering::Relaxed);
         let strikes = if counted > 0 && self.cooldown_until(Instant::now()).is_some() {
@@ -295,14 +312,17 @@ impl DeploymentLimits {
     }
 
     pub fn cooldown_until(&self, now: Instant) -> Option<Instant> {
-        let reset =
-            self.baseline + Duration::from_nanos(self.cooldown_until_ns.load(Ordering::Relaxed));
+        self.scoped_cooldown_until(&self.deployment_cooldown_until_ns, now)
+            .max(self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now))
+    }
+
+    fn scoped_cooldown_until(&self, counter: &AtomicU64, now: Instant) -> Option<Instant> {
+        let reset = self.baseline + Duration::from_nanos(counter.load(Ordering::Relaxed));
         (reset > now).then_some(reset)
     }
 
     pub fn quota_cooldown_until(&self, now: Instant) -> Option<Instant> {
-        self.cooldown_until(now)
-            .filter(|_| self.credential_cooldown.load(Ordering::Relaxed))
+        self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now)
     }
 
     pub fn cool_down(&self, wait: Duration) -> Instant {
@@ -318,25 +338,25 @@ impl DeploymentLimits {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
         let offset = self.baseline.elapsed() + wait;
         let offset_ns = offset.as_nanos().min(u64::MAX as u128) as u64;
-        let previous = self
-            .cooldown_until_ns
-            .fetch_max(offset_ns, Ordering::Relaxed);
-        if offset_ns > previous {
-            self.credential_cooldown
-                .store(credential, Ordering::Relaxed);
-        }
+        let counter = if credential {
+            &self.credential_cooldown_until_ns
+        } else {
+            &self.deployment_cooldown_until_ns
+        };
+        let previous = counter.fetch_max(offset_ns, Ordering::Relaxed);
         self.baseline + Duration::from_nanos(offset_ns.max(previous))
     }
 
-    /// Whether the active cooldown is a credential-shared quota reset
-    /// (`"credential"`) or only this deployment's (`"deployment"`).
+    /// Whether the active cooldown includes a credential-shared quota reset
+    /// (`"credential"`) or only this deployment's (`"deployment"`). When both
+    /// windows overlap, credential scope is the operationally stronger signal
+    /// until it expires; the remaining deployment window is reported afterward.
     pub fn cooldown_scope(&self, now: Instant) -> Option<&'static str> {
-        self.cooldown_until(now)?;
-        Some(if self.credential_cooldown.load(Ordering::Relaxed) {
-            "credential"
-        } else {
-            "deployment"
-        })
+        if self.quota_cooldown_until(now).is_some() {
+            return Some("credential");
+        }
+        self.scoped_cooldown_until(&self.deployment_cooldown_until_ns, now)
+            .map(|_| "deployment")
     }
 
     pub fn mark_not_provisioned(&self) {
@@ -991,6 +1011,62 @@ mod tests {
         assert_eq!(before.cooldown_scope(now + Duration::from_secs(601)), None);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn credential_scope_survives_credential_then_deployment_overlap() {
+        let start = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.cool_down_credential(Duration::from_secs(60));
+        limits.cool_down(Duration::from_secs(120));
+
+        assert_eq!(
+            limits.cooldown_until(start),
+            Some(start + Duration::from_secs(120))
+        );
+        assert_eq!(
+            limits.quota_cooldown_until(start),
+            Some(start + Duration::from_secs(60)),
+            "the overlapping deployment cooldown must not erase the credential window"
+        );
+        assert_eq!(limits.cooldown_scope(start), Some("credential"));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let now = Instant::now();
+        assert_eq!(limits.quota_cooldown_until(now), None);
+        assert_eq!(limits.cooldown_scope(now), Some("deployment"));
+        assert_eq!(
+            limits.cooldown_until(now),
+            Some(start + Duration::from_secs(120))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credential_scope_survives_deployment_then_credential_overlap() {
+        let start = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.cool_down(Duration::from_secs(120));
+        limits.cool_down_credential(Duration::from_secs(60));
+
+        assert_eq!(
+            limits.cooldown_until(start),
+            Some(start + Duration::from_secs(120))
+        );
+        assert_eq!(
+            limits.quota_cooldown_until(start),
+            Some(start + Duration::from_secs(60)),
+            "a shorter credential window still has credential scope"
+        );
+        assert_eq!(limits.cooldown_scope(start), Some("credential"));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let now = Instant::now();
+        assert_eq!(limits.quota_cooldown_until(now), None);
+        assert_eq!(limits.cooldown_scope(now), Some("deployment"));
+        assert_eq!(
+            limits.cooldown_until(now),
+            Some(start + Duration::from_secs(120))
+        );
+    }
+
     #[test]
     fn stream_permit_releases_concurrency_on_drop() {
         let limits = Arc::new(DeploymentLimits::new(QuotaSpec {
@@ -1035,25 +1111,39 @@ mod tests {
         near(wait(&limits, None), default);
         // A concurrent 429 that lands during the cooldown does not escalate it.
         near(wait(&limits, None), default);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(wait(&limits, None), 2 * default);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(wait(&limits, None), 4 * default);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(wait(&limits, None), max);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(
             wait(&limits, Some(Duration::from_millis(300))),
             Duration::from_millis(300),
         );
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         limits.succeeded();
         near(wait(&limits, None), default);
         for _ in 0..40 {
-            limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+            limits
+                .deployment_cooldown_until_ns
+                .store(0, Ordering::Relaxed);
             limits.limited(None, Duration::from_millis(1), Duration::from_secs(3_600));
         }
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(
             wait_with(
                 &limits,

@@ -18,6 +18,7 @@ async fn deepai_code_lane_sends_api_key_and_lane_version_and_forwards_openai_cha
             assert_eq!(headers["x-deepai-code-theos"], "7");
             assert!(!headers.contains_key(header::AUTHORIZATION));
             assert_eq!(body["model"], "claude-haiku-5-5");
+            assert!(body.get("seed").is_none());
             Json(json!({
                 "id": "gen-1",
                 "object": "chat.completion",
@@ -54,6 +55,7 @@ credential = "deepai-code"
 base_url = "{base}/deepai_code"
 upstream_model = "claude-haiku-5-5"
 headers = {{ x-deepai-code-theos = "7" }}
+strip_request_fields = ["seed"]
 "#,
         secret = secret.display(),
         base = upstream.url()
@@ -70,7 +72,7 @@ headers = {{ x-deepai-code-theos = "7" }}
         .header(header::AUTHORIZATION, "Bearer synthetic-deepai-code")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(
-            json!({"model":"claude-haiku-5-5","messages":[{"role":"user","content":"hello"}]})
+            json!({"model":"claude-haiku-5-5","messages":[{"role":"user","content":"hello"}],"seed":42})
                 .to_string(),
         )))
         .unwrap();

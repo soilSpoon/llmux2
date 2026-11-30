@@ -186,10 +186,12 @@ THEN the gateway SHALL send the credential as `Api-Key`, never as
 Authorization, and SHALL forward the deployment's configured
 `x-deepai-code-theos` header unchanged, because the lane refuses a request
 without it.
-AND a `403` whose code or type is `theos_exhausted` or `theos_insufficient`
-SHALL be classified as a spent quota rather than an unusable credential, while
-`social_login_required` and `machine_required` SHALL remain credential
-refusals.
+AND a `403` whose code or type is `theos_exhausted` SHALL be classified as a
+spent credential quota rather than an unusable credential, while
+`theos_insufficient` SHALL be classified as deployment-scoped quota exhaustion.
+When the error carries the lane's RFC3339 `refresh_at`, that timestamp SHALL be
+the reset hint. `social_login_required` and `machine_required` SHALL remain
+credential refusals.
 
 #### Scenario: DeepAI text response
 
@@ -748,8 +750,9 @@ without a User-Agent with HTTP 403.
 
 WHEN an `openai_compat` upstream answers 403 with an HTML body
 THEN it is classified as a transient server error and the credential stays
-enabled; a 403 with a JSON or plain body remains a non-refreshable auth failure
-and a 401 remains refreshable.
+enabled; a JSON 403 whose code or type is `rate_limit_exceeded` is a transient
+rate limit with any retry hint, other 403 JSON or plain bodies remain
+non-refreshable auth failures, and a 401 remains refreshable.
 
 #### Scenario: Nous login keeps polling through transient portal responses
 

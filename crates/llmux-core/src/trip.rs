@@ -362,4 +362,31 @@ mod tests {
         trip.observe(&disabled, Some(&ordinary), false, None);
         assert!(!trip.is_tripped() && !disabled.load(Ordering::Relaxed));
     }
+
+    #[test]
+    fn deployment_quota_insufficiency_does_not_count_toward_account_trip() {
+        let (trip, disabled) = (account(), AtomicBool::new(false));
+        let insufficient = UpstreamError::DeploymentQuotaExhausted { reset_at: None };
+        for attempt in 1..=3 {
+            assert!(
+                !trip.observe(&disabled, Some(&insufficient), false, None),
+                "deployment-scoped refusal {attempt} must not park the account"
+            );
+        }
+        assert!(!trip.is_tripped());
+        assert!(!disabled.load(Ordering::Relaxed));
+
+        for account_wide in [
+            UpstreamError::RateLimited { retry_after: None },
+            UpstreamError::QuotaExhausted { reset_at: None },
+        ] {
+            let (trip, disabled) = (account(), AtomicBool::new(false));
+            assert!(!trip.observe(&disabled, Some(&account_wide), false, None));
+            assert!(!trip.observe(&disabled, Some(&account_wide), false, None));
+            assert!(
+                trip.observe(&disabled, Some(&account_wide), false, None),
+                "account-wide rate/quota signals still count toward the trip"
+            );
+        }
+    }
 }
