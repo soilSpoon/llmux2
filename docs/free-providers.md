@@ -73,8 +73,9 @@ guard rather than a verified entitlement.
 Caveats that decide whether you can send real prompts to each one:
 
 - **XPLabs / Experiential** publishes a free-core allowance, not a short promotion
-  [XE1]. The example keeps the account below the published daily ceiling because
-  requests beyond it can continue on credits and become billed. Input TPM is used
+  [XE1]. The example uses the provider's `<slug>:free` spelling as the hard
+  no-credit backstop and still keeps the account below the published daily
+  ceiling because local token accounting is estimate-based. Input TPM is used
   as a conservative total-token proxy. Retention and resale terms are
   **unverified**. Because Free core is not a `:free` promotion, the example uses
   normal slugs; `:free` is the free-only spelling for promotional lanes. Clef is
