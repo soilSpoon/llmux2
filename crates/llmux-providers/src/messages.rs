@@ -154,6 +154,7 @@ impl MessageUsage {
             .or_else(|| previous.and_then(|usage| usage.cache_read_input_tokens));
         let cache_creation_input_tokens = value["cache_creation_input_tokens"]
             .as_u64()
+            .or_else(|| value["prompt_tokens_details"]["cache_write_tokens"].as_u64())
             .or_else(|| previous.and_then(|usage| usage.cache_creation_input_tokens));
         let anthropic_input = value.get("cache_read_input_tokens").is_some()
             || value.get("cache_creation_input_tokens").is_some()
@@ -378,6 +379,45 @@ pub(crate) fn stream(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test]
+    async fn messages_conversion_maps_openrouter_cache_write_tokens() {
+        for (upstream, expected) in [
+            (
+                json!({"prompt_tokens":4081,"completion_tokens":5,
+                    "prompt_tokens_details":{"cache_write_tokens":3840}}),
+                json!({"input_tokens":241,"output_tokens":5,"cache_creation_input_tokens":3840}),
+            ),
+            (
+                json!({"prompt_tokens":4081,"completion_tokens":5,"cache_creation_input_tokens":0,
+                    "prompt_tokens_details":{"cache_write_tokens":3840}}),
+                json!({"input_tokens":4081,"output_tokens":5,"cache_creation_input_tokens":0}),
+            ),
+        ] {
+            let chat = json!({"id":"chat","model":"model","choices":[
+                {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
+            assert_eq!(
+                complete_chat(&chat).unwrap()["usage"],
+                expected,
+                "JSON usage"
+            );
+
+            let input = [
+                json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+                json!({"choices":[],"usage":upstream}).to_string(),
+                "[DONE]".into(),
+            ];
+            let events: Vec<_> = super::stream(Box::pin(stream::iter(
+                input
+                    .into_iter()
+                    .map(|data| Ok(SseEvent { event: None, data })),
+            )))
+            .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+            .collect()
+            .await;
+            assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+        }
+    }
 
     #[tokio::test]
     async fn messages_stream_retains_cache_counts_omitted_by_later_usage() {
