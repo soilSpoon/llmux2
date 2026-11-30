@@ -484,6 +484,10 @@ supply = "{supply}"
         ("muse-spark-1.2-12345", "muse-spark-1.3-12345"),
         ("muse-spark-1.2-preview", "muse-spark-1.3-preview"),
         ("muse-spark-1.2-instruct", "muse-spark-1.3-instruct"),
+        ("muse-spark-v1.2", "muse-spark-k1.3"),
+        ("muse-spark-1.2", "muse-spark-v1.3"),
+        ("muse-spark-beta1.2", "muse-spark-beta1.3"),
+        ("muse-spark-rc1.2", "muse-spark-rc1.3"),
     ] {
         let error = parse_upgrade(request, supply)
             .err()

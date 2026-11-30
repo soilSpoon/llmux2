@@ -457,3 +457,176 @@ max_context = 32000
     response.into_body().collect().await.unwrap();
     assert_eq!(*seen.lock().unwrap(), ["/large/chat/completions"]);
 }
+
+// 2026-11-30 review: an owned-subscription upgrade must not outrank an exact
+// billed deployment.
+#[tokio::test]
+async fn owned_subscription_upgrade_waits_behind_a_billed_exact_leg() {
+    use axum::extract::OriginalUri;
+    async fn limited(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        OriginalUri(uri): OriginalUri,
+        Json(_body): Json<Value>,
+    ) -> impl IntoResponse {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":{"message":"synthetic capacity"}})),
+        )
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = TestServer::start(
+        Router::new()
+            .fallback(post(limited))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "exact-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/exact-billed"
+upstream_model = "muse-spark-1.2"
+billing = "billed"
+priority = 5
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "upgrade-owned"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/upgrade-owned"
+upstream_model = "muse-spark-1.3"
+billing = "owned_subscription"
+priority = -10
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        dir = dir.path().display(),
+        url = upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "/exact-billed/chat/completions",
+            "/upgrade-owned/chat/completions",
+        ]
+    );
+}
+
+// 2026-11-30 review: the deferred stream log must keep both model names.
+#[tokio::test]
+async fn streamed_upgrade_logs_requested_and_supplied_model() {
+    async fn sse(Json(body): Json<Value>) -> impl IntoResponse {
+        assert_eq!(body["model"], "muse-spark-1.3");
+        (
+            [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+            .into_response()
+    }
+    let upstream = TestServer::start(Router::new().route("/v1/chat/completions", post(sse)))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    let log_path = dir.path().join("requests.jsonl");
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+request_log = "{log}"
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "upgrade"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        dir = dir.path().display(),
+        log = log_path.display(),
+        url = upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":"muse-spark-1.2","stream":true,"messages":[{"role":"user","content":"hi"}]})
+                        .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    let mut rows: Vec<Value> = Vec::new();
+    for _ in 0..100 {
+        rows = fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["model"], "muse-spark-1.2");
+    assert_eq!(rows[0]["upstream_model"], "muse-spark-1.3");
+}
