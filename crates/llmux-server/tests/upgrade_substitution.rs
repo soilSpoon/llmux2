@@ -484,10 +484,18 @@ async fn owned_subscription_upgrade_waits_behind_a_billed_exact_leg() {
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    fs::write(dir.path().join("ag"), "synthetic-upstream").unwrap();
     let config = format!(
         r#"
 [server]
 client_keys = ["file:{dir}/client"]
+[[credentials]]
+id = "ag"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{dir}/ag"
+[[subscription_guards]]
+credential = "ag"
 [[models]]
 name = "muse-spark-1.2"
 [[models.deployments]]
@@ -502,8 +510,7 @@ priority = 5
 name = "muse-spark-1.3"
 [[models.deployments]]
 id = "upgrade-owned"
-auth = "none"
-provider = "openai_compat"
+credential = "ag"
 base_url = "{url}/upgrade-owned"
 upstream_model = "muse-spark-1.3"
 billing = "owned_subscription"
