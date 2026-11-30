@@ -1727,7 +1727,9 @@ impl Executor {
                                 rate_limited(billing, &limits, &key_peers, *retry_after, cooldown);
                             }
                             UpstreamError::DeploymentQuotaExhausted { reset_at } => {
-                                cool_deployment(&limits, *reset_at, cooldown.0, cooldown.1, cooldown.2);
+                                cool_deployment(
+                                    &limits, *reset_at, cooldown.0, cooldown.1, cooldown.2,
+                                );
                             }
                             UpstreamError::QuotaExhausted { reset_at } => {
                                 cool_credential(
