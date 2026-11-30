@@ -393,6 +393,50 @@ fn regenerated_deployment_expiry_is_an_intentional_stop() {
     }));
 }
 
+fn trusted_with_base_url(base_url: &str) -> String {
+    trusted_single(false, None).replace("https://deepai.example/v1", base_url)
+}
+
+#[test]
+fn direct_anthropic_host_case_spellings_are_not_resurrected() {
+    for (name, base_url) in [
+        ("lowercase", "https://api.anthropic.com/v1"),
+        ("uppercase", "https://API.ANTHROPIC.COM/v1"),
+        ("mixed-case", "https://Api.Anthropic.Com/v1"),
+        ("trailing-dot", "https://api.anthropic.com./v1"),
+        ("uppercase-trailing-dot", "https://API.ANTHROPIC.COM./v1"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = write(dir.path(), "trusted.toml", &trusted_with_base_url(base_url));
+        let output_path = dir.path().join("out.toml");
+        let output = run_import(dir.path(), &trusted, &output_path, &[]);
+        assert_success(&output);
+        let inventory = ConfigInventory::load(&output_path).unwrap();
+        assert!(
+            model(&inventory, "claude-haiku-5.5").is_none(),
+            "{name}: direct Anthropic host spelling reactivated"
+        );
+    }
+}
+
+#[test]
+fn anthropic_host_lookalike_is_not_overblocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        &trusted_with_base_url("https://api.anthropic.com.evil.example/v1"),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(
+        model(&inventory, "claude-haiku-5.5").is_some(),
+        "unrelated lookalike host was blocked"
+    );
+}
+
 #[test]
 fn cross_version_antigravity_and_direct_anthropic_routes_are_not_resurrected() {
     let cross_version = trusted_single(false, None).replace(

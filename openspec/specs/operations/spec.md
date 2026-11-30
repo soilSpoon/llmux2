@@ -568,7 +568,11 @@ needed by those deployments before validation. Eligibility is config-structural:
 deployment is unexpired and its credential is not config-disabled. The
 importer SHALL NOT mix model versions, resurrect Antigravity or direct
 Anthropic-provider routes, reactivate user-approved interruptions or names in
-`--exclude-models`, or copy credential values (secret references only). An
+`--exclude-models`, or copy credential values (secret references only). The
+direct-Anthropic host check SHALL parse the URL host and compare the exact
+canonical host case-insensitively, with a trailing root dot treated as the
+same host; lookalike suffix hosts SHALL NOT be blocked merely for containing
+the Anthropic host as a substring. An
 agent credential whose environment contains literal values SHALL fail closed
 rather than copy those values; disabled completion SHALL copy only fields
 structurally required for the credential kind, not optional policy,

@@ -611,7 +611,10 @@ importer reconstructs the model shell and aliases, then attaches that
 deployment with the credential and shared-quota rows it needs. Only secret references are copied. Cross-version
 routes, Antigravity, direct Anthropic-provider routes, config-disabled or
 expired paths, user-approved interruptions, and `--exclude-models` names are
-not restored. Existing credentials must keep the same authentication identity
+not restored. Direct Anthropic detection parses the URL host and compares the
+exact canonical host case-insensitively, treating a trailing root dot as the
+same host without blocking unrelated lookalike suffixes. Existing credentials
+must keep the same authentication identity
 unless explicitly disabled. For ACP agents that identity includes `command`,
 `args`, `env`, `cwd`, `home`, and `auth_method`, because the home directory
 locates the child CLI's config/credentials and the other fields can change

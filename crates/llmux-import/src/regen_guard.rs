@@ -72,8 +72,18 @@ fn credential_rows(value: &Value) -> HashMap<&str, &Value> {
         .collect()
 }
 
+fn direct_anthropic_host(base_url: &str) -> bool {
+    let Ok(uri) = base_url.parse::<http::Uri>() else {
+        return false;
+    };
+    uri.host().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("api.anthropic.com")
+    })
+}
+
 fn forbidden_resurrection(provider: &str, base_url: &str) -> bool {
-    matches!(provider, "anthropic" | "antigravity") || base_url.contains("://api.anthropic.com")
+    matches!(provider, "anthropic" | "antigravity") || direct_anthropic_host(base_url)
 }
 
 fn unexpired(stamp: Option<&str>, now: SystemTime) -> bool {
