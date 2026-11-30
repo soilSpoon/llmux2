@@ -159,7 +159,7 @@ async fn free_exact_then_free_upgrade_then_billed_exact_then_billed_upgrade() {
     let config = format!(
         r#"
 [server]
-client_keys = ["file:{dir_path}/client"]
+client_keys = ["file:{dir}/client"]
 [[models]]
 name = "muse-spark-1.2"
 [[models.deployments]]
@@ -344,8 +344,8 @@ async fn upgrade_supply_context_limit_is_reported_and_roomier_supply_serves() {
             json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
         )
     }
-    fn config(dir: &std::path::Path, legs: &str) -> String {
-        fs::write(dir.join("client"), "synthetic-client").unwrap();
+    fn config(root: &std::path::Path, legs: &str) -> String {
+        fs::write(root.join("client"), "synthetic-client").unwrap();
         format!(
             r#"
 [server]
@@ -359,7 +359,7 @@ name = "muse-spark-1.3"
 request = "muse-spark-1.2"
 supply = "muse-spark-1.3"
 "#,
-            dir_path = dir.display()
+            dir = root.display()
         )
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
