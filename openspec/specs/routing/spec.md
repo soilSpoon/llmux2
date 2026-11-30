@@ -169,18 +169,29 @@ or SKU change, Claude tier substitution (including `sonnet-4.5` →
 unclear extra numeric tokens, namespace/tag-shaped names, changed packaging or
 preview tokens, and a version shape other than the same two numeric components.
 Validation SHALL also reject the pair when the requested model supports
-streaming and the supply model does not. The approval is never inferred from
-ascending names, benchmark claims, response-contract assumptions, or already
-deployed legs.
+streaming and the supply model does not, and when the request model's
+`allowed_keys` is not a subset of the supply model's `allowed_keys` (an
+unrestricted request model with a restricted supply model SHALL also be
+rejected). Every `allowed_keys` boundary is therefore preserved for routing,
+listing, admission and context checks: a key allowed only on the request model
+never reaches capacity the supply model restricts. The approval is never
+inferred from ascending names, benchmark claims, response-contract assumptions,
+or already deployed legs. Neither side may carry an all-digit token outside
+the two version components (`-128`, `-12345`) or a packaging token
+(`preview`, `instruct`, `fp8`, `turbo`, `versatile`, `beta`, `alpha`, `rc`,
+`latest`, `experimental`).
 
-Exact same-version deployments SHALL be considered before upgrade supply
-deployments regardless of configured priority; within each class normal
-priority ordering applies. A same-version leg that is unavailable is skipped
-by the normal eligibility rules, after which upgrade supply may serve. Upgrade
-supply SHALL count as an offered leg for model discovery and free-only
-admission, while the request log SHALL keep the client-requested canonical
-`model` separate from the provider-native `upstream_model` of the serving leg.
-The substitution is one hop only and SHALL NOT be transitive.
+Candidates SHALL be ranked free same-version, free higher-version supply,
+billed same-version, billed higher-version supply; within each class normal
+priority ordering applies and only legs eligible under `billing`, owner and
+`free_only` rules take part. A configuration without `[[model_upgrades]]` SHALL
+keep its previous ordering exactly, including the free-only `billed_allow`
+exception. A same-version leg that is unavailable is skipped by the normal
+eligibility rules, after which upgrade supply may serve. Upgrade supply SHALL
+count as an offered leg for model discovery and free-only admission, while the
+request log SHALL keep the client-requested canonical `model` separate from the
+provider-native `upstream_model` of the serving leg. The substitution is one
+hop only and SHALL NOT be transitive.
 
 #### Scenario: Only the explicit muse upgrade is accepted
 
@@ -188,13 +199,21 @@ WHEN config contains `[[model_upgrades]]` with `request = "muse-spark-1.2"`
 and `supply = "muse-spark-1.3"` and both canonical models exist
 THEN validation accepts the pair.
 
-#### Scenario: Exact supply is preferred
+#### Scenario: Candidate classes rank free before billed
 
-WHEN `muse-spark-1.2` has an eligible same-version deployment and an explicit
-`muse-spark-1.3` supply
-THEN a request for `muse-spark-1.2` tries the same-version deployment first
-AND the higher-version deployment is considered only after same-version
-candidates are skipped or fail according to normal routing rules.
+WHEN `muse-spark-1.2` has an eligible free same-version deployment, an
+eligible billed same-version deployment, and an explicit `muse-spark-1.3`
+supply with one free and one billed deployment
+THEN the request tries free same-version, then free upgrade supply, then
+billed same-version, then billed upgrade supply
+AND a same-version leg that is unavailable is skipped by the normal
+eligibility rules.
+
+#### Scenario: Restricted supply keeps its key boundary
+
+WHEN the supply model lists `allowed_keys` that do not cover every key of the
+request model, or the request model is unrestricted
+THEN validation rejects the pair as a model upgrade error.
 
 #### Scenario: Forbidden upgrade shapes rejected
 

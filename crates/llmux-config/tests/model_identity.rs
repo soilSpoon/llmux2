@@ -567,12 +567,11 @@ supply = "muse-spark-1.3"
 fn explicit_upgrade_requires_the_supply_allowed_keys_to_cover_the_request() {
     assert!(parse_upgrade_with_keys(Some(&["A"]), Some(&["A", "B"])).is_ok());
     assert!(parse_upgrade_with_keys(Some(&["A"]), None).is_ok());
-    let cases: [(Option<&[&str]>, Option<&[&str]>); 3] = [
-        (Some(&["A"]), Some(&["B"])),
-        (Some(&["A", "B"]), Some(&["A"])),
-        (None, Some(&["A"])),
-    ];
-    for (request, supply) in cases {
+    for (request, supply) in [
+        (Some(&["A"][..]), Some(&["B"][..])),
+        (Some(&["A", "B"][..]), Some(&["A"][..])),
+        (None, Some(&["A"][..])),
+    ] {
         let error = parse_upgrade_with_keys(request, supply)
             .err()
             .unwrap_or_else(|| panic!("{request:?} -> {supply:?} must be rejected"));

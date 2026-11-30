@@ -1037,7 +1037,7 @@ impl Executor {
                 // free-only (truncating would not make either usable).
                 if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
-                    || (dep.billing == Billing::Billed && !billing_eligible(dep.billing))
+                    || !billing_eligible(dep.billing)
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -1099,9 +1099,19 @@ impl Executor {
                 let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
+                    // An upgrade pair ranks the four candidate classes as
+                    // free exact, free upgrade, billed exact, billed upgrade.
+                    // Without an upgrade pair the previous ordering is kept
+                    // exactly: billed is the free-only `billed_allow`
+                    // exception and the exact flag is constant.
+                    let billed = if has_upgrades {
+                        dep.billing == Billing::Billed
+                    } else {
+                        billed_allowed && dep.billing == Billing::Billed
+                    };
                     (
-                        if exact.contains(&idx) { 0 } else { 1 },
-                        billed_allowed && dep.billing == Billing::Billed,
+                        billed,
+                        has_upgrades && !exact.contains(&idx),
                         effective_priority(dep, now),
                     )
                 };

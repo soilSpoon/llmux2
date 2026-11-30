@@ -1578,6 +1578,29 @@ impl RawConfig {
                     conflict.reason()
                 )));
             }
+            match (
+                model_allowed_keys.get(&request_idx),
+                model_allowed_keys.get(&supply_idx),
+            ) {
+                (_, None) => {}
+                (None, Some(_)) => {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} rejected: the request model is unrestricted but the supply model restricts allowed_keys",
+                        upgrade.request, upgrade.supply
+                    )));
+                }
+                (Some(request_keys), Some(supply_keys)) => {
+                    if !request_keys
+                        .iter()
+                        .all(|key| supply_keys.iter().any(|supply_key| supply_key == key))
+                    {
+                        return Err(invalid(&format!(
+                            "model upgrade {} -> {} rejected: request allowed_keys must be a subset of the supply model's allowed_keys",
+                            upgrade.request, upgrade.supply
+                        )));
+                    }
+                }
+            }
             if canonical_models[request_idx].capabilities.stream
                 && !canonical_models[supply_idx].capabilities.stream
             {
