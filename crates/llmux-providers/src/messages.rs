@@ -207,7 +207,7 @@ impl MessageUsage {
         })
     }
 
-    fn to_json(&self) -> Value {
+    fn to_delta_json(&self) -> Value {
         let mut usage = json!({"input_tokens":self.tokens.input_tokens,"output_tokens":self.tokens.output_tokens});
         if let Some(read) = self.cache_read_input_tokens {
             usage["cache_read_input_tokens"] = json!(read);
@@ -215,6 +215,11 @@ impl MessageUsage {
         if let Some(created) = self.cache_creation_input_tokens {
             usage["cache_creation_input_tokens"] = json!(created);
         }
+        usage
+    }
+
+    fn to_json(&self) -> Value {
+        let mut usage = self.to_delta_json();
         if let Some(details) = &self.cache_creation {
             usage["cache_creation"] = details.clone();
         }
@@ -326,7 +331,7 @@ pub(crate) fn stream(
                     yield block_stop(index);
                 }
                 yield event("message_delta", json!({"delta":{"stop_reason":finish,"stop_sequence":null},
-                    "usage":usage.to_json()}));
+                    "usage":usage.to_delta_json()}));
                 yield event("message_stop", json!({}));
                 return;
             }
@@ -549,7 +554,16 @@ mod tests {
             .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
             .collect()
             .await;
-            assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+            let mut expected_delta = expected.clone();
+            expected_delta
+                .as_object_mut()
+                .unwrap()
+                .remove("cache_creation");
+            assert_eq!(
+                events[events.len() - 2]["usage"],
+                expected_delta,
+                "SSE usage"
+            );
         }
     }
 
@@ -568,7 +582,8 @@ mod tests {
         );
 
         let input = [
-            json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+            json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],
+                "usage":upstream}).to_string(),
             json!({"choices":[],"usage":expected}).to_string(),
             "[DONE]".into(),
         ];
@@ -580,7 +595,17 @@ mod tests {
         .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
         .collect()
         .await;
-        assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+        assert_eq!(events[0]["message"]["usage"], expected, "SSE start usage");
+        let mut expected_delta = expected;
+        expected_delta
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_creation");
+        assert_eq!(
+            events[events.len() - 2]["usage"],
+            expected_delta,
+            "SSE usage"
+        );
     }
 
     #[tokio::test]

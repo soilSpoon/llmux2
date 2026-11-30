@@ -532,9 +532,11 @@ for `reasoning.effort` unless the enclosing object becomes empty.
 ### Requirement: Chat Completions cache usage translated to Anthropic Messages
 
 When converting Chat Completions responses into Anthropic Messages, the
-gateway SHALL preserve upstream `cache_read_input_tokens`,
-`cache_creation_input_tokens`, and `cache_creation` when present. If the
-upstream does not provide `cache_read_input_tokens`, the gateway SHALL use the
+gateway SHALL preserve upstream `cache_read_input_tokens` and
+`cache_creation_input_tokens` when present. The `cache_creation` breakdown
+SHALL be preserved in the full message (including `message_start` if already
+known) and omitted from `message_delta.usage`. If the upstream does not
+provide `cache_read_input_tokens`, the gateway SHALL use the
 cached-token count from `prompt_tokens_details` or `input_tokens_details`.
 If the upstream does not provide `cache_creation_input_tokens`, the gateway
 SHALL use the cache-write count from `prompt_tokens_details` or
