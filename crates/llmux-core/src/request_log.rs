@@ -175,6 +175,7 @@ impl PendingStreamRecord {
             outcome: "routed",
             error_kind: None,
             last_upstream_error_kind: None,
+            build_error: None,
             candidate_selection: self.candidate_selection,
             quota_remaining: self.quota_remaining,
             usage,
@@ -296,6 +297,12 @@ pub struct RequestRecord<'a> {
     /// aggregate routing error hides it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_upstream_error_kind: Option<&'a str>,
+    /// Why the upstream request could not be built when `error_kind` is
+    /// `internal` and no leg was sent: a credential that could not produce
+    /// auth material, a malformed upstream URI, or a request the adapter
+    /// could not convert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_error: Option<&'a str>,
     /// Candidate-selection accounting for this request. Present once the
     /// router has resolved a model and entered candidate selection.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -428,6 +435,22 @@ pub fn error_kind(error: &GatewayError) -> &'static str {
     }
 }
 
+/// Why a deployment's request build failed, for `build_error` on the record.
+/// A build failure sends nothing upstream, so it leaves no leg and would
+/// otherwise be indistinguishable from a gateway bug under `internal`.
+pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
+    use llmux_types::BuildError as E;
+    match error {
+        E::UnsupportedFormat => "unsupported_format",
+        E::UnsupportedConversion => "unsupported_conversion",
+        E::ProviderContractViolation => "provider_contract_violation",
+        E::InvalidBody => "invalid_body",
+        E::InvalidRequest(_) => "invalid_request",
+        E::InvalidUri(_) => "invalid_uri",
+        E::InvalidAuth => "invalid_auth",
+    }
+}
+
 /// The same vocabulary for an upstream error seen mid-attempt.
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
@@ -498,6 +521,7 @@ mod tests {
                 outcome: "routed",
                 error_kind: None,
                 last_upstream_error_kind: None,
+                build_error: None,
                 candidate_selection: None,
                 usage: None,
                 quota_remaining: Some(QuotaRemaining {
@@ -568,6 +592,7 @@ mod tests {
             outcome: "error",
             error_kind: Some("rate_limited"),
             last_upstream_error_kind: None,
+            build_error: None,
             candidate_selection: None,
             usage: None,
             quota_remaining: None,
@@ -606,6 +631,7 @@ mod tests {
             outcome: "routed",
             error_kind: None,
             last_upstream_error_kind: None,
+            build_error: None,
             candidate_selection: None,
             usage: None,
             quota_remaining: None,

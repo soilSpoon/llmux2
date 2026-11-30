@@ -3959,6 +3959,7 @@ async fn request_log_omits_legs_when_the_build_never_sent() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["attempts"], 1);
     assert_eq!(lines[0]["error_kind"], "internal");
+    assert_eq!(lines[0]["build_error"], "invalid_auth");
     assert_eq!(lines[0]["legs"], serde_json::json!([]));
 }
 
