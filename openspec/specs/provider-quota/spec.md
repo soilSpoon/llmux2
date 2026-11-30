@@ -266,9 +266,12 @@ stop all traffic to it. On any deployment whose credential has a
   that appeared after load) SHALL hold for that executor's lifetime, because startup builds no usable credential source
   for an account tripped at load.
 - A soft trip SHALL follow the guard's `trip_429s`-th (default 3, positive)
-  rate-limit or quota answer within a sliding day: every deployment on the
-  credential SHALL be parked for one day, after which it reopens without an
-  operator, and the count SHALL restart.
+  rate-limit or credential/account-wide quota answer within a sliding day:
+  every deployment on the credential SHALL be parked for one day, after which
+  it reopens without an operator, and the count SHALL restart. A
+  deployment-scoped quota insufficiency SHALL NOT count toward the account
+  trip because it does not prove the credential or its sibling deployments
+  are exhausted.
 - Each trip SHALL write one line to stderr naming the credential and the
   reason, for host alerting.
 
@@ -279,9 +282,10 @@ stop all traffic to it. On any deployment whose credential has a
   the guard names a `trip_file`), and startup SHALL NOT contact the credential's
   OAuth token endpoint, so a revoked account cannot block the gateway.
 - Errors inside an already committed stream SHALL count the same way: a
-  rate-limit or quota failure toward the soft trip, a fatal auth answer or
-  account warning toward the hard trip. A fatal auth answer from a deployment
-  that has expired SHALL NOT trip the account, inside a stream or not.
+  rate-limit or credential/account-wide quota failure toward the soft trip, a
+  fatal auth answer or account warning toward the hard trip. A fatal auth
+  answer from a deployment that has expired SHALL NOT trip the account,
+  inside a stream or not.
 
 Config SHALL reject `trip_429s = 0` and an empty `trip_file`.
 
@@ -320,6 +324,14 @@ THEN the admin API answers 409 naming a reload or restart and no file.
 WHEN an owned subscription returns its third 429 within a day
 THEN every model on the credential is refused without an upstream call for a
 day, no trip file is written, and the account then serves again.
+
+#### Scenario: Deployment-scoped insufficiency is not an account trip
+
+WHEN an owned subscription repeatedly returns a quota refusal whose scope is
+only the requesting deployment
+THEN that deployment cools without counting those refusals toward `trip_429s`
+or parking the whole credential, while credential-wide rate-limit and quota
+answers still count.
 
 #### Scenario: A revoked tripped account does not block startup
 
