@@ -81,9 +81,10 @@ pub enum RemoteImages {
 pub struct KeyPolicy {
     pub models: Box<[String]>,
     pub blocked: Box<[String]>,
-    /// Free-only key: requests never route to billed legs, and `/v1/models`
-    /// advertises only models with at least one usable free leg.
+    /// Free-only key: billed legs are ineligible unless explicitly allowed.
     pub free_only: bool,
+    /// Exact requested model IDs that may use billed legs on a free-only key.
+    pub billed_allow: Box<[String]>,
     /// Opt-in that widens a free-only key to `owned_subscription` legs. Only
     /// valid together with `free_only`; probes and other keys never get it.
     pub owned_subscription: bool,
@@ -470,6 +471,7 @@ struct RawKeyPolicy {
     models: Option<Vec<String>>,
     blocked: Option<Vec<String>>,
     free_only: Option<bool>,
+    billed_allow: Option<Vec<String>>,
     owned_subscription: Option<bool>,
     traffic_class: Option<TrafficClass>,
 }
@@ -1723,12 +1725,26 @@ fn resolve_key_policies(
         let models = entry.models.unwrap_or_default();
         let blocked = entry.blocked.unwrap_or_default();
         let free_only = entry.free_only.unwrap_or(false);
+        let billed_allow = entry.billed_allow.unwrap_or_default();
         let owned_subscription = entry.owned_subscription.unwrap_or(false);
         // The opt-in only widens a free-only key; on any other key it would
         // be a no-op that hides a misconfiguration.
         if owned_subscription && !free_only {
             return Err(invalid(
                 "server.key_policies owned_subscription requires free_only = true",
+            ));
+        }
+        if !billed_allow.is_empty() && !free_only {
+            return Err(invalid(
+                "server.key_policies billed_allow requires free_only = true",
+            ));
+        }
+        if billed_allow
+            .iter()
+            .any(|id| id.is_empty() || id.contains(['*', '?']))
+        {
+            return Err(invalid(
+                "server.key_policies billed_allow requires nonempty exact model IDs, not globs",
             ));
         }
         if models.is_empty() && blocked.is_empty() && !free_only && entry.traffic_class.is_none() {
@@ -1748,6 +1764,7 @@ fn resolve_key_policies(
                 models: models.into(),
                 blocked: blocked.into(),
                 free_only,
+                billed_allow: billed_allow.into(),
                 owned_subscription,
                 traffic_class: entry.traffic_class,
             })

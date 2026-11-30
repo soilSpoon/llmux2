@@ -846,6 +846,18 @@ impl Executor {
         req: GatewayRequest,
         replay: Option<Arc<SpooledBody>>,
     ) -> Result<RoutedResponse, RoutedError> {
+        self.execute_attributed_with_billing(req, replay, false)
+            .await
+    }
+
+    /// Like `execute_attributed_with_replay`, with a model-specific billed
+    /// exception from the authenticated key policy.
+    pub async fn execute_attributed_with_billing(
+        &self,
+        req: GatewayRequest,
+        replay: Option<Arc<SpooledBody>>,
+        billed_allowed: bool,
+    ) -> Result<RoutedResponse, RoutedError> {
         let mut trace = RouteTrace::default();
         let started = Instant::now();
         let request_id = req.request_id.0.clone();
@@ -853,7 +865,7 @@ impl Executor {
         let client_key = req.client_key.clone();
         let image_count = req.image_count;
         let free_only = req.free_only;
-        let mut result = self.route(req, replay, &mut trace).await;
+        let mut result = self.route(req, replay, billed_allowed, &mut trace).await;
         // A middle-out context rejection is a probe: the server truncates and
         // retries under the same request ID, so logging it would double-count
         // one client request.
@@ -954,6 +966,7 @@ impl Executor {
         &self,
         req: GatewayRequest,
         replay: Option<Arc<SpooledBody>>,
+        billed_allowed: bool,
         trace: &mut RouteTrace,
     ) -> Result<RoutedResponse, GatewayError> {
         let model_idx = self
@@ -986,6 +999,10 @@ impl Executor {
         let check_context = needed > u64::from(order.min_context);
         let fits = |dep: &Deployment| !check_context || fits_context(dep, needed);
         let output_fits = |dep: &Deployment| fits_output(dep, req.stream, req.max_output_tokens);
+        let billing_eligible = |billing: Billing| {
+            (billing == Billing::Billed && billed_allowed)
+                || billing.eligible(req.free_only, req.owned_subscription)
+        };
         if check_context {
             let mut limit = None;
             for &idx in &model.deployments {
@@ -996,7 +1013,7 @@ impl Executor {
                 // free-only (truncating would not make either usable).
                 if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
-                    || (req.free_only && dep.billing == Billing::Billed)
+                    || (dep.billing == Billing::Billed && !billing_eligible(dep.billing))
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -1094,13 +1111,9 @@ impl Executor {
                 {
                     block_billed_after_terminal_quota = true;
                 }
-                // A free-only probe never routes to a billed leg, so a sweep
-                // cannot spend on paid or quota-capped legs — including billed
-                // fallback legs a dying free leg would otherwise fall through
-                // to. Skipping is not dead evidence: only an upstream's own
-                // model-not-found counts, so exhaustion stays a retryable 429.
-                // Owned-subscription legs open only to keys that opted in.
-                if !dep.billing.eligible(req.free_only, req.owned_subscription) {
+                // Skipping a leg for billing is not dead evidence: only an
+                // upstream's own model-not-found counts.
+                if !billing_eligible(dep.billing) {
                     trace.record_candidate_skip("free_only_billed");
                     continue;
                 }
@@ -1502,9 +1515,7 @@ impl Executor {
             .filter(|idx| !incompatible.contains(&index(**idx)))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[index(**idx)];
-                // Billed legs are never eligible under free_only, so they
-                // must not drive the retry delay either.
-                dep.billing.eligible(req.free_only, req.owned_subscription)
+                billing_eligible(dep.billing)
                     && fits(dep)
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)

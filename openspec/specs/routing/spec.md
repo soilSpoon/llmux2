@@ -375,10 +375,11 @@ AND does not route the request to a different model.
 
 ### Requirement: Adaptive free-leg advertising
 
-A client key whose `key_policies` entry sets `free_only = true` SHALL be
+A client key whose `key_policies` entry sets `free_only = true` SHALL, outside
+its `billed_allow` exceptions, be
 advertised a canonical model only while at least one usable free
 (non-billed) deployment exists for it, and SHALL never have a request routed
-to a billed leg — equivalent to `x-llmux-free-only: true` on every request.
+to a billed leg.
 A usable free deployment is non-fallback, zero-cost, able to serve OpenAI
 chat, and able to admit the shared minimum-cost OpenAI chat request when the
 list is built: its credential is not disabled, it is not expired or parked as
@@ -394,7 +395,7 @@ be recomputed automatically whenever deployment or runtime eligibility
 changes, never maintained by hand. Keys without the flag see every
 configured name their policy allows.
 
-Requests from such a key SHALL be admitted only for a requested name
+Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
 (canonical or alias, never the catch-all) with at least one free,
 non-fallback deployment that config keeps eligible — it has not expired, and
 its credential does not start disabled unless an admin override has
@@ -411,7 +412,7 @@ a config change once a free leg is usable again.
 
 #### Scenario: Billed-only model hidden from a free-only key
 
-WHEN every deployment of a model is billed
+WHEN every deployment of a model is billed and the key has no exception for it
 THEN a free-only key's `/v1/models` omits it and its requests get 404
 `model_not_found` without an upstream call.
 
@@ -439,6 +440,23 @@ WHEN a model's only free deployment cannot admit even a minimal request
 because its quota or cooldown is active
 THEN the model drops out of a free-only key's `/v1/models` list until that
 leg or another usable free leg can admit again.
+
+### Requirement: Billed-model exceptions for free-only keys
+
+An exact, case-sensitive requested name in a free-only key's `billed_allow`
+list SHALL be advertised and may route to billed legs when the name is
+configured and has a billed deployment. Aliases SHALL require separate list
+entries. The exception SHALL NOT override normal access rules or deployment
+eligibility checks, allow the catch-all to match an unknown name, or opt the
+key into owned-subscription legs. An explicit `x-llmux-free-only: true` SHALL
+disable the exception for that request, including model listing.
+
+#### Scenario: Only the explicitly listed billed name is admitted
+
+WHEN a free-only key lists a configured billed-only name in `billed_allow`
+THEN its `/v1/models` includes that name and a request may use its billed leg
+AND the key does not gain billed access through an unlisted alias or a
+request with `x-llmux-free-only: true`.
 
 ### Requirement: Owned subscription capacity behind free-only keys
 

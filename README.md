@@ -342,7 +342,7 @@ change routing or model access. Unclassified authenticated keys are logged as
 `unknown`.
 
 `free_only = true` makes a key free-only: every request behaves as if it sent
-`x-llmux-free-only: true` (billed legs are never eligible), and
+`x-llmux-free-only: true` unless the key has a billed exception for that model.
 `GET /v1/models` advertises only models with at least one usable free leg — a
 non-fallback deployment marked `billing = "free"` that could admit a minimal
 OpenAI chat request at that instant. Besides credential state, expiry,
@@ -353,6 +353,15 @@ drops from the list while its last free leg cannot currently admit, and returns 
 clears. The list is an admission snapshot, not a guarantee that a larger
 request or one needing unsupported conversion features will fit. A
 `free_only`-only entry needs no `models` or `blocked` lists.
+
+Set `billed_allow = ["model-id", "another-id"]` in a free-only key's
+`[[server.key_policies]]` entry to advertise a configured name with billed legs
+and allow those legs to serve it. Entries are exact, case-sensitive requested
+IDs, not globs; aliases must be listed separately. Unknown IDs do not open the
+catch-all, and the usual `models`, `blocked`, and global deny rules still apply.
+All other names keep the key's free-only behavior. An explicit
+`x-llmux-free-only: true` disables billed exceptions for that request. Remove
+`billed_allow` before rolling back to a binary that does not accept it.
 
 A subscription the operator owns but whose quota is scarce or personal can be
 marked `billing = "owned_subscription"` instead of `free`. Probes, sweeps, and

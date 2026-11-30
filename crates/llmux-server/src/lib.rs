@@ -360,6 +360,22 @@ fn owned_subscription_allowed(
     !header_free_only && key_policy.is_some_and(|p| p.owned_subscription)
 }
 
+fn billed_allowed(
+    config: &RuntimeConfig,
+    key_policy: Option<&llmux_config::KeyPolicy>,
+    model: &str,
+    header_free_only: bool,
+) -> bool {
+    !header_free_only
+        && key_policy.is_some_and(|p| p.billed_allow.iter().any(|id| id == model))
+        && config.model_names.get(model).is_some_and(|&index| {
+            config.models[index]
+                .deployments
+                .iter()
+                .any(|idx| config.deployments[idx.0 as usize].billing == Billing::Billed)
+        })
+}
+
 async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let active = state.active.load();
     // Bearer-only identity, same extraction as `authorized`.
@@ -414,7 +430,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         .into_iter()
         .filter(|&id| !policy::model_denied(deny, id))
         .filter(|&id| key_policy.is_none_or(|p| policy::allows_model(p, id)))
-        .filter(|&id| !free_only || has_usable_free_leg(id))
+        .filter(|&id| {
+            !free_only
+                || billed_allowed(&active.config, key_policy, id, header_free_only)
+                || has_usable_free_leg(id)
+        })
         .map(|id| {
             // `free` only when the model has at least one non-fallback leg and
             // every non-fallback leg is marked free; a missing marker is billed.
@@ -683,7 +703,9 @@ async fn route_request(
         .key_policies
         .get(client_key.index)
         .and_then(Option::as_ref);
-    let free_only = header_free_only || key_policy.is_some_and(|p| p.free_only);
+    let key_free_only = key_policy.is_some_and(|p| p.free_only);
+    let free_only = header_free_only || key_free_only;
+    let billed_allowed = billed_allowed(&active.config, key_policy, &model, header_free_only);
     let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
     if key_policy.is_some_and(|key_policy| !policy::allows_model(key_policy, &model)) {
         return error(
@@ -770,12 +792,11 @@ async fn route_request(
         }
     };
 
-    // A free-only key is offered only models with capacity it may use: a name
-    // with no free leg the config keeps eligible — or no owned-subscription leg
-    // when the key opted into them — is unknown to it, matching `/v1/models`,
-    // instead of a retryable 429 a buyer keeps sweeping. The refusal is still
-    // logged so unserved demand stays visible.
-    if key_policy.is_some_and(|p| p.free_only)
+    // Outside the key's billed exceptions, a name without eligible free or
+    // opted-in subscription capacity is unknown to a free-only key. The
+    // refusal is logged so unserved demand stays visible.
+    if key_free_only
+        && !billed_allowed
         && !active.config.has_structural_offered_leg(
             &model,
             SystemTime::now(),
@@ -793,9 +814,10 @@ async fn route_request(
     let mut dropped = 0;
     let mut result = active
         .executor
-        .execute_attributed_with_replay(
+        .execute_attributed_with_billing(
             request(inline_body.clone().unwrap_or_default(), prompt_bytes),
             replay.clone(),
+            billed_allowed,
         )
         .await;
     if let Err(RoutedError {
@@ -855,9 +877,10 @@ async fn route_request(
             };
             result = active
                 .executor
-                .execute_attributed_with_replay(
+                .execute_attributed_with_billing(
                     request(truncated_body, truncated_prompt_bytes),
                     truncated_replay,
+                    billed_allowed,
                 )
                 .await;
         }
