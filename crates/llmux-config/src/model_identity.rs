@@ -209,28 +209,17 @@ fn split_date_at(tokens: &[String], index: usize) -> bool {
         && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
 }
 
-/// Exact release-date snapshots after the version run. Compact MMDD and
-/// YYYYMMDD spellings compare as written; split `MM-DD` spellings normalize
-/// to MMDD so `r1-05-28` and `r1-0528` carry the same evidence. Other numeric
-/// tokens remain release metadata outside this conservative comparison.
+/// Exact release-date snapshot selectors after the version run. Compact MMDD
+/// spellings (`1017`, `0528`) and split `MM-DD` spellings carry the same
+/// evidence, so `r1-05-28` and `r1-0528` compare equal. Eight-digit revision
+/// pins (`20251001`) and other numeric tokens remain release metadata: an
+/// undated canonical alias may map to its dated upstream revision, while the
+/// MMDD selectors distinguish buyer-facing SKUs (`1017` vs `1028`/`0731`).
 fn snapshot_tokens(tokens: &[String]) -> BTreeSet<String> {
     let mut snapshots = BTreeSet::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = &tokens[index];
-        if is_year(token)
-            && index + 2 < tokens.len()
-            && valid_month_day(&tokens[index + 1], &tokens[index + 2])
-        {
-            snapshots.insert(format!(
-                "{}{}{}",
-                token,
-                tokens[index + 1],
-                tokens[index + 2]
-            ));
-            index += 3;
-            continue;
-        }
         if compact_snapshot(token) {
             snapshots.insert(token.clone());
             index += 1;
@@ -251,25 +240,7 @@ fn compact_snapshot(token: &str) -> bool {
     if !bytes.iter().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
-    if bytes.len() == 4 {
-        valid_month_day_bytes(bytes[0], bytes[1], bytes[2], bytes[3])
-    } else if bytes.len() == 8 {
-        valid_month_day_bytes(bytes[4], bytes[5], bytes[6], bytes[7])
-    } else {
-        false
-    }
-}
-
-fn valid_month_day_bytes(month_tens: u8, month_ones: u8, day_tens: u8, day_ones: u8) -> bool {
-    let month = (month_tens - b'0') * 10 + (month_ones - b'0');
-    let day = (day_tens - b'0') * 10 + (day_ones - b'0');
-    (1..=12).contains(&month) && (1..=31).contains(&day)
-}
-
-fn is_year(token: &str) -> bool {
-    token.len() == 4
-        && (token.starts_with("19") || token.starts_with("20"))
-        && token.bytes().all(|byte| byte.is_ascii_digit())
+    bytes.len() == 4 && valid_month_day_bytes(bytes[0], bytes[1], bytes[2], bytes[3])
 }
 
 fn valid_month_day(month: &str, day: &str) -> bool {
