@@ -402,6 +402,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_conversion_does_not_resubtract_anthropic_usage() {
+        let upstream = json!({"input_tokens":10,"output_tokens":6,
+            "cache_read_input_tokens":4,"cache_creation_input_tokens":3,
+            "cache_creation":{"ephemeral_5m_input_tokens":3}});
+        let expected = upstream.clone();
+        let chat = json!({"id":"chat","model":"model","choices":[
+            {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
+        assert_eq!(complete_chat(&chat).unwrap()["usage"], expected, "JSON usage");
+
+        let input = [
+            json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+            json!({"choices":[],"usage":expected}).to_string(),
+            "[DONE]".into(),
+        ];
+        let events: Vec<_> = super::stream(Box::pin(stream::iter(
+            input.into_iter().map(|data| Ok(SseEvent { event: None, data })),
+        )))
+        .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+        .collect()
+        .await;
+        assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+    }
+
+    #[tokio::test]
+    async fn messages_conversion_reads_responses_shaped_cache_usage() {
+        let upstream = json!({"input_tokens":60,"output_tokens":5,
+            "input_tokens_details":{"cached_tokens":40}});
+        let expected = json!({"input_tokens":20,"output_tokens":5,
+            "cache_read_input_tokens":40});
+        let chat = json!({"id":"chat","model":"model","choices":[
+            {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
+        assert_eq!(complete_chat(&chat).unwrap()["usage"], expected, "JSON usage");
+
+        let input = [
+            json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+            json!({"choices":[],"usage":upstream}).to_string(),
+            "[DONE]".into(),
+        ];
+        let events: Vec<_> = super::stream(Box::pin(stream::iter(
+            input.into_iter().map(|data| Ok(SseEvent { event: None, data })),
+        )))
+        .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+        .collect()
+        .await;
+        assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+    }
+
+    #[tokio::test]
+    async fn messages_conversion_keeps_partial_and_missing_cache_counts_distinct() {
+        for (upstream, expected) in [
+            (
+                json!({"prompt_tokens":60,"completion_tokens":5,"cache_creation_input_tokens":10}),
+                json!({"input_tokens":50,"output_tokens":5,"cache_creation_input_tokens":10}),
+            ),
+            (
+                json!({"prompt_tokens":60,"completion_tokens":5}),
+                json!({"input_tokens":60,"output_tokens":5}),
+            ),
+        ] {
+            let chat = json!({"id":"chat","model":"model","choices":[
+                {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
+            assert_eq!(complete_chat(&chat).unwrap()["usage"], expected, "JSON usage");
+        }
+    }
+
+    #[tokio::test]
     async fn messages_conversion_preserves_refusals() {
         let chat = json!({
             "id":"chat","model":"model","choices":[{"message":{"content":null,"refusal":"Cannot help."},"finish_reason":"stop"}]
