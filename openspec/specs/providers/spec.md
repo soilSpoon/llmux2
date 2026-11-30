@@ -545,10 +545,11 @@ Messages `input_tokens` SHALL count only uncached input, excluding reported
 cache reads and writes. OpenAI `prompt_tokens` is total input, so reported
 cache reads and writes SHALL be subtracted from it. An already Messages-shaped
 `input_tokens` accompanying Messages cache counters is already uncached and
-SHALL NOT be reduced again; a Responses-shaped `input_tokens` with
-`input_tokens_details` and no Messages cache counters is total input, so its
-reported cache reads and writes SHALL be subtracted. Missing cache counts
-SHALL remain absent unless already reported in an earlier frame of the same stream.
+SHALL NOT be reduced again; `input_tokens` with cache counts in
+`input_tokens_details` or `prompt_tokens_details` and no Messages cache
+fields is total input, so its reported cache reads and writes SHALL be
+subtracted. Missing cache counts SHALL remain absent unless already reported
+in an earlier frame of the same stream.
 Each usage frame SHALL update only the counts and breakdown it reports;
 omitted or null fields SHALL retain their last reported values. For
 total-input usage, the gateway SHALL calculate uncached input from the

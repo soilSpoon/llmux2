@@ -156,19 +156,19 @@ impl MessageUsage {
     fn merge(&mut self, value: &Value) {
         let native_read = value["cache_read_input_tokens"].as_u64();
         let native_write = value["cache_creation_input_tokens"].as_u64();
-        let responses_read = value["input_tokens_details"]["cached_tokens"].as_u64();
-        let responses_write = value["input_tokens_details"]["cache_write_tokens"].as_u64();
+        let detail_read = value["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64());
+        let detail_write = value["prompt_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| value["input_tokens_details"]["cache_write_tokens"].as_u64());
         let breakdown = value
             .get("cache_creation")
             .filter(|details| details.is_object());
 
-        self.cache_read_input_tokens = native_read
-            .or_else(|| value["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .or(responses_read)
-            .or(self.cache_read_input_tokens);
+        self.cache_read_input_tokens = native_read.or(detail_read).or(self.cache_read_input_tokens);
         self.cache_creation_input_tokens = native_write
-            .or_else(|| value["prompt_tokens_details"]["cache_write_tokens"].as_u64())
-            .or(responses_write)
+            .or(detail_write)
             .or(self.cache_creation_input_tokens);
         if let Some(details) = breakdown {
             self.cache_creation = Some(details.clone());
@@ -183,7 +183,7 @@ impl MessageUsage {
             if input.is_some() || self.input_kind.is_none() {
                 if native_read.is_some() || native_write.is_some() || breakdown.is_some() {
                     self.input_kind = Some(InputKind::Uncached);
-                } else if responses_read.is_some() || responses_write.is_some() {
+                } else if detail_read.is_some() || detail_write.is_some() {
                     self.input_kind = Some(InputKind::Total);
                 }
             }
@@ -501,6 +501,17 @@ mod tests {
                     "output_tokens",
                     "input_tokens_details/cached_tokens",
                     "input_tokens_details/cache_write_tokens",
+                ],
+                [Some(60), Some(1), Some(30), Some(10)],
+                true,
+            ),
+            (
+                "Input total with Chat cache details",
+                &[
+                    "input_tokens",
+                    "output_tokens",
+                    "prompt_tokens_details/cached_tokens",
+                    "prompt_tokens_details/cache_write_tokens",
                 ],
                 [Some(60), Some(1), Some(30), Some(10)],
                 true,
