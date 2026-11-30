@@ -50,8 +50,16 @@ async fn upstream(State(state): State<Arc<Upstream>>, Json(body): Json<Value>) -
     .into_response()
 }
 
-/// `m-b` gets a fallback leg on a second credential when `fallback` is set.
-fn config(url: &str, dir: &std::path::Path, fallback: bool) -> String {
+/// `m-b` gets a fallback leg on a second credential when `fallback` is set,
+/// and credential `fm` gets a subscription guard at `guard` concurrent when
+/// one is given.
+fn config(
+    url: &str,
+    dir: &std::path::Path,
+    fallback: bool,
+    cap: u32,
+    guard: Option<u32>,
+) -> String {
     for (file, value) in [
         ("owner", "owner-key"),
         ("fm", "fm-secret"),
@@ -74,6 +82,13 @@ priority = 10
     } else {
         String::new()
     };
+    let guard = if let Some(concurrent) = guard {
+        format!(
+            "[[subscription_guards]]\ncredential = \"fm\"\nconcurrent = {concurrent}\nrpm = 600\nrph = 6000\nrpd = 60000\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"
 [server]
@@ -84,14 +99,14 @@ id = "fm"
 kind = "api_key"
 provider = "openai_compat"
 key = "file:{dir}/fm"
-quota = {{ concurrent = 1 }}
+quota = {{ concurrent = {cap} }}
 
 [[credentials]]
 id = "alt"
 kind = "api_key"
 provider = "openai_compat"
 key = "file:{dir}/alt"
-
+{guard}
 [[models]]
 name = "m-a"
 [[models.deployments]]
@@ -115,6 +130,8 @@ priority = 0
 async fn start(
     state: Arc<Upstream>,
     fallback: bool,
+    cap: u32,
+    guard: Option<u32>,
 ) -> (tempfile::TempDir, TestServer, TestServer) {
     let remote = TestServer::start(
         Router::new()
@@ -124,7 +141,8 @@ async fn start(
     .await
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = RuntimeConfig::parse(&config(&remote.url(), dir.path(), fallback)).unwrap();
+    let cfg =
+        RuntimeConfig::parse(&config(&remote.url(), dir.path(), fallback, cap, guard)).unwrap();
     let gateway = TestServer::start(llmux_server::app(cfg).await.unwrap())
         .await
         .unwrap();
@@ -161,7 +179,7 @@ async fn credential_concurrency_cap_is_shared_across_the_accounts_models() {
         hold: Some((Notify::new(), Notify::new(), AtomicBool::new(true))),
         ..Default::default()
     });
-    let (_dir, _remote, gateway) = start(state.clone(), false).await;
+    let (_dir, _remote, gateway) = start(state.clone(), false, 1, None).await;
     let gateway = gateway.url();
 
     let first_gateway = gateway.clone();
@@ -187,7 +205,7 @@ async fn credential_concurrency_overflow_falls_back_to_the_next_leg() {
         hold: Some((Notify::new(), Notify::new(), AtomicBool::new(true))),
         ..Default::default()
     });
-    let (_dir, _remote, gateway) = start(state.clone(), true).await;
+    let (_dir, _remote, gateway) = start(state.clone(), true, 1, None).await;
     let gateway = gateway.url();
 
     let first_gateway = gateway.clone();
@@ -202,4 +220,38 @@ async fn credential_concurrency_overflow_falls_back_to_the_next_leg() {
     assert_eq!(seen(&state), ["m-a-fm", "m-b-alt"]);
     release.notify_one();
     assert_eq!(first.await.unwrap(), StatusCode::OK);
+}
+
+/// A credential carrying both a `quota.concurrent` and a subscription guard
+/// gets the tighter of the two caps, whichever side is lower.
+#[tokio::test]
+async fn credential_concurrency_takes_the_tighter_of_guard_and_quota_caps() {
+    for (cap, guard) in [(1, 2), (3, 1)] {
+        let state = Arc::new(Upstream {
+            hold: Some((Notify::new(), Notify::new(), AtomicBool::new(true))),
+            ..Default::default()
+        });
+        let (_dir, _remote, gateway) = start(state.clone(), false, cap, Some(guard)).await;
+        let gateway = gateway.url();
+
+        let first_gateway = gateway.clone();
+        let first = tokio::spawn(async move { chat(&first_gateway, "m-a").await });
+        let (entered, release, _) = state.hold.as_ref().unwrap();
+        entered.notified().await;
+
+        // min(cap, guard) = 1 in both orderings: a second stream on the
+        // account is refused, so neither the quota-only nor the guard-only
+        // cap — nor the looser of the two — is what applies.
+        let second = tokio::time::timeout(Duration::from_secs(5), chat(&gateway, "m-b"))
+            .await
+            .expect("a second stream on the account was opened instead of refused");
+        assert_eq!(
+            second,
+            StatusCode::TOO_MANY_REQUESTS,
+            "cap {cap}, guard {guard}"
+        );
+        assert_eq!(seen(&state), ["m-a-fm"]);
+        release.notify_one();
+        assert_eq!(first.await.unwrap(), StatusCode::OK);
+    }
 }
