@@ -722,9 +722,6 @@ priority = "1"
             ..Default::default()
         },
     );
-    assert!(
-        result.is_err(),
-        "a string priority was accepted: {result:?}"
-    );
+    assert!(result.is_err(), "a string priority was accepted");
     assert!(!output.exists());
 }
