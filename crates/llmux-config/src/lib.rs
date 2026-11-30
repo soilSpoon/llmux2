@@ -1378,7 +1378,7 @@ impl RawConfig {
                 }
                 if !dep.strip_request_fields.is_empty() {
                     match provider.0.as_ref() {
-                        provider::OPENAI | provider::OPENAI_COMPAT => {}
+                        provider::OPENAI | provider::OPENAI_COMPAT | provider::DEEPAI_CODE => {}
                         provider::ANTHROPIC
                             if dep.strip_request_fields.iter().all(|field| {
                                 matches!(
@@ -1395,7 +1395,7 @@ impl RawConfig {
                         }
                         _ => {
                             return Err(invalid(
-                                "strip_request_fields requires openai, openai_compat or anthropic",
+                                "strip_request_fields requires openai, openai_compat, deepai_code or anthropic",
                             ))
                         }
                     }
@@ -1953,7 +1953,8 @@ pub fn validate_deployment_header(
     ) || (!anonymous
         && (name == http::header::AUTHORIZATION
             || (provider == provider::ANTHROPIC && name == provider::ANTHROPIC_KEY_HEADER)
-            || (provider == provider::DEEPAI && name == provider::DEEPAI_KEY_HEADER)))
+            || ((provider == provider::DEEPAI || provider == provider::DEEPAI_CODE)
+                && name == provider::DEEPAI_KEY_HEADER)))
     {
         return Err(invalid("forbidden deployment header"));
     }

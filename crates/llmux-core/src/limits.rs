@@ -263,6 +263,24 @@ impl DeploymentLimits {
         self.cool_down_with_scope(wait, true)
     }
 
+    /// Cools down after a quota refusal that belongs only to this deployment.
+    /// It uses the same authoritative-reset policy as credential quota, but the
+    /// cooldown scope remains deployment-local.
+    pub fn deployment_quota_limited(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+        quota_max: Duration,
+    ) -> Instant {
+        let backoff = self.strike_backoff(default);
+        let wait = match hint {
+            Some(reset) => reset.min(quota_max),
+            None => backoff.min(max),
+        };
+        self.cool_down_with_scope(wait, false)
+    }
+
     fn strike_backoff(&self, default: Duration) -> Duration {
         let counted = self.limit_strikes.load(Ordering::Relaxed);
         let strikes = if counted > 0 && self.cooldown_until(Instant::now()).is_some() {

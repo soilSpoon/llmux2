@@ -1339,9 +1339,10 @@ impl Executor {
                                         .fallback_on
                                         .contains(&ErrorKind::RateLimited),
                                 },
-                                Err(GatewayError::Client(UpstreamError::QuotaExhausted {
-                                    ..
-                                })) => Outcome::QuotaExhausted {
+                                Err(GatewayError::Client(
+                                    UpstreamError::QuotaExhausted { .. }
+                                    | UpstreamError::DeploymentQuotaExhausted { .. },
+                                )) => Outcome::QuotaExhausted {
                                     fallback: self
                                         .cfg
                                         .routing
@@ -1447,6 +1448,20 @@ impl Executor {
                                             self.cfg.cooldown.max,
                                             self.cfg.cooldown.quota_max,
                                         ),
+                                    );
+                                }
+                                (
+                                    _,
+                                    Err(GatewayError::Client(
+                                        UpstreamError::DeploymentQuotaExhausted { reset_at },
+                                    )),
+                                ) => {
+                                    cool_deployment(
+                                        &binding.limits,
+                                        reset_at,
+                                        self.cfg.cooldown.default,
+                                        self.cfg.cooldown.max,
+                                        self.cfg.cooldown.quota_max,
                                     );
                                 }
                                 (
@@ -1711,6 +1726,9 @@ impl Executor {
                                 // account still has to stop taking requests.
                                 rate_limited(billing, &limits, &key_peers, *retry_after, cooldown);
                             }
+                            UpstreamError::DeploymentQuotaExhausted { reset_at } => {
+                                cool_deployment(&limits, *reset_at, cooldown.0, cooldown.1, cooldown.2);
+                            }
                             UpstreamError::QuotaExhausted { reset_at } => {
                                 cool_credential(
                                     &limits, &observed, &key_peers, *reset_at, cooldown.0,
@@ -1806,6 +1824,17 @@ fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
     for peer in peers {
         peer.cool_down_credential(trip::DAY);
     }
+}
+
+fn cool_deployment(
+    limits: &DeploymentLimits,
+    reset_at: Option<SystemTime>,
+    default: Duration,
+    max: Duration,
+    quota_max: Duration,
+) {
+    let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
+    limits.deployment_quota_limited(hint, default, max, quota_max);
 }
 
 fn cool_credential(

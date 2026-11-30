@@ -67,6 +67,7 @@ fn reusable_after(err: &UpstreamError) -> bool {
         err,
         UpstreamError::RateLimited { .. }
             | UpstreamError::QuotaExhausted { .. }
+            | UpstreamError::DeploymentQuotaExhausted { .. }
             | UpstreamError::ModelNotFound { .. }
     )
 }

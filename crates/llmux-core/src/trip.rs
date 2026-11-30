@@ -234,7 +234,11 @@ impl AccountTrip {
         }
         matches!(
             error,
-            Some(UpstreamError::RateLimited { .. } | UpstreamError::QuotaExhausted { .. })
+            Some(
+                UpstreamError::RateLimited { .. }
+                    | UpstreamError::QuotaExhausted { .. }
+                    | UpstreamError::DeploymentQuotaExhausted { .. },
+            )
         ) && self.rate_limited(Instant::now())
     }
 

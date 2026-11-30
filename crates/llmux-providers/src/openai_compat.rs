@@ -1082,14 +1082,23 @@ fn classify_error_details(
         429 => UpstreamError::RateLimited { retry_after: wait },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
-        // 403 `theos_*` refusal. It refills on a schedule, so it is a spent
-        // quota, not a credential that can never serve.
-        403 if matches!(code, "theos_exhausted" | "theos_insufficient")
-            || matches!(kind, "theos_exhausted" | "theos_insufficient") =>
-        {
+        // 403 `theos_*` refusal. A fully spent balance belongs to the
+        // credential; an insufficiency is priced at the requesting deployment,
+        // so it does not prove sibling deployments are empty.
+        403 if matches!(code, "theos_exhausted") || matches!(kind, "theos_exhausted") => {
             UpstreamError::QuotaExhausted {
-                reset_at: quota_reset(now, false, false, wait_raw),
+                reset_at: theos_refresh_at(details, now)
+                    .or_else(|| quota_reset(now, false, false, wait_raw)),
             }
+        }
+        403 if matches!(code, "theos_insufficient") || matches!(kind, "theos_insufficient") => {
+            UpstreamError::DeploymentQuotaExhausted {
+                reset_at: theos_refresh_at(details, now)
+                    .or_else(|| quota_reset(now, false, false, wait_raw)),
+            }
+        }
+        403 if matches!(code, "rate_limit_exceeded") || matches!(kind, "rate_limit_exceeded") => {
+            UpstreamError::RateLimited { retry_after: wait }
         }
         403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
             status,
@@ -1132,6 +1141,21 @@ fn normalized_code(value: &str) -> String {
             }
         })
         .collect()
+}
+
+/// DeepAI Code's `/theos` balance payload names the next refill `refresh_at`.
+/// When an error repeats that timestamp, honor it exactly; generic retry hints
+/// remain only a fallback. Implausibly distant timestamps are not trusted.
+fn theos_refresh_at(details: &serde_json::Value, now: SystemTime) -> Option<SystemTime> {
+    let value = details.get("refresh_at")?.as_str()?;
+    let reset = SystemTime::from(
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()?,
+    );
+    match reset.duration_since(now) {
+        Ok(wait) if wait <= MAX_RESET_HINT => Some(reset),
+        Ok(_) => None,
+        Err(_) => Some(now),
+    }
 }
 
 /// Runcrate's dashboard/API error schema nests free-tier metadata under the
