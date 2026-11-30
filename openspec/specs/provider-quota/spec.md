@@ -238,6 +238,24 @@ THEN a sibling model on the same credential is refused without an upstream
 call until the response's `Retry-After` passes, or, without one, until the
 strike backoff (starting at `cooldown.default_ms`) passes.
 
+### Requirement: Account-wide concurrency from a credential quota
+
+A credential's `quota` MAY declare a positive `concurrent` cap for providers
+that limit in-flight requests per account (for example freemodel.in's 3).
+Every deployment on the credential SHALL then share one in-flight counter:
+when it is full a leg is refused without an upstream call and the request
+falls back to the next eligible leg, whatever the leg's own billing or
+model. Config SHALL reject a zero value. Where a `[[subscription_guards]]`
+entry also caps the same credential, the tighter of the two caps SHALL
+apply.
+
+#### Scenario: Concurrency cap spans the account's models
+
+WHEN a credential's `quota.concurrent` is 1 and one request is in flight on
+one of its models
+THEN a request for another model on the same credential is refused without
+an upstream call, or served by a leg on another credential when one exists.
+
 ### Requirement: Account trips for owned subscriptions
 
 An owned subscription is one person's account, so some upstream answers SHALL

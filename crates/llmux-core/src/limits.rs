@@ -763,6 +763,10 @@ impl Gate {
         }
     }
 
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
     fn remaining(&self) -> u32 {
         self.max
             .saturating_sub(self.inflight.load(Ordering::Relaxed))

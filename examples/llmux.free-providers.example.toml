@@ -33,11 +33,14 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:NVIDIA_API_KEY"
 
+# The Free plan allows 3 concurrent requests per account: `quota.concurrent`
+# on the credential shares one in-flight cap across every freemodel leg.
 [[credentials]]
 id = "freemodel-key"
 kind = "api_key"
 provider = "openai_compat"
 key = "env:FREEMODEL_API_KEY"
+quota = { concurrent = 3 }
 
 [[credentials]]
 id = "openrouter-key"
@@ -457,7 +460,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-gpt-6-luna"
@@ -472,7 +474,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-grok-4.6"
@@ -487,7 +488,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-grok-4.7"
@@ -502,7 +502,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-claude-haiku-5.5"
@@ -517,7 +516,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-glm-5.3-flash"
@@ -532,7 +530,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-qwen3.8-omni-flash"
@@ -547,7 +544,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "freemodel-deepseek-v4.1-flash-1017"
@@ -562,7 +558,6 @@ billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
 timeout_ms = 60000
-quota = { concurrent = 1 }
 
 [[models]]
 name = "openrouter-ernie-5.5-flash-preview"
