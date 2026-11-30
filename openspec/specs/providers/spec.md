@@ -543,7 +543,9 @@ cache reads and writes SHALL be subtracted from it. An already Messages-shaped
 SHALL NOT be reduced again; a Responses-shaped `input_tokens` with
 `input_tokens_details` and no Messages cache counters is total input, so its
 cached-token count SHALL be subtracted. Missing cache counts SHALL remain
-absent.
+absent unless already reported in an earlier usage frame of the same stream.
+Later frames SHALL retain previously reported cache counts when omitted and
+use them to calculate uncached input.
 
 #### Scenario: JSON and streaming Messages cache accounting
 

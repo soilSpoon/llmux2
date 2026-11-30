@@ -139,32 +139,40 @@ pub(crate) fn chat_request(body: &[u8], model: &str) -> Result<Value, BuildError
 #[derive(Default)]
 struct MessageUsage {
     tokens: Usage,
+    input_is_uncached: bool,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<Value>,
 }
 
 impl MessageUsage {
-    fn from_chat(value: &Value) -> Option<Self> {
+    fn from_chat(value: &Value, previous: Option<&Self>) -> Option<Self> {
         let cache_read_input_tokens = value["cache_read_input_tokens"]
             .as_u64()
             .or_else(|| value["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64());
-        let cache_creation_input_tokens = value["cache_creation_input_tokens"].as_u64();
+            .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| previous.and_then(|usage| usage.cache_read_input_tokens));
+        let cache_creation_input_tokens = value["cache_creation_input_tokens"]
+            .as_u64()
+            .or_else(|| previous.and_then(|usage| usage.cache_creation_input_tokens));
         let anthropic_input = value.get("cache_read_input_tokens").is_some()
             || value.get("cache_creation_input_tokens").is_some()
             || value.get("cache_creation").is_some();
-        let input_tokens = if let Some(total) = value["prompt_tokens"].as_u64() {
-            total
-                .saturating_sub(cache_read_input_tokens.unwrap_or_default())
-                .saturating_sub(cache_creation_input_tokens.unwrap_or_default())
+        let (input, input_is_uncached) = if let Some(total) = value["prompt_tokens"].as_u64() {
+            (total, false)
         } else {
             let input = value["input_tokens"].as_u64()?;
-            if anthropic_input {
-                input
-            } else {
-                input.saturating_sub(cache_read_input_tokens.unwrap_or_default())
-            }
+            let input_is_uncached = anthropic_input
+                || (!value["input_tokens_details"].is_object()
+                    && previous.is_some_and(|usage| usage.input_is_uncached));
+            (input, input_is_uncached)
+        };
+        let input_tokens = if input_is_uncached {
+            input
+        } else {
+            input
+                .saturating_sub(cache_read_input_tokens.unwrap_or_default())
+                .saturating_sub(cache_creation_input_tokens.unwrap_or_default())
         };
         let output_tokens = value["completion_tokens"]
             .as_u64()
@@ -174,11 +182,13 @@ impl MessageUsage {
                 input_tokens: u32::try_from(input_tokens).ok()?,
                 output_tokens: u32::try_from(output_tokens).ok()?,
             },
+            input_is_uncached,
             cache_read_input_tokens,
             cache_creation_input_tokens,
             cache_creation: value["cache_creation"]
                 .as_object()
-                .map(|_| value["cache_creation"].clone()),
+                .map(|_| value["cache_creation"].clone())
+                .or_else(|| previous.and_then(|usage| usage.cache_creation.clone())),
         })
     }
 
@@ -260,7 +270,7 @@ pub(crate) fn complete_chat(chat: &Value) -> Result<Value, UpstreamError> {
         } else {
             finish
         }),
-        MessageUsage::from_chat(&chat["usage"])
+        MessageUsage::from_chat(&chat["usage"], None)
             .unwrap_or_default()
             .to_json(),
     ))
@@ -309,7 +319,7 @@ pub(crate) fn stream(
             if chat.get("error").is_some() {
                 Err(bad_gateway())?;
             }
-            if let Some(value) = MessageUsage::from_chat(&chat["usage"]) {
+            if let Some(value) = MessageUsage::from_chat(&chat["usage"], Some(&usage)) {
                 usage = value;
             }
             let Some(choice) = chat["choices"].get(0) else { continue };
@@ -368,6 +378,45 @@ pub(crate) fn stream(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test]
+    async fn messages_stream_retains_cache_counts_omitted_by_later_usage() {
+        for (initial, final_usage) in [
+            (
+                json!({"prompt_tokens":60,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":40},
+                    "cache_creation_input_tokens":5}),
+                json!({"prompt_tokens":60,"completion_tokens":5}),
+            ),
+            (
+                json!({"input_tokens":15,"output_tokens":1,"cache_read_input_tokens":40,
+                    "cache_creation_input_tokens":5}),
+                json!({"input_tokens":15,"output_tokens":5}),
+            ),
+            (
+                json!({"input_tokens":60,"output_tokens":1,"input_tokens_details":{"cached_tokens":40}}),
+                json!({"input_tokens":60,"output_tokens":5}),
+            ),
+        ] {
+            let input = [
+                json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],
+                    "usage":initial}).to_string(),
+                json!({"choices":[],"usage":final_usage}).to_string(),
+                "[DONE]".into(),
+            ];
+            let events: Vec<_> = super::stream(Box::pin(stream::iter(
+                input
+                    .into_iter()
+                    .map(|data| Ok(SseEvent { event: None, data })),
+            )))
+            .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+            .collect()
+            .await;
+            let mut expected = events[0]["message"]["usage"].clone();
+            assert_eq!(expected["cache_read_input_tokens"], 40);
+            expected["output_tokens"] = json!(5);
+            assert_eq!(events[events.len() - 2]["usage"], expected, "final usage");
+        }
+    }
 
     #[tokio::test]
     async fn messages_conversion_preserves_cache_usage() {
