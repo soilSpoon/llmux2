@@ -931,7 +931,7 @@ impl Executor {
                     model: model.as_ref().into(),
                     deployment: dep.map(|dep| dep.id.as_ref().into()),
                     provider: dep.map(|dep| dep.provider.0.as_ref().into()),
-                    upstream_model: dep.map(|dep| dep.upstream_model.as_ref().into()),
+                    upstream_model: dep.map(|dep| upstream_model_for_log(&req.model, dep).into()),
                     client_key: client_key.as_deref().map(Into::into),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
@@ -957,7 +957,7 @@ impl Executor {
                     model: &model,
                     deployment: dep.map(|dep| dep.id.as_ref()),
                     provider: dep.map(|dep| dep.provider.0.as_ref()),
-                    upstream_model: dep.map(|dep| dep.upstream_model.as_ref()),
+                    upstream_model: dep.map(|dep| upstream_model_for_log(&req.model, dep)),
                     client_key: client_key.as_deref(),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref(),
@@ -1367,7 +1367,7 @@ impl Executor {
                                 trace.legs.push(request_log::AttemptLeg {
                                     deployment: dep.id.as_ref().into(),
                                     provider: dep.provider.0.as_ref().into(),
-                                    upstream_model: dep.upstream_model.as_ref().into(),
+                                    upstream_model: upstream_model_for_log(&req.model, dep).into(),
                                     outcome: result
                                         .as_ref()
                                         .map_or_else(request_log::error_kind, |_| "routed"),
@@ -1712,7 +1712,7 @@ impl Executor {
                             trace.legs.push(request_log::AttemptLeg {
                                 deployment: dep.id.as_ref().into(),
                                 provider: dep.provider.0.as_ref().into(),
-                                upstream_model: dep.upstream_model.as_ref().into(),
+                                upstream_model: upstream_model_for_log(&req.model, dep).into(),
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
@@ -1971,6 +1971,17 @@ fn hold_permit(response: GatewayResponse, permit: Permit) -> GatewayResponse {
             })))
         }
         complete => complete,
+    }
+}
+
+/// The model id the provider is actually asked for on a leg. The catch-all
+/// deployment carries `*` and the adapter substitutes the requested name, so
+/// the log records the resolved name instead of the sentinel.
+fn upstream_model_for_log<'a>(requested: &'a str, dep: &'a Deployment) -> &'a str {
+    if dep.upstream_model.as_ref() == "*" {
+        requested
+    } else {
+        &dep.upstream_model
     }
 }
 

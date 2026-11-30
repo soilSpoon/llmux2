@@ -328,3 +328,132 @@ supply = "muse-spark-1.3"
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await.unwrap();
 }
+
+// 2026-11-30 review: the context preflight must use the upgrade supply's own
+// limit, not generic exhaustion, and must skip a supply leg that cannot fit.
+#[tokio::test]
+async fn upgrade_supply_context_limit_is_reported_and_roomier_supply_serves() {
+    use axum::extract::OriginalUri;
+    async fn ok(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        OriginalUri(uri): OriginalUri,
+        Json(body): Json<Value>,
+    ) -> impl IntoResponse {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        Json(
+            json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+        )
+    }
+    fn config(dir: &std::path::Path, legs: &str) -> String {
+        fs::write(dir.join("client"), "synthetic-client").unwrap();
+        format!(
+            r#"
+[server]
+client_keys = ["file:{dir}/client"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+{legs}
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+            dir = dir.path().display()
+        )
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = TestServer::start(Router::new().fallback(post(ok)).with_state(seen.clone()))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let small_only = config(
+        dir.path(),
+        &format!(
+            r#"[[models.deployments]]
+id = "small"
+auth = "none"
+provider = "openai_compat"
+base_url = "{}/small"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+max_context = 64
+"#,
+            upstream.url()
+        ),
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&small_only).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let body =
+        json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"x".repeat(4000)}]});
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(request_body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error_body = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(error_body.to_vec()).unwrap();
+    assert!(text.contains("context_length_exceeded"), "{text}");
+    assert!(text.contains("64 tokens"), "{text}");
+    assert!(seen.lock().unwrap().is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let roomy = config(
+        dir.path(),
+        &format!(
+            r#"[[models.deployments]]
+id = "small"
+auth = "none"
+provider = "openai_compat"
+base_url = "{}/small"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+priority = 0
+max_context = 64
+[[models.deployments]]
+id = "large"
+auth = "none"
+provider = "openai_compat"
+base_url = "{}/large"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+priority = 1
+max_context = 32000
+"#,
+            upstream.url(),
+            upstream.url()
+        ),
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&roomy).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(request_body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["/large/chat/completions"]);
+}
