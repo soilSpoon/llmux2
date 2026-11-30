@@ -493,10 +493,11 @@ AND does not route the request to a different model.
 
 ### Requirement: Adaptive free-leg advertising
 
-A client key whose `key_policies` entry sets `free_only = true` SHALL be
+A client key whose `key_policies` entry sets `free_only = true` SHALL, outside
+its `billed_allow` exceptions, be
 advertised a canonical model only while at least one usable free
 (non-billed) deployment exists for it, and SHALL never have a request routed
-to a billed leg — equivalent to `x-llmux-free-only: true` on every request.
+to a billed leg.
 A usable free deployment is non-fallback, zero-cost, able to serve OpenAI
 chat, and able to admit the shared minimum-cost OpenAI chat request when the
 list is built: its credential is not disabled, it is not expired or parked as
@@ -512,11 +513,32 @@ be recomputed automatically whenever deployment or runtime eligibility
 changes, never maintained by hand. Keys without the flag see every
 configured name their policy allows.
 
+Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
+(canonical or alias, never the catch-all) with at least one free,
+non-fallback deployment that config keeps eligible — it has not expired, and
+its credential does not start disabled unless an admin override has
+re-enabled it until the next reload. Any other name, including one that
+would only reach the catch-all, SHALL get the unknown-model 404
+`model_not_found` before any upstream call, so the requestable set matches
+what `/v1/models` can ever advertise and recomputes on every config load.
+The refusal SHALL still be written to the request log as a zero-attempt
+`unknown_model` row so demand for unserved names stays measurable.
+Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
+credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
+while parked, its requests stay retryable (429), and both return without
+a config change once a free leg is usable again.
+
 #### Scenario: Billed-only model hidden from a free-only key
 
-WHEN every deployment of a model is billed
-THEN a free-only key's `/v1/models` omits it and its requests fail without
-an upstream call.
+WHEN every deployment of a model is billed and the key has no exception for it
+THEN a free-only key's `/v1/models` omits it and its requests get 404
+`model_not_found` without an upstream call.
+
+#### Scenario: Parked free leg keeps admission
+
+WHEN a model's only free deployment is parked at runtime
+THEN a free-only key's `/v1/models` omits it, its requests get a retryable
+429, and both recover when the leg is usable again.
 
 #### Scenario: One free leg keeps the model listed
 
@@ -536,3 +558,59 @@ WHEN a model's only free deployment cannot admit even a minimal request
 because its quota or cooldown is active
 THEN the model drops out of a free-only key's `/v1/models` list until that
 leg or another usable free leg can admit again.
+
+### Requirement: Billed-model exceptions for free-only keys
+
+An exact, case-sensitive requested name in a free-only key's `billed_allow`
+list SHALL be advertised and may route to billed legs when the name is
+configured and has a billed deployment. Aliases SHALL require separate list
+entries. Routing SHALL try eligible free legs before billed legs, preserving
+priority within each group. The exception SHALL NOT override normal access rules or deployment
+eligibility checks, allow the catch-all to match an unknown name, or opt the
+key into owned-subscription legs. An explicit `x-llmux-free-only: true` SHALL
+disable the exception for that request, including model listing.
+
+#### Scenario: Only the explicitly listed billed name is admitted
+
+WHEN a free-only key lists a configured billed-only name in `billed_allow`
+THEN its `/v1/models` includes that name and a request may use its billed leg
+AND the key does not gain billed access through an unlisted alias or a
+request with `x-llmux-free-only: true`.
+
+### Requirement: Owned subscription capacity behind free-only keys
+
+A deployment MAY set `billing = "owned_subscription"` for capacity of a
+flat-rate subscription the operator owns. Such a leg is not free: the
+`x-llmux-free-only` header and a free-only key without the opt-in SHALL skip
+it exactly like a billed leg, and `GET /v1/models` SHALL keep labelling a
+model `billed` unless every non-fallback leg is `free`, so probes and sweeps
+never spend the subscription. A free-only key whose policy sets
+`owned_subscription = true` SHALL treat owned-subscription legs as usable for
+routing and for adaptive free-leg advertising, unless the request itself
+carries `x-llmux-free-only: true`: that explicit header SHALL override the
+key's opt-in for both routing and `GET /v1/models`, and a `GET /v1/models`
+carrying it SHALL list only models with a usable free leg, whatever the key.
+On an OpenAI-compatible owned leg, the client spend knobs that free legs drop
+(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`)
+SHALL also be dropped. The opt-in SHALL NOT change
+which canonical model a leg serves: an owned leg configured under one model
+never serves a request for another.
+
+#### Scenario: Probe never reaches an owned leg
+
+WHEN a model's only leg is `owned_subscription`
+THEN a free-only key without the opt-in, and any request carrying
+`x-llmux-free-only: true`, neither sees it in `/v1/models` nor reaches
+upstream, while the opted-in key is advertised and served the model.
+
+#### Scenario: Explicit free-only header overrides the opt-in
+
+WHEN the opted-in key sends `x-llmux-free-only: true`
+THEN an owned-only model is neither listed by `/v1/models` nor reaches
+upstream; with the header absent or `false` the key's opt-in applies.
+
+#### Scenario: Opt-in does not cross model identity
+
+WHEN the opted-in key requests a model whose only leg is billed, while an
+owned leg exists on a different version of that family
+THEN the request fails without an upstream call.

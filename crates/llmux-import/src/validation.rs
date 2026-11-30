@@ -115,14 +115,19 @@ fn substitute_refs(
 ) -> Result<(), String> {
     // Only the fields llmux-config resolves as secrets or references:
     // other strings (model names, aliases, URLs) are plain values.
-    if let Some(server) = config["server"].as_object_mut() {
+    if let Some(server) = config.get_mut("server").and_then(Value::as_object_mut) {
         for key in ["client_keys", "dashboard_key", "end_user_salt"] {
             if let Some(field) = server.get_mut(key) {
                 each_string(field, dir, markers)?;
             }
         }
     }
-    for credential in config["credentials"].as_array_mut().into_iter().flatten() {
+    for credential in config
+        .get_mut("credentials")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         if let Some(object) = credential.as_object_mut() {
             for key in ["key", "refresh_token", "client_secret"] {
                 if let Some(field) = object.get_mut(key) {
@@ -131,7 +136,12 @@ fn substitute_refs(
             }
         }
     }
-    for model in config["models"].as_array_mut().into_iter().flatten() {
+    for model in config
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         if let Some(object) = model.as_object_mut() {
             if let Some(field) = object.get_mut("allowed_keys") {
                 each_string(field, dir, markers)?;

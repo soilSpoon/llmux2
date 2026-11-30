@@ -103,6 +103,7 @@ pub(crate) fn rpc_error(error: &Value) -> UpstreamError {
     } else {
         UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         }
     }
 }
@@ -268,6 +269,7 @@ pub(crate) fn stage_images(
     let dir = home.join(".llmux-images").join(unique);
     std::fs::create_dir_all(&dir).map_err(|_| UpstreamError::Server {
         status: StatusCode::BAD_GATEWAY,
+        body: Bytes::new(),
     })?;
     // Held from here so a mid-loop failure (bad base64, oversized payload)
     // removes the partially-written directory too.
@@ -302,6 +304,7 @@ pub(crate) fn stage_images(
                 let path = staging.dir.join(format!("image-{}.{}", index + 1, ext));
                 std::fs::write(&path, bytes).map_err(|_| UpstreamError::Server {
                     status: StatusCode::BAD_GATEWAY,
+                    body: Bytes::new(),
                 })?;
                 entries.push(path.to_string_lossy().into_owned());
             }
@@ -456,6 +459,7 @@ impl AcpSession {
                 if line.trim_start().starts_with('{') {
                     return Err(UpstreamError::Server {
                         status: StatusCode::BAD_GATEWAY,
+                        body: Bytes::new(),
                     });
                 }
                 continue;
@@ -477,6 +481,7 @@ impl AcpSession {
                     if self.reply.len() > MAX_REPLY_BYTES {
                         return Err(UpstreamError::Server {
                             status: StatusCode::BAD_GATEWAY,
+                            body: Bytes::new(),
                         });
                     }
                 }
@@ -547,6 +552,7 @@ impl AcpSession {
             .await?;
         let session_id = session["sessionId"].as_str().ok_or(UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         })?;
         // Sent without awaiting: CLIs that predate the method never reply, and
         // a reply that does arrive is ignored by the prompt call's id match.
@@ -565,6 +571,7 @@ impl AcpSession {
         if result["stopReason"] != "end_turn" {
             return Err(UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             });
         }
         Ok((

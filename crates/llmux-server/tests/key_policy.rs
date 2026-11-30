@@ -369,17 +369,121 @@ async fn free_only_key_sees_no_billed_only_models() {
     };
 
     // The free-only key never spends on a billed leg — billed-only models
-    // fail without an upstream call, and mixed models hit only the free leg.
+    // are unknown to it (404) without an upstream call, and mixed models hit
+    // only the free leg.
     let response = client
         .request(messages("billed-only", "ci-key"))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(seen.lock().unwrap().is_empty(), "no upstream call");
 
     let response = client.request(messages("mixed", "ci-key")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(seen_models(&seen), ["up-mixed-free"]);
+}
+
+#[tokio::test]
+async fn free_only_key_billed_allow_is_scoped_to_exact_configured_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let config = free_only_config(&remote.url(), dir.path())
+        .replace(
+            "free_only = true",
+            "free_only = true\nbilled_allow = [\"billed-only\", \"not-configured\", \"listed-mixed\"]",
+        )
+        .replace(
+            "name = \"billed-only\"",
+            "name = \"billed-only\"\naliases = [\"billed-alias\"]",
+        )
+        .replace("name = \"mixed\"", "name = \"mixed\"\naliases = [\"listed-mixed\"]")
+        + &format!(
+            r#"
+[[models]]
+name = "*"
+[[models.deployments]]
+id = "billed-catch-all"
+auth = "none"
+provider = "openai_compat"
+base_url = "{}/v1"
+upstream_model = "*"
+"#,
+            remote.url()
+        );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        ["billed-only", "free-servable", "listed-mixed", "mixed"]
+    );
+    for (model, expected) in [
+        ("billed-only", StatusCode::OK),
+        ("billed-alias", StatusCode::NOT_FOUND),
+        ("not-configured", StatusCode::NOT_FOUND),
+        ("mixed", StatusCode::OK),
+        ("listed-mixed", StatusCode::OK),
+        ("listed-mixed", StatusCode::OK),
+    ] {
+        assert_eq!(chat(&gateway, "ci-key", model).await.0, expected, "{model}");
+    }
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{gateway}/v1/chat/completions"))
+                .header(header::AUTHORIZATION, "Bearer ci-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-llmux-free-only", "true")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"model":"billed-only","messages":[{"role":"user","content":"hi"}]}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        seen_models(&seen),
+        [
+            "up-billed",
+            "up-mixed-free",
+            "up-mixed-free",
+            "up-mixed-free"
+        ]
+    );
+}
+
+#[test]
+fn billed_allow_requires_free_only_and_exact_model_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = free_only_config("http://127.0.0.1:1234", dir.path());
+    for policy in [
+        "billed_allow = [\"billed-only\"]",
+        "free_only = true\nbilled_allow = [\"\"]",
+        "free_only = true\nbilled_allow = [\"vendor/*\"]",
+        "free_only = true\nbilled_allow = [\"gpt-?\"]",
+    ] {
+        let config = config.replace("free_only = true", policy);
+        let error = RuntimeConfig::parse(&config)
+            .err()
+            .expect("accepted invalid billed_allow policy")
+            .to_string();
+        assert!(error.contains("billed_allow"), "{error}");
+    }
 }
 
 fn free_only_quota_config(url: &str, dir: &std::path::Path) -> String {
@@ -1175,6 +1279,285 @@ async fn disabling_a_free_legs_credential_removes_it_from_the_free_catalog() {
     // Re-enabling restores the leg and the model returns for the free key.
     set_disabled(&gateway, "free-cred", false).await;
     assert_eq!(listed(&gateway, "ci-key").await, ["free-cred-model"]);
+}
+
+static FLAKY_REJECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FLAKY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Serves until `FLAKY_REJECTS` is set, then rejects authentication.
+async fn flaky_upstream(Json(_body): Json<Value>) -> Response {
+    FLAKY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if FLAKY_REJECTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":{"message":"bad key"}})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "id":"ok","object":"chat.completion",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+    }))
+    .into_response()
+}
+
+/// The ci seller key as deployed: free-only, no `models` allowlist, only a
+/// `blocked` list. One model per class of the WO-240 "allowed but not
+/// servable" audit, plus a parked leg that must stay requestable.
+fn free_only_servable_config(url: &str, dir: &std::path::Path) -> String {
+    for (file, value) in [
+        ("owner", "owner-key"),
+        ("ci", "ci-key"),
+        ("admin", "admin-key"),
+        ("off-cred", "synthetic-off"),
+        ("park-cred", "synthetic-park"),
+    ] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let dir = dir.display();
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+dashboard_key = "file:{dir}/admin"
+request_log = "{dir}/requests.jsonl"
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+blocked = ["vendor/blocked-*"]
+free_only = true
+
+[[credentials]]
+id = "off-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{dir}/off-cred"
+disabled = true
+
+[[credentials]]
+id = "park-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{dir}/park-cred"
+
+[[models]]
+name = "billed-only"
+[[models.deployments]]
+id = "billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-billed"
+billing = "billed"
+[[models]]
+name = "free-servable"
+aliases = ["free-alias"]
+[[models.deployments]]
+id = "free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-free"
+billing = "free"
+[[models]]
+name = "free-off-cred"
+[[models.deployments]]
+id = "free-off"
+credential = "off-cred"
+base_url = "{url}/flaky/v1"
+upstream_model = "up-free-off"
+billing = "free"
+[[models]]
+name = "free-expired"
+[[models.deployments]]
+id = "free-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-free-expired"
+billing = "free"
+expires_at = 2020-01-01T00:00:00Z
+[[models]]
+name = "free-parked"
+[[models.deployments]]
+id = "free-parked"
+credential = "park-cred"
+base_url = "{url}/v1"
+upstream_model = "up-free-parked"
+billing = "free"
+[[models]]
+name = "free-fallback-only"
+[[models.deployments]]
+id = "free-fallback"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-free-fallback"
+billing = "free"
+fallback = true
+[[models]]
+name = "vendor/blocked-free"
+[[models.deployments]]
+id = "blocked-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-blocked-free"
+billing = "free"
+[[models]]
+name = "*"
+[[models.deployments]]
+id = "catch-all"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "*"
+"#
+    )
+}
+
+#[tokio::test]
+async fn free_only_key_is_offered_exactly_the_models_with_free_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .route("/flaky/v1/chat/completions", post(flaky_upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_servable_config(&remote.url(), dir.path())).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    // With no allowlist the free-only key's catalog is computed from free
+    // legs alone: canonical and alias names that have one, minus `blocked`.
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        ["free-alias", "free-parked", "free-servable"]
+    );
+
+    // Names the catalog does not offer are not offered for requests either:
+    // a model with no free leg the config keeps eligible answers 404 like an
+    // unknown model, so a buyer stops retrying it, and no upstream is called.
+    for (model, expected, code) in [
+        ("billed-only", StatusCode::NOT_FOUND, "model_not_found"),
+        ("free-off-cred", StatusCode::NOT_FOUND, "model_not_found"),
+        ("free-expired", StatusCode::NOT_FOUND, "model_not_found"),
+        (
+            "free-fallback-only",
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+        ),
+        ("unlisted/model", StatusCode::NOT_FOUND, "model_not_found"),
+        (
+            "vendor/blocked-free",
+            StatusCode::FORBIDDEN,
+            "model_not_allowed",
+        ),
+    ] {
+        let (status, body) = chat(&gateway, "ci-key", model).await;
+        assert_eq!(status, expected, "{model}: {body}");
+        assert_eq!(body["error"]["code"], code, "{model}: {body}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+    // Refused names stay in the request log as zero-attempt unknown-model
+    // rows, so demand for unserved models is still measurable.
+    let refused = [
+        "billed-only",
+        "free-off-cred",
+        "free-expired",
+        "free-fallback-only",
+        "unlisted/model",
+    ];
+    let mut rows: Vec<Value> = Vec::new();
+    for _ in 0..40 {
+        rows = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if rows.len() >= refused.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let logged: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row["error_kind"], "unknown_model", "{row}");
+            assert_eq!(row["attempts"], 0, "{row}");
+            assert!(row.get("deployment").is_none(), "{row}");
+            row["model"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(logged, refused);
+
+    for model in ["free-servable", "free-alias", "free-parked"] {
+        let (status, body) = chat(&gateway, "ci-key", model).await;
+        assert_eq!(status, StatusCode::OK, "{model}: {body}");
+    }
+    assert_eq!(seen_models(&seen), ["up-free", "up-free", "up-free-parked"]);
+
+    // A parked free leg is a temporary state, not a removal: the model leaves
+    // the catalog and its requests stay retryable (429), then both come back
+    // on their own when the leg is usable again.
+    set_disabled(&gateway, "park-cred", true).await;
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        ["free-alias", "free-servable"]
+    );
+    let (status, body) = chat(&gateway, "ci-key", "free-parked").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    set_disabled(&gateway, "park-cred", false).await;
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        ["free-alias", "free-parked", "free-servable"]
+    );
+    let (status, body) = chat(&gateway, "ci-key", "free-parked").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A credential disabled in config is a standing decision, but an admin
+    // override that re-enables it until the next reload re-offers the model.
+    set_disabled(&gateway, "off-cred", false).await;
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        [
+            "free-alias",
+            "free-off-cred",
+            "free-parked",
+            "free-servable"
+        ]
+    );
+    let (status, body) = chat(&gateway, "ci-key", "free-off-cred").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // An auth failure then parks that credential. The admin's re-enable still
+    // stands, so the model stays requestable and answers a retryable 429
+    // without another upstream call — not a terminal 404.
+    FLAKY_REJECTS.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = chat(&gateway, "ci-key", "free-off-cred").await;
+    assert_ne!(status, StatusCode::OK);
+    let calls = FLAKY_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = chat(&gateway, "ci-key", "free-off-cred").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(FLAKY_CALLS.load(std::sync::atomic::Ordering::SeqCst), calls);
+
+    // Keys without the flag keep routing billed and catch-all names.
+    for model in ["billed-only", "unlisted/model"] {
+        let (status, body) = chat(&gateway, "owner-key", model).await;
+        assert_eq!(status, StatusCode::OK, "{model}: {body}");
+    }
 }
 
 #[test]

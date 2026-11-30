@@ -199,6 +199,31 @@ does not forward raw upstream account limit headers.
 WHEN a deployment's remaining limit approaches zero
 THEN new requests are routed elsewhere before a 429 occurs.
 
+#### Scenario: Observed request budget is spent locally
+
+WHEN a successful response reports `remaining` requests together with a reset
+THEN the gateway records that window for the upstream route (provider,
+credential, static headers, base URL and upstream model — shared by
+deployments that differ only in configured quota bindings; differing static
+headers keep budgets apart because they can select an account or an
+organization, while cooldowns and concurrency limits stay shared across
+header-only variants as before), counts each later upstream send it admits
+on that route against it,
+and skips the deployment with skip reason `observed_quota` once the
+admissions reach the reported remaining count, until the reported reset
+AND the next report replaces the local count, an observation without a reset
+is not treated as a window, and the window is learned only from buyer
+responses — never from a request sent to measure quota.
+AND a catch-all deployment (upstream model `*`) records no such window,
+because it forwards many upstream models with separate budgets.
+
+#### Scenario: Quota exhaustion with a reset is an empty observed window
+
+WHEN a quota exhaustion carries an explicit reset
+THEN the route's observed window records zero remaining until that reset,
+with an error source, alongside the existing credential cooldown; the leg is
+parked, not removed.
+
 ### Requirement: Context-length rejection
 
 On context overflow the gateway SHALL NOT fall back to a different or

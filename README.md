@@ -170,6 +170,12 @@ llmux enable spare-key       # resume it
 llmux reload                 # hot-reload the config file
 ```
 
+`llmux export-upstream-quota --config llmux.toml` is the one offline command: it
+reads the config, the request log, and optionally a saved `llmux deployments`
+snapshot (`--runtime-deployments`, `--snapshot-at`), and prints a
+credential-free JSON inventory of upstream supply and quota without contacting
+the gateway. The contract is `openspec/specs/upstream-export/spec.md`.
+
 `llmux-mcp` serves the same operations over stdio as MCP tools
 (`llmux_status`, `llmux_deployments`, `llmux_credentials`, `llmux_models`,
 `llmux_set_disabled`, `llmux_reload`) for agents and editors, reading the
@@ -240,7 +246,7 @@ The hash is lowercase hex SHA-256 of the UTF-8 salt bytes immediately followed b
 
 `remote_images` is `allow` (default) or `reject`. `reject` answers 400 `{"error":{"message":"remote image URLs are not accepted; send a data: URL",...}}` before any upstream call when a chat, Messages, or Responses body contains an `http`/`https` `image_url` (object or string) or an Anthropic image source URL. Optional `max_image_bytes` rejects a `data:` image, or a native Anthropic base64 image, whose decoded payload exceeds the limit with 413. A non-positive limit is a config error. Unset means no size cap. Both checks run in one place on the inbound body, not in each adapter.
 
-Before a response is committed, the gateway can fail over on upstream server, connection, and timeout errors within its attempt and time limits. Rate-limit and quota-exhaustion failover are controlled by `routing.fallback_on` and enabled by default. The server uses bounded JSON bodies and SSE events; request timeouts cover upstream setup/first event, then apply as an idle timeout between events. Local request and token quotas use per-deployment sliding windows (one minute for `rpm`/`tpm`, one day for `rpd`/`tpd`) only when configured. Token quotas count the same prompt-plus-output estimate used for context fitting; for OpenAI chat the input part is floored at 5 estimated tokens, the shared minimal chat admission cost. A single request larger than a token quota is still admitted when that window is empty. A credential may also set `quota` (`rpm`, `rpd`, `tpm`, `tpd`) for providers that limit per key or project across models; those windows are shared by every deployment that uses the credential.
+Before a response is committed, the gateway can fail over on upstream server, connection, and timeout errors within its attempt and time limits. Rate-limit and quota-exhaustion failover are controlled by `routing.fallback_on` and enabled by default. The server uses bounded JSON bodies and SSE events; request timeouts cover upstream setup/first event, then apply as an idle timeout between events. Local request and token quotas use per-deployment sliding windows (one minute for `rpm`/`tpm`, one day for `rpd`/`tpd`) only when configured. Token quotas count the same prompt-plus-output estimate used for context fitting; for OpenAI chat the input part is floored at 5 estimated tokens, the shared minimal chat admission cost. A single request larger than a token quota is still admitted when that window is empty. A credential may also set `quota` (`rpm`, `rpd`, `tpm`, `tpd`, `concurrent`) for providers that limit per key or project across models; those windows are shared by every deployment that uses the credential, and `concurrent` gives them one shared in-flight cap, so several deployments on one account cannot exceed the account's concurrency limit (overflow falls back to the next leg). Where an owned subscription's guard also caps the credential, the tighter of the two applies.
 
 ### Strict OpenAI-compatible upstreams
 
@@ -336,7 +342,7 @@ change routing or model access. Unclassified authenticated keys are logged as
 `unknown`.
 
 `free_only = true` makes a key free-only: every request behaves as if it sent
-`x-llmux-free-only: true` (billed legs are never eligible), and
+`x-llmux-free-only: true` unless the key has a billed exception for that model.
 `GET /v1/models` advertises only models with at least one usable free leg — a
 non-fallback deployment marked `billing = "free"` that could admit a minimal
 OpenAI chat request at that instant. Besides credential state, expiry,
@@ -347,6 +353,66 @@ drops from the list while its last free leg cannot currently admit, and returns 
 clears. The list is an admission snapshot, not a guarantee that a larger
 request or one needing unsupported conversion features will fit. A
 `free_only`-only entry needs no `models` or `blocked` lists.
+
+Set `billed_allow = ["model-id", "another-id"]` in a free-only key's
+`[[server.key_policies]]` entry to advertise a configured name with billed legs
+and allow those legs to serve it. Entries are exact, case-sensitive requested
+IDs, not globs; aliases must be listed separately. Unknown IDs do not open the
+catch-all, and the usual `models`, `blocked`, and global deny rules still apply.
+All other names keep the key's free-only behavior. An explicit
+`x-llmux-free-only: true` disables billed exceptions for that request. Remove
+`billed_allow` before rolling back to a binary that does not accept it.
+
+A subscription the operator owns but whose quota is scarce or personal can be
+marked `billing = "owned_subscription"` instead of `free`. Probes, sweeps, and
+plain free-only keys skip it like a billed leg. A free-only key opts in with
+`owned_subscription = true` (rejected without `free_only = true`); a request
+that sends `x-llmux-free-only: true` still skips owned legs, even on that key.
+On `openai_compat` owned legs the client spend knobs (`models`, `plugins`,
+`provider`, `service_tier`, `web_search_options`) are dropped as on free legs.
+Every such
+leg's credential needs an account guard, which binds all of that credential's
+legs:
+
+```toml
+[[subscription_guards]]
+credential = "my-subscription"
+concurrent = 1   # in flight across every model on the account
+rpm = 3
+rph = 40
+rpd = 200
+```
+
+A 429 from an owned leg, including one inside a stream that already started,
+parks every leg on the account until `Retry-After`, or for the strike backoff
+(from `cooldown.default_ms`) when the provider sends none.
+
+Some answers speak about the account rather than the request. A 403, a failed
+token refresh, or an error body that mentions a deactivated, suspended or
+banned account, the terms of service, a violation, or suspicious activity
+disables the credential at once. Only the upstream's own words count: the
+error(s), message, detail, code and type fields, minus quoted text, so a rejected
+parameter or value that the upstream quotes back (`'banned_tools'`) cannot
+close the account. With `trip_file` set, the gateway records
+the trip there and the credential starts disabled on every load until an
+operator removes the file. `trip_429s` (default 3) rate limits within a day
+park the whole account for a day instead; that park lifts on its own. Both
+write one `llmux: owned subscription …` line to stderr for alerting. While the
+trip file exists, the admin API refuses to re-enable the credential (409) and
+startup does not contact its token endpoint. To reopen a tripped account,
+remove the file and then reload or restart. Without `trip_file` the trip
+lasts only until the next reload or restart, and the 409 says so.
+
+```toml
+[[subscription_guards]]
+credential = "my-subscription"
+concurrent = 1
+rpm = 3
+rph = 30
+rpd = 150
+trip_429s = 3
+trip_file = "/var/lib/llmux/my-subscription.tripped"
+```
 
 ## Credentials
 

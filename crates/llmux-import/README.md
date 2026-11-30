@@ -601,6 +601,41 @@ after the merge, so dead overlay models are dropped with the rest.
 An import therefore never advertises an embedding or typed-endpoint model as
 a chat route.
 
+`--trusted-config PATH` gives the importer the running slot's validated
+config. A combo can still exist in the export but collapse to no deployments
+when its imported connections are parked or billed-only; the importer then
+omits the model shell before site-supplied free legs can attach. If the new
+export plus overlay lose a model that the trusted config serves through an
+unexpired, non-fallback `billing = "free"` same-version deployment, the
+importer reconstructs the model shell and aliases, then attaches that
+deployment with the credential and shared-quota rows it needs. Only secret references are copied. Cross-version
+routes, Antigravity, direct Anthropic-provider routes, config-disabled or
+expired paths, user-approved interruptions, and `--exclude-models` names are
+not restored. Direct Anthropic detection parses the URL host and compares the
+exact canonical host case-insensitively, treating a trailing root dot as the
+same host without blocking unrelated lookalike suffixes. Existing credentials
+must keep the same authentication identity
+unless explicitly disabled. For ACP agents that identity includes `command`,
+`args`, `env`, `cwd`, `home`, and `auth_method`, because the home directory
+locates the child CLI's config/credentials and the other fields can change
+what authenticates or how. Runtime-equivalent spellings of defaults count as
+unchanged: omitted empty `args`/`env` equal explicit empty collections, and an
+omitted `cwd` uses `home`. Disable-only overlay rows are completed only
+with fields structurally required for the credential kind, without copying
+optional policy, allowlist, quota, or agent-environment fields and without
+clearing that stop. Explicitly stopped trusted deployments are not
+reinserted or header-reconciled: the regenerated route state, including an
+intentionally changed or removed header, stays authoritative. Dead aliases do
+not count as same-version evidence. Trusted model `allowed_keys` restrictions
+are preserved whenever the regenerated model exists, even when the trusted
+free route remains stopped; restored free routes are placed ahead of billed routes without
+erasing priority ties, and literal deployment headers fail closed only when
+they would actually be copied as possible secrets. Agent credentials with
+literal environment values fail closed rather than copying them. A
+conflicting or otherwise unsafe loss aborts before the output is written;
+`deploy/prune.sh` passes the recorded active slot config and never mutates the
+running config itself.
+
 ### Marking custom providers free
 
 Custom provider legs emit `billing = "billed"` by default — a deployment
@@ -612,3 +647,30 @@ nonempty record of how the operator confirmed the provider is free (a plan
 or pricing page, or the account usage API). An entry missing either field
 aborts the import. Unlisted custom legs stay billed, so the sweep never
 spends on an unconfirmed credential.
+
+The same file can record a free plan on a builtin commercial provider. A free
+tier is account state, so the entry sets `"kind": "connection"` and its
+`provider` is the export connection id of that key (for example a Gemini API
+key on the free tier); provider ids and hosts never vouch for a builtin key,
+because one provider can mix free and paid keys. Add `"model"` to scope the
+entry to the upstream model ids the free tier serves; other models on the
+same key stay billed. Workers AI legs bill unless an entry sets
+`"kind": "workers-account"` and its `provider` is the 32-hex Cloudflare
+account id in the Workers endpoint — evidence that the account is on Workers
+Free, which stops at the daily allocation instead of billing overage.
+
+Each `kind` is its own namespace: an entry without `kind` (or with
+`"kind": "provider"`) only matches a custom provider-node id or host, a
+`connection` entry only a builtin key, and a `workers-account` entry only a
+Workers endpoint, even when the strings are equal. An unknown `kind` or a
+malformed account id aborts the import.
+
+```json
+[
+  {"provider": "node-abc", "evidence": "pricing page shows $0"},
+  {"provider": "<export connection id>", "kind": "connection",
+   "model": "gemini-3.1-flash-lite", "evidence": "AI Studio: Free tier, no billing"},
+  {"provider": "<32-hex account id>", "kind": "workers-account",
+   "evidence": "dashboard: Workers Free plan"}
+]
+```

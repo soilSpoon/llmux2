@@ -499,12 +499,11 @@ fn proposed_exact_overlay_fixture_has_native_d4a_shape() {
 }
 
 #[test]
-fn shipped_bigpickle_examples_use_the_native_shape() {
+fn shipped_bigpickle_example_uses_the_native_shape() {
     let docs = include_str!("../../../docs/free-providers.md");
     let example = include_str!("../../../examples/llmux.free-providers.example.toml");
     for (label, text) in [("docs", docs), ("example", example)] {
         assert!(!text.contains("zen-big-pickle"), "{label}");
-        assert!(!text.contains("max_context = 200000"), "{label}");
     }
     let example_pos = example.find("name = \"big-pickle\"").unwrap();
     let example_end = example[example_pos..]
@@ -518,6 +517,7 @@ fn shipped_bigpickle_examples_use_the_native_shape() {
         "provider = \"opencode\"",
         "upstream_model = \"big-pickle\"",
         "billing = \"free\"",
+        "max_context = 200000",
     ] {
         assert!(
             example_block.contains(required),
@@ -528,7 +528,6 @@ fn shipped_bigpickle_examples_use_the_native_shape() {
         "credential = \"zen-key\"",
         "base_url = \"https://opencode.ai/inference/openai/v1\"",
         "provider = \"openai_compat\"",
-        "max_context",
     ] {
         assert!(
             !example_block.contains(forbidden),
@@ -536,28 +535,18 @@ fn shipped_bigpickle_examples_use_the_native_shape() {
         );
     }
 
-    let docs_pos = docs.find("name = \"big-pickle\"").unwrap();
-    let docs_end = docs[docs_pos..]
-        .find("\n```")
-        .map(|offset| docs_pos + offset)
-        .unwrap_or(docs.len());
-    let docs_block = &docs[docs_pos..docs_end];
-    for required in [
-        "id = \"opencode-big-pickle\"",
-        "auth = \"none\"",
-        "provider = \"opencode\"",
-        "billing = \"free\"",
-    ] {
-        assert!(docs_block.contains(required), "docs missing {required}");
-    }
-    for forbidden in [
-        "credential = \"zen-key\"",
-        "base_url = \"https://opencode.ai/inference/openai/v1\"",
-        "provider = \"openai_compat\"",
-        "max_context",
-    ] {
-        assert!(!docs_block.contains(forbidden), "docs retain {forbidden}");
-    }
+    assert!(
+        docs.contains("../examples/llmux.free-providers.example.toml"),
+        "docs must point at the canonical free-provider example"
+    );
+    assert!(
+        docs.contains("`opencode-big-pickle`"),
+        "docs missing the Big Pickle inventory entry"
+    );
+    assert!(
+        !docs.contains("name = \"big-pickle\""),
+        "docs must not carry a second Big Pickle config copy"
+    );
 }
 
 #[test]
