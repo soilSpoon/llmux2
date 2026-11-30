@@ -1595,6 +1595,121 @@ mod tests {
         }
     }
 
+    /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
+    /// and puts the distinct cause in `metadata.reason`; the message is
+    /// localized, so only that field is stable.
+    #[test]
+    fn orcarouter_free_window_parks_until_the_stated_reset() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let body = r#"{"error":{"message":"Free model capacity is limited right now.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate","retry_after_seconds":28800,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
+        // A daily window with eight hours left must survive the one-hour
+        // backoff cap, or the leg is retried while its window is still full.
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(28_800)
+        ));
+
+        // The same value is also sent as the Retry-After header; when the body
+        // omits it the header is still authoritative.
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("37"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                now
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(37)
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_saturation_without_a_wait_is_a_transient_limit() {
+        let body = r#"{"error":{"type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_rate"}}}"#;
+        assert!(matches!(
+            classify(429, body),
+            UpstreamError::RateLimited {
+                retry_after: None
+            }
+        ));
+        // A zero or malformed wait carries no window end, so it is the same
+        // saturation case rather than an immediate retry.
+        for body in [
+            r#"{"error":{"code":"free_rate_limited","metadata":{"reason":"err_free_rate","retry_after_seconds":0}}}"#,
+            r#"{"error":{"code":"free_rate_limited","metadata":{"reason":"err_free_rate","retry_after_seconds":"37"}}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify(429, body),
+                    UpstreamError::RateLimited {
+                        retry_after: None
+                    }
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn orcarouter_free_access_denial_parks_only_that_leg() {
+        // retryable: false — the workspace is not eligible for free access at
+        // all, so this leg never serves until the config changes. Parking the
+        // leg (not the credential) keeps sibling quotas and paid legs alive.
+        let body = r#"{"error":{"message":"Free access denied.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_access_denied","retryable":false,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
+        assert!(matches!(
+            classify(429, body),
+            UpstreamError::NotProvisioned
+        ));
+    }
+
+    #[test]
+    fn orcarouter_free_prompt_cap_is_a_non_retryable_bad_request() {
+        // A 400, deliberately: the same oversized prompt fails identically
+        // forever, so it must not enter the 429 retry path.
+        let body = r#"{"error":{"message":"Prompt exceeds the free tier limit.","type":"invalid_request_error","code":"free_rate_limited","metadata":{"reason":"err_free_prompt_cap","retryable":false}}}"#;
+        assert!(matches!(
+            classify(400, body),
+            UpstreamError::BadRequest { status, .. } if status == StatusCode::BAD_REQUEST
+        ));
+    }
+
+    #[test]
+    fn orcarouter_unknown_reason_keeps_generic_429_behaviour() {
+        // Only `metadata.reason` decides; an unrecognized value, or another
+        // provider that happens to use `metadata.reason`, keeps the generic
+        // retry-hint path instead of being parked or denied.
+        let body = r#"{"error":{"code":"free_rate_limited","metadata":{"reason":"err_free_something_new"}}}"#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::copy_from_slice(body.as_bytes()),
+                SystemTime::UNIX_EPOCH
+            ),
+            UpstreamError::RateLimited {
+                retry_after: Some(wait)
+            } if wait == Duration::from_secs(5)
+        ));
+        let other = r#"{"error":{"code":"provider_specific","metadata":{"reason":"err_free_rate","retry_after_seconds":60}}}"#;
+        assert!(matches!(
+            classify(429, other),
+            UpstreamError::RateLimited {
+                retry_after: None
+            }
+        ));
+    }
+
     #[test]
     fn gemini_quota_details_distinguish_daily_limits_and_prefer_retry_info() {
         let now = SystemTime::UNIX_EPOCH;
