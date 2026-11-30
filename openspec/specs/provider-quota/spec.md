@@ -83,6 +83,20 @@ WHEN a provider reports monthly quota exhaustion
 THEN the credential parks until the next monthly boundary instead of
 re-probing every `cooldown.max`.
 
+#### Scenario: OrcaRouter free window
+
+WHEN OrcaRouter answers 429 `code: free_rate_limited` with
+`metadata.reason: err_free_rate` and `retry_after_seconds` naming the seconds
+left in a per-minute or UTC-daily free window
+THEN the leg parks until exactly that instant, even when it lies beyond
+`cooldown.max`, rather than retrying inside the still-closed window. A 429 with
+the same reason and no wait value is upstream free-capacity saturation and
+cools only that deployment with the unhinted backoff. `metadata.reason:
+err_free_access_denied` parks only that leg as `NotProvisioned`, so the
+credential's other quotas and paid legs keep serving, and
+`metadata.reason: err_free_prompt_cap` on a 400 stays a non-retryable bad
+request. An unknown `metadata.reason` keeps the generic 429/400 behaviour.
+
 ### Requirement: Provider signature catalog
 
 Each adapter SHALL map its provider's exhaustion signatures to the classes
@@ -100,6 +114,10 @@ parser behavior rather than current provider evidence:
 | Credit relays | `insufficient_credits` / 402 credits | QuotaExhausted (account) | unknown; park to quota_max |
 | IteraCompute | "capacity temporarily exhausted" | RateLimited | backoff |
 | runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at`, else next Monday 00:00 UTC |
+| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, plus `metadata.retry_after_seconds` or `Retry-After` | QuotaExhausted (free window) | stated seconds, up to `quota_max` |
+| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, no wait value | RateLimited | backoff |
+| OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_access_denied` (`retryable: false`) | NotProvisioned | config reload |
+| OrcaRouter (free tier) | 400 code `free_rate_limited`, `metadata.reason: err_free_prompt_cap` | BadRequest, never retried | n/a |
 | Generic | `Retry-After`, `x-ratelimit-remaining{,-requests}: 0` + reset | RateLimited / QuotaExhausted | header |
 | IETF window | `x-ratelimit-{limit,remaining,reset}` (AI Horde) | RateLimited / parked on `remaining: 0` | epoch or delta-seconds header |
 

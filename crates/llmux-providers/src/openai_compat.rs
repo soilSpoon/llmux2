@@ -1058,6 +1058,14 @@ fn classify_error_details(
     // until the config reloads rather than retried as a transient limit.
     let not_provisioned =
         [code, kind].contains(&"no_api_allowance") || message.contains("no api allowance");
+    // OrcaRouter's free tier stamps every rejection with the same
+    // `code=free_rate_limited` and puts the real cause in `metadata.reason`;
+    // the message is localized, so only that structured field is stable
+    // (docs.orcarouter.ai/routing/free-models). The guard on the envelope code
+    // keeps another provider's `metadata.reason` on the generic path.
+    let free_reason = (normalized_code(code) == "free_rate_limited")
+        .then(|| details.pointer("/metadata/reason")?.as_str().map(normalized_code))
+        .flatten();
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
         402 => UpstreamError::QuotaExhausted {
@@ -1079,6 +1087,25 @@ fn classify_error_details(
         429 if usage_limit => UpstreamError::QuotaExhausted {
             reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
         },
+        429 if free_reason.as_deref() == Some("err_free_rate") => {
+            match orca_free_wait(details).or(wait_raw) {
+                // The stated seconds end the window that tripped, so this is a
+                // spent window rather than a throttle: `cooldown.max` must not
+                // shorten it and retry while the window is still closed.
+                Some(wait) => UpstreamError::QuotaExhausted {
+                    reset_at: now.checked_add(wait),
+                },
+                // No wait value means free capacity is saturated upstream, not
+                // that our window is full: keep the short unhinted backoff.
+                None => UpstreamError::RateLimited { retry_after: None },
+            }
+        }
+        // `retryable: false` — the workspace is not eligible for free access,
+        // so retrying the same request on this leg fails identically. Park the
+        // leg only; the credential keeps serving sibling quotas and paid legs.
+        429 if free_reason.as_deref() == Some("err_free_access_denied") => {
+            UpstreamError::NotProvisioned
+        }
         429 => UpstreamError::RateLimited { retry_after: wait },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -1144,6 +1171,18 @@ fn free_tier_reset_at(details: &serde_json::Value, now: SystemTime) -> Option<Du
         Ok(wait) => Some(wait.min(MAX_RESET_HINT)),
         Err(_) => Some(Duration::ZERO),
     }
+}
+
+/// OrcaRouter carries the seconds left in the free window that tripped in
+/// `error.metadata.retry_after_seconds`. Only a positive number is a window
+/// end; a missing, zero, or non-numeric value means no hint was given.
+fn orca_free_wait(details: &serde_json::Value) -> Option<Duration> {
+    let value = details.pointer("/metadata/retry_after_seconds")?;
+    let seconds = match value.as_u64() {
+        Some(seconds) => seconds,
+        None => value.as_f64().filter(|value| value.is_finite())?.ceil() as u64,
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds).min(MAX_RESET_HINT))
 }
 
 /// Runcrate's free allowance resets every Monday at 00:00 UTC. Start from the
