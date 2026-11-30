@@ -159,7 +159,7 @@ async fn free_exact_then_free_upgrade_then_billed_exact_then_billed_upgrade() {
     let config = format!(
         r#"
 [server]
-client_keys = ["file:{dir}/client"]
+client_keys = ["file:{dir_path}/client"]
 [[models]]
 name = "muse-spark-1.2"
 [[models.deployments]]
@@ -359,7 +359,7 @@ name = "muse-spark-1.3"
 request = "muse-spark-1.2"
 supply = "muse-spark-1.3"
 "#,
-            dir = dir.path().display()
+            dir_path = dir.display()
         )
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -390,7 +390,7 @@ max_context = 64
     .await
     .unwrap();
     let client = Client::builder(TokioExecutor::new()).build_http();
-    let body =
+    let request_body =
         json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"x".repeat(4000)}]});
     let response = client
         .request(
