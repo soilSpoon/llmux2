@@ -260,7 +260,7 @@ fn valid_month_day(month: &str, day: &str) -> bool {
         && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
 }
 
-fn speed_tiers<'a>(tokens: &'a [String]) -> BTreeSet<&'a str> {
+fn speed_tiers(tokens: &[String]) -> BTreeSet<&str> {
     tokens
         .iter()
         .map(String::as_str)
