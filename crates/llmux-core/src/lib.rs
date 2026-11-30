@@ -1099,19 +1099,9 @@ impl Executor {
                 let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
-                    // An upgrade pair ranks the four candidate classes as
-                    // free exact, free upgrade, billed exact, billed upgrade.
-                    // Without an upgrade pair the previous ordering is kept
-                    // exactly: billed is the free-only `billed_allow`
-                    // exception and the exact flag is constant.
-                    let billed = if has_upgrades {
-                        dep.billing == Billing::Billed
-                    } else {
-                        billed_allowed && dep.billing == Billing::Billed
-                    };
                     (
-                        billed,
-                        has_upgrades && !exact.contains(&idx),
+                        !exact.contains(&idx),
+                        billed_allowed && dep.billing == Billing::Billed,
                         effective_priority(dep, now),
                     )
                 };
