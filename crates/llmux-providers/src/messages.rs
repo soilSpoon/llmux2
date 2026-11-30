@@ -420,6 +420,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_conversion_reads_responses_cache_write_tokens() {
+        let upstream = json!({"input_tokens":10000,"output_tokens":500,
+            "input_tokens_details":{"cached_tokens":6000,"cache_write_tokens":2500}});
+        let expected = json!({"input_tokens":1500,"output_tokens":500,
+            "cache_read_input_tokens":6000,"cache_creation_input_tokens":2500});
+        let chat = json!({"id":"chat","model":"model","choices":[
+            {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            expected,
+            "JSON usage"
+        );
+
+        let input = [
+            json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+            json!({"choices":[],"usage":upstream}).to_string(),
+            "[DONE]".into(),
+        ];
+        let events: Vec<_> = super::stream(Box::pin(stream::iter(
+            input
+                .into_iter()
+                .map(|data| Ok(SseEvent { event: None, data })),
+        )))
+        .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+        .collect()
+        .await;
+        assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
+    }
+
+    #[tokio::test]
     async fn messages_stream_retains_cache_counts_omitted_by_later_usage() {
         for (initial, final_usage) in [
             (
