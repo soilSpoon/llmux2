@@ -18,7 +18,9 @@ fn overlay_preserves_the_explicit_upgrade_pair_through_regeneration() {
     let root = fixture();
     let dir = tempfile::tempdir().unwrap();
     let overlay = dir.path().join("site.toml");
-    fs::write(&overlay, r#"
+    fs::write(
+        &overlay,
+        r#"
 [[models]]
 name = "muse-spark-1.2"
 [[models]]
@@ -33,9 +35,20 @@ billing = "free"
 [[model_upgrades]]
 request = "muse-spark-1.2"
 supply = "muse-spark-1.3"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let output = dir.path().join("out.toml");
-    llmux_import::import_with_options(&root.to_string(), &output, None, &ImportOptions { overlay: Some(&overlay), ..ImportOptions::default() }).unwrap();
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&overlay),
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
     let text = fs::read_to_string(&output).unwrap();
     assert!(text.contains("[[model_upgrades]]"), "{text}");
     let config = RuntimeConfig::load(&output).unwrap();
