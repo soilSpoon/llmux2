@@ -1100,7 +1100,14 @@ impl Executor {
         let mut incompatible = Vec::new();
         let mut unavailable = false;
         let mut machine = State::new(self.cfg.routing.max_attempts as u32);
-        let mut block_billed_after_terminal_quota = false;
+        let mut terminal_quota_until = None;
+        let terminal_quota_cooldown = |binding: &Binding, now| {
+            (!binding.adapter.fallback_on_quota_exhausted())
+                .then(|| binding.limits.quota_cooldown_until(now))
+                .flatten()
+        };
+        let blocked_by_terminal_quota =
+            |dep: &Deployment| dep.billing != Billing::Free || dep.fallback;
         'groups: for group in groups {
             let shift = sequence % group.len();
             let (before, after) = deployments[group.clone()].split_at(shift);
@@ -1111,20 +1118,15 @@ impl Executor {
                 let binding = &self.bindings[idx];
                 let support = binding.adapter.supports(req.format);
                 let now = Instant::now();
-                if !binding.adapter.fallback_on_quota_exhausted()
-                    && binding.limits.quota_cooldown_until(now).is_some()
-                {
-                    block_billed_after_terminal_quota = true;
-                }
+                terminal_quota_until =
+                    terminal_quota_until.max(terminal_quota_cooldown(binding, now));
                 // Skipping a leg for billing is not dead evidence: only an
                 // upstream's own model-not-found counts.
                 if !billing_eligible(dep.billing) {
                     trace.record_candidate_skip("free_only_billed");
                     continue;
                 }
-                if block_billed_after_terminal_quota
-                    && (dep.billing != Billing::Free || dep.fallback)
-                {
+                if terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
                     trace.record_candidate_skip("terminal_quota_billed");
                     continue;
                 }
@@ -1482,6 +1484,8 @@ impl Executor {
                                         self.cfg.cooldown.max,
                                         self.cfg.cooldown.quota_max,
                                     );
+                                    terminal_quota_until = terminal_quota_until
+                                        .max(terminal_quota_cooldown(binding, Instant::now()));
                                 }
                                 (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                                     // The credential itself works: only this
@@ -1512,7 +1516,8 @@ impl Executor {
         if machine.attempts == 0 && !unavailable && !incompatible.is_empty() {
             return Err(GatewayError::InvalidRequest);
         }
-        // The next request can use any compatible deployment, even if retries stopped early.
+        // The next request can use any compatible deployment, subject to a
+        // terminal-quota cooldown that still blocks paid and fallback legs.
         let now = Instant::now();
         let earliest = model
             .deployments
@@ -1525,13 +1530,25 @@ impl Executor {
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
-            .map(|idx| &self.bindings[index(*idx)])
-            .filter(|binding| {
+            .map(|idx| {
+                (
+                    &self.cfg.deployments[index(*idx)],
+                    &self.bindings[index(*idx)],
+                )
+            })
+            .filter(|(_, binding)| {
                 !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|binding| binding.available_at(now, needed))
+            .map(|(dep, binding)| {
+                let ready = binding.available_at(now, needed);
+                if blocked_by_terminal_quota(dep) {
+                    ready.max(terminal_quota_until.unwrap_or(now))
+                } else {
+                    ready
+                }
+            })
             .min();
         let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;
