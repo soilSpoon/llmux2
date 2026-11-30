@@ -2543,6 +2543,74 @@ async fn committed_stream_quota_cools_shared_credential_without_replay() {
 }
 
 #[tokio::test]
+async fn committed_stream_deployment_quota_cools_only_that_deployment_without_replay() {
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("a", &[0, 2]), ("b", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(_), Err(UpstreamError::DeploymentQuotaExhausted { .. })],
+    ));
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        1,
+        "the committed stream reached the client as a terminal error without replay"
+    );
+
+    let now = Instant::now();
+    assert_eq!(
+        executor.bindings[0].limits.cooldown_scope(now),
+        Some("deployment")
+    );
+    assert_eq!(executor.bindings[0].limits.quota_cooldown_until(now), None);
+    assert!(executor.bindings[1].limits.cooldown_until(now).is_none());
+
+    let next = executor
+        .execute(GatewayRequest {
+            model: "b".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next.deployment.as_ref(),
+        "dep1",
+        "the same credential's sibling deployment stays eligible"
+    );
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     // The plan-missing error can arrive after the response commits: it must
     // reach the client unreplayed, park only that leg, and leave the sibling

@@ -1005,6 +1005,50 @@ mod tests {
         assert_eq!(before.cooldown_scope(now + Duration::from_secs(601)), None);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn credential_scope_survives_credential_then_deployment_overlap() {
+        let start = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.cool_down_credential(Duration::from_secs(60));
+        limits.cool_down(Duration::from_secs(120));
+
+        assert_eq!(limits.cooldown_until(start), Some(start + Duration::from_secs(120)));
+        assert_eq!(
+            limits.quota_cooldown_until(start),
+            Some(start + Duration::from_secs(60)),
+            "the overlapping deployment cooldown must not erase the credential window"
+        );
+        assert_eq!(limits.cooldown_scope(start), Some("credential"));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let now = Instant::now();
+        assert_eq!(limits.quota_cooldown_until(now), None);
+        assert_eq!(limits.cooldown_scope(now), Some("deployment"));
+        assert_eq!(limits.cooldown_until(now), Some(start + Duration::from_secs(120)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credential_scope_survives_deployment_then_credential_overlap() {
+        let start = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.cool_down(Duration::from_secs(120));
+        limits.cool_down_credential(Duration::from_secs(60));
+
+        assert_eq!(limits.cooldown_until(start), Some(start + Duration::from_secs(120)));
+        assert_eq!(
+            limits.quota_cooldown_until(start),
+            Some(start + Duration::from_secs(60)),
+            "a shorter credential window still has credential scope"
+        );
+        assert_eq!(limits.cooldown_scope(start), Some("credential"));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let now = Instant::now();
+        assert_eq!(limits.quota_cooldown_until(now), None);
+        assert_eq!(limits.cooldown_scope(now), Some("deployment"));
+        assert_eq!(limits.cooldown_until(now), Some(start + Duration::from_secs(120)));
+    }
+
     #[test]
     fn stream_permit_releases_concurrency_on_drop() {
         let limits = Arc::new(DeploymentLimits::new(QuotaSpec {
