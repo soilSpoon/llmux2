@@ -603,3 +603,46 @@ fn explicit_upgrade_accepts_two_part_versions_with_prefix_or_zero_minor() {
         );
     }
 }
+
+fn parse_upgrade_stream(
+    request_stream: bool,
+    supply_stream: bool,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[models.capabilities]
+stream = {request_stream}
+[[models]]
+name = "muse-spark-1.3"
+[models.capabilities]
+stream = {supply_stream}
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+// 2026-11-30 review: a streaming request model may not be paired with a
+// non-streaming supply; the reverse and both-non-streaming are fine.
+#[test]
+fn explicit_upgrade_rejects_a_non_streaming_supply_for_a_streaming_request() {
+    let error = parse_upgrade_stream(true, false)
+        .err()
+        .unwrap_or_else(|| panic!("streaming -> non-streaming must be rejected"));
+    assert!(error.to_string().contains("streaming"), "{error}");
+    assert!(parse_upgrade_stream(true, true).is_ok());
+    assert!(parse_upgrade_stream(false, true).is_ok());
+    assert!(parse_upgrade_stream(false, false).is_ok());
+}

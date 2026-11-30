@@ -1105,18 +1105,21 @@ impl Executor {
                     // exactly: billed is the free-only `billed_allow`
                     // exception and the exact flag is constant.
                     // Free capacity first; among the rest, a same-version leg
-                    // still precedes an upgrade leg, so an owned-subscription
-                    // or billed upgrade never displaces an exact deployment.
-                    let paid = if has_upgrades {
-                        dep.billing != Billing::Free
+                    // precedes an upgrade leg, and within one exactness an
+                    // owned subscription precedes metered spend. So neither an
+                    // owned nor a billed upgrade displaces an exact leg, and a
+                    // metered exact leg never runs ahead of unused plan quota.
+                    if has_upgrades {
+                        (
+                            dep.billing != Billing::Free,
+                            !exact.contains(&idx),
+                            dep.billing == Billing::Billed,
+                            effective_priority(dep, now),
+                        )
                     } else {
-                        billed_allowed && dep.billing == Billing::Billed
-                    };
-                    (
-                        paid,
-                        has_upgrades && !exact.contains(&idx),
-                        effective_priority(dep, now),
-                    )
+                        let billed = billed_allowed && dep.billing == Billing::Billed;
+                        (billed, false, billed, effective_priority(dep, now))
+                    }
                 };
                 legs.sort_by_key(|idx| rank(*idx));
                 let mut start = 0;
