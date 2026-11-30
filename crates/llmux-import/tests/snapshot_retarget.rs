@@ -576,7 +576,7 @@ priority = -1
     let site_legs: Vec<_> = config
         .deployments
         .iter()
-        .filter(|deployment| deployment.base_url.as_ref() == "https://site.example/v1")
+        .filter(|deployment| deployment.base_url == "https://site.example/v1")
         .map(|deployment| deployment.priority)
         .collect();
     assert_eq!(site_legs.len(), 2, "overlay routing preference was dropped");
