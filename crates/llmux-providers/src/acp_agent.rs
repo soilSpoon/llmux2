@@ -408,6 +408,9 @@ mod tests {
         for err in [
             UpstreamError::RateLimited { retry_after: None },
             UpstreamError::QuotaExhausted { reset_at: None },
+            // A deployment-scoped quota refusal is also terminal for this turn,
+            // so the same credential's child survives for the next attempt.
+            UpstreamError::DeploymentQuotaExhausted { reset_at: None },
             UpstreamError::ModelNotFound {
                 status: StatusCode::NOT_FOUND,
                 body: Bytes::new(),

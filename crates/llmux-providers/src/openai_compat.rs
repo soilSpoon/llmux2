@@ -1891,6 +1891,21 @@ mod tests {
             ),
             UpstreamError::QuotaExhausted { reset_at: None }
         ));
+        // A spent balance still carries the account's refresh hint, so the
+        // credential-wide park ends when the upstream says the balance refills
+        // instead of waiting for a generic fallback.
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"code":"theos_exhausted","message":"Daily Theos are spent.","refresh_at":"1970-01-01T00:01:40+00:00"}}"#
+                ),
+                now
+            ),
+            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(100)
+        ));
         assert!(matches!(
             classify_error(
                 StatusCode::FORBIDDEN,
