@@ -278,3 +278,21 @@ fn date_snapshots_are_not_substituted() {
         assert_allowed(canonical, upstream);
     }
 }
+
+// Family identity lives before the version run. A vendor prefix on one side
+// (`nvidia-`) and post-version packaging tokens on the other (`-1t-a52b`)
+// are not evidence of different models when the shared family and version
+// match. Pre-version family differences and post-version size differences
+// still reject.
+#[test]
+fn vendor_prefix_and_packaging_across_positions_are_not_family_conflicts() {
+    assert_allowed(
+        "nvidia-mistral-large-4",
+        "mistralai/mistral-large-4-1t-a52b",
+    );
+    assert_rejected("nvidia-mistral-large-4", "qwen-mistral-large-4-1t-a52b");
+    assert_rejected(
+        "llama-4-scout-17b-16e-instruct",
+        "llama-4-scout-70b-16e-instruct",
+    );
+}
