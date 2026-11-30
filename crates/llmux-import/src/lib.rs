@@ -1300,8 +1300,9 @@ pub fn import_with_options(
         .transpose()?;
     let trusted = options
         .trusted_config
-        .map(|path| regen_guard::load(path, &dir))
-        .transpose()?;
+        .map(|path| regen_guard::load(path, &dir, &mut warnings))
+        .transpose()?
+        .flatten();
     // Connections resolving to this gateway's own listen port through a
     // container host alias are the OmniRoute -> llmux2 bridge; importing
     // them would loop requests. Guard the port the emitted config actually
@@ -1981,7 +1982,7 @@ pub fn import_with_options(
         // merge below keeps an identical leg that already lives there.
         deployments.retain(|dep| {
             let upstream = string(dep, "upstream_model");
-            match snapshot_retarget(&name, &upstream) {
+            match snapshot_retarget(&name, upstream) {
                 Some(target) => {
                     warnings.push(format!(
                         "combo {name}: moved dated leg {upstream} to canonical {target}"

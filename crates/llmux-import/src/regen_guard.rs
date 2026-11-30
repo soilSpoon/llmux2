@@ -15,30 +15,93 @@ pub(super) struct TrustedConfig {
     inventory: ConfigInventory,
 }
 
-pub(super) fn load(path: &Path, validation_dir: &Path) -> Result<TrustedConfig, String> {
+pub(super) fn load(
+    path: &Path,
+    validation_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<TrustedConfig>, String> {
     let text = fs::read_to_string(path).map_err(|error| {
         format!(
             "could not read --trusted-config {}: {error}",
             path.display()
         )
     })?;
-    let inventory = ConfigInventory::parse(&text).map_err(|error| {
+    let mut document = toml::from_str::<toml::Value>(&text)
+        .map_err(|_| "--trusted-config must be valid TOML".to_owned())?;
+    strip_identity_conflicts(&mut document, warnings);
+    if document
+        .get("models")
+        .and_then(toml::Value::as_array)
+        .is_none_or(|models| models.is_empty())
+    {
+        warnings.push(format!(
+            "--trusted-config {}: no model survives the identity guard; regenerating without trusted history",
+            path.display()
+        ));
+        return Ok(None);
+    }
+    let sanitized =
+        toml::to_string(&document).map_err(|_| "--trusted-config must be valid TOML".to_owned())?;
+    let inventory = ConfigInventory::parse(&sanitized).map_err(|error| {
         format!(
             "--trusted-config {} failed llmux config validation: {error}",
             path.display()
         )
     })?;
-    let raw = overlay_value(
-        toml::from_str::<toml::Value>(&text)
-            .map_err(|_| "--trusted-config must be valid TOML".to_owned())?,
-    )?;
+    let raw = overlay_value(document)?;
     crate::validation::validate(&raw, validation_dir).map_err(|error| {
         format!(
             "--trusted-config {} failed runtime validation: {error}",
             path.display()
         )
     })?;
-    Ok(TrustedConfig { raw, inventory })
+    Ok(Some(TrustedConfig { raw, inventory }))
+}
+
+/// A trusted config is the previous output: regeneration must not fail because
+/// that history still carries a leg the identity guard rejects, and it must not
+/// restore the leg either. Drop such deployments (and a model left with none)
+/// before any validation or restore path sees them.
+fn strip_identity_conflicts(document: &mut toml::Value, warnings: &mut Vec<String>) {
+    let Some(toml::Value::Array(models)) = document.get_mut("models") else {
+        return;
+    };
+    models.retain_mut(|model| {
+        let toml::Value::Table(fields) = model else {
+            return true;
+        };
+        let name = fields
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let Some(toml::Value::Array(deployments)) = fields.get_mut("deployments") else {
+            return true;
+        };
+        deployments.retain(|deployment| {
+            let toml::Value::Table(deployment) = deployment else {
+                return true;
+            };
+            let upstream = deployment
+                .get("upstream_model")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let conflict = llmux_config::model_identity_conflict(&name, upstream);
+            if let Some(conflict) = conflict {
+                warnings.push(format!(
+                    "trusted model {name}: dropped upstream {upstream} ({})",
+                    conflict.reason()
+                ));
+            }
+            conflict.is_none()
+        });
+        if deployments.is_empty() {
+            warnings.push(format!(
+                "trusted model {name}: dropped after removing every upstream that names another model version"
+            ));
+        }
+        !deployments.is_empty()
+    });
 }
 
 fn normalized_leaf(id: &str) -> String {
