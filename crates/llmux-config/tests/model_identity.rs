@@ -223,47 +223,23 @@ fn revision_tags_are_ignored_only_after_the_version() {
 #[test]
 fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
     for (canonical, upstream) in [
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "deepseek-v4.1-flash-1017",
-        ),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
         (
             "deepseek-v4.1-flash-1017-ultrafast",
             "deepseek/deepseek-v4.1-flash-1017-free",
         ),
-        (
-            "deepseek-v4.1-flash-1017",
-            "deepseek-v4.1-flash-1017-fast",
-        ),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017-fast"),
     ] {
         assert_allowed(canonical, upstream);
     }
 
     for (canonical, upstream) in [
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "deepseek-v4.1-flash-1028",
-        ),
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "deepseek-v4.1-flash-0731",
-        ),
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "deepseek-v4.1-flash",
-        ),
-        (
-            "deepseek-v4.1-flash-1017-ultrafast",
-            "deepseek-v4.1-flash",
-        ),
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "deepseek-v4.2-flash-1017",
-        ),
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "qwen-v4.1-flash-1017",
-        ),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1028"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-0731"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash-1017-ultrafast", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.2-flash-1017"),
+        ("deepseek-v4.1-flash-1017-fast", "qwen-v4.1-flash-1017"),
         (
             "deepseek-v4.1-flash-1017-fast",
             "deepseek-v4.1-flash-1017-ultrafast",
@@ -280,14 +256,8 @@ fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
 #[test]
 fn date_snapshots_are_not_substituted() {
     for (canonical, upstream) in [
-        (
-            "deepseek-v4.1-flash-1017",
-            "deepseek-v4.1-flash-1028",
-        ),
-        (
-            "deepseek-v4.1-flash-1017",
-            "deepseek-v4.1-flash-0731",
-        ),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1028"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-0731"),
         ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"),
         ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
         ("deepseek-r1-05-28", "deepseek-r1"),
