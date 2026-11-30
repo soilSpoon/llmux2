@@ -673,6 +673,9 @@ struct RawModel {
     capabilities: Capabilities,
     #[serde(default)]
     context_overflow: ContextOverflow,
+    /// Omitted only for a canonical model whose supply is an explicit
+    /// `[[model_upgrades]]` pair; the post-loop check enforces that.
+    #[serde(default)]
     deployments: Vec<RawDeployment>,
 }
 
