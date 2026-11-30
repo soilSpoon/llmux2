@@ -118,6 +118,110 @@ fn family_conflict(canonical: &Identity, upstream: &Identity) -> bool {
     family_both_differ || post_both_differ || one_sided_sku
 }
 
+/// Why an explicit lower→higher version substitution cannot be configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeSubstitutionConflict {
+    NotStrictUpgrade,
+    Family,
+    Snapshot,
+    ClaudeTier,
+    ServingVariant,
+    AmbiguousShape,
+}
+
+impl UpgradeSubstitutionConflict {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotStrictUpgrade => "supply is not a strictly higher version of the request",
+            Self::Family => "different model families or SKUs",
+            Self::Snapshot => "date snapshot selectors are never substituted",
+            Self::ClaudeTier => "Claude tier substitutions are not approved",
+            Self::ServingVariant => "serving variants are not upgrade substitutions",
+            Self::AmbiguousShape => "model shape is not an exact same-line version upgrade",
+        }
+    }
+}
+
+/// Returns why `supply` may not explicitly serve requests for `request`, or
+/// `None` for one narrow shape: the same model line, same two-part version
+/// shape, no snapshot or serving variant, and a strictly higher version. This
+/// deliberately does not infer quality or compatibility from ordering; it only
+/// validates an operator-approved pair.
+pub fn upgrade_substitution_conflict(
+    request: &str,
+    supply: &str,
+) -> Option<UpgradeSubstitutionConflict> {
+    if request == supply
+        || request.contains('/')
+        || request.contains(':')
+        || supply.contains('/')
+        || supply.contains(':')
+    {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    let request_tokens = normalized_tokens(request);
+    let supply_tokens = normalized_tokens(supply);
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| SERVING_VARIANTS.contains(&token.as_str()))
+    {
+        return Some(UpgradeSubstitutionConflict::ServingVariant);
+    }
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| CLAUDE_TIERS.contains(&token.as_str()))
+    {
+        return Some(UpgradeSubstitutionConflict::ClaudeTier);
+    }
+    let (Some(request_identity), Some(supply_identity)) =
+        (parse(&request_tokens), parse(&supply_tokens))
+    else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    if !request_identity.snapshots.is_empty() || !supply_identity.snapshots.is_empty() {
+        return Some(UpgradeSubstitutionConflict::Snapshot);
+    }
+    if request_identity.version.len() != 2 || supply_identity.version.len() != 2 {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    if request_identity.family != supply_identity.family
+        || request_identity.post != supply_identity.post
+    {
+        return Some(UpgradeSubstitutionConflict::Family);
+    }
+    if request_tokens.len() != supply_tokens.len() {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    // Exact same token shape outside the two version components. Pure numeric
+    // tokens elsewhere are ambiguity, not release metadata, in this strict lane.
+    let version_start = (0..request_tokens.len().saturating_sub(1)).find(|&index| {
+        version_component(&request_tokens[index])
+            && version_component(&request_tokens[index + 1])
+            && version_component(&supply_tokens[index])
+            && version_component(&supply_tokens[index + 1])
+    });
+    let Some(version_start) = version_start else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    for (index, token) in request_tokens.iter().enumerate() {
+        if index == version_start || index == version_start + 1 {
+            continue;
+        }
+        if *token != supply_tokens[index]
+            || version_component(token)
+            || version_component(&supply_tokens[index])
+        {
+            return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+        }
+    }
+    if supply_identity.version <= request_identity.version {
+        return Some(UpgradeSubstitutionConflict::NotStrictUpgrade);
+    }
+    None
+}
+
 /// Returns the canonical spelling a deployment leg belongs to when the only
 /// identity difference is the release-date snapshot. An undated canonical
 /// (`deepseek-v4.1-flash`) retargets a dated upstream to its dated canonical

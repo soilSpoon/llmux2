@@ -155,7 +155,11 @@ with one entry per upstream send, in send order — including each body
 repaired and resent to the same deployment — naming that leg's
 deployment ID and provider and its outcome — `routed` when the leg served
 the response, otherwise the failure kind — so failover legs that the
-last-attempted fields hide stay visible. When the leg received an upstream
+last-attempted fields hide stay visible. Each send SHALL also name the exact
+provider-native `upstream_model` it used, and the record SHALL carry the final
+attempt's `upstream_model` beside the client-requested canonical `model`; the
+two differ only through explicit routing configuration such as an approved
+same-line upgrade. When the leg received an upstream
 HTTP response, the leg SHALL carry the exact numeric `status`. A leg whose
 broad outcome is `bad_request` because the upstream reported that the model
 is absent SHALL also carry `error_detail: "model_not_found"`; the broad
@@ -202,7 +206,7 @@ contain no credentials, request bodies, prompts, or response bodies. When
 
 #### Scenario: Failover legs recorded
 - WHEN a request fails over from one deployment to another
-- THEN `legs` lists both sends in order — the failed leg's deployment, provider and failure kind, then the serving leg's with `routed`.
+- THEN `legs` lists both sends in order — the failed leg's deployment, provider, upstream model and failure kind, then the serving leg's with `routed`.
 
 #### Scenario: Provider flag traced by upstream ID
 - WHEN an upstream response carries `anthropic-request-id`, `x-request-id` or `request-id`, or a provider-owned body carries `id` or `request_id` (including in an error body)

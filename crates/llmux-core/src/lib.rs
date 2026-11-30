@@ -600,7 +600,8 @@ impl Executor {
         let orders = cfg
             .models
             .iter()
-            .map(|model| {
+            .enumerate()
+            .map(|(model_idx, model)| {
                 let mut start = 0;
                 let groups = model
                     .deployments
@@ -618,9 +619,8 @@ impl Executor {
                 ModelOrder {
                     next: AtomicUsize::new(0),
                     groups,
-                    min_context: model
-                        .deployments
-                        .iter()
+                    min_context: cfg
+                        .deployment_candidates(model_idx)
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)
                         .min()
                         .unwrap_or(u32::MAX),
@@ -843,6 +843,7 @@ impl Executor {
                 model: &req.model,
                 deployment: None,
                 provider: None,
+                upstream_model: None,
                 client_key: req.client_key.as_deref(),
                 image_count: req.image_count,
                 upstream_request_id: None,
@@ -930,6 +931,7 @@ impl Executor {
                     model: model.as_ref().into(),
                     deployment: dep.map(|dep| dep.id.as_ref().into()),
                     provider: dep.map(|dep| dep.provider.0.as_ref().into()),
+                    upstream_model: dep.map(|dep| dep.upstream_model.as_ref().into()),
                     client_key: client_key.as_deref().map(Into::into),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
@@ -955,6 +957,7 @@ impl Executor {
                     model: &model,
                     deployment: dep.map(|dep| dep.id.as_ref()),
                     provider: dep.map(|dep| dep.provider.0.as_ref()),
+                    upstream_model: dep.map(|dep| dep.upstream_model.as_ref()),
                     client_key: client_key.as_deref(),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref(),
@@ -1026,7 +1029,7 @@ impl Executor {
         };
         if check_context {
             let mut limit = None;
-            for &idx in &model.deployments {
+            for idx in self.cfg.deployment_candidates(model_idx) {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
                 // Legs routing can never use for this request do not define
@@ -1049,7 +1052,7 @@ impl Executor {
             }
             if let Some(limit) = limit {
                 if self.cfg.server.dashboard_key.is_some() {
-                    for &idx in &model.deployments {
+                    for idx in self.cfg.deployment_candidates(model_idx) {
                         let binding = &self.bindings[index(idx)];
                         let dep = &self.cfg.deployments[index(idx)];
                         let support = binding.adapter.supports(req.format);
@@ -1075,19 +1078,29 @@ impl Executor {
         // A leg whose quota dies at a deadline promotes itself until then:
         // `priority_boost_until` reprioritizes per request, so regrouping is
         // recomputed only for models that carry one.
-        let boosted = model.deployments.iter().any(|idx| {
-            self.cfg.deployments[index(*idx)]
+        let upgrade_deployments = self
+            .cfg
+            .model_upgrade_deployments
+            .get(&model_idx)
+            .map(|deployments| &deployments[..])
+            .unwrap_or(&[]);
+        let has_upgrades = !upgrade_deployments.is_empty();
+        let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
+            self.cfg.deployments[index(idx)]
                 .priority_boost_until
                 .is_some()
         });
         let ordered;
         let (deployments, groups): (&[DeploymentIdx], &[Range<usize>]) =
-            if boosted || billed_allowed {
+            if boosted || billed_allowed || has_upgrades {
                 let now = SystemTime::now();
                 let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+                legs.extend(upgrade_deployments.iter().copied());
+                let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
                     (
+                        if exact.contains(&idx) { 0 } else { 1 },
                         billed_allowed && dep.billing == Billing::Billed,
                         effective_priority(dep, now),
                     )
@@ -1344,6 +1357,7 @@ impl Executor {
                                 trace.legs.push(request_log::AttemptLeg {
                                     deployment: dep.id.as_ref().into(),
                                     provider: dep.provider.0.as_ref().into(),
+                                    upstream_model: dep.upstream_model.as_ref().into(),
                                     outcome: result
                                         .as_ref()
                                         .map_or_else(request_log::error_kind, |_| "routed"),
@@ -1555,12 +1569,12 @@ impl Executor {
         // The next request can use any compatible deployment, subject to a
         // terminal-quota cooldown that still blocks paid and fallback legs.
         let now = Instant::now();
-        let earliest = model
-            .deployments
-            .iter()
-            .filter(|idx| !incompatible.contains(&index(**idx)))
+        let earliest = self
+            .cfg
+            .deployment_candidates(model_idx)
+            .filter(|idx| !incompatible.contains(&index(*idx)))
             .filter(|idx| {
-                let dep = &self.cfg.deployments[index(**idx)];
+                let dep = &self.cfg.deployments[index(*idx)];
                 billing_eligible(dep.billing)
                     && fits(dep)
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
@@ -1568,8 +1582,8 @@ impl Executor {
             })
             .map(|idx| {
                 (
-                    &self.cfg.deployments[index(*idx)],
-                    &self.bindings[index(*idx)],
+                    &self.cfg.deployments[index(idx)],
+                    &self.bindings[index(idx)],
                 )
             })
             .filter(|(_, binding)| {
@@ -1688,6 +1702,7 @@ impl Executor {
                             trace.legs.push(request_log::AttemptLeg {
                                 deployment: dep.id.as_ref().into(),
                                 provider: dep.provider.0.as_ref().into(),
+                                upstream_model: dep.upstream_model.as_ref().into(),
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),

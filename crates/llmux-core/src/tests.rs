@@ -333,6 +333,7 @@ async fn fixture_full(
             })
             .collect(),
         deployments,
+        model_upgrade_deployments: HashMap::new(),
         budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
@@ -1535,6 +1536,7 @@ async fn fixture_shared_group(
             })
             .collect(),
         deployments,
+        model_upgrade_deployments: HashMap::new(),
         budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
@@ -3624,6 +3626,7 @@ async fn request_log_writes_stream_record_on_first_upstream_error() {
         model: "model".into(),
         deployment: Some("dep0".into()),
         provider: Some("test".into()),
+        upstream_model: None,
         client_key: None,
         image_count: 0,
         upstream_request_id: None,
