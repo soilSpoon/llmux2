@@ -97,13 +97,15 @@ fn dated_legs_leave_undated_combos_and_join_the_same_snapshot_canonical() {
     assert!(dated.iter().any(|model| model == "dated-last"));
 
     let fast = upstreams(&config, "deepseek-v4.1-flash-1017-fast");
-    assert_eq!(fast, ["deepseek-v4-1-flash-1017", "fast-last"]);
-    assert!(!upstreams(&config, "deepseek-v4.1-flash-fast")
-        .iter()
-        .any(|model| model.contains("1017")));
+    assert_eq!(fast, ["deepseek-v4-1-flash-1017"]);
+    assert_eq!(
+        upstreams(&config, "deepseek-v4.1-flash-fast"),
+        ["fast-last"]
+    );
 
     let old = upstreams(&config, "deepseek-v4-flash-0731");
-    assert_eq!(old, ["DeepSeek-V4-Flash-0731", "old-last"]);
+    assert_eq!(old, ["DeepSeek-V4-Flash-0731"]);
+    assert_eq!(upstreams(&config, "deepseek-v4-flash"), ["old-last"]);
     assert!(
         !dated.iter().any(|model| model.contains("0731")),
         "a different snapshot mixed into the 1017 canonical: {dated:?}"
