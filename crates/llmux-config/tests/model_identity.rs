@@ -217,9 +217,9 @@ fn revision_tags_are_ignored_only_after_the_version() {
 }
 
 // 2026-11-30 user decision: fast/ultrafast are serving-speed grades of the
-// same version. They may fall back to the base model only when every version
-// and date-snapshot token still matches; they never substitute across numeric
-// versions, snapshots, families, or each other.
+// same version. They may fall back to the base model or to each other only
+// when every version and date-snapshot token still matches; they never
+// substitute across numeric versions, snapshots, or families.
 #[test]
 fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
     for (canonical, upstream) in [
@@ -229,6 +229,14 @@ fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
             "deepseek/deepseek-v4.1-flash-1017-free",
         ),
         ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017-fast"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017-ultrafast",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-v4.1-flash-1017-fast",
+        ),
     ] {
         assert_allowed(canonical, upstream);
     }
@@ -240,14 +248,6 @@ fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
         ("deepseek-v4.1-flash-1017-ultrafast", "deepseek-v4.1-flash"),
         ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.2-flash-1017"),
         ("deepseek-v4.1-flash-1017-fast", "qwen-v4.1-flash-1017"),
-        (
-            "deepseek-v4.1-flash-1017-fast",
-            "deepseek-v4.1-flash-1017-ultrafast",
-        ),
-        (
-            "deepseek-v4.1-flash-1017-ultrafast",
-            "deepseek-v4.1-flash-1017-fast",
-        ),
     ] {
         assert_rejected(canonical, upstream);
     }

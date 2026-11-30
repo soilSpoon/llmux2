@@ -48,9 +48,10 @@ Claude tier tokens SHALL be rejected even when one name omits the version.
 Only these tokens SHALL be ignored: the serving variants `low`, `high`, and
 `thinking`; the `free` pricing tag; non-date numeric release metadata outside
 the version run; and `v<N>` revision tags after the version run. The speed
-grades `fast` and `ultrafast` SHALL be ignored only when the other side is
-the same-version base model; they SHALL NOT satisfy one another. An unknown
-token on only one side, such
+grades `fast` and `ultrafast` are serving-speed grades of the same version:
+they SHALL be ignored when the rest of the version and snapshot evidence
+matches, whether the other side is the base model or the other speed grade.
+An unknown token on only one side, such
 as a vendor prefix or a packaging word like `preview` or `instruct`, is not
 explicit evidence of another model and SHALL NOT by itself reject the
 deployment. Opaque, abbreviated, or incomplete IDs that do not yield
@@ -110,11 +111,11 @@ upstream ID is `deepseek-v4.1-flash-1028`, `deepseek-v4.1-flash-0731`, or
 `deepseek-v4.1-flash`
 THEN config validation rejects the config as a model identity mismatch.
 
-#### Scenario: Fast and ultrafast do not satisfy one another
+#### Scenario: Fast and ultrafast satisfy one another at the same snapshot
 
 WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
 upstream ID is `deepseek-v4.1-flash-1017-ultrafast`
-THEN config validation rejects the config as a model identity mismatch.
+THEN config validation accepts the deployment.
 
 #### Scenario: Third version component compared
 
