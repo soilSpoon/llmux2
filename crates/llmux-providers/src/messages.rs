@@ -183,8 +183,7 @@ impl MessageUsage {
     }
 
     fn to_json(&self) -> Value {
-        let mut usage =
-            json!({"input_tokens":self.tokens.input_tokens,"output_tokens":self.tokens.output_tokens});
+        let mut usage = json!({"input_tokens":self.tokens.input_tokens,"output_tokens":self.tokens.output_tokens});
         if let Some(read) = self.cache_read_input_tokens {
             usage["cache_read_input_tokens"] = json!(read);
         }
@@ -426,7 +425,11 @@ mod tests {
         let expected = upstream.clone();
         let chat = json!({"id":"chat","model":"model","choices":[
             {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
-        assert_eq!(complete_chat(&chat).unwrap()["usage"], expected, "JSON usage");
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            expected,
+            "JSON usage"
+        );
 
         let input = [
             json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
@@ -434,7 +437,9 @@ mod tests {
             "[DONE]".into(),
         ];
         let events: Vec<_> = super::stream(Box::pin(stream::iter(
-            input.into_iter().map(|data| Ok(SseEvent { event: None, data })),
+            input
+                .into_iter()
+                .map(|data| Ok(SseEvent { event: None, data })),
         )))
         .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
         .collect()
@@ -450,7 +455,11 @@ mod tests {
             "cache_read_input_tokens":40});
         let chat = json!({"id":"chat","model":"model","choices":[
             {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
-        assert_eq!(complete_chat(&chat).unwrap()["usage"], expected, "JSON usage");
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            expected,
+            "JSON usage"
+        );
 
         let input = [
             json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
@@ -458,7 +467,9 @@ mod tests {
             "[DONE]".into(),
         ];
         let events: Vec<_> = super::stream(Box::pin(stream::iter(
-            input.into_iter().map(|data| Ok(SseEvent { event: None, data })),
+            input
+                .into_iter()
+                .map(|data| Ok(SseEvent { event: None, data })),
         )))
         .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
         .collect()
@@ -480,7 +491,11 @@ mod tests {
         ] {
             let chat = json!({"id":"chat","model":"model","choices":[
                 {"message":{"content":"OK"},"finish_reason":"stop"}],"usage":upstream});
-            assert_eq!(complete_chat(&chat).unwrap()["usage"], expected, "JSON usage");
+            assert_eq!(
+                complete_chat(&chat).unwrap()["usage"],
+                expected,
+                "JSON usage"
+            );
         }
     }
 
