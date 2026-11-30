@@ -403,11 +403,14 @@ impl Executor {
             windows.extend(family);
         }
         // An owned subscription's guard binds every leg on its credential,
-        // whatever the leg's own billing: the account is one person's.
+        // whatever the leg's own billing: the account is one person's. The
+        // in-flight cap likewise binds every leg, whether it came from the
+        // guard or a credential quota.
         let guard = guards.get(&dep.credential);
         if let Some((guard_windows, _)) = guard {
             windows.extend(guard_windows.iter().cloned());
         }
+        let gate = guard.map(|(_, gate)| gate.clone());
         // `with_gate` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
         let limits = Arc::new(DeploymentLimits::with_gate(
@@ -416,7 +419,7 @@ impl Executor {
                 ..Default::default()
             },
             &windows,
-            guard.map(|(_, gate)| gate.clone()),
+            gate,
         ));
         shared.push((dep, limits.clone()));
         limits
@@ -471,7 +474,7 @@ impl Executor {
             .iter()
             .map(|(id, quota)| (id.clone(), Window::for_credential(quota.clone())))
             .collect();
-        let guards: HashMap<Arc<str>, AccountGuard> = cfg
+        let mut guards: HashMap<Arc<str>, AccountGuard> = cfg
             .subscription_guards
             .iter()
             .map(|(id, guard)| {
@@ -484,6 +487,24 @@ impl Executor {
                 )
             })
             .collect();
+        // A credential quota's `concurrent` is one in-flight cap for the
+        // account, shared by every deployment on the credential like an owned
+        // subscription's gate: providers that limit concurrent requests per
+        // account (for example freemodel.in) cannot be overspent by spreading
+        // traffic across the account's models. Where a subscription guard
+        // already caps the credential the tighter of the two applies.
+        for (id, quota) in &cfg.credential_quotas {
+            if let Some(cap) = quota.concurrent {
+                match guards.get_mut(id) {
+                    Some((_, gate)) => {
+                        *gate = Arc::new(Gate::new(gate.max().min(cap)));
+                    }
+                    None => {
+                        guards.insert(id.clone(), (Vec::new(), Arc::new(Gate::new(cap))));
+                    }
+                }
+            }
+        }
         let trips: HashMap<Arc<str>, Arc<trip::AccountTrip>> = cfg
             .subscription_guards
             .iter()

@@ -988,12 +988,11 @@ impl RawConfig {
                     allowed_upstream_models,
                 ),
             };
-            if quota.concurrent.is_some()
-                || [quota.rpm, quota.rpd, quota.tpm, quota.tpd].contains(&Some(0))
+            if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                 || invalid_fixed_windows(&quota)
             {
                 return Err(invalid(
-                    "credential quota supports positive rpm, rpd, tpm, tpd and fixed windows only",
+                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only",
                 ));
             }
             if id.is_empty() || provider.is_empty() || provider_kinds.contains_key(id.as_str()) {
@@ -2335,13 +2334,19 @@ billing = "billed"
                         assert_eq!(dep.max_context, Some(200_000));
                     }
                 }
-                id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, Some(1)),
+                // The account's 3-parallel cap lives on the credential, shared
+                // by every freemodel leg, not on each deployment.
+                id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, None),
                 _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
             }
         }
         for id in expected {
             assert!(seen.contains(id), "example config is missing {id}");
         }
+        assert_eq!(
+            parsed.credential_quotas["freemodel-key"].concurrent,
+            Some(3)
+        );
         assert_eq!(parsed.shared_quotas["freemodel-free"].rpm, Some(30));
         assert_eq!(parsed.shared_quotas["freemodel-free"].tpm, Some(400_000));
         assert_eq!(
@@ -2526,11 +2531,16 @@ billing = "billed"
 
     #[test]
     fn credential_quotas_are_shared_limits_that_must_be_positive() {
-        RuntimeConfig::parse(&config(&format!(
-            "{REQUIRED}\nquota = {{ rpm = 20, rpd = 50 }}"
+        let parsed = RuntimeConfig::parse(&config(&format!(
+            "{REQUIRED}\nquota = {{ rpm = 20, rpd = 50, concurrent = 3 }}"
         )))
         .expect("credential quota");
-        for quota in ["rpm = 0", "concurrent = 2"] {
+        assert_eq!(
+            parsed.credential_quotas["oauth"].concurrent,
+            Some(3),
+            "a credential's concurrency cap parses"
+        );
+        for quota in ["rpm = 0", "concurrent = 0"] {
             let err = RuntimeConfig::parse(&config(&format!("{REQUIRED}\nquota = {{ {quota} }}")))
                 .err()
                 .expect(quota);

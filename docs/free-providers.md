@@ -67,7 +67,7 @@ guard rather than a verified entitlement.
 | packet.ai Token Factory | `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, `packet-qwen2.5-1.5b-instruct` | `$0` until 2026-12-16 [P1]. The exact cutoff time and timezone are unstated, so all three conservatively expire at `2026-12-16T00:00:00Z` rather than risking paid traffic. No rate limit is published, so the example shares a conservative `rpm = 20` guard. |
 | OpenCode free pool | `opencode-big-pickle`, `opencode-seaglass-alpha-free`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-beam-free`, `opencode-flint-40b-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free` | Live free-priced chat IDs in the 2026-11-30 catalog, “for a limited time” with no provider end date [Z1]. No `expires_at` is configured: the scan's 2026-12-03 date is only a recheck horizon, while `expires_at` would hard-stop the route. They use the native keyless `opencode` adapter and share `rpm = 5`. Tidepool is documented but absent from the live catalog, so it is not configured. |
 | NVIDIA NIM free endpoints | `nvidia-kimi-k3.1-pro`, `nvidia-mistral-large-4`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-glm-5.3-flash`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni` | Each model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. No announced end or numerical official limit; shared conservative guard `rpm = 20`. `google/gemma-4-31b-it` is now deprecated and was removed. |
-| freemodel.in Free plan | `freemodel-gpt-6.2-astra`, `freemodel-gpt-6-luna`, `freemodel-grok-4.6`, `freemodel-grok-4.7`, `freemodel-claude-haiku-5.5`, `freemodel-glm-5.3-flash`, `freemodel-qwen3.8-omni-flash`, `freemodel-deepseek-v4.1-flash-1017` | Free plan: 1M tokens per 30-day cycle, 30 RPM, 400K TPM, 3 parallel requests [F2]. Shared guard `rpm = 30`, `tpm = 400000`, fixed 1M-token 30-day window, and `concurrent = 1` per deployment. The fixed-window anchor is account-specific; edit it to the cycle start shown in the freemodel dashboard. |
+| freemodel.in Free plan | `freemodel-gpt-6.2-astra`, `freemodel-gpt-6-luna`, `freemodel-grok-4.6`, `freemodel-grok-4.7`, `freemodel-claude-haiku-5.5`, `freemodel-glm-5.3-flash`, `freemodel-qwen3.8-omni-flash`, `freemodel-deepseek-v4.1-flash-1017` | Free plan: 1M tokens per 30-day cycle, 30 RPM, 400K TPM, 3 parallel requests [F2]. Shared guard `rpm = 30`, `tpm = 400000`, fixed 1M-token 30-day window, and `concurrent = 3` shared on the credential. The fixed-window anchor is account-specific; edit it to the cycle start shown in the freemodel dashboard. |
 | OpenRouter free variants | `openrouter-ernie-5.5-flash-preview`, `openrouter-lfm-3-1.7b`, `openrouter-particle-1`, `openrouter-flint-v1.0`, `openrouter-nemotron-3.5-super-vl`, `openrouter-nemotron-3.5-lightning`, `openrouter-nemotron-3-ultra`, `openrouter-nemotron-3-nano-omni`, `openrouter-gemma-4-26b-a4b-it`, `openrouter-gemma-4-31b-it`, `openrouter-free-router` | `:free` variants priced zero in the 2026-11-30 catalog, plus `openrouter/free` [O2]. Shared exact no-credit account ceiling `rpm = 20`, `rpd = 50` [O1]. Lyria audio entries were excluded because they are not chat models. |
 
 Caveats that decide whether you can send real prompts to each one:
@@ -106,10 +106,9 @@ Caveats that decide whether you can send real prompts to each one:
   with `402` when spent [F2], but keeping a local fixed window avoids wasting
   attempts near the cap. The cycle is rolling/account-specific rather than a
   calendar month, so the example's anchor is a placeholder to edit. The published
-  three-parallel-request cap is account-wide. This sample cannot enforce it
-  exactly because shared quota families do not carry in-flight concurrency;
-  `concurrent = 1` is per deployment, so upstream enforcement remains the
-  backstop until shared concurrency exists in the routing core.
+  three-parallel-request cap is account-wide, so it is set on the credential
+  (`quota = { concurrent = 3 }`): every freemodel leg shares one in-flight
+  counter and overflow falls back to the next leg.
 - **OpenRouter** publishes the free-account ceiling and training controls [O1–3].
   `openrouter/free` stays within free variants, but availability is dynamic; the
   per-variant entries in the example are the entries present in the scanned
@@ -746,6 +745,147 @@ packet.ai, OpenCode, NVIDIA NIM, freemodel.in and OpenRouter. Before copying it,
 edit the freemodel fixed-window anchor to the account cycle shown in its
 dashboard; every other value is either a documented account ceiling, a dated
 promotion end, or the conservative guard described in the table above.
+||||||| parent of dfdd5ee (feat(core): account-wide concurrency cap from a credential quota)
+[[credentials]]
+id = "packet-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:PACKET_API_KEY"
+
+[[models]]
+name = "deepseek-v4.1-flash"
+capabilities = { stream = true, max_context = 131072 }
+[[models.deployments]]
+id = "packet-deepseek-v4.1-flash"
+credential = "packet-key"
+base_url = "https://api.packet.ai/v1"
+upstream_model = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+timeout_ms = 60000
+expires_at = 2026-12-16T23:59:59Z
+
+[[models]]
+name = "minimax-m3.1-flash"
+capabilities = { stream = true, max_context = 131072 }
+[[models.deployments]]
+id = "packet-minimax-m3.1-flash"
+credential = "packet-key"
+base_url = "https://api.packet.ai/v1"
+upstream_model = "MiniMaxAI/MiniMax-M3.1-Flash"
+timeout_ms = 60000
+expires_at = 2026-12-16T23:59:59Z
+```
+
+### OpenCode Zen free pool (no stated end date)
+
+Free-tier models are documented for the OpenCode client, so an outside caller may
+be refused with `429 FreeUsageLimitError`, which `llmux2` treats as rate limiting
+and cools down. Only DeepSeek V4.1 Flash Free and Hy4 Flash Free are documented as
+zero-retention; Big Pickle's page only promises feedback collection, so assume it
+may train on prompts. Big Pickle uses llmux2's native `opencode` adapter: omit
+`base_url` so the adapter's documented default endpoint applies, and `auth = "none"`
+means no operator credential is configured, not that the adapter omits its pinned
+public client identity upstream.
+
+```toml
+[server]
+client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "zen-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OPENCODE_ZEN_API_KEY"
+
+[[models]]
+name = "deepseek-v4.1-flash"
+capabilities = { stream = true, max_context = 131072 }
+[[models.deployments]]
+id = "zen-deepseek-v4.1-flash"
+credential = "zen-key"
+base_url = "https://opencode.ai/inference/openai/v1"
+upstream_model = "deepseek-v4.1-flash-free"
+timeout_ms = 60000
+
+[[models]]
+name = "hy4-flash"
+capabilities = { stream = true, max_context = 1048576 }
+[[models.deployments]]
+id = "zen-hy4-flash"
+credential = "zen-key"
+base_url = "https://opencode.ai/inference/openai/v1"
+upstream_model = "hy4-flash-free"
+timeout_ms = 60000
+expires_at = 2026-11-30T23:59:59Z
+
+[[models]]
+name = "big-pickle"
+capabilities = { stream = true }
+[[models.deployments]]
+id = "opencode-big-pickle"
+auth = "none"
+provider = "opencode"
+upstream_model = "big-pickle"
+billing = "free"
+timeout_ms = 60000
+```
+
+### NVIDIA NIM (free endpoint, per-model)
+
+The model page says “Free Endpoint Available”, but the quickstart publishes no
+numerical limit, so `rpm = 20` is a guard, not a verified quota. Per-model
+availability varies: the Llama 3.1 8B page still reports its free endpoint as
+deprecated.
+
+```toml
+[server]
+client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "nvidia-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:NVIDIA_API_KEY"
+
+[[models]]
+name = "gemma-4-31b"
+capabilities = { stream = true }
+[[models.deployments]]
+id = "nvidia-gemma-4-31b"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "google/gemma-4-31b-it"
+timeout_ms = 60000
+quota = { rpm = 20 }
+```
+
+### freemodel.in Free plan (monthly token allowance)
+
+The Free plan grants 1M tokens a month with prompt and reply counted together,
+plus 60 RPM and 100K TPM. `quota` has no monthly window, so the monthly cap is
+left to the upstream `402`, which `llmux2` maps to `quota_exhausted`. The `rpm`
+here is set well under the plan's 60 to leave room for the gateway's own retries.
+
+```toml
+[server]
+client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "freemodel-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:FREEMODEL_API_KEY"
+
+[[models]]
+name = "claude-fable-5"
+capabilities = { stream = true, max_context = 1000000 }
+[[models.deployments]]
+id = "freemodel-claude-fable-5"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "claude-fable-5"
+timeout_ms = 60000
+quota = { rpm = 10 }
+```
 
 Groq is a conditional candidate, not a verified free recommendation in this
 snapshot. Its real config shape is already demonstrated in
