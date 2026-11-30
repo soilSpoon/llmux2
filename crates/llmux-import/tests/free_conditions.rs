@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-/// `2026-12-16T23:59:59Z` — the documented packet.ai promo end.
-const PACKET_PROMO_END_S: u64 = 1_797_465_599;
+/// `2026-12-16T00:00:00Z` — conservative start-of-day cutoff because packet.ai
+/// does not state the exact promo end time or timezone.
+const PACKET_PROMO_END_S: u64 = 1_797_379_200;
 
 fn fixture() -> Value {
     json!({
@@ -127,7 +128,7 @@ fn key_gated_free_legs_get_caps_only_with_evidence() {
     let config = import(&[
         (
             "freemodel.in",
-            "Free plan 1M tok/month + 60 RPM / 100K TPM, per account dashboard",
+            "Free plan 1M tok/30d + 30 RPM / 400K TPM, per account docs",
         ),
         (
             "api.cohere.ai",
@@ -148,8 +149,9 @@ fn key_gated_free_legs_get_caps_only_with_evidence() {
     let fm = deps["claude-fable-5"];
     assert_eq!(fm.billing, Billing::Free);
     assert_eq!(fm.shared_quota.as_deref(), Some("freemodel-free"));
-    assert_eq!(config.shared_quotas["freemodel-free"].rpm, Some(60));
-    assert_eq!(config.shared_quotas["freemodel-free"].tpm, Some(100_000));
+    assert_eq!(config.shared_quotas["freemodel-free"].rpm, Some(30));
+    assert_eq!(config.shared_quotas["freemodel-free"].tpm, Some(400_000));
+    assert_eq!(config.shared_quotas["freemodel-free"].tpd, Some(33_333));
     let cohere = deps["command-a"];
     assert_eq!(cohere.shared_quota.as_deref(), Some("cohere-trial"));
     assert_eq!(config.shared_quotas["cohere-trial"].rpm, Some(20));

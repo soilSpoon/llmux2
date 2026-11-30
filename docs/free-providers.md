@@ -1,9 +1,9 @@
 # Official free API providers
 
-Research snapshot: **2026-11-20**, against llmux2 `eb3b617`; the temporary
-offers in the first section were added **2026-11-23** and are configured in
+Research snapshot: **2026-11-20** for the standing provider comparison; the
+temporary-offer scan was refreshed **2026-11-30** and is configured in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml),
-a separate sample because it needs four extra provider keys the quickstart does
+a separate sample because it needs five extra provider keys the quickstart does
 not. Official pages were
 retrieved with `curl -L -sS`; quotations below are the text returned, not remembered
 quotas. Free offers and catalogs change. A documented API is not a promise of
@@ -47,68 +47,74 @@ limits and stats machinery covers them.
   goal is to burn the free window first — the quota-expiry-first ordering
   already prefers allowances that lapse sooner.
 
-### Offers configured on 2026-11-23
+### Offers configured on 2026-11-30
 
-These four providers — seven deployments — ship as `[[models.deployments]]` in
+The scan found **45 live temporary/free deployments** across six sources. They
+ship as `[[models.deployments]]` in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml),
 not in the quickstart example: the loader resolves every credential at startup, so
 mixing them into `examples/llmux.example.toml` would make the llama-70b quickstart
-demand all four extra keys. Run that file on its own or copy the blocks you want.
+demand all five extra keys. Run that file on its own or copy the blocks you want.
 They are **test and failover capacity, not capacity you can budget**: every one of
 them is a promotion, a free tier, or a third-party aggregator that can change
-without notice. Each upstream limit in the example is set below the documented
-limit so a burst degrades into a gateway-visible failure instead of an upstream
-ban.
+without notice. Shared quotas keep the whole account under the documented or
+conservative ceiling; where no public ceiling exists, the configured rpm is a
+guard rather than a verified entitlement.
 
-| Deployment | Upstream | Free window | Expiry in config |
-| --- | --- | --- | --- |
-| `packet-deepseek-v4.1-flash` | `api.packet.ai/v1`, `nvidia/DeepSeek-V4.1-Flash-NVFP4` | $0 per token until 2026-12-16, then paid | `expires_at = 2026-12-16T23:59:59Z` |
-| `packet-minimax-m3.1-flash` | `api.packet.ai/v1`, `MiniMaxAI/MiniMax-M3.1-Flash` | same window | `expires_at = 2026-12-16T23:59:59Z` |
-| `zen-hy4-flash` | `opencode.ai/inference/openai/v1`, `hy4-flash-free` | “for a limited time”, no date on the page | `expires_at = 2026-11-30T23:59:59Z` (the window this project was given, not an official date) |
-| `zen-deepseek-v4.1-flash` | same endpoint, `deepseek-v4.1-flash-free` | “for a limited time” | none, because no end date is announced |
-| `opencode-big-pickle` | native `opencode` adapter default endpoint, `big-pickle` | “for a limited time” | none |
-| `nvidia-gemma-4-31b` | `integrate.api.nvidia.com/v1`, `google/gemma-4-31b-it` | Free Endpoint Available; no announced end | none |
-| `freemodel-claude-fable-5` | `https://freemodel.in/v1`, `claude-fable-5` | 1M tokens/month on the Free plan, reset monthly | none; a recurring allowance is not an expiry |
+| Source | Live deployments in the example | Free window and configured guard |
+| --- | --- | --- |
+| XPLabs / Experiential free core | `explabs-gpt-6-luna`, `explabs-deepseek-v4.1-flash` | Recurring free plan for card/payment-verified organizations: 10 RPM / 250K input TPM per model and 1M tokens/day per account [XE1]. Shared guard `rpm = 10`, `tpm = 250000`, `tpd = 900000`; no expiry. The old `platform.xplabs.ai` host returned Vercel 404 in this scan, while the Experiential docs host is live. The only dated promotion found was GPT-6 Luna Decisions free until November 14, already ended, so it is not configured. |
+| packet.ai Token Factory | `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, `packet-qwen2.5-1.5b-instruct` | `$0` until 2026-12-16 [P1]. The exact cutoff time and timezone are unstated, so all three conservatively expire at `2026-12-16T00:00:00Z` rather than risking paid traffic. No rate limit is published, so the example shares a conservative `rpm = 20` guard. |
+| OpenCode free pool | `opencode-big-pickle`, `opencode-seaglass-alpha-free`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-beam-free`, `opencode-flint-40b-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free` | Live free-priced chat IDs in the 2026-11-30 catalog, “for a limited time” with no provider end date [Z1]. Each expires at `2026-12-03T00:00:00Z` as a tracking horizon, not an official date. They use the native keyless `opencode` adapter and share `rpm = 5`. Tidepool is documented but absent from the live catalog, so it is not configured. |
+| NVIDIA NIM free endpoints | `nvidia-kimi-k3.1-pro`, `nvidia-mistral-large-4`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-glm-5.3-flash`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni` | Each model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. No announced end or numerical official limit; shared conservative guard `rpm = 20`. `google/gemma-4-31b-it` is now deprecated and was removed. |
+| freemodel.in Free plan | `freemodel-gpt-6.2-astra`, `freemodel-gpt-6-luna`, `freemodel-grok-4.6`, `freemodel-grok-4.7`, `freemodel-claude-haiku-5.5`, `freemodel-glm-5.3-flash`, `freemodel-qwen3.8-omni-flash`, `freemodel-deepseek-v4.1-flash-1017` | Free plan: 1M tokens per 30-day cycle, 30 RPM, 400K TPM, 3 parallel requests [F2]. Shared guard `rpm = 30`, `tpm = 400000`, fixed 1M-token 30-day window, and `concurrent = 1` per deployment. The fixed-window anchor is account-specific; edit it to the cycle start shown in the freemodel dashboard. |
+| OpenRouter free variants | `openrouter-ernie-5.5-flash-preview`, `openrouter-lfm-3-1.7b`, `openrouter-particle-1`, `openrouter-flint-v1.0`, `openrouter-nemotron-3.5-super-vl`, `openrouter-nemotron-3.5-lightning`, `openrouter-nemotron-3-ultra`, `openrouter-nemotron-3-nano-omni`, `openrouter-gemma-4-26b-a4b-it`, `openrouter-gemma-4-31b-it`, `openrouter-free-router` | `:free` variants priced zero in the 2026-11-30 catalog, plus `openrouter/free` [O2]. Shared exact no-credit account ceiling `rpm = 20`, `rpd = 50` [O1]. Lyria audio entries were excluded because they are not chat models. |
 
 Caveats that decide whether you can send real prompts to each one:
 
+- **XPLabs / Experiential** publishes a free-core allowance, not a short promotion
+  [XE1]. The example keeps the account below the published daily ceiling because
+  requests beyond it can continue on credits and become billed. Input TPM is used
+  as a conservative total-token proxy. Retention and resale terms are
+  **unverified**. Because Free core is not a `:free` promotion, the example uses
+  normal slugs; `:free` is the free-only spelling for promotional lanes. Clef is
+  also in Free core, but its page says it is served through `/v1/systemone` and
+  is “not a chat or streaming model”, so no chat deployment is configured.
 - **packet.ai Token Factory** requires an email and one SMS verification per
-  account [P1]. The upstream model IDs above carry a vendor prefix that the
-  marketing table does not print, so the exact strings `api.packet.ai` expects
-  are **unverified**; a wrong ID surfaces as an upstream `404`/`400`, not as a
-  config error. Its pricing page bills GPU rentals from a prepaid wallet, so that
-  wallet is the account the free tokens land in; whether an empty wallet blocks
-  Token Factory after the free window is **unverified**. Nothing on the page
-  states a rate limit or a data-retention policy — both **unverified**.
-- **OpenCode Zen** says “Free-tier chat models require OpenCode; use paid models
-  or Go from other clients” [Z1]. An outside caller is therefore not guaranteed
-  free capacity, and a keyless probe returned `429 FreeUsageLimitError`. Treat a
-  `FreeUsageLimitError` here as rate limiting, not as an exhausted quota: the
-  adapter maps `429` to `RateLimited` unless the body says quota, so the gateway
-  cools the deployment down instead of marking it spent.
-- **Big Pickle** is a “stealth model … free on OpenCode for a limited time” whose
-  page says the team is using the window “to collect feedback and improve the
-  model” [Z1]. The zero-retention sentence on that page belongs to DeepSeek V4.1
-  Flash Free and Hy4 Flash Free, not to Big Pickle, so assume prompts sent to
-  Big Pickle may be used for training. The copyable example uses the native
-  `opencode` adapter with `auth = "none"`; do not copy the withdrawn plain
-  `openai_compat` direct shape for it.
-- **freemodel.in** is a third-party aggregator in front of other providers'
-  models. Its own terms are the only retention statement you get, and it resells
-  upstream capacity: retention and resale permissions of the upstream model
-  owner are **unverified**. The monthly cap is counted “both your prompt and the
-  model's reply, combined”, and exhaustion returns `402` before the request
-  reaches a model [F2].
+  account [P1]. Its model IDs are now taken from the official docs/catalog
+  surface, but keyless unauthenticated API probing is blocked, so live serving was
+  not tested. Its pricing page bills GPU rentals from a prepaid wallet; whether an
+  empty wallet blocks Token Factory after the free window is **unverified**.
+  Nothing on the page states a rate limit or a data-retention policy — both
+  **unverified**.
+- **OpenCode** says “Free-tier chat models require OpenCode; use paid models or Go
+  from other clients” [Z1]. The native adapter reproduces the pinned OpenCode
+  client request shape, but that client shape is a local protocol constraint, not
+  proof that every outside gateway use is permitted or will receive free capacity.
+  Treat `FreeUsageLimitError` as rate limiting, not auth failure. Zero retention is
+  stated for DeepSeek V4.1 Flash Free and Hy4 Flash Free; Big Pickle may be trained
+  on, and the other pages do not establish retention. The adapter currently serves
+  only inbound OpenAI chat and rejects image-bearing requests.
+- **NVIDIA NIM** marks free endpoints per model, not account-wide [N4]. Some model
+  pages are trial/evaluation surfaces; do not send confidential prompts. The scan
+  checked model-page availability metadata and the official integrate catalog, not
+  successful generation with an account key.
+- **freemodel.in** is a third-party aggregator. Its own plan page is the only
+  clear entitlement; upstream provider logging, training and resale terms are
+  **unverified**. The 1M cap counts prompt and reply together and requests pause
+  with `402` when spent [F2], but keeping a local fixed window avoids wasting
+  attempts near the cap. The cycle is rolling/account-specific rather than a
+  calendar month, so the example's anchor is a placeholder to edit.
+- **OpenRouter** publishes the free-account ceiling and training controls [O1–3].
+  `openrouter/free` stays within free variants, but availability is dynamic; the
+  per-variant entries in the example are the entries present in the scanned
+  catalog. No expiry is configured because the no-credit free tier is recurring,
+  not a dated promotion.
 
-### Monthly token allowances are not expressible yet
-
-`quota` accepts `rpm`, `rpd`, `tpm`, `tpd` and `concurrent` only, and each is a
-sliding window that resets within a minute or a day. A provider that grants
-1,000,000 tokens per calendar month — freemodel.in's Free plan, with 60 RPM and
-100,000 TPM on top [F2] — has no matching field. The example config therefore sets
-a conservative `rpm` and relies on the upstream `402` for the monthly cap, which
-`llmux2` maps to `quota_exhausted` and fails over. Adding a monthly limit is a
-config and limits change, not something this document can work around.
+All six sources use only `env:` credential references. The OpenCode lane is
+explicitly keyless and uses no operator credential. `examples/llmux.example.toml`
+remains free of these expiring offers, so the quickstart does not require keys for
+capacity it does not use.
 
 ## Import gaps → replacements
 
@@ -150,15 +156,15 @@ or live catalog, not a guarantee that they remain free or available.
 | Conditional: Groq | `https://api.groq.com/openai/v1`; API key [R2] | Current free-plan entitlement and numerical free limits **unverified** in retrieved rate-limit page (account Limits page required) [R1]. `openai/gpt-oss-20b`, `openai/gpt-oss-120b` [R2–3] | Do not copy historical 30 RPM/14,400 RPD into config. Organization-scoped limits [R1]; default no retention with exceptions [R4]. Resale/multi-account terms **unverified**. Chat compatible [R2]. |
 | Trial only: Cerebras | `https://api.cerebras.ai/v1`; API key [B2] | $5 credits, verified payment method, expires 30 days; explicitly no permanently free tier [B1]. `gpt-oss-120b`: 5 RPM, 30K uncached TPM, 90K total TPM, 1M TPH/TPD | Not recurring free. `qwen-3.8-27b` also listed; do not infer its separate limits from GPT-OSS. Training/resale/multi-account terms **unverified**. Chat yes. |
 | Trial only: Scaleway | Console endpoint; current base URL/auth details **unverified** in fetched quickstart [SC2] | New customers get 1,000,000 tokens, then paid [SC1]; `glm-5.3` listed | Not verified as recurring monthly. OpenAI-compatible per official product page; billing/retention/resale/multi-account details **unverified**. No ready-to-enable config until endpoint/key confirmed. |
-| Conditional: NVIDIA NIM / build.nvidia.com | `https://integrate.api.nvidia.com/v1`; Developer API key [N1, N3] | `google/gemma-4-31b-it` page says “Start building with a free API endpoint” and **Free Endpoint Available** [N4]. Numerical limit **unverified**: the quickstart gives none, third parties report ~40 RPM [N1] | Trial use only; the Llama 3.1 8B page still says **Free Endpoint Deprecated** [N2], so per-model availability is not universal. Do not copy the old 1,000-credit figure into config. Terms **unverified**. Chat yes; configured with `rpm = 20` in the example. |
+| Conditional: NVIDIA NIM / build.nvidia.com | `https://integrate.api.nvidia.com/v1`; Developer API key [N1, N3] | Eleven current chat model pages report **Free Endpoint Available** [N4]. Numerical limit **unverified**: the quickstart gives none, third parties report roughly 40 RPM for some models [N1] | Trial/evaluation use only; availability is per model. `google/gemma-4-31b-it` is now deprecated, while the Llama 3.1 8B page still says **Free Endpoint Deprecated** [N2]. Do not copy the old 1,000-credit figure into config. Terms **unverified**. Chat yes; configured with a shared `rpm = 20` guard in the example. |
 | Hold: Mistral La Plateforme / AI Studio | `https://api.mistral.ai/v1`; API key [M1] | Current Experiment/free allowance **unverified**. `mistral-small-latest` official example | Old tier URL returned 404. Current quickstart requires a plan with API access and points to adding a payment method; limits in Admin [M1–2]. Training, resale and multi-account rules **unverified**. Chat yes, but not established free. |
 | Exclude: Hugging Face Inference Providers | `https://router.huggingface.co/v1`; HF token | Current free-user credits **None**; paid PRO $2/month [F1]. Example `deepseek-ai/DeepSeek-V3-0324` | Purchasing credits/PRO is not free. Underlying provider/model terms apply; training/resale/multi-account details **unverified**. Chat yes technically. |
 | Exclude: Chutes | Current API base/auth/model catalog **unverified** | “We do not offer a free tier at this time.” [CH1] | Pay-as-you-go, not a free replacement. Compatibility, data and resale terms **unverified** in fetched pricing page. |
 | Exclude: GitHub Models | No active endpoint/auth | Official docs say fully retired July 30, 2026 [GH1]; no current free models/limits | Do not configure legacy `models.github.ai/inference` or PAT examples. No. |
 | Hold: LLM7 | `https://api.llm7.io/v1`; dashboard API token; `default`, `fast`, `pro` selectors [L1] | No current free allowance or limits verified. Homepage advertises lower prices, not free access | First-party docs establish keyed OpenAI client support, not underlying provider authorization. Training/resale/multi-account terms and provenance **unverified**. Technically Chat yes; do not recommend until those are established. |
-| Temporary: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key after email plus SMS verification [P1] | Input and output tokens `$0` for every account until 2026-12-16, then paid [P1]. `DeepSeek-V4.1-Flash-NVFP4` and `MiniMax-M3.1-Flash`, 131K ctx [P1]. Rate limit **unverified** | Promo, not recurring. Endpoint and model IDs rest on the landing page only: keyless `/v1/models` returned `403`, docs behind a challenge [P1]. Retention policy unstated. Chat with streaming, JSON mode and tool calling per the page. |
-| Conditional: OpenCode Zen free pool | `https://opencode.ai/inference/openai/v1`; Zen API key [Z1] | `*-free` IDs priced 0 in the live catalog (`deepseek-v4.1-flash-free`, `hy4-flash-free`, `big-pickle`, others); all “for a limited time”, no dates [Z1] | “Free-tier chat models require OpenCode”; a keyless outside request got `429 FreeUsageLimitError` [Z1]. Zero retention is stated for DeepSeek V4.1 Flash Free and Hy4 Flash Free only; Big Pickle may be trained on. |
-| Conditional: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | 1M tokens/month, prompt and reply combined, 60 RPM, 100K TPM; `402` when spent [F2]. 29 models in the catalog, including `claude-fable-5` | Third-party aggregator reselling other providers' models; its retention terms are the only ones you get, so upstream training/resale terms are **unverified**. Not an expiry: the allowance resets monthly. Monthly token caps are not expressible in `quota`. |
+| Temporary: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key after email plus SMS verification [P1] | Input and output tokens `$0` for every account until 2026-12-16, then paid [P1]. DeepSeek V4.1 Flash, MiniMax M3.1 Flash and Qwen2.5 1.5B are live in the promo. Rate limit **unverified** | Promo, not recurring. Config expires at the start of 2026-12-16 UTC. Retention policy unstated. Chat with streaming, JSON mode and tool calling per the page. |
+| Conditional: OpenCode free pool | keyless native `opencode` adapter [Z1] | Ten free-priced chat IDs in the 2026-11-30 catalog, all “for a limited time”, no dates [Z1] | “Free-tier chat models require OpenCode”; use in llmux2 reproduces the documented client shape but does not prove outside entitlement. Zero retention is stated for DeepSeek V4.1 Flash Free and Hy4 Flash Free only; Big Pickle may be trained on. |
+| Conditional: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | 1M tokens per 30-day cycle, prompt and reply combined, 30 RPM, 400K TPM, 3 parallel requests; `402` when spent [F2]. Eight chat models are free-plan-enabled in the live catalog | Third-party aggregator reselling other providers' models; upstream training/resale terms are **unverified**. Not an expiry: the allowance recurs. The account-specific cycle anchor must be edited in the example's fixed quota window. |
 
 Do not treat “unverified” ToS fields as permission. Before serving other users,
 check the exact API service agreement, upstream model license, geographic/age
@@ -321,46 +327,62 @@ page only exposes account-specific limits, no number is invented.
 - **X2** [xAI rate limits](https://docs.x.ai/docs/key-information/consumption-and-rate-limits):
   tiers are “based on total revenue received through prepaid credit purchases or successfully fulfilled invoices.”
   No current free-credit entitlement verified. Do not assume old promotions still apply.
-- **P1** [packet.ai Token Factory](https://packet.ai/) (retrieved 2026-11-23):
-  “Token Factory serves open-weight models behind an OpenAI-compatible API. Change
-  the base URL, keep your code.” “Every token, input and output, is free until
-  December 16, 2026.” “Set base_url to api.packet.ai/v1 and reuse your existing
-  OpenAI client and prompts.” Model table: `DeepSeek-V4.1-Flash-NVFP4` and
-  `MiniMax-M3.1-Flash`, both “131K ctx”, `$0` “Until Dec 16”. “After that you pay
-  per token, with input and output metered separately.” Phone verification is
-  required before the first request. No rate limit and no retention policy stated
-  on the page. `https://api.packet.ai/v1/models` without a key returned `403
-  {"error":{"message":"Request blocked by security policy"}}`; the docs links
-  redirect to `dash.packet.ai/docs`, which returned `403` behind a challenge — so
-  the model IDs and base URL rest on this page alone.
-- **Z1** [OpenCode Zen](https://opencode.ai/docs/zen/) (retrieved 2026-11-23):
-  “Free-tier chat models require OpenCode; use paid models or Go from other
-  clients.” Free models section: “DeepSeek V4.1 Flash Free is free on OpenCode for
-  a limited time. Its provider follows a zero-retention policy and does not use
-  your data for model training.” “Hy4 flash Free is free on OpenCode for a limited
-  time. Its provider follows a zero-retention policy…”. “Big Pickle is a stealth
-  model that's free on OpenCode for a limited time. The team is using this time to
-  collect feedback and improve the model.” No calendar end date is given for any
-  of them. `https://opencode.ai/inference/v1/models` listed 104 models with the
-  `*-free` IDs priced `0` on input and output; a keyless chat request returned
-  `429 {"type":"error","error":{"type":"FreeUsageLimitError",…}}`.
-- **N4** [NVIDIA gemma-4-31b-it](https://build.nvidia.com/google/gemma-4-31b-it)
-  (retrieved 2026-11-23): “Start building with a free API endpoint.” Model
-  availability table: “Free Endpoint Available Partner Endpoint Available Download
-  Available”. “Context Length 262K”, and the tab is titled “Model by Google |
-  NVIDIA NIM”. Endpoint used in the sample code:
-  `https://integrate.api.nvidia.com/v1/chat/completions` with
+- **XE1** [Experiential free-models guide](https://docs.experientiallabs.ai/kb/free-models) and
+  [free directory](https://api.experientiallabs.ai/api/models?free=true) (retrieved 2026-11-30):
+  Free core requires a verified card or payment and covers
+  `gpt-6-luna`, `deepseek-v4.1-flash` and `clef`: 10 requests and 250,000
+  input tokens per minute each, plus 1 million input+output tokens per day
+  shared across the account. Clef is not configured because its model page says
+  it uses `/v1/systemone` and is not a chat or streaming model. When the allowance runs out, calls can continue on credits at list price,
+  so local quota must stop before the daily ceiling if cost avoidance matters.
+  `https://platform.xplabs.ai` returned a Vercel `DEPLOYMENT_NOT_FOUND` 404 in the
+  same scan; treat that host as retired unless XPLabs publishes a redirect. The
+  live catalog’s only dated promotion was “GPT-6 Decisions API: free until Nov
+  14”, already ended at this scan, so no promotional deployment is configured.
+- **P1** [packet.ai Token Factory](https://packet.ai/token-factory) (retrieved
+  2026-11-30): “Token Factory serves open-weight models behind an OpenAI-compatible
+  API.” “Every token, input and output, is free until December 16, 2026.” “Set
+  base_url to api.packet.ai/v1 and reuse your existing OpenAI client and prompts.”
+  The model table lists `DeepSeek-V4.1-Flash-NVFP4`,
+  `MiniMax-M3.1-Flash` and `Qwen2.5-1.5B-Instruct`; the detailed page carries the
+  upstream IDs `nvidia/DeepSeek-V4.1-Flash-NVFP4`,
+  `MiniMaxAI/MiniMax-M3.1-Flash` and `Qwen/Qwen2.5-1.5B-Instruct`. “The free
+  period ends December 16, 2026”; no exact time or timezone is stated. Phone
+  verification is required before the first request. No rate limit and no retention
+  policy stated. Keyless `/v1/models` remains blocked by security policy; docs pages
+  are behind a browser challenge for direct curl.
+- **Z1** [OpenCode Zen](https://opencode.ai/docs/zen/) and
+  [live model catalog](https://opencode.ai/inference/v1/models) (retrieved
+  2026-11-30): “Free-tier chat models require OpenCode; use paid models or Go from
+  other clients.” Free models are “free on OpenCode for a limited time”; no calendar
+  end date is given. The catalog prices ten chat IDs at zero: `big-pickle`,
+  `seaglass-alpha-free`, `iceman-free`, `deepseek-v4.1-flash-free`, `beam-free`,
+  `flint-40b-free`, `hy4-flash-free`, `mimo-v2.6-flash-free`,
+  `nemotron-3.5-lightning-free` and `nemotron-3.5-super-vl-free`. Tidepool is
+  documented but absent from that catalog. Zero retention is stated for DeepSeek
+  V4.1 Flash Free and Hy4 Flash Free; Big Pickle may be trained on. A keyless chat
+  request previously returned `429 FreeUsageLimitError`.
+- **N4** [NVIDIA build model pages](https://build.nvidia.com/models) and
+  [integrate catalog](https://integrate.api.nvidia.com/v1/models) (retrieved
+  2026-11-30): model pages for the configured deployments carry “Start building
+  with a free API endpoint” and availability “Free Endpoint Available”. The scanned
+  live chat set is Kimi K3.1 Pro, Mistral Large 4, Nemotron 3.5 Bolt E4B, MiniMax
+  M3.1 Flash, Nemotron 3.5 Super VL, Step 5 Preview, GLM 5.3 Flash, Nemotron 3.5
+  Lightning, Laguna XS 2.1, Nemotron 3 Ultra and Nemotron 3 Nano Omni. The old
+  `google/gemma-4-31b-it` entry is deprecated and was removed. Endpoint used in the
+  sample code: `https://integrate.api.nvidia.com/v1/chat/completions` with
   `Authorization: Bearer $NVIDIA_API_KEY`. The quickstart [N1] still states no
-  numerical rate limit, so the ~40 RPM figure remains third-party-reported.
-- **F2** [freemodel.in pricing](https://freemodel.in/pricing) and
-  [freemodel.in](https://freemodel.in/) (retrieved 2026-11-23): “Free 1M tokens
-  every month · no card needed”. Free plan data: “1M tokens / month”, “60 requests
-  / min”, “All chat models”. “Tokens cover both your prompt and the model's reply,
-  combined. Your plan allowance is spent first and resets monthly; once it is used
-  up, requests pause with a clear HTTP 402”. “+ base_url="https://freemodel.in/v1"”
-  from the OpenAI-SDK diff. `https://freemodel.in/v1/models` returned 200 with 29
-  models including `claude-fable-5`; no generation was attempted (key required).
-  The page states no data-retention policy.
+  numerical rate limit.
+- **F2** [freemodel.in pricing](https://freemodel.in/pricing),
+  [free plan](https://freemodel.in/docs/free-plan), [limits](https://freemodel.in/docs/rate-limits)
+  and [live models](https://freemodel.in/v1/models) (retrieved 2026-11-30): “1M
+  tokens every 30 days”, “30 requests/min”, “400K tokens/min”, “3 parallel requests”,
+  no card required. “Tokens cover both your prompt and the model's reply, combined”;
+  once used up, requests pause with HTTP 402. The cycle is rolling/account-specific,
+  not a calendar month. The live catalog marks eight chat models free-plan-enabled:
+  `gpt-6.2-astra`, `gpt-6-luna`, `grok-4.6`, `grok-4.7`, `claude-haiku-5.5`,
+  `glm-5.3-flash`, `qwen3.8-omni-flash` and `deepseek-v4.1-flash-1017`. The page
+  states no data-retention policy.
 
 ## What current llmux2 can configure
 
@@ -405,16 +427,19 @@ page only exposes account-specific limits, no number is invented.
   does not mean a provider kind exists in the server registry.
 - **Local quotas:** `quota` accepts `rpm`, `rpd`, `tpm`, `tpd` and `concurrent`,
   each a sliding window (requests or estimated tokens per minute or day). Numbers
-  must be positive. There is still no **monthly** window, no rolling calendar
-  reset, and no money ceiling: a provider that grants a monthly token allowance
-  or a free spending cap has to be enforced upstream. Keep paid billing off where
-  possible and monitor upstream limits. Do not use gateway fallback to bypass
-  account/IP policies.
+  must be positive. `[[shared_quotas]]` can share those ceilings across
+  deployments and also accepts fixed anchored windows (`fixed`) for recurring
+  allowances such as a 1M-token 30-day provider cycle. The anchor pins the phase,
+  so an account-specific reset date still has to be copied from the provider's
+  dashboard. There is no money ceiling: a provider that grants a free spending
+  cap has to be enforced upstream. Keep paid billing off where possible and
+  monitor upstream limits. Do not use gateway fallback to bypass account/IP
+  policies.
 
 ## Ready-to-paste configuration
 
 Each block is a **separate complete `llmux.toml`**, not a fragment to concatenate.
-The four 2026-11-23 offers also exist combined, as
+The temporary/free-offer scan also exists combined, as
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml).
 Export `LLMUX_CLIENT_KEY` and the named upstream key first; llmux2 accepts only
 `env:`/`file:` secret references, not inline secrets. Free tier eligibility is
@@ -700,158 +725,16 @@ upstream_model = "command-a-plus-05-2026"
 quota = { rpm = 20 }
 ```
 
-### packet.ai Token Factory (promotion, ends 2026-12-16)
+### Temporary/free-offer config
 
-Both models are `$0` until 2026-12-16 and then bill per token, so the expiry is
-set to the last second of that day. The page states no rate limit, so no `quota`
-is set here either: an undocumented guess would throttle free capacity for no
-reason. A wrong upstream model ID fails as an upstream error, not as a config
-error.
-
-```toml
-[server]
-client_keys = ["env:LLMUX_CLIENT_KEY"]
-
-[[credentials]]
-id = "packet-key"
-kind = "api_key"
-provider = "openai_compat"
-key = "env:PACKET_API_KEY"
-
-[[models]]
-name = "deepseek-v4.1-flash"
-capabilities = { stream = true, max_context = 131072 }
-[[models.deployments]]
-id = "packet-deepseek-v4.1-flash"
-credential = "packet-key"
-base_url = "https://api.packet.ai/v1"
-upstream_model = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
-timeout_ms = 60000
-expires_at = 2026-12-16T23:59:59Z
-
-[[models]]
-name = "minimax-m3.1-flash"
-capabilities = { stream = true, max_context = 131072 }
-[[models.deployments]]
-id = "packet-minimax-m3.1-flash"
-credential = "packet-key"
-base_url = "https://api.packet.ai/v1"
-upstream_model = "MiniMaxAI/MiniMax-M3.1-Flash"
-timeout_ms = 60000
-expires_at = 2026-12-16T23:59:59Z
-```
-
-### OpenCode Zen free pool (no stated end date)
-
-Free-tier models are documented for the OpenCode client, so an outside caller may
-be refused with `429 FreeUsageLimitError`, which `llmux2` treats as rate limiting
-and cools down. Only DeepSeek V4.1 Flash Free and Hy4 Flash Free are documented as
-zero-retention; Big Pickle's page only promises feedback collection, so assume it
-may train on prompts. Big Pickle uses llmux2's native `opencode` adapter: omit
-`base_url` so the adapter's documented default endpoint applies, and `auth = "none"`
-means no operator credential is configured, not that the adapter omits its pinned
-public client identity upstream.
-
-```toml
-[server]
-client_keys = ["env:LLMUX_CLIENT_KEY"]
-
-[[credentials]]
-id = "zen-key"
-kind = "api_key"
-provider = "openai_compat"
-key = "env:OPENCODE_ZEN_API_KEY"
-
-[[models]]
-name = "deepseek-v4.1-flash"
-capabilities = { stream = true, max_context = 131072 }
-[[models.deployments]]
-id = "zen-deepseek-v4.1-flash"
-credential = "zen-key"
-base_url = "https://opencode.ai/inference/openai/v1"
-upstream_model = "deepseek-v4.1-flash-free"
-timeout_ms = 60000
-
-[[models]]
-name = "hy4-flash"
-capabilities = { stream = true, max_context = 1048576 }
-[[models.deployments]]
-id = "zen-hy4-flash"
-credential = "zen-key"
-base_url = "https://opencode.ai/inference/openai/v1"
-upstream_model = "hy4-flash-free"
-timeout_ms = 60000
-expires_at = 2026-11-30T23:59:59Z
-
-[[models]]
-name = "big-pickle"
-capabilities = { stream = true }
-[[models.deployments]]
-id = "opencode-big-pickle"
-auth = "none"
-provider = "opencode"
-upstream_model = "big-pickle"
-billing = "free"
-timeout_ms = 60000
-```
-
-### NVIDIA NIM (free endpoint, per-model)
-
-The model page says “Free Endpoint Available”, but the quickstart publishes no
-numerical limit, so `rpm = 20` is a guard, not a verified quota. Per-model
-availability varies: the Llama 3.1 8B page still reports its free endpoint as
-deprecated.
-
-```toml
-[server]
-client_keys = ["env:LLMUX_CLIENT_KEY"]
-
-[[credentials]]
-id = "nvidia-key"
-kind = "api_key"
-provider = "openai_compat"
-key = "env:NVIDIA_API_KEY"
-
-[[models]]
-name = "gemma-4-31b"
-capabilities = { stream = true }
-[[models.deployments]]
-id = "nvidia-gemma-4-31b"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "google/gemma-4-31b-it"
-timeout_ms = 60000
-quota = { rpm = 20 }
-```
-
-### freemodel.in Free plan (monthly token allowance)
-
-The Free plan grants 1M tokens a month with prompt and reply counted together,
-plus 60 RPM and 100K TPM. `quota` has no monthly window, so the monthly cap is
-left to the upstream `402`, which `llmux2` maps to `quota_exhausted`. The `rpm`
-here is set well under the plan's 60 to leave room for the gateway's own retries.
-
-```toml
-[server]
-client_keys = ["env:LLMUX_CLIENT_KEY"]
-
-[[credentials]]
-id = "freemodel-key"
-kind = "api_key"
-provider = "openai_compat"
-key = "env:FREEMODEL_API_KEY"
-
-[[models]]
-name = "claude-fable-5"
-capabilities = { stream = true, max_context = 1000000 }
-[[models.deployments]]
-id = "freemodel-claude-fable-5"
-credential = "freemodel-key"
-base_url = "https://freemodel.in/v1"
-upstream_model = "claude-fable-5"
-timeout_ms = 60000
-quota = { rpm = 10 }
-```
+The complete 45-deployment config is maintained in
+[`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml)
+rather than duplicated here. It contains the exact `shared_quotas`, expiry
+timestamps, upstream IDs and `billing = "free"` markers for Experiential,
+packet.ai, OpenCode, NVIDIA NIM, freemodel.in and OpenRouter. Before copying it,
+edit the freemodel fixed-window anchor to the account cycle shown in its
+dashboard; every other value is either a documented account ceiling, a dated
+promotion end, or the conservative guard described in the table above.
 
 Groq is a conditional candidate, not a verified free recommendation in this
 snapshot. Its real config shape is already demonstrated in
@@ -903,6 +786,12 @@ PASS free-samba-eval: 1 model, 1 deployment(s), openai_compat
 PASS free-cohere-eval: 1 model, 1 deployment(s), openai_compat
 Validated 8 documentation snippets with RuntimeConfig::load (placeholder env secrets; no upstream calls).
 ```
+
+The current 45-deployment temporary-offer example is additionally covered by the
+`shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test: it
+loads the shipped TOML with placeholder env secrets and asserts the exact
+inventory, `billing = "free"`, shared quota bindings, OpenCode keyless adapter
+shape, and packet/OpenCode expiry timestamps. No live upstream calls are made.
 
 Parser tests within `cargo test --locked --workspace`:
 

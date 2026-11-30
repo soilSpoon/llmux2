@@ -2254,10 +2254,12 @@ billing = "billed"
         );
 
         for (name, value) in [
+            ("EXPLABS_API_KEY", "example-explabs-key"),
             ("PACKET_API_KEY", "example-packet-key"),
             ("NVIDIA_API_KEY", "example-nvidia-key"),
-            ("OPENCODE_ZEN_API_KEY", "example-zen-key"),
+            ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
+            ("OPENROUTER_API_KEY", "example-openrouter-key"),
         ] {
             std::env::set_var(name, value);
         }
@@ -2265,46 +2267,89 @@ billing = "billed"
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let expected = [
+            "explabs-gpt-6-luna",
+            "explabs-deepseek-v4.1-flash",
+            "packet-deepseek-v4.1-flash",
+            "packet-minimax-m3.1-flash",
+            "packet-qwen2.5-1.5b-instruct",
+            "opencode-big-pickle",
+            "opencode-seaglass-alpha-free",
+            "opencode-iceman-free",
+            "opencode-deepseek-v4.1-flash-free",
+            "opencode-beam-free",
+            "opencode-flint-40b-free",
+            "opencode-hy4-flash-free",
+            "opencode-mimo-v2.6-flash-free",
+            "opencode-nemotron-3.5-lightning-free",
+            "opencode-nemotron-3.5-super-vl-free",
+            "nvidia-kimi-k3.1-pro",
+            "nvidia-mistral-large-4",
+            "nvidia-nemotron-3.5-bolt-e4b",
+            "nvidia-minimax-m3.1-flash",
+            "nvidia-nemotron-3.5-super-vl",
+            "nvidia-step-5-preview",
+            "nvidia-glm-5.3-flash",
+            "nvidia-nemotron-3.5-lightning",
+            "nvidia-laguna-xs-2.1",
+            "nvidia-nemotron-3-ultra",
+            "nvidia-nemotron-3-nano-omni",
+            "freemodel-gpt-6.2-astra",
+            "freemodel-gpt-6-luna",
+            "freemodel-grok-4.6",
+            "freemodel-grok-4.7",
+            "freemodel-claude-haiku-5.5",
+            "freemodel-glm-5.3-flash",
+            "freemodel-qwen3.8-omni-flash",
+            "freemodel-deepseek-v4.1-flash-1017",
+            "openrouter-ernie-5.5-flash-preview",
+            "openrouter-lfm-3-1.7b",
+            "openrouter-particle-1",
+            "openrouter-flint-v1.0",
+            "openrouter-nemotron-3.5-super-vl",
+            "openrouter-nemotron-3.5-lightning",
+            "openrouter-nemotron-3-ultra",
+            "openrouter-nemotron-3-nano-omni",
+            "openrouter-gemma-4-26b-a4b-it",
+            "openrouter-gemma-4-31b-it",
+            "openrouter-free-router",
+        ];
+        assert_eq!(parsed.deployments.len(), expected.len());
         let mut seen = HashSet::new();
         for dep in parsed.deployments.iter() {
             seen.insert(dep.id.to_string());
+            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
-                "packet-deepseek-v4.1-flash" | "packet-minimax-m3.1-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_465_599)), "{}", dep.id)
+                "packet-deepseek-v4.1-flash"
+                | "packet-minimax-m3.1-flash"
+                | "packet-qwen2.5-1.5b-instruct" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
                 }
-                "zen-hy4-flash" => assert_eq!(dep.expires_at, Some(expiry(1_796_083_199))),
-                "zen-deepseek-v4.1-flash" => assert_eq!(dep.expires_at, None, "{}", dep.id),
-                "opencode-big-pickle" => {
-                    assert_eq!(dep.expires_at, None, "{}", dep.id);
+                id if id.starts_with("opencode-") => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_256_000)), "{}", dep.id);
                     assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);
                     assert!(dep.credential.is_empty());
                     assert_eq!(dep.base_url.to_string(), provider::OPENCODE_BASE_URL);
-                    assert_eq!(dep.billing, Billing::Free);
-                    assert_eq!(dep.max_context, None);
+                    if dep.id.as_ref() == "opencode-big-pickle" {
+                        assert_eq!(dep.max_context, Some(200_000));
+                    }
                 }
-                "nvidia-gemma-4-31b" => {
-                    assert_eq!(dep.expires_at, None);
-                    assert_eq!(dep.quota.rpm, Some(20));
-                }
-                "freemodel-claude-fable-5" => {
-                    assert_eq!(dep.expires_at, None);
-                    assert_eq!(dep.quota.rpm, Some(10));
-                    assert_eq!(dep.base_url.to_string(), "https://freemodel.in/v1");
-                }
-                _ => {}
+                id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, Some(1)),
+                _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
             }
         }
-        for id in [
-            "packet-deepseek-v4.1-flash",
-            "packet-minimax-m3.1-flash",
-            "nvidia-gemma-4-31b",
-            "zen-hy4-flash",
-            "zen-deepseek-v4.1-flash",
-            "opencode-big-pickle",
-            "freemodel-claude-fable-5",
-        ] {
+        for id in expected {
             assert!(seen.contains(id), "example config is missing {id}");
         }
+        assert_eq!(parsed.shared_quotas["freemodel-free"].rpm, Some(30));
+        assert_eq!(parsed.shared_quotas["freemodel-free"].tpm, Some(400_000));
+        assert_eq!(
+            parsed.shared_quotas["freemodel-free"].fixed[0].max,
+            1_000_000
+        );
+        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
+        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
     }
 
     #[test]

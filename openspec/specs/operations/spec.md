@@ -794,9 +794,13 @@ THEN its row reports `classification = "promo_extended"` rather than
 The importer SHALL keep a reviewed table of provider-documented free-tier
 conditions (`src/free_conditions.rs`), each row citing its official source,
 and SHALL stamp what the table documents onto emitted free legs: `quota`
-fields the `QuotaSpec` shape can express (rpm/rpd/tpm/tpd — hourly, monthly,
-and wall-clock-anchored caps are documented in the row but not emitted), and
-`expires_at` for time-boxed free offers. A row whose documented cap is one
+fields the `QuotaSpec` shape can express. Sliding rpm/rpd/tpm/tpd caps are
+emitted directly; hourly, monthly, and wall-clock-anchored caps whose exact
+window shape or reset phase is unverified are documented in the row and either
+approximated by a strictly safer sliding bound or omitted. Fixed anchored
+windows are representable in `[[shared_quotas]]`, but the importer does not
+emit them today. The table also stamps `expires_at` for time-boxed free
+offers. A row whose documented cap is one
 account-wide (or per-IP) allowance SHALL instead name a `[[shared_quotas]]`
 family: the emitted config carries one `[[shared_quotas]]` row per family
 and each matching leg binds it with `shared_quota`, so two legs on the same
