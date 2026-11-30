@@ -45,7 +45,11 @@ fn fixture() -> Value {
 }
 
 fn upstreams(config: &RuntimeConfig, name: &str) -> Vec<String> {
-    let model = &config.models[*config.model_names.get(name).unwrap()];
+    let index = *config
+        .model_names
+        .get(name)
+        .unwrap_or_else(|| panic!("canonical {name} is missing from the emitted config"));
+    let model = &config.models[index];
     model
         .deployments
         .iter()
@@ -615,4 +619,62 @@ aliases = "site-dated"
     assert!(error.contains("deepseek-v4.1-flash-1017"), "{error}");
     assert!(error.contains("aliases"), "{error}");
     assert!(!output.exists());
+}
+
+#[test]
+fn an_overlay_repeat_that_spells_out_defaults_is_still_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("site.toml");
+    // `priority = 0` and `fallback = false` are the omitted defaults. Spelling
+    // them out must not create a second route that escapes the budget guard of
+    // the first one.
+    std::fs::write(
+        &overlay,
+        r#"[[models]]
+name = "deepseek-v4.1-flash-1017"
+
+[[models.deployments]]
+id = "site-route"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+
+[[models.deployments]]
+id = "site-route-defaults"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://site.example/v1"
+upstream_model = "deepseek-v4-1-flash-1017"
+priority = 0
+fallback = false
+"#,
+    )
+    .unwrap();
+    let mut root = fixture();
+    root["combos"] = json!([
+        {"name":"deepseek-v4.1-flash-1017","models":["vibe/deepseek-v4-1-flash-1017"]}
+    ]);
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            openrouter_replacements: true,
+            overlay: Some(overlay.as_path()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let site_legs = config
+        .deployments
+        .iter()
+        .filter(|deployment| deployment.base_url == "https://site.example/v1")
+        .count();
+    assert_eq!(
+        site_legs, 1,
+        "an explicit default created a duplicate route"
+    );
 }
