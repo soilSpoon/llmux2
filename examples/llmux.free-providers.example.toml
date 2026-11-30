@@ -87,7 +87,7 @@ capabilities = { stream = true, max_context = 1050000 }
 id = "explabs-gpt-6-luna"
 credential = "explabs-key"
 base_url = "https://api.experientiallabs.ai/v1"
-upstream_model = "gpt-6-luna"
+upstream_model = "gpt-6-luna:free"
 billing = "free"
 shared_quota = "experiential-free-core"
 priority = 0
@@ -101,15 +101,15 @@ capabilities = { stream = true, max_context = 1048576 }
 id = "explabs-deepseek-v4.1-flash"
 credential = "explabs-key"
 base_url = "https://api.experientiallabs.ai/v1"
-upstream_model = "deepseek-v4.1-flash"
+upstream_model = "deepseek-v4.1-flash:free"
 billing = "free"
 shared_quota = "experiential-free-core"
 priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "packet-deepseek-v4.1-flash"
-capabilities = { stream = true, max_context = 131072 }
+name = "deepseek-v4.1-flash"
+capabilities = { stream = true, max_context = 200000 }
 
 [[models.deployments]]
 id = "packet-deepseek-v4.1-flash"
@@ -121,9 +121,22 @@ shared_quota = "packet-token-factory"
 priority = 0
 timeout_ms = 60000
 expires_at = 2026-12-16T00:00:00Z
+max_context = 131072
+
+[[models.deployments]]
+id = "opencode-deepseek-v4.1-flash-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "deepseek-v4.1-flash-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 10
+timeout_ms = 60000
+expires_at = 2026-12-03T00:00:00Z
+max_context = 200000
 
 [[models]]
-name = "packet-minimax-m3.1-flash"
+name = "minimax-m3.1-flash"
 capabilities = { stream = true, max_context = 131072 }
 
 [[models.deployments]]
@@ -198,21 +211,6 @@ timeout_ms = 60000
 expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
-name = "opencode-deepseek-v4.1-flash-free"
-capabilities = { stream = true, max_context = 200000 }
-
-[[models.deployments]]
-id = "opencode-deepseek-v4.1-flash-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "deepseek-v4.1-flash-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-expires_at = 2026-12-03T00:00:00Z
-
-[[models]]
 name = "opencode-beam-free"
 capabilities = { stream = true, max_context = 1048576 }
 
@@ -243,7 +241,7 @@ timeout_ms = 60000
 expires_at = 2026-12-03T00:00:00Z
 
 [[models]]
-name = "opencode-hy4-flash-free"
+name = "hy4-flash"
 capabilities = { stream = true, max_context = 1048576 }
 
 [[models.deployments]]

@@ -63,7 +63,7 @@ guard rather than a verified entitlement.
 
 | Source | Live deployments in the example | Free window and configured guard |
 | --- | --- | --- |
-| XPLabs / Experiential free core | `explabs-gpt-6-luna`, `explabs-deepseek-v4.1-flash` | Recurring free plan for card/payment-verified organizations: 10 RPM / 250K input TPM per model and 1M tokens/day per account [XE1]. Shared guard `rpm = 10`, `tpm = 250000`, `tpd = 900000`; no expiry. The old `platform.xplabs.ai` host returned Vercel 404 in this scan, while the Experiential docs host is live. The only dated promotion found was GPT-6 Luna Decisions free until November 14, already ended, so it is not configured. |
+| XPLabs / Experiential free core | `explabs-gpt-6-luna`, `explabs-deepseek-v4.1-flash` | Recurring free plan for card/payment-verified organizations: 10 RPM / 250K input TPM per model and 1M tokens/day per account [XE1]. Shared guard `rpm = 10`, `tpm = 250000`, `tpd = 900000`; no expiry. The upstream uses the documented `<slug>:free` spelling so the provider stops at the free allowance instead of continuing on credits. The old `platform.xplabs.ai` host returned Vercel 404 in this scan, while the Experiential docs host is live. The only dated promotion found was GPT-6 Luna Decisions free until November 14, already ended, so it is not configured. |
 | packet.ai Token Factory | `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, `packet-qwen2.5-1.5b-instruct` | `$0` until 2026-12-16 [P1]. The exact cutoff time and timezone are unstated, so all three conservatively expire at `2026-12-16T00:00:00Z` rather than risking paid traffic. No rate limit is published, so the example shares a conservative `rpm = 20` guard. |
 | OpenCode free pool | `opencode-big-pickle`, `opencode-seaglass-alpha-free`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-beam-free`, `opencode-flint-40b-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free` | Live free-priced chat IDs in the 2026-11-30 catalog, “for a limited time” with no provider end date [Z1]. Each expires at `2026-12-03T00:00:00Z` as a tracking horizon, not an official date. They use the native keyless `opencode` adapter and share `rpm = 5`. Tidepool is documented but absent from the live catalog, so it is not configured. |
 | NVIDIA NIM free endpoints | `nvidia-kimi-k3.1-pro`, `nvidia-mistral-large-4`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-glm-5.3-flash`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni` | Each model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. No announced end or numerical official limit; shared conservative guard `rpm = 20`. `google/gemma-4-31b-it` is now deprecated and was removed. |
@@ -726,6 +726,12 @@ quota = { rpm = 20 }
 ```
 
 ### Temporary/free-offer config
+
+
+The compatibility request names `deepseek-v4.1-flash`, `minimax-m3.1-flash` and
+`hy4-flash` are preserved. DeepSeek groups the packet and OpenCode legs under one
+canonical model with per-deployment context caps; the other source-specific lanes
+keep provider-prefixed request names.
 
 The complete 45-deployment config is maintained in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml)

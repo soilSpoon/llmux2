@@ -2350,6 +2350,25 @@ billing = "billed"
         );
         assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
         assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
+        for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
+            assert!(
+                parsed.model_names.contains_key(name),
+                "legacy request name {name} must stay routable"
+            );
+        }
+        let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
+        assert_eq!(deepseek.deployments.len(), 2);
+        for (id, upstream) in [
+            ("explabs-gpt-6-luna", "gpt-6-luna:free"),
+            ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+        ] {
+            let dep = parsed
+                .deployments
+                .iter()
+                .find(|dep| dep.id.as_ref() == id)
+                .unwrap();
+            assert_eq!(dep.upstream_model.as_ref(), upstream);
+        }
     }
 
     #[test]
