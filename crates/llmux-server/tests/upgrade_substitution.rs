@@ -224,7 +224,16 @@ supply = "muse-spark-1.3"
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // Every leg rate-limits, so the client sees the upstream 429 (or the
+    // exhausted 503) only after all four classes were tried.
+    assert!(
+        matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "{}",
+        response.status()
+    );
     response.into_body().collect().await.unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
