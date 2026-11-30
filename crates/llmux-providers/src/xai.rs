@@ -339,6 +339,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attempt_model_matches_the_chat_model_sent() {
+        let adapter = Xai::new();
+        let req = request(json!({"messages":[{"role":"user","content":"hi"}]}));
+        let deployment = dep("grok-4.3-high");
+        let reported = adapter.upstream_model_for_attempt(&req, &deployment);
+        let built = adapter
+            .build_request(
+                &req,
+                &deployment,
+                &AuthMaterial::Bearer("synthetic-token".into()),
+            )
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(built.body()).unwrap();
+        assert_eq!(reported.as_ref(), "grok-4.3");
+        assert_eq!(body["model"].as_str().unwrap(), reported.as_ref());
+    }
+
+    #[tokio::test]
     async fn subscription_proxy_adds_grok_cli_identity_headers() {
         let adapter = Xai::new();
         for model in ["grok-4.3", "grok-4.5"] {

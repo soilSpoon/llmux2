@@ -357,6 +357,24 @@ mod tests {
         assert_eq!(body["thinking_effort"], "high");
     }
 
+    #[tokio::test]
+    async fn attempt_model_matches_the_agent_mode_sent() {
+        let req = request(
+            json!({"model":"quick","messages":[{"role":"user","content":"hi"}]}),
+            false,
+        );
+        let deployment = dep("unknown-model");
+        let adapter = AwsQuick::new();
+        let reported = adapter.upstream_model_for_attempt(&req, &deployment);
+        let built = adapter
+            .build_request(&req, &deployment, &AuthMaterial::None)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(built.body()).unwrap();
+        assert_eq!(reported.as_ref(), "smart");
+        assert_eq!(body[AGENT_MODE].as_str().unwrap(), reported.as_ref());
+    }
+
     async fn upstream() -> (llmux_testkit::TestServer, Deployment) {
         let router = Router::new().route(
             "/v1/chat/completions",
