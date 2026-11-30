@@ -1107,6 +1107,46 @@ fn merge_credentials(existing: &mut Vec<Value>, extra: &[Value]) {
     }
 }
 
+/// Routing fields an overlay author may set that `deployment_identity` does not
+/// compare. An overlay leg that names one explicitly is a distinct route unless
+/// the survivor already carries the same value.
+const OVERLAY_ROUTING_FIELDS: [&str; 7] = [
+    "auth",
+    "provider",
+    "fallback",
+    "priority",
+    "priority_boost",
+    "priority_boost_until",
+    "nonstream_max_output_tokens",
+];
+
+/// True when the overlay leg adds no route the survivor does not already serve.
+/// Absent routing fields mean "no opinion", so a verbatim repeat still merges.
+fn overlay_leg_matches(existing: &Value, overlay: &Value) -> bool {
+    deployment_identity(existing) == deployment_identity(overlay)
+        && OVERLAY_ROUTING_FIELDS
+            .iter()
+            .all(|field| match overlay.get(*field) {
+                None | Some(Value::Null) => true,
+                Some(value) => existing.get(*field) == Some(value),
+            })
+}
+
+/// `aliases` and `exclude` must be string lists; a scalar would otherwise be
+/// silently discarded while the import still succeeds.
+fn overlay_string_list(name: &str, field: &str, value: &Value) -> Result<(), String> {
+    let valid = value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "site overlay model {name}: {field} must be an array of strings"
+        ))
+    }
+}
+
 /// Merge two string lists without losing either side's entries.
 fn union_strings(existing: &Value, extra: &Value) -> Value {
     let mut merged: Vec<Value> = existing.as_array().cloned().unwrap_or_default();
@@ -1124,7 +1164,7 @@ fn union_strings(existing: &Value, extra: &Value) -> Value {
 fn merge_overlay_models(
     existing: &mut Vec<Value>,
     extra: &[Value],
-    renamed: &mut Vec<(String, String)>,
+    redirected: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     let mut ids: HashSet<String> = existing
         .iter()
@@ -1141,6 +1181,11 @@ fn merge_overlay_models(
             }
         }
         let deployments = array(row, "deployments");
+        for field in ["aliases", "exclude"] {
+            if let Some(value) = row.get(field) {
+                overlay_string_list(&name, field, value)?;
+            }
+        }
         let target = existing
             .iter_mut()
             .find(|model| string(model, "name") == name);
@@ -1175,18 +1220,26 @@ fn merge_overlay_models(
         for deployment in deployments {
             let mut deployment = deployment.clone();
             let id = string(&deployment, "id").to_owned();
+            // A leg that repeats a route already on the target is dropped, but
+            // a budget guard naming its id must follow the survivor: validation
+            // rejects an unknown deployment id.
+            if let Some(survivor) = target_deployments
+                .iter()
+                .find(|current| overlay_leg_matches(current, &deployment))
+            {
+                ids.insert(id.clone());
+                let survivor_id = string(survivor, "id").to_owned();
+                if survivor_id != id {
+                    redirected.push((id, survivor_id));
+                }
+                continue;
+            }
             if ids.contains(&id) {
                 let renamed_id = unique(&format!("{name}-overlay"), &mut ids);
                 deployment["id"] = renamed_id.clone().into();
-                renamed.push((id, renamed_id));
+                redirected.push((id, renamed_id));
             } else {
                 ids.insert(id);
-            }
-            let duplicate = target_deployments
-                .iter()
-                .any(|current| deployment_identity(current) == deployment_identity(&deployment));
-            if duplicate {
-                continue;
             }
             target_deployments.push(deployment);
         }
@@ -1194,8 +1247,9 @@ fn merge_overlay_models(
     Ok(())
 }
 
-/// A renamed overlay deployment keeps its budget-guard reference in step.
-fn rewrite_guard_ids(config: &mut serde_json::Map<String, Value>, renamed: &[(String, String)]) {
+/// A renamed or dropped overlay deployment keeps its budget-guard reference in
+/// step, and a guard never lists the same surviving leg twice.
+fn rewrite_guard_ids(config: &mut serde_json::Map<String, Value>, redirected: &[(String, String)]) {
     let Some(guards) = config
         .get_mut("budget_guards")
         .and_then(Value::as_array_mut)
@@ -1206,14 +1260,19 @@ fn rewrite_guard_ids(config: &mut serde_json::Map<String, Value>, renamed: &[(St
         let Some(deployments) = guard.get_mut("deployments").and_then(Value::as_array_mut) else {
             continue;
         };
-        for deployment in deployments {
+        for deployment in deployments.iter_mut() {
             let Some(current) = deployment.as_str() else {
                 continue;
             };
-            if let Some((_, new)) = renamed.iter().find(|(old, _)| old == current) {
+            if let Some((_, new)) = redirected.iter().find(|(old, _)| old == current) {
                 *deployment = new.clone().into();
             }
         }
+        let mut seen = HashSet::new();
+        deployments.retain(|deployment| match deployment.as_str() {
+            Some(id) => seen.insert(id.to_owned()),
+            None => true,
+        });
     }
 }
 
@@ -1222,14 +1281,14 @@ fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
         (Some(config), Some(overlay)) => (config, overlay),
         _ => return Err("site overlay must be a TOML table".to_owned()),
     };
-    let mut renamed = Vec::new();
+    let mut redirected = Vec::new();
     for (key, value) in overlay {
         if key == "models" {
             if let (Some(existing), Value::Array(extra)) = (
                 config.get_mut("models").and_then(Value::as_array_mut),
                 &value,
             ) {
-                merge_overlay_models(existing, extra, &mut renamed)?;
+                merge_overlay_models(existing, extra, &mut redirected)?;
                 continue;
             }
         }
@@ -1251,8 +1310,8 @@ fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
             }
         }
     }
-    if !renamed.is_empty() {
-        rewrite_guard_ids(config, &renamed);
+    if !redirected.is_empty() {
+        rewrite_guard_ids(config, &redirected);
     }
     Ok(())
 }
