@@ -1854,26 +1854,42 @@ mod tests {
     }
 
     #[test]
-    fn deepai_code_theos_refusals_are_a_spent_quota_not_a_dead_credential() {
+    fn deepai_code_theos_refusals_have_their_own_scopes() {
         let now = SystemTime::UNIX_EPOCH;
-        for body in [
-            &br#"{"error":{"code":"theos_exhausted","message":"Daily Theos are spent."}}"#[..],
-            &br#"{"error":{"type":"theos_insufficient","message":"Not enough Theos."}}"#[..],
-        ] {
-            assert!(
-                matches!(
-                    classify_error(
-                        StatusCode::FORBIDDEN,
-                        &HeaderMap::new(),
-                        Bytes::from_static(body),
-                        now
-                    ),
-                    UpstreamError::QuotaExhausted { reset_at: None }
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"code":"theos_exhausted","message":"Daily Theos are spent."}}"#
                 ),
-                "{}",
-                String::from_utf8_lossy(body)
-            );
-        }
+                now
+            ),
+            UpstreamError::QuotaExhausted { reset_at: None }
+        ));
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"type":"theos_insufficient","message":"Not enough Theos."}}"#
+                ),
+                now
+            ),
+            UpstreamError::DeploymentQuotaExhausted { reset_at: None }
+        ));
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"type":"theos_insufficient","message":"Not enough Theos.","refresh_at":"1970-01-01T00:01:40+00:00"}}"#
+                ),
+                now
+            ),
+            UpstreamError::DeploymentQuotaExhausted { reset_at: Some(reset) }
+                if reset == now + Duration::from_secs(100)
+        ));
         // An account refusal on the same status stays a credential problem, so
         // the leg parks instead of looking like a quota that refills.
         assert!(matches!(
@@ -1887,6 +1903,30 @@ mod tests {
             ),
             UpstreamError::Auth { refreshable: false }
         ));
+    }
+
+    #[test]
+    fn a_403_rate_limit_error_is_transient_not_a_dead_credential() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("17"));
+        for body in [
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests, retry later."}}"#,
+            r#"{"error":{"type":"rate_limit_exceeded","message":"Too many requests, retry later."}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(
+                        StatusCode::FORBIDDEN,
+                        &headers,
+                        Bytes::copy_from_slice(body.as_bytes()),
+                        SystemTime::UNIX_EPOCH,
+                    ),
+                    UpstreamError::RateLimited { retry_after: Some(wait) }
+                        if wait == Duration::from_secs(17)
+                ),
+                "{body}"
+            );
+        }
     }
 
     #[test]

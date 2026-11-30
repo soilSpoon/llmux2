@@ -2150,6 +2150,9 @@ billing = "billed"
             validate_deployment_header("x-api-key", "value", false, provider::ANTHROPIC).is_err()
         );
         assert!(validate_deployment_header("Api-Key", "value", false, provider::DEEPAI).is_err());
+        assert!(
+            validate_deployment_header("Api-Key", "value", false, provider::DEEPAI_CODE).is_err()
+        );
         assert!(validate_deployment_header(
             "authorization",
             "value",
@@ -2973,6 +2976,7 @@ strip_request_fields = {fields}
         assert!(RuntimeConfig::parse(&base("anthropic", r#"["temperature", "seed"]"#)).is_err());
         assert!(RuntimeConfig::parse(&base("xai", r#"["temperature"]"#)).is_err());
         assert!(RuntimeConfig::parse(&base("openai", r#"["seed", "temperature"]"#)).is_ok());
+        assert!(RuntimeConfig::parse(&base("deepai_code", r#"["seed", "temperature"]"#)).is_ok());
     }
 
     #[test]
