@@ -340,7 +340,7 @@ fn complete_disabled_credential_row(current: &mut Value, trusted_row: &Value) {
 
 fn complete_disabled_overlay_credentials(config: &mut Value, trusted: &TrustedConfig) {
     let trusted_credentials = credential_rows(&trusted.raw);
-    let Some(credentials) = config["credentials"].as_array_mut() else {
+    let Some(credentials) = config.get_mut("credentials").and_then(Value::as_array_mut) else {
         return;
     };
     for current in credentials.iter_mut() {
@@ -380,8 +380,18 @@ fn copy_missing_credentials(
     routes: &[Value],
 ) -> Result<(), String> {
     let trusted_credentials = credential_rows(&trusted.raw);
-    let credentials = config["credentials"]
-        .as_array_mut()
+    if !routes.iter().any(|route| route["credential"].is_string()) {
+        return Ok(());
+    }
+    if config.get("credentials").is_none() {
+        config
+            .as_object_mut()
+            .ok_or_else(|| "generated config must be an object".to_owned())?
+            .insert("credentials".to_owned(), Value::Array(Vec::new()));
+    }
+    let credentials = config
+        .get_mut("credentials")
+        .and_then(Value::as_array_mut)
         .ok_or_else(|| "generated config credentials must be an array".to_owned())?;
     for id in routes
         .iter()
@@ -443,11 +453,15 @@ fn merge_allowed_keys_into_existing_model(
     raw_model: &Value,
     name: &str,
 ) -> Result<(), String> {
-    let Some(model) = config["models"].as_array_mut().and_then(|models| {
-        models
-            .iter_mut()
-            .find(|model| model["name"].as_str() == Some(name))
-    }) else {
+    let Some(model) = config
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .and_then(|models| {
+            models
+                .iter_mut()
+                .find(|model| model["name"].as_str() == Some(name))
+        })
+    else {
         return Ok(());
     };
     merge_allowed_keys(model, raw_model, name)

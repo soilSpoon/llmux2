@@ -199,6 +199,54 @@ fn model<'a>(
 }
 
 #[test]
+fn anonymous_auth_none_trusted_config_without_credentials_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "anonymous-claude-haiku-5-5"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://anon-free.example/v1"
+upstream_model = "claude-haiku-5-5"
+billing = "free"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("anonymous-claude-haiku-5-5"));
+    assert!(text.contains("auth = \"none\""));
+    assert!(!text.contains("credentials = null"));
+}
+
+#[test]
+fn credentialed_trusted_config_still_restores_as_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    let haiku = model(&inventory, "claude-haiku-5.5").unwrap();
+    assert!(haiku
+        .deployments
+        .iter()
+        .any(|deployment| deployment.id.as_ref() == "deepai-claude-haiku-5-5"));
+}
+
+#[test]
 fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen() {
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", trusted_config());
