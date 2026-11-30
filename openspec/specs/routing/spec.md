@@ -34,7 +34,11 @@ spellings such as `deepseek-v4.1-flash` and
 When both names yield interpretable evidence, the comparison SHALL reject the
 deployment if any numeric version component differs after trailing `.0`
 components are dropped (for example `4-5` versus `4.6`, or `4.1.1` versus
-`4.1.2`). It SHALL also reject the deployment as a family/SKU mismatch when
+`4.1.2`). It SHALL also reject the deployment when a valid release-date
+snapshot differs or appears on only one side (for example `1017` versus
+`1028`, `0731`, or no snapshot). Split month/day spellings and compact MMDD
+spellings of the same date carry the same snapshot evidence. It SHALL reject
+the deployment as a family/SKU mismatch when
 each name carries an identity token the other lacks, wherever the token
 appears (for example `llama-4-scout` versus `llama-4-maverick`, `flash` versus
 `pro`, or `deepseek` versus `qwen`), or when a known SKU token such as
@@ -42,9 +46,11 @@ appears (for example `llama-4-scout` versus `llama-4-maverick`, `flash` versus
 tier (`haiku`, `sonnet`, `opus`, `fable`) appears on only one side. Differing
 Claude tier tokens SHALL be rejected even when one name omits the version.
 Only these tokens SHALL be ignored: the serving variants `low`, `high`, and
-`thinking`; the `free` pricing tag; all-digit release metadata outside the
-version run, whether split (`r1-05-28`) or compact (`r1-0528`); and `v<N>`
-revision tags after the version run. An unknown token on only one side, such
+`thinking`; the `free` pricing tag; non-date numeric release metadata outside
+the version run; and `v<N>` revision tags after the version run. The speed
+grades `fast` and `ultrafast` SHALL be ignored only when the other side is
+the same-version base model; they SHALL NOT satisfy one another. An unknown
+token on only one side, such
 as a vendor prefix or a packaging word like `preview` or `instruct`, is not
 explicit evidence of another model and SHALL NOT by itself reject the
 deployment. Opaque, abbreviated, or incomplete IDs that do not yield
@@ -89,6 +95,26 @@ THEN config validation accepts the deployment.
 WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
 `claude-sonnet-4-5-low`
 THEN config validation accepts the deployment.
+
+#### Scenario: Same-snapshot speed grade falls back to base model
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` or
+`deepseek-v4.1-flash-1017-ultrafast` maps a deployment whose upstream ID is
+`deepseek-v4.1-flash-1017`
+THEN config validation accepts the deployment.
+
+#### Scenario: Speed grade cannot cross snapshots or omit the snapshot
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
+upstream ID is `deepseek-v4.1-flash-1028`, `deepseek-v4.1-flash-0731`, or
+`deepseek-v4.1-flash`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Fast and ultrafast do not satisfy one another
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
+upstream ID is `deepseek-v4.1-flash-1017-ultrafast`
+THEN config validation rejects the config as a model identity mismatch.
 
 #### Scenario: Third version component compared
 

@@ -6,11 +6,13 @@
 //!
 //! - the numeric version run (every component, trailing `.0` ignored),
 //! - identity tokens (family, SKU, vendor, and packaging words), and
+//! - snapshot tokens (valid compact or split release dates), and
 //! - ignored tokens: the serving-variant allowlist [`SERVING_VARIANTS`],
-//!   all-digit release metadata (compact or split dates, snapshot numbers),
-//!   `v<N>` revision tags after the version run, and the `free` pricing tag.
+//!   other all-digit release metadata, `v<N>` revision tags after the version
+//!   run, and the `free` pricing tag.
 //!
-//! The names conflict when any version component differs, when each side has
+//! The names conflict when any version component or release-date snapshot
+//! differs or appears on only one side, when each side has
 //! an identity token the other lacks (`scout` vs `maverick`, `deepseek` vs
 //! `qwen`), or when a token from [`SKU_TOKENS`] appears on only one side
 //! (`flash` vs `flash-vision`, `codex` vs `codex-max`). An unknown token on
@@ -26,7 +28,8 @@ use std::collections::BTreeSet;
 
 /// Trailing serving variants that may differ between canonical and upstream
 /// names of the same model. Nothing else is ignored.
-pub const SERVING_VARIANTS: [&str; 3] = ["low", "high", "thinking"];
+pub const SERVING_VARIANTS: [&str; 5] =
+    ["low", "high", "thinking", "fast", "ultrafast"];
 
 /// Words that name a distinct model tier, size, modality, or line. One of
 /// these on only one side is an explicit SKU mismatch.
@@ -88,12 +91,12 @@ impl IdentityConflict {
 pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<IdentityConflict> {
     let canonical = normalized_tokens(canonical);
     let upstream = normalized_tokens(upstream);
-    if claude_tier_conflict(&canonical, &upstream) {
+    if claude_tier_conflict(&canonical, &upstream) || speed_tier_conflict(&canonical, &upstream) {
         return Some(IdentityConflict::Family);
     }
     let canonical = parse(&canonical)?;
     let upstream = parse(&upstream)?;
-    if canonical.version != upstream.version {
+    if canonical.version != upstream.version || canonical.snapshots != upstream.snapshots {
         return Some(IdentityConflict::Version);
     }
     let only_canonical: Vec<&String> = canonical.identity.difference(&upstream.identity).collect();
@@ -108,6 +111,7 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
 
 struct Identity {
     version: Vec<u64>,
+    snapshots: BTreeSet<String>,
     identity: BTreeSet<String>,
 }
 
@@ -142,7 +146,12 @@ fn parse(tokens: &[String]) -> Option<Identity> {
     if !matches!(prefix, "" | "v" | "m" | "k") {
         identity.insert(prefix.to_owned());
     }
-    Some(Identity { version, identity })
+    let snapshots = snapshot_tokens(&tokens[end..]);
+    Some(Identity {
+        version,
+        snapshots,
+        identity,
+    })
 }
 
 /// A token that opens a version run: a bare 1–2 digit number (`4`) or an
@@ -182,6 +191,89 @@ fn split_date_at(tokens: &[String], index: usize) -> bool {
         && day.len() == 2
         && month.parse::<u64>().is_ok_and(|m| (1..=12).contains(&m))
         && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+/// Exact release-date snapshots after the version run. Compact MMDD and
+/// YYYYMMDD spellings compare as written; split `MM-DD` spellings normalize
+/// to MMDD so `r1-05-28` and `r1-0528` carry the same evidence. Other numeric
+/// tokens remain release metadata outside this conservative comparison.
+fn snapshot_tokens(tokens: &[String]) -> BTreeSet<String> {
+    let mut snapshots = BTreeSet::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if is_year(token)
+            && index + 2 < tokens.len()
+            && valid_month_day(&tokens[index + 1], &tokens[index + 2])
+        {
+            snapshots.insert(format!("{}{}{}", token, tokens[index + 1], tokens[index + 2]));
+            index += 3;
+            continue;
+        }
+        if compact_snapshot(token) {
+            snapshots.insert(token.clone());
+            index += 1;
+            continue;
+        }
+        if index + 1 < tokens.len() && valid_month_day(token, &tokens[index + 1]) {
+            snapshots.insert(format!("{}{}", token, tokens[index + 1]));
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    snapshots
+}
+
+fn compact_snapshot(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if !bytes.iter().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if bytes.len() == 4 {
+        valid_month_day_bytes(bytes[0], bytes[1], bytes[2], bytes[3])
+    } else if bytes.len() == 8 {
+        valid_month_day_bytes(bytes[4], bytes[5], bytes[6], bytes[7])
+    } else {
+        false
+    }
+}
+
+fn valid_month_day_bytes(month_tens: u8, month_ones: u8, day_tens: u8, day_ones: u8) -> bool {
+    let month = (month_tens - b'0') * 10 + (month_ones - b'0');
+    let day = (day_tens - b'0') * 10 + (day_ones - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn is_year(token: &str) -> bool {
+    token.len() == 4
+        && (token.starts_with("19") || token.starts_with("20"))
+        && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn valid_month_day(month: &str, day: &str) -> bool {
+    month.len() == 2
+        && day.len() == 2
+        && month.bytes().all(|byte| byte.is_ascii_digit())
+        && day.bytes().all(|byte| byte.is_ascii_digit())
+        && month.parse::<u64>().is_ok_and(|m| (1..=12).contains(&m))
+        && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+fn speed_tiers<'a>(tokens: &'a [String]) -> BTreeSet<&'a str> {
+    tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|token| matches!(*token, "fast" | "ultrafast"))
+        .collect()
+}
+
+/// Fast and ultrafast may each fall back to the same-version base model, but
+/// they are different speed grades and never satisfy one another.
+fn speed_tier_conflict(canonical: &[String], upstream: &[String]) -> bool {
+    let canonical = speed_tiers(canonical);
+    let upstream = speed_tiers(upstream);
+    !canonical.is_empty() && !upstream.is_empty() && canonical != upstream
 }
 
 /// Serving variants, the `free` pricing tag, and all-digit release metadata
