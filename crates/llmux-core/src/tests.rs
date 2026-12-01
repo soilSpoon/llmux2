@@ -11,11 +11,20 @@ use std::{collections::VecDeque, sync::Mutex};
 struct Credential {
     refreshes: AtomicUsize,
     fail: bool,
+    /// `current()` fails until a refresh has run (an expired token).
+    stale: AtomicBool,
+    /// `current()` fails even after a successful refresh (a dead credential).
+    dead: AtomicBool,
 }
 
 #[async_trait]
 impl CredentialSource for Credential {
     fn current(&self) -> Result<AuthMaterial, AuthError> {
+        if self.dead.load(Ordering::Relaxed)
+            || (self.stale.load(Ordering::Relaxed) && self.refreshes.load(Ordering::Relaxed) == 0)
+        {
+            return Err(AuthError::Unavailable);
+        }
         Ok(AuthMaterial::Bearer(
             self.refreshes.load(Ordering::Relaxed).to_string().into(),
         ))
@@ -247,6 +256,8 @@ async fn fixture_full(
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
         fail: refresh_fails,
+        stale: AtomicBool::new(false),
+        dead: AtomicBool::new(false),
     });
     let deployments = (0..3)
         .map(|i| Deployment {
@@ -358,6 +369,8 @@ async fn fixture_full(
             Arc::new(Credential {
                 refreshes: AtomicUsize::new(0),
                 fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
             }),
         ),
     ]);
@@ -611,6 +624,53 @@ async fn failed_refresh_disables_credential() {
     assert_eq!(response.deployment.as_ref(), "dep2");
     assert_eq!(response.attempts, 2);
     assert_eq!(credential.refreshes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn stale_auth_refreshes_and_recovers() {
+    // A credential whose material is stale at build time gets one refresh
+    // before the request is sent, instead of failing the whole request.
+    let (executor, adapter, credential, _server) = fixture(vec![], false).await;
+    credential.stale.store(true, Ordering::Relaxed);
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(response.attempts, 1);
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "1".into())]
+    );
+}
+
+#[tokio::test]
+async fn stale_auth_dead_after_refresh_disables_credential_and_falls_back() {
+    // Refresh succeeds but the credential still has no material: it trips
+    // and the next candidate serves, like a send-phase auth failure.
+    let (executor, adapter, credential, _server) = fixture(vec![], false).await;
+    credential.dead.store(true, Ordering::Relaxed);
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())]
+    );
+    // The credential stays disabled: later requests skip dep0/dep1 at select.
+    let again = executor.execute(request()).await.unwrap();
+    assert_eq!(again.deployment.as_ref(), "dep2");
+}
+
+#[tokio::test]
+async fn stale_auth_failed_refresh_disables_credential_and_falls_back() {
+    let (executor, adapter, credential, _server) = fixture(vec![], true).await;
+    credential.dead.store(true, Ordering::Relaxed);
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())]
+    );
 }
 
 #[tokio::test]
@@ -1454,6 +1514,8 @@ async fn fixture_shared_group(
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
         fail: false,
+        stale: AtomicBool::new(false),
+        dead: AtomicBool::new(false),
     });
     let deployments = (0..3)
         .map(|i| {
@@ -1562,6 +1624,8 @@ async fn fixture_shared_group(
             Arc::new(Credential {
                 refreshes: AtomicUsize::new(0),
                 fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
             }),
         ),
     ]);
@@ -3990,7 +4054,12 @@ async fn request_log_omits_legs_when_the_build_never_sent() {
         .build_errors
         .lock()
         .unwrap()
-        .push_back(BuildError::InvalidAuth);
+        .push_back(BuildError::InvalidRequest(
+            http::Request::builder()
+                .uri("http://[::1")
+                .body(())
+                .unwrap_err(),
+        ));
 
     assert!(matches!(
         executor.execute(request()).await,
@@ -4006,7 +4075,7 @@ async fn request_log_omits_legs_when_the_build_never_sent() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["attempts"], 1);
     assert_eq!(lines[0]["error_kind"], "internal");
-    assert_eq!(lines[0]["build_error"], "invalid_auth");
+    assert_eq!(lines[0]["build_error"], "invalid_request");
     assert_eq!(lines[0]["legs"], serde_json::json!([]));
 }
 

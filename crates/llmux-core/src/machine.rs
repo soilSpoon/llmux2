@@ -25,6 +25,9 @@ pub(crate) enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Built {
     Unsupported,
+    /// The build failed because the credential has no usable material; one
+    /// refresh may recover it before the candidate is given up.
+    Auth,
     Other,
 }
 
@@ -124,6 +127,18 @@ impl State {
                 Effect::Build
             }
             (P::Build, E::Built(Built::Unsupported)) => Effect::Incompatible,
+            (P::Build, E::Built(Built::Auth)) => {
+                if self.refreshed {
+                    Effect::Apply {
+                        outcome: Outcome::AuthFatal,
+                        stop_groups: false,
+                    }
+                } else {
+                    self.refreshed = true;
+                    self.phase = P::Refresh;
+                    Effect::Refresh
+                }
+            }
             (P::Build, E::Built(Built::Other)) => {
                 self.phase = P::Gate;
                 Effect::Admit

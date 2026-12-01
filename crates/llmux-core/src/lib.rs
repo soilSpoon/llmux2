@@ -1292,13 +1292,15 @@ impl Executor {
                                 Self::build_request(request, dep, binding),
                             )
                             .await;
-                            event = Event::Built(
-                                if matches!(built, Ok(Err(BuildError::UnsupportedConversion))) {
-                                    Built::Unsupported
-                                } else {
-                                    Built::Other
-                                },
-                            );
+                            event = Event::Built(match &built {
+                                Ok(Err(BuildError::UnsupportedConversion)) => Built::Unsupported,
+                                // No usable credential material: a request
+                                // built on it can never reach upstream, so
+                                // try one refresh instead of aborting the
+                                // whole request as `internal`.
+                                Ok(Err(BuildError::InvalidAuth)) => Built::Auth,
+                                _ => Built::Other,
+                            });
                             upstream = Some(built);
                         }
                         Effect::Incompatible => {
