@@ -720,8 +720,14 @@ done
                 ("memoryReflection", "off"),
                 ("contentCollection", "disabled"),
             ] {
-                let needle = format!(r#""configId":"{config_id}","value":"{value}""#);
-                assert!(log.contains(&needle), "{config_id}: {log}");
+                let set = log
+                    .lines()
+                    .find(|line| line.contains(&format!(r#""configId":"{config_id}""#)))
+                    .unwrap_or_else(|| panic!("{config_id} was never set: {log}"));
+                assert!(
+                    set.contains(&format!(r#""value":"{value}""#)),
+                    "{config_id} was set to another value: {set}"
+                );
             }
             let order = |m: &str| log.find(m).unwrap_or_else(|| panic!("{m} in {log}"));
             assert!(
@@ -825,7 +831,13 @@ done
                 .unwrap();
             let log =
                 std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
-            assert!(!log.contains("session/set_config_option"), "{log}");
+            let set_the_model = log.lines().any(|line| {
+                line.contains("session/set_config_option") && line.contains(r#""configId":"model""#)
+            });
+            assert!(
+                !set_the_model,
+                "the exact initial model must not need the setter: {log}"
+            );
             assert!(log.contains("session/prompt"), "{log}");
         }
         #[tokio::test]
