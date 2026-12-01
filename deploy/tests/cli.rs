@@ -54,6 +54,7 @@ fn serve_handoff_probe(
     stream: &mut TcpStream,
     legacy: bool,
     models: &[ModelReply],
+    expected_key: &str,
 ) -> Option<String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -75,7 +76,7 @@ fn serve_handoff_probe(
         let (name, value) = header.trim_end().split_once(": ").unwrap();
         match name.to_ascii_lowercase().as_str() {
             "x-llmux-health-pid" => pid = Some(value.to_owned()),
-            "authorization" => key = value == "Bearer synthetic-test-key",
+            "authorization" => key = value.strip_prefix("Bearer ") == Some(expected_key),
             "x-llmux-free-only" => free_only = value == "true",
             "content-length" => length = value.parse().unwrap(),
             _ => {}
@@ -121,15 +122,27 @@ fn serve_handoff_probe(
 }
 
 fn handoff_probe_case(legacy: bool, models: Vec<ModelReply>) -> (Output, String, Vec<String>) {
+    handoff_probe_case_with_key(legacy, models, false)
+}
+
+fn handoff_probe_case_with_key(
+    legacy: bool,
+    models: Vec<ModelReply>,
+    use_candidate_key: bool,
+) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    let toml =
-        "[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = 'free'\n";
+    let toml = "[server]\nclient_keys = ['file:other.key']\n[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = 'free'\n";
     for name in ["llmux.toml", "llmux-a.toml"] {
         fs::write(root.join(name), toml).unwrap();
     }
-    fs::write(root.join("client.key"), "synthetic-test-key\n").unwrap();
+    let (key_file, key) = if use_candidate_key {
+        ("other.key", "synthetic-candidate-key")
+    } else {
+        ("client.key", "synthetic-test-key")
+    };
+    fs::write(root.join(key_file), format!("{key}\n")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -149,7 +162,7 @@ fn handoff_probe_case(legacy: bool, models: Vec<ModelReply>) -> (Output, String,
             if stream.peek(&mut marker).unwrap() == 0 {
                 break;
             }
-            chats.extend(serve_handoff_probe(&mut stream, legacy, &models));
+            chats.extend(serve_handoff_probe(&mut stream, legacy, &models, key));
         }
         chats
     });
@@ -208,6 +221,18 @@ fn handoff_probe_skips_models_not_allowed_for_its_key() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(chats, ["restricted", "probe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_uses_configured_key_when_default_file_is_missing() {
+    let (output, calls, chats) = handoff_probe_case_with_key(false, vec![("probe", CHAT_OK)], true);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@a.service"));
 }
 #[test]

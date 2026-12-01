@@ -110,7 +110,7 @@ impl Runtime for Fake {
         let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
         Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
     }
-    fn slot_inference(&mut self, _: &str, pid: &str) -> Result<()> {
+    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8]) -> Result<()> {
         self.inference_pids.push(pid.to_owned());
         match self.inference_errors.pop_front().flatten() {
             Some(error) => Err(error.into()),

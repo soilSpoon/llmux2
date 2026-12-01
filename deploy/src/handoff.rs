@@ -164,13 +164,46 @@ fn require_ok(response: &probe::Response, path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn inference(root: &Path, listen: &str, pid: &str) -> Result<()> {
-    let key = fs::read_to_string(root.join("client.key"))
-        .map_err(|error| format!("cannot read deploy probe client.key: {error}"))?;
-    let key = key.trim();
-    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err("invalid deploy probe client.key".into());
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
+    match fs::read_to_string(root.join("client.key")) {
+        Ok(value) if valid_key(value.trim()) => return Ok(value.trim().to_owned()),
+        Ok(_) => return Err("invalid deploy probe client.key".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot read deploy probe client.key: {error}").into()),
     }
+    let config: toml::Value = std::str::from_utf8(config)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or("cannot read client key references from candidate configuration")?;
+    config
+        .get("server")
+        .and_then(|server| server.get("client_keys"))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .find_map(|reference| {
+            let (kind, name) = reference.split_once(':')?;
+            if name.is_empty() {
+                return None;
+            }
+            let value = match kind {
+                "file" => fs::read_to_string(root.join(name)).ok()?,
+                "env" => std::env::var(name).ok()?,
+                _ => return None,
+            };
+            let key = value.trim_end_matches(['\r', '\n']);
+            valid_key(key).then(|| key.to_owned())
+        })
+        .ok_or_else(|| "no usable candidate client key for the deploy probe".into())
+}
+
+pub(super) fn inference(root: &Path, listen: &str, pid: &str, config: &[u8]) -> Result<()> {
+    let key = probe_key(root, config)?;
     let candidate = Candidate::new(listen, pid)?;
     let addr = candidate.addr.to_string();
     let request =
@@ -183,7 +216,7 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str) -> Result<()> {
                 &addr,
                 method,
                 path,
-                Some(key),
+                Some(&key),
                 body,
                 true,
                 true,
