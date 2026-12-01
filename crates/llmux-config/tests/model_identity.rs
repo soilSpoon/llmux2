@@ -876,11 +876,15 @@ supply_deployments = ["packet-1017-free"]
 
 #[test]
 fn unapproved_deepseek_directions_and_snapshots_stay_rejected() {
+    // A same-line higher version is the standard upgrade shape from #248, not
+    // one of the four 12/01 exceptions. It stays a valid shape and is still
+    // only enabled by an explicit `[[model_upgrades]]` entry, so the case that
+    // pins the exception list here is the cross-line shape (v4 -> v4.2).
     for (request, supply, leg) in [
         ("deepseek-v4-flash-0731", "deepseek-v4-flash", "exact-free"),
         ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "apinex-41-free"),
         ("deepseek-v4-flash", "deepseek-v4-flash-0813", "snapshot-0813"),
-        ("deepseek-v4.1-flash", "deepseek-v4.2-flash", "v42-free"),
+        ("deepseek-v4-flash", "deepseek-v4.2-flash", "v42-free"),
     ] {
         let input = deepseek_config(&format!(
             r#"
@@ -903,6 +907,24 @@ supply_deployments = ["{leg}"]
             "{request} <- {supply} must not fail only on leg ownership: {message}"
         );
     }
+}
+
+#[test]
+fn deepseek_same_line_upgrade_beyond_the_four_pairs_is_shape_valid_when_configured() {
+    // #248 keeps same-line higher versions a valid shape for any explicitly
+    // configured pair. The 12/01 decision only widens the shape exceptions for
+    // the four pairs, so this boundary is pinned separately: a later reading of
+    // "only four pairs" would fail here instead of silently tightening #248.
+    let config = parse_deepseek_upgrades(&deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.2-flash"
+supply_deployments = ["v42-free"]
+"#,
+    ))
+    .unwrap_or_else(|error| panic!("a same-line higher version is a valid shape: {error}"));
+    assert_eq!(upgrade_ids(&config, "deepseek-v4.1-flash"), ["v42-free"]);
 }
 
 #[test]
