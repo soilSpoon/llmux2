@@ -7,6 +7,7 @@ use axum::{
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
+use tokio::net::TcpSocket;
 
 fn write_config(dir: &Path, deployments: &str) -> std::path::PathBuf {
     let client_key = dir.join("client.key");
@@ -914,11 +915,14 @@ billing = "free"
     assert!(String::from_utf8_lossy(&out.stderr).contains("--verify-free-request-log"));
 }
 
-fn closed_loopback_base() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    format!("http://127.0.0.1:{port}/v1")
+fn refused_loopback_base() -> (String, TcpSocket) {
+    // Binding without listening reserves the port but refuses connections.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (
+        format!("http://{}/v1", socket.local_addr().unwrap()),
+        socket,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -935,7 +939,7 @@ async fn verify_free_keeps_inconclusive_metadata_unknown_and_untombstoned() {
         );
     let server = TestServer::start(router).await.unwrap();
     let url = server.url();
-    let down = closed_loopback_base();
+    let (down, _reservation) = refused_loopback_base();
     let deployments = format!(
         r#"[[models.deployments]]
 id = "bad-json"
@@ -1060,7 +1064,7 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
         );
     let server = TestServer::start(router).await.unwrap();
     let base = format!("{}/v1", server.url());
-    let down = closed_loopback_base();
+    let (down, _reservation) = refused_loopback_base();
     let mut deployments = String::new();
     for leg in [
         "no-cost",
