@@ -457,6 +457,18 @@ the session response does not already report that exact id as the current
 reports any other current model; the CLI's default or fallback model SHALL NOT
 be silently used.
 
+A `model_selection = "kiro_v3"` turn SHALL also set and re-verify the account
+safety options before `session/prompt`: `autopilot = off`,
+`sessionToolsMessaging = off`, `memoryReflection = off`, and
+`contentCollection = disabled`, each through `session/set_config_option` with
+its own `configId`. The turn SHALL fail before `session/prompt` as a server
+error when a response omits the option or reports any other current value, so a
+CLI that stops advertising one of them fails closed rather than prompting with
+the persisted user default. Tool approvals SHALL stay denied on this path: a
+`session/request_permission` SHALL still be answered `cancelled`, and the
+session's `cwd` SHALL remain the credential's configured work directory rather
+than its sandbox `home`.
+
 
 Reply chunks from `session/update` `agent_message_chunk` notifications SHALL
 stream as OpenAI deltas and aggregate into the non-streamed completion;
@@ -510,6 +522,15 @@ child has died, the next request respawns it.
 WHEN the credential declares `home` and `env` entries
 THEN the child sees `HOME` and the XDG dirs inside `home`, plus exactly the
 declared variables, with the parent's other environment scrubbed.
+
+#### Scenario: Kiro safety options are confirmed before the prompt
+
+WHEN a `model_selection = "kiro_v3"` turn creates its session
+THEN the bridge sets `autopilot`, `sessionToolsMessaging`, `memoryReflection`,
+and `contentCollection` to their off/disabled values, re-reads each reported
+value, and starts the session in the credential's work directory; when one
+value is missing or different, the turn fails before `session/prompt` and the
+child's reply is never requested.
 
 ### Requirement: Antigravity v1internal streaming
 

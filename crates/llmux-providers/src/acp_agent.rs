@@ -541,6 +541,7 @@ while read -r line; do
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id"
       fi;;
     *'"session/set_config_option"'*)
+      config_id=$(printf '%s' "$line" | sed -n 's/.*"configId":"\([^"]*\)".*/\1/p')
       value=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
       if [ -f "$XDG_DATA_HOME/kiro_reject_set_model" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid params"}}\n' "$id"
@@ -556,8 +557,9 @@ while read -r line; do
         continue
       fi
       current="$value"
-      if [ -f "$XDG_DATA_HOME/kiro_wrong_set" ]; then current="auto"; fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$value";;
+      if [ "$config_id" = model ] && [ -f "$XDG_DATA_HOME/kiro_wrong_set" ]; then current="auto"; fi
+      if [ "$config_id" != model ] && [ -f "$XDG_DATA_HOME/kiro_wrong_safety" ]; then current="on"; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"%s","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$config_id" "$current" "$value";;
     *'"session/set_mode"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
     *'"authenticate"'*)
       if [ -f "$XDG_DATA_HOME/reject_auth" ]; then
@@ -572,6 +574,11 @@ while read -r line; do
       if [ -f "$XDG_DATA_HOME/garbage" ]; then printf '{"broken json-rpc frame\n'; fi
       if [ -f "$XDG_DATA_HOME/fail_prompt" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"insufficient balance"}}\n' "$id"
+        continue
+      fi
+      if [ -f "$XDG_DATA_HOME/kiro_fail_prompt_quota_data" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"upstream rejected the turn","data":{"kind":"quota_exhausted"}}}
+' "$id"
         continue
       fi
       if [ -f "$XDG_DATA_HOME/ask_permission" ]; then
@@ -697,6 +704,107 @@ done
         }
 
         #[tokio::test]
+        async fn kiro_v3_safety_options_are_set_and_verified_before_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["safe"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            complete(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body())
+                .await
+                .unwrap();
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
+            for (config_id, value) in [
+                ("autopilot", "off"),
+                ("sessionToolsMessaging", "off"),
+                ("memoryReflection", "off"),
+                ("contentCollection", "disabled"),
+            ] {
+                let set = log
+                    .lines()
+                    .find(|line| line.contains(&format!(r#""configId":"{config_id}""#)))
+                    .unwrap_or_else(|| panic!("{config_id} was never set: {log}"));
+                assert!(
+                    set.contains(&format!(r#""value":"{value}""#)),
+                    "{config_id} was set to another value: {set}"
+                );
+            }
+            let order = |m: &str| log.find(m).unwrap_or_else(|| panic!("{m} in {log}"));
+            assert!(
+                order("session/new") < order(r#""configId":"autopilot""#)
+                    && order(r#""configId":"contentCollection""#) < order("session/prompt"),
+                "{log}"
+            );
+        }
+
+        #[tokio::test]
+        async fn kiro_v3_an_unconfirmed_safety_option_fails_before_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["never"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_safety"), "").unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
+            assert!(matches!(err, UpstreamError::Server { .. }), "{err}");
+            assert!(
+                !dir.path().join(".local/share/prompts.log").exists(),
+                "the prompt must not run when a safety option is unconfirmed"
+            );
+        }
+
+        /// The child keeps the configured work directory, not the shared HOME:
+        /// on the Kiro path the sandbox home holds the account sign-in, so the
+        /// session cwd is the only thing bounding what a tool may touch.
+        #[tokio::test]
+        async fn kiro_v3_keeps_the_configured_work_dir_as_the_session_cwd() {
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let mut spec = script(dir.path(), &["done"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            spec.cwd = Some(work.clone());
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            complete(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body())
+                .await
+                .unwrap();
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
+            let created = log
+                .lines()
+                .find(|line| line.contains("session/new"))
+                .unwrap_or_else(|| panic!("no session/new in {log}"));
+            assert!(
+                created.contains(&format!(r#""cwd":"{}""#, work.display())),
+                "the session must start in the configured work dir: {created}"
+            );
+            assert!(
+                !created.contains(&format!(r#""cwd":"{}""#, dir.path().display())),
+                "the session must not start in the shared HOME: {created}"
+            );
+        }
+
+        /// Tool approvals stay denied on the Kiro path after the safety options
+        /// are set: no option may turn a request into an approval.
+        #[tokio::test]
+        async fn kiro_v3_still_denies_tool_approval_requests() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["done"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/ask_permission"), "").unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let out = complete(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body())
+                .await
+                .unwrap();
+            assert_eq!(out["choices"][0]["message"]["content"], "done");
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/perm_reply.log")).unwrap();
+            assert!(
+                log.contains(r#""result":{"outcome":{"outcome":"cancelled"}}"#),
+                "{log}"
+            );
+        }
+
+        #[tokio::test]
         async fn kiro_v3_an_unconfirmed_model_selection_fails_before_prompt() {
             let dir = tempfile::tempdir().unwrap();
             let mut spec = script(dir.path(), &["never"]);
@@ -723,7 +831,13 @@ done
                 .unwrap();
             let log =
                 std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
-            assert!(!log.contains("session/set_config_option"), "{log}");
+            let set_the_model = log.lines().any(|line| {
+                line.contains("session/set_config_option") && line.contains(r#""configId":"model""#)
+            });
+            assert!(
+                !set_the_model,
+                "the exact initial model must not need the setter: {log}"
+            );
             assert!(log.contains("session/prompt"), "{log}");
         }
         #[tokio::test]
@@ -775,6 +889,24 @@ done
             let log =
                 std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
             assert_eq!(log.matches("session/prompt").count(), 0, "{log}");
+        }
+
+        #[tokio::test]
+        async fn structured_quota_details_are_quota_without_inventing_a_reset() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["never"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            std::fs::write(
+                dir.path().join(".local/share/kiro_fail_prompt_quota_data"),
+                "",
+            )
+            .unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
+            assert!(
+                matches!(err, UpstreamError::QuotaExhausted { reset_at: None }),
+                "{err}"
+            );
         }
 
         #[tokio::test]
