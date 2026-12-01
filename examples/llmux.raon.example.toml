@@ -1,0 +1,26 @@
+# Krafton Raon `raon-1-mini` through the existing OpenAI-compatible Chat
+# Completions provider. This file is intentionally keyless: put the real key
+# only in RAON_API_KEY on the host that runs llmux. Do not point base_url at a
+# doubled `/v1/v1`; Raon answers that shape with 404.
+[server]
+client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "raon"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:RAON_API_KEY"
+
+[[models]]
+name = "raon-mini"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "raon-raon-1-mini"
+credential = "raon"
+base_url = "https://raon-api.krafton.ai/v1"
+upstream_model = "raon-1-mini"
+billing = "free"
+priority = 100
+timeout_ms = 300000
+max_context = 262144

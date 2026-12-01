@@ -844,3 +844,16 @@ This validates config loading only: placeholders, actual account entitlements,
 live generations, upstream payload edge cases and UI rendering were not tested.
 The keyless implementation also has loopback tests asserting absent upstream
 Authorization and mixed-auth fallback with independent cooldown/RPM limits.
+
+
+### Krafton Raon `raon-1-mini` (time-limited free)
+
+Raon is an OpenAI-compatible Chat Completions upstream: configure the existing
+`openai_compat` provider with base URL `https://raon-api.krafton.ai/v1`, a
+bearer API key, and exact upstream model id `raon-1-mini` (262,144-token combined
+context). The ready-to-copy isolated example is `examples/llmux.raon.example.toml`;
+it is intentionally keyless and uses `env:RAON_API_KEY`. Do not duplicate `/v1`
+in the base URL. Raon currently advertises a time-limited free offer, but the
+account-specific price, quota, and expiry must be verified after authentication
+before production use. Its reasoning output is returned in the OpenAI-compatible
+`message.reasoning` field and counts toward `max_tokens`.
