@@ -187,8 +187,10 @@ from the snapshot and two-part-shape rules only when explicitly configured:
 `supply_deployments`, each a deployment of the supply canonical, so approval
 does not open unpriced or uneconomic legs merely because they share the supply
 model. Other pairs keep the previous default of using every supply deployment
-when `supply_deployments` is omitted. Multiple supplies for one request and an
-overlapping graph are allowed, but substitution remains one hop only.
+when `supply_deployments` is omitted. An explicit empty `supply_deployments`
+list SHALL be rejected for every pair rather than silently re-enabling every
+supply deployment. Multiple supplies for one request and an overlapping graph
+are allowed, but substitution remains one hop only.
 
 Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
@@ -245,6 +247,13 @@ AND an overlapping pair on `deepseek-v4.1-flash` does not make
 WHEN an approved DeepSeek exception pair omits `supply_deployments`, names an
 empty list, duplicates a leg, or names a deployment outside the supply canonical
 THEN validation rejects the config as a model upgrade error.
+
+
+#### Scenario: Standard pairs reject an explicit empty leg selection
+
+WHEN a standard same-line upgrade pair sets `supply_deployments = []`
+THEN validation rejects the config as a model upgrade error, while omitting
+the field keeps the legacy all-supply-deployments default.
 
 #### Scenario: Unconfigured higher version still rejected
 

@@ -390,8 +390,7 @@ struct RawConfig {
 struct RawModelUpgrade {
     request: String,
     supply: String,
-    #[serde(default)]
-    supply_deployments: Vec<String>,
+    supply_deployments: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1586,7 +1585,10 @@ impl RawConfig {
                 )));
             }
             if approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
-                && upgrade.supply_deployments.is_empty()
+                && upgrade
+                    .supply_deployments
+                    .as_ref()
+                    .map_or(true, Vec::is_empty)
             {
                 return Err(invalid(&format!(
                     "model upgrade {} -> {} requires explicit supply_deployments",
@@ -1624,31 +1626,38 @@ impl RawConfig {
                     upgrade.request, upgrade.supply
                 )));
             }
-            let supply_deployments = if upgrade.supply_deployments.is_empty() {
-                canonical_models[supply_idx].deployments.to_vec()
-            } else {
-                let mut seen = HashSet::new();
-                let mut selected = Vec::with_capacity(upgrade.supply_deployments.len());
-                for id in &upgrade.supply_deployments {
-                    if id.is_empty() || !seen.insert(id.clone()) {
-                        return Err(invalid(&format!(
-                            "model upgrade {} -> {} supply_deployments must be nonempty and unique",
-                            upgrade.request, upgrade.supply
-                        )));
-                    }
-                    let Some(&idx) = canonical_models[supply_idx]
-                        .deployments
-                        .iter()
-                        .find(|idx| deployments[idx.0 as usize].id.as_ref() == id.as_str())
-                    else {
-                        return Err(invalid(&format!(
-                            "model upgrade {} -> {} supply_deployments must name deployments of the supply model",
-                            upgrade.request, upgrade.supply
-                        )));
-                    };
-                    selected.push(idx);
+            let supply_deployments = match &upgrade.supply_deployments {
+                None => canonical_models[supply_idx].deployments.to_vec(),
+                Some(ids) if ids.is_empty() => {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} supply_deployments must be omitted or name at least one deployment",
+                        upgrade.request, upgrade.supply
+                    )));
                 }
-                selected
+                Some(ids) => {
+                    let mut seen = HashSet::new();
+                    let mut selected = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        if id.is_empty() || !seen.insert(id.clone()) {
+                            return Err(invalid(&format!(
+                                "model upgrade {} -> {} supply_deployments must be nonempty and unique",
+                                upgrade.request, upgrade.supply
+                            )));
+                        }
+                        let Some(&idx) = canonical_models[supply_idx]
+                            .deployments
+                            .iter()
+                            .find(|idx| deployments[idx.0 as usize].id.as_ref() == id.as_str())
+                        else {
+                            return Err(invalid(&format!(
+                                "model upgrade {} -> {} supply_deployments must name deployments of the supply model",
+                                upgrade.request, upgrade.supply
+                            )));
+                        };
+                        selected.push(idx);
+                    }
+                    selected
+                }
             };
             model_upgrade_deployments
                 .entry(request_idx)
