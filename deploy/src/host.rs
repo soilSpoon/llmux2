@@ -28,6 +28,9 @@ pub fn unit_active(code: i32, state: &str) -> Result<bool> {
     }
 }
 pub fn health(listen: &str) -> Result<bool> {
+    probe_health(listen, None)
+}
+fn probe_health(listen: &str, expected_pid: Option<&str>) -> Result<bool> {
     let (host, scope, port) = scoped_address_parts(listen)?;
     let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
     let operation = || -> io::Result<bool> {
@@ -36,7 +39,11 @@ pub fn health(listen: &str) -> Result<bool> {
         let mut stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        write!(stream, "GET /healthz HTTP/1.0\r\nHost: {}\r\n\r\n", address)?;
+        write!(stream, "GET /healthz HTTP/1.0\r\nHost: {address}\r\n")?;
+        if let Some(pid) = expected_pid {
+            write!(stream, "X-LLMux-Health-Pid: {pid}\r\n")?;
+        }
+        write!(stream, "\r\n")?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         Read::by_ref(&mut reader).take(65537).read_line(&mut line)?;
@@ -46,6 +53,7 @@ pub fn health(listen: &str) -> Result<bool> {
         }
         let mut content_length = None;
         let mut chunked = false;
+        let mut pid_matches = expected_pid.is_none();
         for _ in 0..100 {
             line.clear();
             Read::by_ref(&mut reader).take(65537).read_line(&mut line)?;
@@ -53,7 +61,9 @@ pub fn health(listen: &str) -> Result<bool> {
                 return Ok(false);
             }
             if line == "\r\n" || line == "\n" {
-                return Ok(health_body(&mut reader, chunked, content_length)? == b"ok");
+                return Ok(
+                    pid_matches && health_body(&mut reader, chunked, content_length)? == b"ok"
+                );
             }
             if let Some((name, value)) = line.split_once(':') {
                 if name.eq_ignore_ascii_case("content-length") {
@@ -66,6 +76,9 @@ pub fn health(listen: &str) -> Result<bool> {
                 }
                 if name.eq_ignore_ascii_case("transfer-encoding") {
                     chunked = value.trim().eq_ignore_ascii_case("chunked");
+                }
+                if name.eq_ignore_ascii_case("x-llmux-health-pid") && expected_pid.is_some() {
+                    pid_matches = expected_pid == Some(value.trim());
                 }
             }
         }
@@ -278,6 +291,9 @@ impl Runtime for Host {
     fn health(&mut self, listen: &str) -> Result<bool> {
         health(listen)
     }
+    fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool> {
+        probe_health(listen, Some(pid))
+    }
     fn sleep(&mut self, seconds: f64) {
         thread::sleep(Duration::from_secs_f64(seconds));
     }
@@ -359,6 +375,50 @@ fn run_command(command: &mut Command, timeout: Duration) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slot_health_requires_a_matching_pid_and_a_healthy_http_response() {
+        for (status, pid_header, body, accepted) in [
+            ("200 OK", "x-llmux-health-pid: 1234\r\n", "ok", true),
+            ("200 OK", "x-llmux-health-pid: 5678\r\n", "ok", false),
+            ("200 OK", "", "ok", false),
+            ("200 OK", "x-llmux-health-pid: 1234\r\n", "no", false),
+            (
+                "503 Unavailable",
+                "x-llmux-health-pid: 1234\r\n",
+                "ok",
+                false,
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                assert!(request.starts_with("GET /healthz HTTP/1.0\r\n"));
+                assert!(request.contains("X-LLMux-Health-Pid: 1234\r\n"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.0 {status}\r\n{pid_header}Content-Length: 2\r\n\r\n{body}"
+                );
+            });
+            assert_eq!(
+                probe_health(&address.to_string(), Some("1234")).unwrap(),
+                accepted
+            );
+            server.join().unwrap();
+        }
+    }
     #[test]
     fn scoped_health_socket_uses_numeric_and_named_interface_ids() {
         let ip = "fe80::1".parse().unwrap();

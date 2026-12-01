@@ -59,10 +59,12 @@ Without arguments, sources are `$HOME/llmux2/bin/llmux-server` and
 `$HOME/llmux2/llmux.toml`. The tool validates and atomically copies sources to the
 idle slot, validates the installed copies, waits for systemd READY, then observes
 the new unit's ActiveState, NRestarts and MainPID for three seconds. It must
-remain active with zero restarts and the same nonzero PID. A port health probe
-must also succeed, but cannot identify the new slot under SO_REUSEPORT: the old
-slot might answer it. Only after both checks does deployment stop/drain the old
-slot and record/enable the new one for boot.
+remain active with zero restarts and the same nonzero PID. The tool then
+requires an `ok` health response that confirms that PID. A reply from the old
+slot on the shared SO_REUSEPORT listener is not enough. Only after both checks
+does deployment stop/drain the old slot and record/enable the new one for boot.
+Install this deploy helper with a server build that supports the PID probe;
+older candidates cannot pass it.
 
 Before staging either file, the tool compares the candidate with the running
 slot's TOML by deployment ID. Changing the billing class of an existing leg
@@ -80,9 +82,8 @@ healthy, both slots keep running and the kernel splits new connections between
 them over the shared SO_REUSEPORT listener (roughly half reach the new build).
 For that window the new unit must keep the same PID with zero restarts; a
 failure stops the new slot and leaves the old one serving, so a bad build never
-takes the port alone. The port probe still cannot tell the two slots apart, so
-the window verifies unit state, not per-slot responses. A successful window
-promotes exactly like a plain deploy. `0` disables the window (the default).
+takes the port alone. Before stopping the old slot, the tool repeats the
+PID-specific HTTP probe. `0` disables the window (the default).
 
 Use the same listen address across deployments. A failed start, stability or health check
 stops the new slot without stopping the old one. Both slots active is an
@@ -94,11 +95,12 @@ The guard starts the recorded slot only if neither slot is active (including
 restarting/stopping) and health fails. Restart=always and the HTTP-gated
 watchdog handle crashes and wedged processes. Slot logs are
 `$HOME/llmux2/server-a.log` and `server-b.log`; arrange log rotation externally.
-On SIGTERM the old slot immediately sends STOPPING=1 and reports healthz 503,
-but keeps accepting/serving for `server.drain_grace_ms` (default 2000 ms,
-range 0–10000; 0 disables the grace). The 10-second cap stays well below
-WatchdogSec=30 because the new slot's shared-port watchdog probe can reach
-the draining old slot's 503. Its HTTP/1 responses carry
+On SIGTERM the old slot immediately sends STOPPING=1 but keeps accepting and
+serving for `server.drain_grace_ms` (default 2000 ms, range 0–10000; 0 disables
+the grace). Its health check stays healthy while it accepts connections, so
+a proxy monitoring the shared port does not mark it down on drain. The first
+handoff from a server build without this change can still exhibit that gap;
+plan that upgrade accordingly. The draining slot's HTTP/1 responses carry
 `Connection: close`, giving keep-alive clients time to migrate before the old
 listener closes. Only then does the bounded in-flight/SSE drain start.
 Keep `server.drain_grace_ms + server.shutdown_timeout_ms` below the service's
@@ -144,6 +146,8 @@ only reports.
 Redeploy a known-good binary/config using the same command; the currently live
 slot drains only after the rollback slot is ready. Retain release artifacts
 outside the two slots (a subsequent deploy can overwrite the inactive slot).
+For emergency rollback to a build that predates PID verification, retain
+the previous billing-guarded helper; it cannot verify which slot answered.
 For a deliberate outage, first stop `llmux2-guard.timer`, then stop both slot
 units. To undo migration, stop the timer and both slots before re-enabling the
 old single-instance unit; that transition requires a maintenance window.

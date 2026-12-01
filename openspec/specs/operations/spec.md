@@ -33,11 +33,16 @@ Production hosts SHALL NOT require Python or Cargo for deployment or recovery.
 The tools SHALL serialize through the same deployment lock, use private atomic
 file replacement, preserve the source and installed configuration checks,
 observe seven stable unit samples at half-second intervals, and try health up
-to sixty times before stopping the old slot. Deployment SHALL accept an
+to sixty times per probe window. Deployment health SHALL send
+`X-LLMux-Health-Pid` with the observed MainPID and require the same response
+header; the server SHALL only return that header when the requested PID
+matches its own. A healthy response with no matching PID SHALL NOT authorize
+stopping the old slot. Deployment SHALL accept an
 optional `--canary SECONDS` window: after the new slot is stable and healthy,
 both slots SHALL keep running and share the SO_REUSEPORT listener while the
 tool verifies the new unit keeps the same PID with zero restarts for the whole
-window before the old slot stops. A canary failure SHALL stop the new slot and
+window and repeat the PID-specific health check before the old slot stops.
+A canary failure SHALL stop the new slot and
 leave the old slot serving. The health probe SHALL use a
 two-second TCP connect/read timeout and accept only HTTP 200 whose first up-to-three
 decoded body bytes equal exactly `ok`, respecting Content-Length and chunked
@@ -61,6 +66,13 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 WHEN the new slot fails to start, remain stable, or become healthy
 THEN deployment SHALL stop the new slot and leave the old slot unchanged,
 reporting cleanup failures separately.
+
+#### Scenario: Grace on the shared listener
+
+WHEN the outgoing slot receives SIGTERM but still accepts connections during
+its configured drain grace
+THEN it SHALL keep serving `/healthz` with HTTP 200 and body `ok`, while closing
+HTTP/1 keep-alive connections after each response.
 
 #### Scenario: Canary window aborts before handoff
 

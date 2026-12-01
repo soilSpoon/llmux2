@@ -41,17 +41,13 @@ fn with_shutdown(
         let mut cancel = cancel.clone();
         async move {
             let http1 = matches!(request.version(), http::Version::HTTP_10 | http::Version::HTTP_11);
-            let mut response = if request.uri().path() == "/healthz" && state.load(Ordering::Acquire) {
-                (http::StatusCode::SERVICE_UNAVAILABLE, "draining").into_response()
-            } else {
-                let response = tokio::select! {
-                    response = next.run(request) => response,
-                    _ = cancel.changed() => return (http::StatusCode::SERVICE_UNAVAILABLE, "shutdown timeout").into_response(),
-                };
-                let (parts, body) = response.into_parts();
-                let stream = body.into_data_stream().take_until(async move { let _ = cancel.changed().await; });
-                axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+            let response = tokio::select! {
+                response = next.run(request) => response,
+                _ = cancel.changed() => return (http::StatusCode::SERVICE_UNAVAILABLE, "shutdown timeout").into_response(),
             };
+            let (parts, body) = response.into_parts();
+            let stream = body.into_data_stream().take_until(async move { let _ = cancel.changed().await; });
+            let mut response = axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream));
             if http1 && state.load(Ordering::Acquire) {
                 response.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
             }

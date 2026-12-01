@@ -287,8 +287,9 @@ async fn lame_duck_serves_keep_alive_and_new_connections_then_closes_listener() 
     assert!(headers.contains("connection: close\r\n"));
     let mut health =
         tokio::io::BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
-    let (status, headers, _) = get_on_connection(&mut health, "/healthz").await;
-    assert!(status.contains("503"));
+    let (status, headers, body) = get_on_connection(&mut health, "/healthz").await;
+    assert!(status.contains("200"));
+    assert_eq!(body, b"ok");
     assert!(headers.contains("connection: close\r\n"));
     assert!(
         !task.is_finished(),

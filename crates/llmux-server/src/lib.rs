@@ -57,6 +57,7 @@ const BUILD_HEADER: HeaderName = HeaderName::from_static("x-llmux-build");
 // Evaluated at compile time: a commit string that is not a valid header
 // value fails the build instead of turning `/healthz` into a 500.
 const BUILD_HEADER_VALUE: HeaderValue = HeaderValue::from_static(BUILD_SHA);
+const HEALTH_PID_HEADER: HeaderName = HeaderName::from_static("x-llmux-health-pid");
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-llmux-deployment");
 const ATTEMPTS_HEADER: HeaderName = HeaderName::from_static("x-llmux-attempts");
 const CONTEXT_OVERFLOW_HEADER: HeaderName = HeaderName::from_static("x-llmux-context-overflow");
@@ -212,10 +213,7 @@ async fn app_with_state(
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the
         // header lets a deploy check compare the running commit to main.
-        .route(
-            "/healthz",
-            get(|| async { ([(BUILD_HEADER, BUILD_HEADER_VALUE)], "ok") }),
-        )
+        .route("/healthz", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))
@@ -225,6 +223,19 @@ async fn app_with_state(
     }
     let router = router.with_state(Arc::clone(&state));
     Ok((router, state))
+}
+
+async fn health(headers: HeaderMap) -> Response {
+    let mut response = ([(BUILD_HEADER, BUILD_HEADER_VALUE)], "ok").into_response();
+    if let Some(pid) = headers
+        .get(&HEALTH_PID_HEADER)
+        .filter(|pid| *pid == std::process::id().to_string().as_str())
+    {
+        response
+            .headers_mut()
+            .insert(HEALTH_PID_HEADER, pid.clone());
+    }
+    response
 }
 
 async fn build(

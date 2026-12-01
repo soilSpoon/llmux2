@@ -20,6 +20,7 @@ pub trait Runtime {
     fn systemctl(&mut self, action: &str, slot: &str) -> Result<Value>;
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
     fn health(&mut self, listen: &str) -> Result<bool>;
+    fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
     fn sleep(&mut self, seconds: f64);
 }
 pub fn atomic_write(
@@ -161,6 +162,15 @@ impl<R: Runtime> Deployment<R> {
         }
         Ok(())
     }
+    fn wait_for_slot_health(&mut self, listen: &str, pid: &str) -> Result<()> {
+        for _ in 0..60 {
+            if self.runtime.slot_health(listen, pid)? {
+                return Ok(());
+            }
+            self.runtime.sleep(0.5);
+        }
+        Err("new slot health check timed out".into())
+    }
     pub fn deploy(
         &mut self,
         binary: &Path,
@@ -240,18 +250,8 @@ impl<R: Runtime> Deployment<R> {
                 }
                 last_pid = Some(current_pid.to_owned());
             }
-            let mut healthy = false;
-            for _ in 0..60 {
-                if self.runtime.health(&listen)? {
-                    healthy = true;
-                    break;
-                }
-                self.runtime.sleep(0.5);
-            }
-            if !healthy {
-                return Err("new slot health check timed out".into());
-            }
             let pid = last_pid.unwrap_or_default();
+            self.wait_for_slot_health(&listen, &pid)?;
             let mut canary_left = canary;
             while canary_left > 0.0 {
                 let step = canary_left.min(0.5);
@@ -270,6 +270,9 @@ impl<R: Runtime> Deployment<R> {
                 }
             }
             if let Some(old) = old {
+                if canary > 0.0 {
+                    self.wait_for_slot_health(&listen, &pid)?;
+                }
                 stopping_old = true;
                 self.runtime.systemctl("stop", old)?;
             }

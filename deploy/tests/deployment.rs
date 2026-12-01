@@ -33,6 +33,7 @@ struct Fake {
     calls: Vec<Vec<String>>,
     healthy: bool,
     healthy_pid: u32,
+    health_pids: VecDeque<u32>,
     fail_start: bool,
     fail_check: bool,
     states: VecDeque<Value>,
@@ -48,6 +49,7 @@ impl Default for Fake {
             calls: vec![],
             healthy: true,
             healthy_pid: 1234,
+            health_pids: VecDeque::new(),
             fail_start: false,
             fail_check: false,
             states: VecDeque::new(),
@@ -97,7 +99,12 @@ impl Runtime for Fake {
     }
     fn health(&mut self, _: &str) -> Result<bool> {
         self.health_calls += 1;
-        Ok(self.healthy && self.healthy_pid != 0)
+        Ok(self.healthy)
+    }
+    fn slot_health(&mut self, _: &str, pid: &str) -> Result<bool> {
+        self.health_calls += 1;
+        let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
+        Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
     }
     fn sleep(&mut self, seconds: f64) {
         self.waits.push(seconds);
@@ -288,6 +295,19 @@ fn shared_health_from_old_slot_does_not_allow_handoff() {
     let mut f = Fixture::new();
     f.ops.runtime.healthy_pid = 5678;
     assert!(f.deploy().unwrap_err().to_string().contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn new_slot_must_answer_again_after_canary() {
+    let mut f = Fixture::new();
+    f.ops.runtime.health_pids.push_back(1234);
+    f.ops.runtime.healthy_pid = 5678;
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("health"));
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
     assert!(!f.called("stop", "a"));
 }
