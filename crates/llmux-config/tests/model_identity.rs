@@ -882,8 +882,16 @@ fn unapproved_deepseek_directions_and_snapshots_stay_rejected() {
     // pins the exception list here is the cross-line shape (v4 -> v4.2).
     for (request, supply, leg) in [
         ("deepseek-v4-flash-0731", "deepseek-v4-flash", "exact-free"),
-        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "apinex-41-free"),
-        ("deepseek-v4-flash", "deepseek-v4-flash-0813", "snapshot-0813"),
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash",
+            "apinex-41-free",
+        ),
+        (
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-0813",
+            "snapshot-0813",
+        ),
         ("deepseek-v4-flash", "deepseek-v4.2-flash", "v42-free"),
     ] {
         let input = deepseek_config(&format!(

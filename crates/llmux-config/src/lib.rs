@@ -1588,7 +1588,7 @@ impl RawConfig {
                 && upgrade
                     .supply_deployments
                     .as_ref()
-                    .map_or(true, Vec::is_empty)
+                    .is_none_or(Vec::is_empty)
             {
                 return Err(invalid(&format!(
                     "model upgrade {} -> {} requires explicit supply_deployments",
