@@ -94,7 +94,7 @@ async fn gateway(config: &str) -> TestServer {
     .unwrap()
 }
 
-async fn post(gateway: &TestServer, outbound: Value) -> http::Response<axum::body::Body> {
+async fn post_chat(gateway: &TestServer, outbound: Value) -> http::Response<axum::body::Body> {
     let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
         .header(header::AUTHORIZATION, "Bearer literal-client-key")
         .header(header::CONTENT_TYPE, "application/json")
@@ -126,7 +126,7 @@ async fn mock() -> (Arc<RaonMock>, TestServer) {
 async fn raon_chat_completions_loopback_uses_the_exact_model_and_preserves_reasoning() {
     let (mock, upstream) = mock().await;
     let gateway = gateway(&config(&upstream.url(), false)).await;
-    let response = post(
+    let response = post_chat(
         &gateway,
         json!({"model":"raon-mini","messages":[{"role":"user","content":"hi"}]}),
     )
@@ -151,7 +151,7 @@ async fn raon_chat_completions_loopback_uses_the_exact_model_and_preserves_reaso
 async fn raon_sse_loopback_preserves_reasoning_deltas_and_terminal_usage() {
     let (mock, upstream) = mock().await;
     let gateway = gateway(&config(&upstream.url(), true)).await;
-    let response = post(
+    let response = post_chat(
         &gateway,
         json!({
             "model":"raon-mini",
