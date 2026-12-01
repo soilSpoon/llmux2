@@ -2473,6 +2473,12 @@ billing = "billed"
                 | "packet-qwen2.5-1.5b-instruct" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
                 }
+                // Parked 2026-12-01: the build.nvidia.com pages for these two
+                // lost their Free Endpoint marker, so they are kept but
+                // expired rather than silently serving billable traffic.
+                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_083_200)), "{}", dep.id)
+                }
                 id if id.starts_with("opencode-") => {
                     assert_eq!(dep.expires_at, None, "{}", dep.id);
                     assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);

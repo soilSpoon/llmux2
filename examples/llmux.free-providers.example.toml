@@ -306,6 +306,9 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
+# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
+# removed, so the evidence row stays readable.
+expires_at = 2026-12-01T00:00:00Z
 
 [[models]]
 name = "nvidia-mistral-large-4"
@@ -390,6 +393,9 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
+# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
+# removed, so the evidence row stays readable.
+expires_at = 2026-12-01T00:00:00Z
 
 [[models]]
 name = "nvidia-nemotron-3.5-lightning"
