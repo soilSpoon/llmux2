@@ -14,7 +14,7 @@ use llmux_types::{
     LimitObservation, ProviderAdapter, ProviderKind, Support, UpstreamError,
 };
 use serde_json::{json, Value};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 const EFFORTS: &[&str] = &["xhigh", "high", "medium", "low"];
 const RESPONSES: &[&str] = &[
@@ -166,6 +166,10 @@ impl ProviderAdapter for Xai {
 
     fn supports(&self, inbound: InboundFormat) -> Support {
         OpenAiCompat::new(provider::XAI).supports(inbound)
+    }
+
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        stripped(crate::upstream_model(req, dep)).0.into()
     }
 
     async fn build_request(
@@ -332,6 +336,25 @@ mod tests {
         let body: Value = serde_json::from_slice(built.body()).unwrap();
         assert_eq!(body["model"], "grok-4.3");
         assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn attempt_model_matches_the_chat_model_sent() {
+        let adapter = Xai::new();
+        let req = request(json!({"messages":[{"role":"user","content":"hi"}]}));
+        let deployment = dep("grok-4.3-high");
+        let reported = adapter.upstream_model_for_attempt(&req, &deployment);
+        let built = adapter
+            .build_request(
+                &req,
+                &deployment,
+                &AuthMaterial::Bearer("synthetic-token".into()),
+            )
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(built.body()).unwrap();
+        assert_eq!(reported.as_ref(), "grok-4.3");
+        assert_eq!(body["model"].as_str().unwrap(), reported.as_ref());
     }
 
     #[tokio::test]

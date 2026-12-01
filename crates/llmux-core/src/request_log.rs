@@ -148,6 +148,7 @@ pub struct PendingStreamRecord {
     pub model: Box<str>,
     pub deployment: Option<Box<str>>,
     pub provider: Option<Box<str>>,
+    pub upstream_model: Option<Box<str>>,
     pub client_key: Option<Box<str>>,
     pub image_count: u32,
     pub upstream_request_id: Option<Box<str>>,
@@ -166,6 +167,7 @@ impl PendingStreamRecord {
             model: &self.model,
             deployment: self.deployment.as_deref(),
             provider: self.provider.as_deref(),
+            upstream_model: self.upstream_model.as_deref(),
             client_key: self.client_key.as_deref(),
             image_count: self.image_count,
             upstream_request_id: self.upstream_request_id.as_deref(),
@@ -246,6 +248,9 @@ impl Drop for UsageCaptureStream {
 pub struct AttemptLeg {
     pub deployment: Box<str>,
     pub provider: Box<str>,
+    /// Provider-native model id sent upstream on this attempt. It can differ
+    /// from the requested canonical model only through an explicit config rule.
+    pub upstream_model: Box<str>,
     pub outcome: &'static str,
     /// Exact upstream HTTP status when this leg received one. Local provider
     /// invocations and sends that never received a response omit it.
@@ -278,6 +283,11 @@ pub struct RequestRecord<'a> {
     pub deployment: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<&'a str>,
+    /// Provider-native model id of the final attempt. `model` remains the
+    /// client-requested canonical name; compare the two to observe approved
+    /// substitutions in operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<&'a str>,
     /// Fingerprint of the gateway client key; never the key itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_key: Option<&'a str>,
@@ -497,6 +507,7 @@ mod tests {
                 model: "shared",
                 deployment: Some("dep"),
                 provider: Some("openai_compat"),
+                upstream_model: Some("upstream"),
                 client_key: Some("key_ab12"),
                 image_count: 2,
                 upstream_request_id: Some("msg_01Xy"),
@@ -505,6 +516,7 @@ mod tests {
                     AttemptLeg {
                         deployment: "dep-a".into(),
                         provider: "openai_compat".into(),
+                        upstream_model: "upstream".into(),
                         outcome: "rate_limited",
                         status: None,
                         error_detail: None,
@@ -512,6 +524,7 @@ mod tests {
                     AttemptLeg {
                         deployment: "dep".into(),
                         provider: "openai_compat".into(),
+                        upstream_model: "upstream".into(),
                         outcome: "routed",
                         status: None,
                         error_detail: None,
@@ -546,8 +559,8 @@ mod tests {
             assert_eq!(
                 parsed["legs"],
                 serde_json::json!([
-                    {"deployment": "dep-a", "provider": "openai_compat", "outcome": "rate_limited"},
-                    {"deployment": "dep", "provider": "openai_compat", "outcome": "routed"},
+                    {"deployment": "dep-a", "provider": "openai_compat", "upstream_model": "upstream", "outcome": "rate_limited"},
+                    {"deployment": "dep", "provider": "openai_compat", "upstream_model": "upstream", "outcome": "routed"},
                 ])
             );
         }
@@ -583,6 +596,7 @@ mod tests {
             model: "shared",
             deployment: None,
             provider: None,
+            upstream_model: None,
             client_key: None,
             image_count: 0,
             upstream_request_id: None,
@@ -622,6 +636,7 @@ mod tests {
             model: "shared",
             deployment: None,
             provider: None,
+            upstream_model: None,
             client_key: None,
             image_count: 0,
             upstream_request_id: None,

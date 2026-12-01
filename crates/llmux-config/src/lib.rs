@@ -3,7 +3,8 @@
 mod model_identity;
 
 pub use model_identity::{
-    model_identity_conflict, snapshot_retarget, IdentityConflict, SERVING_VARIANTS, SKU_TOKENS,
+    model_identity_conflict, snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
 };
 
 use http::{HeaderName, Uri};
@@ -194,6 +195,9 @@ pub struct RuntimeConfig {
     pub model_allowed_keys: HashMap<usize, Box<[Arc<str>]>>,
     pub models: Box<[CanonicalModel]>,
     pub deployments: Box<[Deployment]>,
+    /// Exact-model candidates first, then these explicitly approved upgrade
+    /// supply deployments, keyed by the requested canonical model index.
+    pub model_upgrade_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
 }
@@ -300,6 +304,19 @@ impl RuntimeConfig {
         self.has_structural_leg(name, now, live_enabled, false)
     }
 
+    /// Exact deployments plus explicitly configured upgrade supply. The
+    /// exact class is always first in iteration order.
+    pub fn deployment_candidates(&self, index: usize) -> impl Iterator<Item = DeploymentIdx> + '_ {
+        self.models[index].deployments.iter().copied().chain(
+            self.model_upgrade_deployments
+                .get(&index)
+                .map(|deployments| &deployments[..])
+                .unwrap_or(&[])
+                .iter()
+                .copied(),
+        )
+    }
+
     /// Whether the request may be offered `name` at all: the same config-level
     /// leg test `/v1/models` and routing apply, with `owned_subscription` legs
     /// counting when the request's key opted into them. Keeps an owned-only
@@ -324,7 +341,7 @@ impl RuntimeConfig {
     ) -> bool {
         // The catch-all is never a lookup name, so it can never count.
         self.model_names.get(name).is_some_and(|&index| {
-            self.models[index].deployments.iter().any(|idx| {
+            self.deployment_candidates(index).any(|idx| {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
                     && dep.billing.eligible(true, owned_subscription)
@@ -362,7 +379,16 @@ struct RawConfig {
     subscription_guards: Vec<RawSubscriptionGuard>,
     models: Vec<RawModel>,
     #[serde(default)]
+    model_upgrades: Vec<RawModelUpgrade>,
+    #[serde(default)]
     budget_guards: Vec<RawBudgetGuard>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelUpgrade {
+    request: String,
+    supply: String,
 }
 
 #[derive(Deserialize)]
@@ -647,6 +673,9 @@ struct RawModel {
     capabilities: Capabilities,
     #[serde(default)]
     context_overflow: ContextOverflow,
+    /// Omitted only for a canonical model whose supply is an explicit
+    /// `[[model_upgrades]]` pair; the post-loop check enforces that.
+    #[serde(default)]
     deployments: Vec<RawDeployment>,
 }
 
@@ -839,6 +868,7 @@ impl RawConfig {
             shared_quotas: raw_shared_quotas,
             subscription_guards: raw_subscription_guards,
             models,
+            model_upgrades: raw_model_upgrades,
             budget_guards: raw_budget_guards,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
@@ -1285,6 +1315,7 @@ impl RawConfig {
         let mut catch_all_exclude = Vec::new();
         let mut model_allowed_keys = HashMap::new();
         let mut canonical_models = Vec::new();
+        let mut canonical_indices: HashMap<Arc<str>, usize> = HashMap::new();
         let mut deployment_ids = HashSet::new();
         let mut deployments = Vec::new();
         for model in models {
@@ -1329,6 +1360,7 @@ impl RawConfig {
                 model_allowed_keys.insert(canonical_models.len(), keys);
             }
             let name: Arc<str> = model.name.into();
+            canonical_indices.insert(name.clone(), canonical_models.len());
             for alias in std::iter::once(name.clone())
                 .chain(model.aliases.into_iter().map(Arc::from))
                 .filter(|_| !is_catch_all)
@@ -1342,10 +1374,6 @@ impl RawConfig {
                     ));
                 }
             }
-            if model.deployments.is_empty() {
-                return Err(invalid("each model needs at least one deployment"));
-            }
-
             if model.capabilities.max_context == Some(0) {
                 return Err(invalid("max_context must be positive"));
             }
@@ -1511,6 +1539,89 @@ impl RawConfig {
             });
         }
 
+        let mut model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> = HashMap::new();
+        let mut upgrade_requests = HashSet::new();
+        let chained_supplies: HashSet<String> = raw_model_upgrades
+            .iter()
+            .map(|upgrade| upgrade.request.clone())
+            .collect();
+        for upgrade in raw_model_upgrades {
+            if upgrade.request.is_empty() || upgrade.supply.is_empty() {
+                return Err(invalid(
+                    "model upgrade request and supply must be nonempty exact canonical model names",
+                ));
+            }
+            let (Some(&request_idx), Some(&supply_idx)) = (
+                canonical_indices.get(upgrade.request.as_str()),
+                canonical_indices.get(upgrade.supply.as_str()),
+            ) else {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} must name existing canonical models, not aliases",
+                    upgrade.request, upgrade.supply
+                )));
+            };
+            if !upgrade_requests.insert(upgrade.request.clone()) {
+                return Err(invalid(&format!(
+                    "model upgrade request {} must be unique",
+                    upgrade.request
+                )));
+            }
+            if chained_supplies.contains(&upgrade.supply) {
+                return Err(invalid("model upgrade chains are not supported"));
+            }
+            if let Some(conflict) = upgrade_substitution_conflict(&upgrade.request, &upgrade.supply)
+            {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} rejected: {}",
+                    upgrade.request,
+                    upgrade.supply,
+                    conflict.reason()
+                )));
+            }
+            match (
+                model_allowed_keys.get(&request_idx),
+                model_allowed_keys.get(&supply_idx),
+            ) {
+                (_, None) => {}
+                (None, Some(_)) => {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} rejected: the request model is unrestricted but the supply model restricts allowed_keys",
+                        upgrade.request, upgrade.supply
+                    )));
+                }
+                (Some(request_keys), Some(supply_keys)) => {
+                    if !request_keys
+                        .iter()
+                        .all(|key| supply_keys.iter().any(|supply_key| supply_key == key))
+                    {
+                        return Err(invalid(&format!(
+                            "model upgrade {} -> {} rejected: request allowed_keys must be a subset of the supply model's allowed_keys",
+                            upgrade.request, upgrade.supply
+                        )));
+                    }
+                }
+            }
+            if canonical_models[request_idx].capabilities.stream
+                && !canonical_models[supply_idx].capabilities.stream
+            {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} rejected: supply does not support streaming",
+                    upgrade.request, upgrade.supply
+                )));
+            }
+            model_upgrade_deployments.insert(
+                request_idx,
+                canonical_models[supply_idx].deployments.clone(),
+            );
+        }
+        for (index, model) in canonical_models.iter().enumerate() {
+            if model.deployments.is_empty() && !model_upgrade_deployments.contains_key(&index) {
+                return Err(invalid(
+                    "each model needs at least one deployment or an explicit model upgrade",
+                ));
+            }
+        }
+
         let subscription_guards =
             resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
         let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
@@ -1563,6 +1674,7 @@ impl RawConfig {
             model_allowed_keys,
             models: canonical_models.into_boxed_slice(),
             deployments: deployments.into_boxed_slice(),
+            model_upgrade_deployments,
         })
     }
 }

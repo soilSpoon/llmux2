@@ -23,8 +23,9 @@ THEN a client requesting `m` is served by whichever deployment routing selects.
 Every deployment under one canonical model SHALL serve that same model. A
 different numeric version is a different model even inside one family, and a
 different family SHALL NOT satisfy the canonical SKU. When no deployment of
-the requested model can serve, the gateway SHALL return the existing exhausted
-error rather than substituting another canonical model — even a stronger one.
+the requested model or an explicitly configured upgrade supply can serve, the
+gateway SHALL return the existing exhausted error rather than substituting
+another canonical model — even a stronger one.
 
 Config validation SHALL conservatively compare canonical model names with each
 deployment's `upstream_model` before runtime. The comparison SHALL normalize
@@ -151,9 +152,81 @@ THEN the conservative guard does not reject the deployment and a request for
 
 #### Scenario: Exhausted model never substitutes
 
-WHEN every deployment of the requested model is ineligible
+WHEN every deployment of the requested model and every explicitly configured
+upgrade supply deployment is ineligible
 THEN the gateway returns the exhausted error and does not route the request to
 a different canonical model.
+
+### Requirement: Explicit same-line upgrade substitution
+
+The gateway MAY serve a lower-version canonical request from a higher-version
+supply only when the operator explicitly configures the exact pair with
+`[[model_upgrades]]` `request` and `supply`. Both entries SHALL name existing
+canonical models, not aliases or the catch-all. Validation SHALL reject a
+missing model, duplicate request, chain, equal or reverse version, cross-family
+or SKU change, Claude tier substitution (including `sonnet-4.5` →
+`sonnet-4.6`), any date-snapshot substitution, serving-variant substitution,
+unclear extra numeric tokens, namespace/tag-shaped names, changed packaging or
+preview tokens, and a version shape other than the same two numeric components.
+Validation SHALL also reject the pair when the requested model supports
+streaming and the supply model does not, and when the request model's
+`allowed_keys` is not a subset of the supply model's `allowed_keys` (an
+unrestricted request model with a restricted supply model SHALL also be
+rejected). Every `allowed_keys` boundary is therefore preserved for routing,
+listing, admission and context checks: a key allowed only on the request model
+never reaches capacity the supply model restricts. The approval is never
+inferred from ascending names, benchmark claims, response-contract assumptions,
+or already deployed legs. Neither side may carry an all-digit token outside
+the two version components (`-128`, `-12345`) or a packaging token
+(`preview`, `instruct`, `fp8`, `turbo`, `versatile`, `beta`, `alpha`, `rc`,
+`latest`, `experimental`).
+
+Candidates SHALL be ranked free same-version, free higher-version supply,
+billed same-version, billed higher-version supply; within each class normal
+priority ordering applies and only legs eligible under `billing`, owner and
+`free_only` rules take part. A configuration without `[[model_upgrades]]` SHALL
+keep its previous ordering exactly, including the free-only `billed_allow`
+exception. A same-version leg that is unavailable is skipped by the normal
+eligibility rules, after which upgrade supply may serve. Upgrade supply SHALL
+count as an offered leg for model discovery and free-only admission, while the
+request log SHALL keep the client-requested canonical `model` separate from the
+provider-native `upstream_model` of the serving leg. The substitution is one
+hop only and SHALL NOT be transitive.
+
+#### Scenario: Only the explicit muse upgrade is accepted
+
+WHEN config contains `[[model_upgrades]]` with `request = "muse-spark-1.2"`
+and `supply = "muse-spark-1.3"` and both canonical models exist
+THEN validation accepts the pair.
+
+#### Scenario: Candidate classes rank free before billed
+
+WHEN `muse-spark-1.2` has an eligible free same-version deployment, an
+eligible billed same-version deployment, and an explicit `muse-spark-1.3`
+supply with one free and one billed deployment
+THEN the request tries free same-version, then free upgrade supply, then
+billed same-version, then billed upgrade supply
+AND a same-version leg that is unavailable is skipped by the normal
+eligibility rules.
+
+#### Scenario: Restricted supply keeps its key boundary
+
+WHEN the supply model lists `allowed_keys` that do not cover every key of the
+request model, or the request model is unrestricted
+THEN validation rejects the pair as a model upgrade error.
+
+#### Scenario: Forbidden upgrade shapes rejected
+
+WHEN a configured pair is reverse, equal, cross-family, a Claude tier change,
+`sonnet-4.5` → `sonnet-4.6`, snapshot-bearing, serving-variant-bearing,
+preview/packaging-changing, or numerically ambiguous
+THEN validation rejects the config as a model upgrade error.
+
+#### Scenario: Unconfigured higher version still rejected
+
+WHEN no explicit `[[model_upgrades]]` pair exists
+THEN a deployment or route must not use a different numeric version to satisfy
+a canonical model.
 
 ### Requirement: Configured catch-all route
 

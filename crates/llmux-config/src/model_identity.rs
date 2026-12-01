@@ -69,6 +69,21 @@ pub const SKU_TOKENS: [&str; 32] = [
 
 const CLAUDE_TIERS: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
 
+/// Packaging words that change what a name offers without changing its model
+/// line. An explicit upgrade pair never carries one on either side.
+const PACKAGING_TOKENS: [&str; 10] = [
+    "preview",
+    "instruct",
+    "fp8",
+    "turbo",
+    "versatile",
+    "beta",
+    "alpha",
+    "rc",
+    "latest",
+    "experimental",
+];
+
 /// Why two names cannot be the same model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityConflict {
@@ -116,6 +131,167 @@ fn family_conflict(canonical: &Identity, upstream: &Identity) -> bool {
         .chain(upstream_tokens.difference(&canonical_tokens))
         .any(|token| SKU_TOKENS.contains(&token.as_str()));
     family_both_differ || post_both_differ || one_sided_sku
+}
+
+/// Why an explicit lower→higher version substitution cannot be configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeSubstitutionConflict {
+    NotStrictUpgrade,
+    Family,
+    Snapshot,
+    ClaudeTier,
+    ServingVariant,
+    Packaging,
+    AmbiguousShape,
+}
+
+impl UpgradeSubstitutionConflict {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotStrictUpgrade => "supply is not a strictly higher version of the request",
+            Self::Family => "different model families or SKUs",
+            Self::Snapshot => "date snapshot selectors are never substituted",
+            Self::ClaudeTier => "Claude tier substitutions are not approved",
+            Self::ServingVariant => "serving variants are not upgrade substitutions",
+            Self::Packaging => "packaging tokens are not upgrade substitutions",
+            Self::AmbiguousShape => "model shape is not an exact same-line version upgrade",
+        }
+    }
+}
+
+/// Returns why `supply` may not explicitly serve requests for `request`, or
+/// `None` for one narrow shape: the same model line, same two-part version
+/// shape, no snapshot or serving variant, and a strictly higher version. This
+/// deliberately does not infer quality or compatibility from ordering; it only
+/// validates an operator-approved pair.
+pub fn upgrade_substitution_conflict(
+    request: &str,
+    supply: &str,
+) -> Option<UpgradeSubstitutionConflict> {
+    if request == supply
+        || request.contains('/')
+        || request.contains(':')
+        || supply.contains('/')
+        || supply.contains(':')
+    {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    let request_tokens = normalized_tokens(request);
+    let supply_tokens = normalized_tokens(supply);
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| SERVING_VARIANTS.contains(&token.as_str()))
+    {
+        return Some(UpgradeSubstitutionConflict::ServingVariant);
+    }
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| CLAUDE_TIERS.contains(&token.as_str()))
+    {
+        return Some(UpgradeSubstitutionConflict::ClaudeTier);
+    }
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| is_packaging_token(token))
+    {
+        return Some(UpgradeSubstitutionConflict::Packaging);
+    }
+    let (Some(request_identity), Some(supply_identity)) =
+        (parse(&request_tokens), parse(&supply_tokens))
+    else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    if !request_identity.snapshots.is_empty() || !supply_identity.snapshots.is_empty() {
+        return Some(UpgradeSubstitutionConflict::Snapshot);
+    }
+    if request_identity.family != supply_identity.family
+        || request_identity.post != supply_identity.post
+    {
+        return Some(UpgradeSubstitutionConflict::Family);
+    }
+    if request_tokens.len() != supply_tokens.len() {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    let Some((version_start, request_version)) = two_part_version(&request_tokens) else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    let Some((supply_start, supply_version)) = two_part_version(&supply_tokens) else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    if version_start != supply_start {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    if version_prefix(&request_tokens[version_start])
+        != version_prefix(&supply_tokens[version_start])
+    {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    // Exact same token shape outside the two version components, and no extra
+    // all-digit token at any length: `-128` or `-12345` is ambiguity, not
+    // release metadata, in this strict lane.
+    for (index, token) in request_tokens.iter().enumerate() {
+        if index == version_start || index == version_start + 1 {
+            continue;
+        }
+        if *token != supply_tokens[index]
+            || token.bytes().all(|byte| byte.is_ascii_digit())
+            || supply_tokens[index]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+        {
+            return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+        }
+    }
+    if supply_version <= request_version {
+        return Some(UpgradeSubstitutionConflict::NotStrictUpgrade);
+    }
+    None
+}
+
+/// Packaging word, including one attached to the version (`beta1`, `rc2`),
+/// which marks a different offering even inside one model line.
+fn is_packaging_token(token: &str) -> bool {
+    PACKAGING_TOKENS.iter().any(|packaging| {
+        token == *packaging
+            || (token.starts_with(packaging)
+                && token[packaging.len()..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// The alphabetic marker of a version token (`v4` -> `v`); empty for a bare
+/// number. Two paired names must carry the same marker, so `v1.2` never pairs
+/// with `k1.3`.
+fn version_prefix(token: &str) -> &str {
+    version_start(token)
+        .map(|(prefix, _)| prefix)
+        .unwrap_or_default()
+}
+
+/// The raw two-part numeric version run of an upgrade pair, read from the
+/// tokens rather than the identity-normalized version: `1.0` keeps its zero
+/// minor, and `v4.1` keeps its prefixed major. Exactly two components are
+/// accepted, and the component after them must not be numeric.
+fn two_part_version(tokens: &[String]) -> Option<(usize, (u64, u64))> {
+    let start = tokens
+        .iter()
+        .position(|token| version_start(token).is_some())?;
+    let (_, major) = version_start(&tokens[start])?;
+    let minor = tokens.get(start + 1)?;
+    if minor.is_empty() || minor.len() > 2 || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if tokens
+        .get(start + 2)
+        .is_some_and(|next| next.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((start, (major, minor.parse().ok()?)))
 }
 
 /// Returns the canonical spelling a deployment leg belongs to when the only

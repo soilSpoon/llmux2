@@ -20,6 +20,8 @@ use tokio::time::{timeout, Instant};
 enum ModelsMode {
     /// Prints a catalog that still has `swe-2-high` and not `swe-2-retired`.
     Live,
+    /// Prints the live catalog plus the synthetic upgrade supply `swe-2.3`.
+    UpgradeLive,
     /// Exits without a catalog. Must not hide configured names.
     Fail,
     /// Blocks until `release` exists, so a chat request can prove it does not wait.
@@ -36,6 +38,10 @@ struct Gateway {
 
 impl Gateway {
     async fn start(mode: ModelsMode) -> Self {
+        Self::start_with_extra(mode, "").await
+    }
+
+    async fn start_with_extra(mode: ModelsMode, extra_config: &str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("devin");
         let calls = home.path().join("calls");
@@ -141,6 +147,7 @@ priority = 0
             ci_key.display()
         );
 
+        let config = format!("{config}\n{extra_config}");
         let router = llmux_server::app_with_devin(
             RuntimeConfig::parse(&config).unwrap(),
             DevinAcpConfig {
@@ -226,6 +233,13 @@ fn write_cli(bin: &Path, calls: &Path, acp_log: &Path, release: &Path, mode: Mod
         ModelsMode::Live => concat!(
             "printf '  swe-2-high   SWE-2 High  [262K context, Free]\\n'\n",
             "printf '  adaptive   Adaptive  [1K context]\\n'\n",
+            "exit 0"
+        )
+        .to_owned(),
+        ModelsMode::UpgradeLive => concat!(
+            "printf '  swe-2-high   SWE-2 High  [262K context, Free]\n'\n",
+            "printf '  swe-2.3   SWE 2.3  [262K context, Free]\n'\n",
+            "printf '  adaptive   Adaptive  [1K context]\n'\n",
             "exit 0"
         )
         .to_owned(),
@@ -342,6 +356,43 @@ async fn stale_free_devin_leg_does_not_count_for_the_free_catalog() {
         gateway.models_as("test-ci").await,
         ["swe", "swe-alias"],
         "stale free Devin legs and billed OpenAI-compatible legs must not count for the free-only catalog"
+    );
+}
+
+#[tokio::test]
+async fn loaded_devin_catalog_controls_upgrade_only_model_listing() {
+    let extra = r#"
+[[models]]
+name = "swe-2.2"
+
+[[models]]
+name = "swe-2.3"
+
+[[models.deployments]]
+id = "upgrade-devin"
+auth = "none"
+provider = "devin_acp"
+billing = "free"
+upstream_model = "swe-2.3"
+priority = 0
+
+[[model_upgrades]]
+request = "swe-2.2"
+supply = "swe-2.3"
+"#;
+
+    let live = Gateway::start_with_extra(ModelsMode::UpgradeLive, extra).await;
+    let live_ids = live.models().await;
+    assert!(
+        live_ids.iter().any(|id| id == "swe-2.2"),
+        "upgrade-only request missing although its Devin supply is live: {live_ids:?}"
+    );
+
+    let absent = Gateway::start_with_extra(ModelsMode::Live, extra).await;
+    let absent_ids = absent.models().await;
+    assert!(
+        !absent_ids.iter().any(|id| id == "swe-2.2"),
+        "upgrade-only request listed although its Devin supply is absent: {absent_ids:?}"
     );
 }
 

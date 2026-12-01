@@ -369,9 +369,8 @@ fn billed_allowed(
     !header_free_only
         && key_policy.is_some_and(|p| p.billed_allow.iter().any(|id| id == model))
         && config.model_names.get(model).is_some_and(|&index| {
-            config.models[index]
-                .deployments
-                .iter()
+            config
+                .deployment_candidates(index)
                 .any(|idx| config.deployments[idx.0 as usize].billing == Billing::Billed)
         })
 }
@@ -414,12 +413,12 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     // whose every free leg can only return all_candidates_exhausted.
     let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
     let has_usable_free_leg = |id: &str| match active.config.model_names.get(id) {
-        Some(&index) => active.config.models[index].deployments.iter().any(|idx| {
+        Some(&index) => active.config.deployment_candidates(index).any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
                 && dep.billing.eligible(true, owned_subscription)
                 && active.executor.deployment_available(
-                    *idx,
+                    idx,
                     InboundFormat::OpenAiChat,
                     u64::from(MINIMAL_OPENAI_CHAT_COST),
                 )
@@ -445,7 +444,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 Some(&index) => {
                     let mut saw_usable_free = false;
                     let mut all_free = true;
-                    for idx in &active.config.models[index].deployments {
+                    for idx in active.config.deployment_candidates(index) {
                         let dep = &active.config.deployments[idx.0 as usize];
                         if dep.fallback {
                             continue;

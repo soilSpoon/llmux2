@@ -103,6 +103,8 @@ struct RouteTrace {
     attempts: usize,
     /// Provider-side request id from the last attempt, for flag tracing.
     upstream_request_id: Option<Arc<str>>,
+    /// Provider-native model id the adapter put on the latest upstream send.
+    upstream_model: Option<Arc<str>>,
     /// Every upstream send, in send order — failover hides the losing legs
     /// from `last_attempted`, so they are kept here for the request record.
     legs: Vec<request_log::AttemptLeg>,
@@ -605,7 +607,8 @@ impl Executor {
         let orders = cfg
             .models
             .iter()
-            .map(|model| {
+            .enumerate()
+            .map(|(model_idx, model)| {
                 let mut start = 0;
                 let groups = model
                     .deployments
@@ -623,9 +626,8 @@ impl Executor {
                 ModelOrder {
                     next: AtomicUsize::new(0),
                     groups,
-                    min_context: model
-                        .deployments
-                        .iter()
+                    min_context: cfg
+                        .deployment_candidates(model_idx)
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)
                         .min()
                         .unwrap_or(u32::MAX),
@@ -848,6 +850,7 @@ impl Executor {
                 model: &req.model,
                 deployment: None,
                 provider: None,
+                upstream_model: None,
                 client_key: req.client_key.as_deref(),
                 image_count: req.image_count,
                 upstream_request_id: None,
@@ -936,6 +939,10 @@ impl Executor {
                     model: model.as_ref().into(),
                     deployment: dep.map(|dep| dep.id.as_ref().into()),
                     provider: dep.map(|dep| dep.provider.0.as_ref().into()),
+                    upstream_model: trace
+                        .upstream_model
+                        .as_ref()
+                        .map(|model| model.as_ref().into()),
                     client_key: client_key.as_deref().map(Into::into),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
@@ -961,6 +968,7 @@ impl Executor {
                     model: &model,
                     deployment: dep.map(|dep| dep.id.as_ref()),
                     provider: dep.map(|dep| dep.provider.0.as_ref()),
+                    upstream_model: trace.upstream_model.as_deref(),
                     client_key: client_key.as_deref(),
                     image_count,
                     upstream_request_id: trace.upstream_request_id.as_deref(),
@@ -1037,7 +1045,7 @@ impl Executor {
         };
         if check_context {
             let mut limit = None;
-            for &idx in &model.deployments {
+            for idx in self.cfg.deployment_candidates(model_idx) {
                 let dep = &self.cfg.deployments[index(idx)];
                 let binding = &self.bindings[index(idx)];
                 // Legs routing can never use for this request do not define
@@ -1045,7 +1053,7 @@ impl Executor {
                 // free-only (truncating would not make either usable).
                 if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
-                    || (dep.billing == Billing::Billed && !billing_eligible(dep.billing))
+                    || !billing_eligible(dep.billing)
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
                     || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
@@ -1060,7 +1068,7 @@ impl Executor {
             }
             if let Some(limit) = limit {
                 if self.cfg.server.dashboard_key.is_some() {
-                    for &idx in &model.deployments {
+                    for idx in self.cfg.deployment_candidates(model_idx) {
                         let binding = &self.bindings[index(idx)];
                         let dep = &self.cfg.deployments[index(idx)];
                         let support = binding.adapter.supports(req.format);
@@ -1086,22 +1094,48 @@ impl Executor {
         // A leg whose quota dies at a deadline promotes itself until then:
         // `priority_boost_until` reprioritizes per request, so regrouping is
         // recomputed only for models that carry one.
-        let boosted = model.deployments.iter().any(|idx| {
-            self.cfg.deployments[index(*idx)]
+        let upgrade_deployments = self
+            .cfg
+            .model_upgrade_deployments
+            .get(&model_idx)
+            .map(|deployments| &deployments[..])
+            .unwrap_or(&[]);
+        let has_upgrades = !upgrade_deployments.is_empty();
+        let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
+            self.cfg.deployments[index(idx)]
                 .priority_boost_until
                 .is_some()
         });
         let ordered;
         let (deployments, groups): (&[DeploymentIdx], &[Range<usize>]) =
-            if boosted || billed_allowed {
+            if boosted || billed_allowed || has_upgrades {
                 let now = SystemTime::now();
                 let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+                legs.extend(upgrade_deployments.iter().copied());
+                let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
-                    (
-                        billed_allowed && dep.billing == Billing::Billed,
-                        effective_priority(dep, now),
-                    )
+                    // An upgrade pair ranks the four candidate classes as
+                    // free exact, free upgrade, billed exact, billed upgrade.
+                    // Without an upgrade pair the previous ordering is kept
+                    // exactly: billed is the free-only `billed_allow`
+                    // exception and the exact flag is constant.
+                    // Free capacity first; among the rest, a same-version leg
+                    // precedes an upgrade leg, and within one exactness an
+                    // owned subscription precedes metered spend. So neither an
+                    // owned nor a billed upgrade displaces an exact leg, and a
+                    // metered exact leg never runs ahead of unused plan quota.
+                    if has_upgrades {
+                        (
+                            dep.billing != Billing::Free,
+                            !exact.contains(&idx),
+                            dep.billing == Billing::Billed,
+                            effective_priority(dep, now),
+                        )
+                    } else {
+                        let billed = billed_allowed && dep.billing == Billing::Billed;
+                        (billed, false, billed, effective_priority(dep, now))
+                    }
                 };
                 legs.sort_by_key(|idx| rank(*idx));
                 let mut start = 0;
@@ -1314,6 +1348,11 @@ impl Executor {
                             ) {
                                 return Err(GatewayError::InvalidRequest);
                             }
+                            let attempt_model = binding.adapter.upstream_model_for_attempt(
+                                attempt_request.as_ref().expect("attempt request"),
+                                dep,
+                            );
+                            trace.upstream_model = Some(attempt_model.clone());
                             trace.attempts = machine.attempts as _;
                             // A retry on the same deployment after a refresh
                             // is not a failover; moving to another one is.
@@ -1359,6 +1398,7 @@ impl Executor {
                                 trace.legs.push(request_log::AttemptLeg {
                                     deployment: dep.id.as_ref().into(),
                                     provider: dep.provider.0.as_ref().into(),
+                                    upstream_model: attempt_model.as_ref().into(),
                                     outcome: result
                                         .as_ref()
                                         .map_or_else(request_log::error_kind, |_| "routed"),
@@ -1570,12 +1610,12 @@ impl Executor {
         // The next request can use any compatible deployment, subject to a
         // terminal-quota cooldown that still blocks paid and fallback legs.
         let now = Instant::now();
-        let earliest = model
-            .deployments
-            .iter()
-            .filter(|idx| !incompatible.contains(&index(**idx)))
+        let earliest = self
+            .cfg
+            .deployment_candidates(model_idx)
+            .filter(|idx| !incompatible.contains(&index(*idx)))
             .filter(|idx| {
-                let dep = &self.cfg.deployments[index(**idx)];
+                let dep = &self.cfg.deployments[index(*idx)];
                 billing_eligible(dep.billing)
                     && fits(dep)
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
@@ -1583,8 +1623,8 @@ impl Executor {
             })
             .map(|idx| {
                 (
-                    &self.cfg.deployments[index(*idx)],
-                    &self.bindings[index(*idx)],
+                    &self.cfg.deployments[index(idx)],
+                    &self.bindings[index(idx)],
                 )
             })
             .filter(|(_, binding)| {
@@ -1703,6 +1743,12 @@ impl Executor {
                             trace.legs.push(request_log::AttemptLeg {
                                 deployment: dep.id.as_ref().into(),
                                 provider: dep.provider.0.as_ref().into(),
+                                upstream_model: trace
+                                    .upstream_model
+                                    .as_ref()
+                                    .expect("attempt model before send")
+                                    .as_ref()
+                                    .into(),
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),

@@ -420,6 +420,17 @@ impl ProviderAdapter for DevinAcp {
         }
     }
 
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        let configured = crate::upstream_model(req, dep);
+        serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|body| effort_tier(&body))
+            .map_or_else(
+                || configured.into(),
+                |tier| model_for(configured, Some(tier)).into(),
+            )
+    }
+
     /// The executor requires a request; this one is never sent because `invoke` answers.
     async fn build_request(
         &self,
@@ -1050,6 +1061,23 @@ mod tests {
                 complete_model(chat_body(json!("max")), "swe-2").await,
                 "swe-2"
             );
+        }
+
+        #[tokio::test]
+        async fn attempt_model_matches_the_model_tier_served() {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = DevinAcp::new(script(dir.path(), "ok"));
+            let req = request(chat_body(json!("max")));
+            let deployment = dep("swe-2-high");
+            let reported = adapter.upstream_model_for_attempt(&req, &deployment);
+            let GatewayResponse::Complete { body, .. } =
+                adapter.serve(&req, &deployment).await.unwrap()
+            else {
+                panic!("expected a complete response");
+            };
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reported.as_ref(), "swe-2-max");
+            assert_eq!(body["model"].as_str().unwrap(), reported.as_ref());
         }
 
         #[tokio::test]
