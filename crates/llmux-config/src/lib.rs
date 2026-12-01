@@ -1655,7 +1655,7 @@ impl RawConfig {
                 .or_default()
                 .extend(supply_deployments);
         }
-        let model_upgrade_deployments = model_upgrade_deployments
+        let model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> = model_upgrade_deployments
             .into_iter()
             .map(|(idx, deployments)| (idx, deployments.into_boxed_slice()))
             .collect();
