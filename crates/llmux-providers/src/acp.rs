@@ -516,18 +516,20 @@ impl AcpSession {
                 self.write(reply).await?;
             } else if message["id"] == id {
                 if let Some(error) = message.get("error") {
+                    let classified = rpc_error(error);
                     if model_config_selection
                         && error["code"].as_i64() == Some(-32602)
                         && error["message"].as_str().is_some_and(|message| {
                             message.trim().eq_ignore_ascii_case("invalid params")
                         })
+                        && matches!(classified, UpstreamError::Server { .. })
                     {
                         return Err(UpstreamError::ModelNotFound {
                             status: StatusCode::NOT_FOUND,
                             body: Bytes::new(),
                         });
                     }
-                    return Err(rpc_error(error));
+                    return Err(classified);
                 }
                 return Ok(message["result"].clone());
             }

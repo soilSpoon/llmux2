@@ -550,6 +550,11 @@ while read -r line; do
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"backend unavailable"}}\n' "$id"
         continue
       fi
+      if [ -f "$XDG_DATA_HOME/kiro_fail_set_model_rate_limit" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid params","data":{"reason":"rate limit exceeded"}}}
+' "$id"
+        continue
+      fi
       current="$value"
       if [ -f "$XDG_DATA_HOME/kiro_wrong_set" ]; then current="auto"; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$value";;
@@ -752,6 +757,26 @@ done
             assert!(matches!(err, UpstreamError::Server { .. }), "{err}");
             assert!(!dir.path().join(".local/share/prompts.log").exists());
         }
+        #[tokio::test]
+        async fn kiro_v3_limit_details_in_invalid_params_keep_their_error_class() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["never"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
+            std::fs::write(
+                dir.path()
+                    .join(".local/share/kiro_fail_set_model_rate_limit"),
+                "",
+            )
+            .unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
+            assert!(matches!(err, UpstreamError::RateLimited { .. }), "{err}");
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
+            assert_eq!(log.matches("session/prompt").count(), 0, "{log}");
+        }
+
         #[tokio::test]
         async fn per_request_spawns_a_fresh_child_and_kills_it() {
             let dir = tempfile::tempdir().unwrap();
