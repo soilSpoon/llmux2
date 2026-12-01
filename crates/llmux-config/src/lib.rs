@@ -2441,6 +2441,15 @@ billing = "billed"
             "nvidia-laguna-xs-2.1",
             "nvidia-nemotron-3-ultra",
             "nvidia-nemotron-3-nano-omni",
+            "nvidia-kimi-k3",
+            "nvidia-glm-5.1",
+            "nvidia-glm-5.2",
+            "nvidia-step-3.5-flash",
+            "nvidia-step-3.7-flash",
+            "nvidia-mistral-small-4",
+            "nvidia-qwen3.5-397b",
+            "nvidia-nemotron-3-super",
+            "nvidia-nemotron-3-nano",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
             "freemodel-grok-4.6",
@@ -2472,6 +2481,12 @@ billing = "billed"
                 | "packet-minimax-m3.1-flash"
                 | "packet-qwen2.5-1.5b-instruct" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
+                }
+                // Parked 2026-12-01: the build.nvidia.com pages for these two
+                // lost their Free Endpoint marker, so they are kept but
+                // expired rather than silently serving billable traffic.
+                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_083_200)), "{}", dep.id)
                 }
                 id if id.starts_with("opencode-") => {
                     assert_eq!(dep.expires_at, None, "{}", dep.id);
