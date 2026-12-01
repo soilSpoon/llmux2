@@ -59,12 +59,15 @@ Without arguments, sources are `$HOME/llmux2/bin/llmux-server` and
 `$HOME/llmux2/llmux.toml`. The tool validates and atomically copies sources to the
 idle slot, validates the installed copies, waits for systemd READY, then observes
 the new unit's ActiveState, NRestarts and MainPID for three seconds. It must
-remain active with zero restarts and the same nonzero PID. The tool then
-requires an `ok` health response that confirms that PID. A reply from the old
-slot on the shared SO_REUSEPORT listener is not enough. Before stopping the old
-slot, the tool rechecks that the same new PID is still active without restarts.
-Install this deploy helper with a server build that supports the PID probe;
-older candidates cannot pass it.
+remain active with zero restarts and the same nonzero PID. On Linux, the tool
+checks that this PID owns the accepted socket in procfs before sending each
+probe; the old slot's reply cannot pass. Health must return `200 ok` without
+closing the connection for drain. When replacing a live slot, the tool also
+uses `$HOME/llmux2/client.key` to list the new slot's models and complete a
+short, non-streaming chat on one canonical model marked free (excluding Claude).
+Both API requests are free-only. Missing credentials, no eligible model, or
+failed inference aborts the handoff; first install and recovery use health only.
+The deploy user must be able to inspect the candidate's sockets in procfs.
 
 Before staging either file, the tool compares the candidate with the running
 slot's TOML by deployment ID. Changing the billing class of an existing leg
@@ -82,8 +85,10 @@ healthy, both slots keep running and the kernel splits new connections between
 them over the shared SO_REUSEPORT listener (roughly half reach the new build).
 For that window the new unit must keep the same PID with zero restarts; a
 failure stops the new slot and leaves the old one serving, so a bad build never
-takes the port alone. Before stopping the old slot, the tool repeats the
-PID-specific HTTP probe. `0` disables the window (the default).
+takes the port alone. The candidate may still receive live requests while both
+slots share the listener, including before the first probe. After the canary,
+the tool repeats both probes. It rechecks the same active PID with zero restarts
+immediately before stopping the old slot. `0` disables the window (the default).
 
 Use the same listen address across deployments. A failed start, stability or health check
 stops the new slot without stopping the old one. Both slots active is an
@@ -98,8 +103,7 @@ watchdog handle crashes and wedged processes. Slot logs are
 On SIGTERM the old slot immediately sends STOPPING=1 but keeps accepting and
 serving for `server.drain_grace_ms` (default 2000 ms, range 0–10000; 0 disables
 the grace). Its health check stays healthy while it accepts connections, so
-a proxy monitoring the shared port does not mark it down on drain. A draining
-process does not confirm its PID for deployment. The first
+a proxy monitoring the shared port does not mark it down on drain. The first
 handoff from a server build without this change can still exhibit that gap;
 plan that upgrade accordingly. The draining slot's HTTP/1 responses carry
 `Connection: close`, giving keep-alive clients time to migrate before the old
@@ -147,8 +151,8 @@ only reports.
 Redeploy a known-good binary/config using the same command; the currently live
 slot drains only after the rollback slot is ready. Retain release artifacts
 outside the two slots (a subsequent deploy can overwrite the inactive slot).
-For emergency rollback to a build that predates PID verification, retain
-the previous billing-guarded helper; it cannot verify which slot answered.
+The same helper can roll back to older builds with free-only chat probes and
+model billing markers; no new health header is required.
 For a deliberate outage, first stop `llmux2-guard.timer`, then stop both slot
 units. To undo migration, stop the timer and both slots before re-enabling the
 old single-instance unit; that transition requires a maintenance window.

@@ -66,25 +66,19 @@ upstream_model = "test"
     let address = address
         .recv_timeout(Duration::from_secs(5))
         .expect("server must bind an ephemeral port");
-    for (pid, matches) in [(child.0.id(), true), (0, false)] {
-        let mut health = TcpStream::connect(&address).unwrap();
-        health
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        write!(
-            health,
-            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-LLMux-Health-Pid: {pid}\r\nConnection: close\r\n\r\n"
-        )
+    let mut health = TcpStream::connect(address).unwrap();
+    health
+        .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-        let mut response = String::new();
-        health.read_to_string(&mut response).unwrap();
-        assert!(
-            response.starts_with("HTTP/1.1 200"),
-            "server must be serving before SIGTERM: {response}"
-        );
-        let header = format!("x-llmux-health-pid: {pid}\r\n");
-        assert_eq!(response.to_ascii_lowercase().contains(&header), matches);
-    }
+    health
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    health.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "server must be serving before SIGTERM: {response}"
+    );
     assert!(Command::new("kill")
         .arg("-TERM")
         .arg(child.0.id().to_string())

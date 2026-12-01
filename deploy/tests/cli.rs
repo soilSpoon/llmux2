@@ -1,9 +1,13 @@
 use std::{
     fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Duration,
 };
 struct Home(PathBuf);
 impl Home {
@@ -41,6 +45,132 @@ impl Drop for Home {
 fn executable(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat_status: u16) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request = BufReader::new(&mut *stream);
+    let mut line = String::new();
+    if request.read_line(&mut line).unwrap() == 0 {
+        return false;
+    }
+    let mut pid = None;
+    let mut key = false;
+    let mut free_only = false;
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        if request.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+            break;
+        }
+        let (name, value) = header.trim_end().split_once(": ").unwrap();
+        match name.to_ascii_lowercase().as_str() {
+            "x-llmux-health-pid" => pid = Some(value.to_owned()),
+            "authorization" => key = value == "Bearer synthetic-test-key",
+            "x-llmux-free-only" => free_only = value == "true",
+            "content-length" => length = value.parse().unwrap(),
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    request.read_exact(&mut body).unwrap();
+    let path = line.split_whitespace().nth(1).unwrap();
+    let (status, body) = match path {
+        "/healthz" => (200, "ok"),
+        "/v1/models" => {
+            assert!(key);
+            (200, r#"{"data":[{"id":"probe","billing":"free"}]}"#)
+        }
+        "/v1/chat/completions" => {
+            assert!(key && free_only);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
+                "probe"
+            );
+            (chat_status, r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+        }
+        _ => panic!("unexpected request path"),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\n",
+        body.len()
+    )
+    .unwrap();
+    if !legacy && path == "/healthz" {
+        if let Some(pid) = pid {
+            write!(stream, "X-LLMux-Health-Pid: {pid}\r\n").unwrap();
+        }
+    }
+    write!(stream, "\r\n{body}").unwrap();
+    path == "/v1/chat/completions"
+}
+
+fn handoff_probe_case(legacy: bool, chat_status: u16) -> (Output, String, usize) {
+    let home = Home::new();
+    let root = home.0.join("llmux2");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let toml =
+        "[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = 'free'\n";
+    for name in ["llmux.toml", "llmux-a.toml"] {
+        fs::write(root.join(name), toml).unwrap();
+    }
+    fs::write(root.join("client.key"), "synthetic-test-key\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    executable(
+        &root.join("bin/llmux-server"),
+        &format!("#!/bin/sh\necho {address}\n"),
+    );
+    home.systemctl(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active;;\nis-active:*) echo inactive; exit 3;;\nshow:*) printf 'ActiveState=active\\nNRestarts=0\\nMainPID={}\\n';;\nesac\n",
+        std::process::id()
+    ));
+    let worker = thread::spawn(move || {
+        let mut chats = 0;
+        // An empty connection wakes accept after the helper exits.
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut marker = [0];
+            if stream.peek(&mut marker).unwrap() == 0 {
+                break;
+            }
+            chats += usize::from(serve_handoff_probe(&mut stream, legacy, chat_status));
+        }
+        chats
+    });
+    let output = home.run(false, &["deploy"]);
+    drop(TcpStream::connect(address).unwrap());
+    let chats = worker.join().unwrap();
+    (
+        output,
+        fs::read_to_string(home.0.join("commands")).unwrap(),
+        chats,
+    )
+}
+
+#[test]
+fn handoff_probe_rejects_a_healthy_candidate_whose_chat_returns_502() {
+    let (output, calls, chats) = handoff_probe_case(false, 502);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 502"));
+    assert_eq!(chats, 1);
+    assert!(calls.contains("stop llmux2@b.service"));
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_promotes_pre_pid_build_that_can_serve_chat() {
+    let (output, calls, chats) = handoff_probe_case(true, 200);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, 1);
+    assert!(calls.contains("stop llmux2@a.service"));
 }
 #[test]
 fn cli_help_and_argument_errors_do_not_touch_the_host() {

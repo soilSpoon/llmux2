@@ -34,6 +34,8 @@ struct Fake {
     healthy: bool,
     healthy_pid: u32,
     health_pids: VecDeque<u32>,
+    inference_pids: Vec<String>,
+    inference_errors: VecDeque<Option<&'static str>>,
     fail_start: bool,
     fail_check: bool,
     states: VecDeque<Value>,
@@ -50,6 +52,8 @@ impl Default for Fake {
             healthy: true,
             healthy_pid: 1234,
             health_pids: VecDeque::new(),
+            inference_pids: vec![],
+            inference_errors: VecDeque::new(),
             fail_start: false,
             fail_check: false,
             states: VecDeque::new(),
@@ -105,6 +109,13 @@ impl Runtime for Fake {
         self.health_calls += 1;
         let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
         Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
+    }
+    fn slot_inference(&mut self, _: &str, pid: &str) -> Result<()> {
+        self.inference_pids.push(pid.to_owned());
+        match self.inference_errors.pop_front().flatten() {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
     }
     fn sleep(&mut self, seconds: f64) {
         self.waits.push(seconds);
@@ -308,6 +319,19 @@ fn new_slot_must_answer_again_after_canary() {
         .unwrap_err()
         .to_string()
         .contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn failed_inference_after_canary_keeps_old_slot() {
+    let mut f = Fixture::new();
+    f.ops.runtime.inference_errors = [None, Some("new slot chat probe returned HTTP 502")].into();
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("HTTP 502"));
+    assert_eq!(f.ops.runtime.inference_pids, ["1234", "1234"]);
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
     assert!(!f.called("stop", "a"));
 }

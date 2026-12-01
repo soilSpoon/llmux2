@@ -1,0 +1,251 @@
+use crate::{host::socket_address, probe, scoped_address_parts, Result};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader},
+    net::{IpAddr, SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct Candidate {
+    addr: SocketAddr,
+    proc: PathBuf,
+}
+
+impl Candidate {
+    fn new(listen: &str, pid: &str) -> Result<Self> {
+        let (ip, scope, port) = scoped_address_parts(listen)?;
+        let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
+        let pid: u32 = pid.parse()?;
+        if pid == 0 {
+            return Err("missing candidate PID".into());
+        }
+        Ok(Self {
+            addr: socket_address(ip, port, scope)?,
+            proc: PathBuf::from(format!("/proc/{pid}")),
+        })
+    }
+
+    fn connect(&self) -> io::Result<Option<TcpStream>> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        for _ in 0..60 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(stream) = TcpStream::connect_timeout(&self.addr, remaining) else {
+                return Ok(None);
+            };
+            let local = stream.local_addr()?;
+            let remote = stream.peer_addr()?;
+            // A SYN can complete before accept(2) gives the server an fd.
+            let accept_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+            loop {
+                if let Some(inode) = accepted_inode(&self.proc, remote, local)? {
+                    if owns_socket(&self.proc, &inode)? {
+                        return Ok(Some(stream));
+                    }
+                    break;
+                }
+                if Instant::now() >= accept_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn proc_endpoint(addr: SocketAddr, mapped: bool) -> String {
+    let mut hex = match addr.ip() {
+        IpAddr::V4(ip) if !mapped => format!("{:08X}", u32::from_ne_bytes(ip.octets())),
+        ip => {
+            let ip = match ip {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                IpAddr::V6(ip) => ip,
+            };
+            ip.octets()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
+                .collect()
+        }
+    };
+    use std::fmt::Write;
+    write!(hex, ":{:04X}", addr.port()).unwrap();
+    hex
+}
+
+fn accepted_inode(
+    proc: &Path,
+    server: SocketAddr,
+    client: SocketAddr,
+) -> io::Result<Option<String>> {
+    for (table, mapped) in [("net/tcp", false), ("net/tcp6", true)] {
+        if server.is_ipv6() && !mapped {
+            continue;
+        }
+        let file = match File::open(proc.join(table)) {
+            Err(error) if mapped && server.is_ipv4() && error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
+            result => result?,
+        };
+        let local = proc_endpoint(server, mapped);
+        let peer = proc_endpoint(client, mapped);
+        for line in BufReader::new(file).lines().skip(1) {
+            let line = line?;
+            let mut fields = line.split_whitespace().skip(1);
+            if fields.next() == Some(local.as_str())
+                && fields.next() == Some(peer.as_str())
+                && fields.next() == Some("01")
+            {
+                if let Some(inode) = fields.nth(5).filter(|&inode| inode != "0") {
+                    return Ok(Some(inode.to_owned()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn owns_socket(proc: &Path, inode: &str) -> io::Result<bool> {
+    let socket = format!("socket:[{inode}]");
+    for entry in fs::read_dir(proc.join("fd"))? {
+        match fs::read_link(entry?.path()) {
+            Ok(target) if target == Path::new(&socket) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn draining(response: &probe::Response) -> bool {
+    response.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+pub(super) fn health(listen: &str, pid: &str) -> Result<bool> {
+    let candidate = Candidate::new(listen, pid)?;
+    let Some(stream) = candidate.connect()? else {
+        return Ok(false);
+    };
+    let response = probe::request_on(
+        stream,
+        &candidate.addr.to_string(),
+        "GET",
+        "/healthz",
+        None,
+        None,
+        false,
+        true,
+        Instant::now() + CONNECT_TIMEOUT,
+    );
+    Ok(response.is_ok_and(|r| r.status == 200 && r.body == b"ok" && !draining(&r)))
+}
+
+pub(super) fn inference(root: &Path, listen: &str, pid: &str) -> Result<()> {
+    let key = fs::read_to_string(root.join("client.key"))
+        .map_err(|error| format!("cannot read deploy probe client.key: {error}"))?;
+    let key = key.trim();
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("invalid deploy probe client.key".into());
+    }
+    let candidate = Candidate::new(listen, pid)?;
+    let request = |method, path, body| -> Result<probe::Response> {
+        let stream = candidate
+            .connect()?
+            .ok_or("cannot connect inference probe to new slot")?;
+        let response = probe::request_on(
+            stream,
+            &candidate.addr.to_string(),
+            method,
+            path,
+            Some(key),
+            body,
+            true,
+            true,
+            Instant::now() + Duration::from_secs(30),
+        )?;
+        if response.status != 200 {
+            return Err(format!("new slot {path} probe returned HTTP {}", response.status).into());
+        }
+        if draining(&response) {
+            return Err("new slot began draining during the inference probe".into());
+        }
+        Ok(response)
+    };
+    let catalog: Value = serde_json::from_slice(&request("GET", "/v1/models", None)?.body)?;
+    let model = catalog["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| {
+            let model = entry["id"].as_str()?;
+            (entry["billing"] == "free"
+                && entry["root"].as_str().is_none_or(|root| root == model)
+                && !probe::scarce_claude(model))
+            .then_some(model)
+        })
+        .ok_or("new slot exposes no eligible free model for the deploy probe")?;
+    let body = json!({"model": model, "messages": [{"role":"user","content":probe::PROMPT}],
+        "max_tokens":probe::TOKEN_LIMIT, "stream":false})
+    .to_string();
+    if !probe::usable(
+        "chat",
+        &request("POST", "/v1/chat/completions", Some(&body))?.body,
+    ) {
+        return Err("new slot chat probe returned no completion".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        net::TcpListener,
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    fn accepted_socket_inode_belongs_to_the_server_and_not_another_pid() {
+        let mut other = Command::new("sh")
+            .arg("-c")
+            .arg("read -r line")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let other_proc = PathBuf::from(format!("/proc/{}", other.id()));
+        let this_proc = Path::new("/proc/self");
+        for listen in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(listen).unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, peer) = listener.accept().unwrap();
+            let inode = accepted_inode(this_proc, server.local_addr().unwrap(), peer)
+                .unwrap()
+                .unwrap();
+            assert!(owns_socket(this_proc, &inode).unwrap());
+            assert!(!owns_socket(&other_proc, &inode).unwrap());
+            let client_inode = accepted_inode(this_proc, peer, server.local_addr().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_ne!(inode, client_inode);
+            drop(client);
+        }
+        drop(other.stdin.take());
+        other.wait().unwrap();
+    }
+}

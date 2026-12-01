@@ -33,23 +33,22 @@ Production hosts SHALL NOT require Python or Cargo for deployment or recovery.
 The tools SHALL serialize through the same deployment lock, use private atomic
 file replacement, preserve the source and installed configuration checks,
 observe seven stable unit samples at half-second intervals, and try health up
-to sixty times per probe window. Deployment health SHALL send
-`X-LLMux-Health-Pid` with the observed MainPID and require the same response
-header; the server SHALL only return that header when the requested PID
-matches its own and it is not draining. A healthy response with no matching
-PID SHALL NOT authorize stopping the old slot. After the last probe and before
-stopping the old slot, deployment SHALL verify that the new unit is still
-active, with the same MainPID and zero restarts. Deployment SHALL accept an
-optional `--canary SECONDS` window: after the new slot is stable and healthy,
-both slots SHALL keep running and share the SO_REUSEPORT listener while the
-tool verifies the new unit keeps the same PID with zero restarts for the whole
-window and repeat the PID-specific health check before the old slot stops.
-A canary failure SHALL stop the new slot and
-leave the old slot serving. The health probe SHALL use a
-two-second TCP connect/read timeout and accept only HTTP 200 whose first up-to-three
-decoded body bytes equal exactly `ok`, respecting Content-Length and chunked
-framing. systemctl and configuration checks SHALL have 130- and 120-second
-deadlines respectively.
+to sixty times per health window. Before sending any deployment probe, the
+tool SHALL verify through Linux procfs that the observed MainPID owns the
+server-side accepted socket. It SHALL NOT require a version-specific response
+header. A healthy response SHALL be HTTP 200 with body `ok` and SHALL NOT
+indicate HTTP/1 drain by closing the connection.
+When replacing a live slot, the tool SHALL also use the local probe key for
+authenticated free-only model discovery and a non-streaming chat on one
+eligible model marked free. It SHALL require HTTP 200 with a completion.
+For an optional `--canary SECONDS` window, both slots SHALL keep running
+on the SO_REUSEPORT listener while the tool checks the new unit's PID and
+restarts. Both probes SHALL pass before and after the window.
+After the last probe and before stopping the old slot, the new unit SHALL
+still be active, with the same MainPID and zero restarts. Health shall have
+two-second connect and HTTP deadlines; each authenticated request shall
+have a 30-second HTTP deadline after connection. Systemctl and configuration
+checks SHALL have 130- and 120-second deadlines respectively.
 
 #### Scenario: An existing deployment changes billing class
 
@@ -65,9 +64,17 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 
 #### Scenario: Failed handoff before old-slot stop
 
-WHEN the new slot fails to start, remain stable, or become healthy
+WHEN the new slot fails to start, remain stable, return healthy, or serve
+the authenticated free-only chat probe
 THEN deployment SHALL stop the new slot and leave the old slot unchanged,
 reporting cleanup failures separately.
+
+#### Scenario: Roll back to an older build
+
+WHEN a candidate supports model billing markers and free-only chat probes
+but serves only plain `200 ok` on `/healthz`
+THEN deployment SHALL use the same socket ownership, inference and stability
+checks before promoting it; no PID header or alternate helper is needed.
 
 #### Scenario: Grace on the shared listener
 

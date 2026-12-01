@@ -48,11 +48,8 @@ fn with_shutdown(
             let (parts, body) = response.into_parts();
             let stream = body.into_data_stream().take_until(async move { let _ = cancel.changed().await; });
             let mut response = axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream));
-            if state.load(Ordering::Acquire) {
-                response.headers_mut().remove(crate::HEALTH_PID_HEADER);
-                if http1 {
-                    response.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
-                }
+            if http1 && state.load(Ordering::Acquire) {
+                response.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
             }
             response
         }

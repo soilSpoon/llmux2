@@ -238,12 +238,7 @@ async fn lame_duck_serves_keep_alive_and_new_connections_then_closes_listener() 
     let router = Router::new()
         .route(
             "/healthz",
-            get(|| async {
-                (
-                    [("content-length", "2"), ("x-llmux-health-pid", "1234")],
-                    "ok",
-                )
-            }),
+            get(|| async { ([(http::header::CONTENT_LENGTH, "2")], "ok") }),
         )
         .route(
             "/work",
@@ -271,11 +266,6 @@ async fn lame_duck_serves_keep_alive_and_new_connections_then_closes_listener() 
     ));
     let mut existing =
         tokio::io::BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
-    let mut health =
-        tokio::io::BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
-    let (status, headers, _) = get_on_connection(&mut health, "/healthz").await;
-    assert!(status.contains("200"));
-    assert!(headers.contains("x-llmux-health-pid: 1234\r\n"));
     assert!(get_on_connection(&mut existing, "/work")
         .await
         .0
@@ -295,11 +285,12 @@ async fn lame_duck_serves_keep_alive_and_new_connections_then_closes_listener() 
     assert!(status.contains("200"));
     assert_eq!(body, b"served");
     assert!(headers.contains("connection: close\r\n"));
+    let mut health =
+        tokio::io::BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
     let (status, headers, body) = get_on_connection(&mut health, "/healthz").await;
     assert!(status.contains("200"));
     assert_eq!(body, b"ok");
     assert!(headers.contains("connection: close\r\n"));
-    assert!(!headers.contains("x-llmux-health-pid:"));
     assert!(
         !task.is_finished(),
         "serve must remain alive for the grace period"

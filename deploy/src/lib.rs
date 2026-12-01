@@ -1,6 +1,7 @@
 pub mod alert;
 mod billing;
 mod cli;
+mod handoff;
 mod host;
 
 pub use cli::{main_entry, Tool};
@@ -21,6 +22,7 @@ pub trait Runtime {
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
     fn health(&mut self, listen: &str) -> Result<bool>;
     fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
+    fn slot_inference(&mut self, listen: &str, pid: &str) -> Result<()>;
     fn sleep(&mut self, seconds: f64);
 }
 
@@ -259,6 +261,9 @@ impl<R: Runtime> Deployment<R> {
             }
             let pid = last_pid.unwrap_or_default();
             self.wait_for_slot_health(&listen, &pid)?;
+            if old.is_some() {
+                self.runtime.slot_inference(&listen, &pid)?;
+            }
             let mut canary_left = canary;
             while canary_left > 0.0 {
                 let step = canary_left.min(0.5);
@@ -272,6 +277,7 @@ impl<R: Runtime> Deployment<R> {
             if let Some(old) = old {
                 if canary > 0.0 {
                     self.wait_for_slot_health(&listen, &pid)?;
+                    self.runtime.slot_inference(&listen, &pid)?;
                 }
                 let state = self.runtime.systemctl("show", idle)?;
                 if stable_pid(&state) != Some(pid.as_str()) {
