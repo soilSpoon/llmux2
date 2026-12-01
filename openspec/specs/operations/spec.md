@@ -40,14 +40,17 @@ header. A healthy response SHALL be HTTP 200 with body `ok` and SHALL NOT
 indicate HTTP/1 drain by closing the connection.
 When replacing a live slot, the tool SHALL authenticate model discovery and
 a non-streaming chat with the local probe key or, if its file is absent, the
-first usable candidate `server.client_keys` reference. The default probe
+first usable candidate `server.client_keys` reference. The tool SHALL resolve
+environment key references from the candidate process, not the deploy shell.
+The default probe
 SHALL only send free-only requests and SHALL try up to three canonical free
 models in catalog order, excluding Claude, models with upgrade substitutions,
-and models whose configured `allowed_keys` do not include the probe key.
+models whose configured `allowed_keys` exclude the probe key, and models with
+any free leg at the official Workers AI API.
 Selected models SHALL have disjoint sets of configured free
 upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
 restrict eligibility and set preference order, without bypassing the
-free-only or upstream checks. The tool SHALL log each attempted model,
+free-only, Workers AI exclusion, or upstream checks. The tool SHALL log each attempted model,
 its possible free upstream hosts and outcome, without credentials or
 response bodies. An unsuccessful attempt SHALL advance to the next
 selected model unless the candidate indicates it is draining. An explicit

@@ -3,6 +3,7 @@ use llmux_config::ConfigInventory;
 use llmux_types::Billing;
 use serde_json::{json, Value};
 use std::{
+    cell::OnceCell,
     collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{self, BufRead, BufReader},
@@ -196,22 +197,50 @@ fn upgrade_requests(config: &toml::Value) -> impl Iterator<Item = &str> {
         .filter_map(|upgrade| upgrade.get("request").and_then(toml::Value::as_str))
 }
 
-fn resolve_key_reference(root: &Path, reference: &str) -> Option<String> {
-    let (kind, name) = reference.split_once(':')?;
-    if name.is_empty() {
-        return None;
-    }
-    let mut value = match kind {
-        "file" => fs::read_to_string(root.join(name)).ok()?,
-        "env" => std::env::var(name).ok()?,
-        _ => return None,
-    };
-    value.truncate(value.trim_end_matches(['\r', '\n']).len());
-    valid_key(&value).then_some(value)
+struct KeyReferences<'a> {
+    root: &'a Path,
+    proc: &'a Path,
+    environment: OnceCell<Option<Vec<u8>>>,
 }
 
-fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
-    match fs::read_to_string(root.join("client.key")) {
+impl<'a> KeyReferences<'a> {
+    fn new(root: &'a Path, proc: &'a Path) -> Self {
+        Self {
+            root,
+            proc,
+            environment: OnceCell::new(),
+        }
+    }
+
+    fn resolve(&self, reference: &str) -> std::result::Result<Option<String>, ()> {
+        let Some((kind, name)) = reference
+            .split_once(':')
+            .filter(|(_, name)| !name.is_empty())
+        else {
+            return Ok(None);
+        };
+        let value = match kind {
+            "file" => Some(fs::read_to_string(self.root.join(name)).map_err(|_| ())?),
+            "env" => self
+                .environment
+                .get_or_init(|| fs::read(self.proc.join("environ")).ok())
+                .as_deref()
+                .ok_or(())?
+                .split(|&byte| byte == 0)
+                .find_map(|entry| entry.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .map(str::to_owned),
+            _ => None,
+        };
+        Ok(value.and_then(|mut value| {
+            value.truncate(value.trim_end_matches(['\r', '\n']).len());
+            valid_key(&value).then_some(value)
+        }))
+    }
+}
+
+fn probe_key(keys: &KeyReferences<'_>, config: &[u8]) -> Result<String> {
+    match fs::read_to_string(keys.root.join("client.key")) {
         Ok(value) if valid_key(value.trim()) => return Ok(value.trim().to_owned()),
         Ok(_) => return Err("invalid deploy probe client.key".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -225,12 +254,12 @@ fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
         .into_iter()
         .flatten()
         .filter_map(toml::Value::as_str)
-        .find_map(|reference| resolve_key_reference(root, reference))
+        .find_map(|reference| keys.resolve(reference).ok().flatten())
         .ok_or_else(|| "no usable candidate client key for the deploy probe".into())
 }
 
 fn free_probe_upstreams(
-    root: &Path,
+    keys: &KeyReferences<'_>,
     config: &[u8],
     key: &str,
 ) -> Result<HashMap<String, BTreeSet<String>>> {
@@ -244,11 +273,15 @@ fn free_probe_upstreams(
         .flatten()
         .filter_map(|model| {
             let allowed = model.get("allowed_keys")?.as_array()?;
-            let authorized = allowed
+            let may_authorize = allowed
                 .iter()
                 .filter_map(toml::Value::as_str)
-                .any(|reference| resolve_key_reference(root, reference).as_deref() == Some(key));
-            if authorized {
+                // If the reference cannot be read, leave authorization to the candidate.
+                .any(|reference| match keys.resolve(reference) {
+                    Ok(value) => value.as_deref() == Some(key),
+                    Err(()) => true,
+                });
+            if may_authorize {
                 return None;
             }
             model.get("name")?.as_str()
@@ -273,7 +306,8 @@ fn free_probe_upstreams(
             .filter(|leg| leg.billing == Billing::Free)
             .map(|leg| {
                 let url = url::Url::parse(&leg.base_url).ok()?;
-                Some(url.host_str()?.trim_end_matches('.').to_owned())
+                let host = url.host_str()?.trim_end_matches('.');
+                (host != "api.cloudflare.com").then(|| host.to_owned())
             })
             .collect();
         if let Some(hosts) = hosts.filter(|hosts| !hosts.is_empty()) {
@@ -305,8 +339,9 @@ pub(super) fn inference(
     probes: ProbeModels<'_>,
 ) -> Result<()> {
     let free_only = matches!(probes, ProbeModels::Free(_));
-    let key = probe_key(root, config)?;
     let candidate = Candidate::new(listen, pid)?;
+    let keys = KeyReferences::new(root, &candidate.proc);
+    let key = probe_key(&keys, config)?;
     let addr = candidate.addr.to_string();
     let request =
         |method: &str, path: &str, body: Option<&str>, deadline| -> Result<probe::Response> {
@@ -358,7 +393,7 @@ pub(super) fn inference(
             }
         }
         ProbeModels::Free(pinned) => {
-            let mut routes = free_probe_upstreams(root, config, &key)?;
+            let mut routes = free_probe_upstreams(&keys, config, &key)?;
             let ordered = if pinned.is_empty() {
                 models
             } else {
@@ -380,6 +415,7 @@ pub(super) fn inference(
             }
         }
     }
+    drop(keys);
     if attempts.is_empty() {
         return Err(match probes {
             ProbeModels::Billed(_) => "new slot does not list the selected canonical billed model for the deploy probe key",
@@ -429,6 +465,33 @@ mod tests {
         net::TcpListener,
         process::{Command, Stdio},
     };
+
+    #[test]
+    fn free_probe_matches_the_candidates_environment_not_the_deploy_shells() {
+        const NAME: &str = "LLMUX_SYNTHETIC_CANDIDATE_TEST_KEY";
+        const KEY: &str = "synthetic-candidate-only";
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("read -r line")
+            .env(NAME, KEY)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let config = format!(
+            "[server]\nclient_keys = ['env:{NAME}']\n\
+             [[models]]\nname = 'probe'\nallowed_keys = ['env:{NAME}']\n\
+             [[models.deployments]]\nid = 'leg'\nauth = 'none'\nprovider = 'openai_compat'\n\
+             base_url = 'https://test.example.invalid/v1'\nupstream_model = 'probe'\nbilling = 'free'\n"
+        );
+        let proc = PathBuf::from(format!("/proc/{}", child.id()));
+        let keys = KeyReferences::new(Path::new("."), &proc);
+        let routes = free_probe_upstreams(&keys, config.as_bytes(), KEY).unwrap();
+        let wrong_key_routes = free_probe_upstreams(&keys, config.as_bytes(), "other-key").unwrap();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(routes.contains_key("probe"));
+        assert!(wrong_key_routes.is_empty());
+    }
 
     #[test]
     fn accepted_socket_inode_belongs_to_the_server_and_not_another_pid() {

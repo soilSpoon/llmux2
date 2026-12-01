@@ -340,6 +340,58 @@ fn handoff_probe_does_not_reserve_attempts_or_hosts_for_restricted_models() {
 }
 
 #[test]
+fn handoff_probe_skips_workers_ai_even_when_a_model_has_another_free_leg() {
+    let workers = "https://API.CLOUDFLARE.COM./client/v4/accounts/fake/ai/v1";
+    let mixed_leg = format!(
+        "[[models.deployments]]\nid = 'mixed-workers'\nauth = 'none'\nprovider = 'openai_compat'\n\
+         base_url = '{workers}'\nupstream_model = 'mixed'\nbilling = 'free'\n"
+    );
+    let (output, calls, chats) = handoff_probe_fixture(
+        false,
+        vec![
+            ("workers", (502, "{}")),
+            ("safe", CHAT_OK),
+            ("mixed", CHAT_OK),
+        ],
+        false,
+        "free",
+        &mixed_leg,
+        &[
+            "--probe-free-model",
+            "workers",
+            "--probe-free-model",
+            "mixed",
+            "--probe-free-model",
+            "safe",
+        ],
+        &[("workers", workers, None)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["safe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+
+    let (output, _, chats) = handoff_probe_fixture(
+        false,
+        vec![("workers", CHAT_OK), ("safe", CHAT_OK)],
+        false,
+        "free",
+        "",
+        &[],
+        &[("workers", workers, None)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["safe"]);
+}
+
+#[test]
 fn handoff_probe_uses_only_specified_free_models_in_order() {
     let (output, calls, chats) = handoff_probe_case_options(
         false,
