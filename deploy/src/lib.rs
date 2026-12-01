@@ -218,6 +218,9 @@ impl<R: Runtime> Deployment<R> {
         let candidate = fs::read(config)?;
         if let Some(slot) = old {
             billing::check(&self.root, slot, &candidate, billing_acks)?;
+            if let Some(model) = probe_billed_model {
+                handoff::check_billed_model(&candidate, model)?;
+            }
         } else if !billing_acks.is_empty() {
             return Err("cannot acknowledge billing changes without an active slot".into());
         }

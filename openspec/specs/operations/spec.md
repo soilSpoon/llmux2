@@ -44,8 +44,10 @@ first usable candidate `server.client_keys` reference. The default probe
 SHALL only send free-only requests. Only a 403 with `model_not_allowed` SHALL
 allow it to try another eligible free model. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
-per window to the named canonical billed model. In either mode, the tool
-SHALL require HTTP 200 with nonempty chat message content.
+request per window to the named canonical billed model. The tool SHALL refuse
+to stage a candidate if its selected billed probe model has an upgrade
+substitution. In either mode, the tool SHALL require HTTP 200 with nonempty
+chat message content.
 For an optional `--canary SECONDS` window, both slots SHALL keep running
 on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.

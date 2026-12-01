@@ -72,9 +72,11 @@ nonempty chat content from the model it can use. First install and recovery
 use health only.
 
 For a billed-only configuration, pass `--probe-billed-model MODEL` to
-authorize one potentially billed chat to that exact canonical model per
-probe window. The probe key must have access. With a canary there are two
-probe windows. No eligible model or an unsuccessful probe aborts the handoff.
+authorize one potentially billed chat request to that exact canonical model
+per probe window. The probe key must have access. The tool refuses a selected
+model with an upgrade substitution before starting the candidate. With a
+canary there are two probe windows. No eligible model or an unsuccessful
+probe aborts the handoff.
 The deploy user must be able to inspect the candidate's sockets in procfs.
 
 Before staging either file, the tool compares the candidate with the running

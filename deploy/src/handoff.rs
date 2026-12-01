@@ -168,6 +168,27 @@ fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+fn candidate_toml(config: &[u8]) -> Result<toml::Value> {
+    std::str::from_utf8(config)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or_else(|| "cannot read candidate configuration for the deploy probe".into())
+}
+
+pub(super) fn check_billed_model(config: &[u8], model: &str) -> Result<()> {
+    let config = candidate_toml(config)?;
+    if config
+        .get("model_upgrades")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|upgrade| upgrade.get("request").and_then(toml::Value::as_str) == Some(model))
+    {
+        return Err("billed probe model has a configured model upgrade; choose an exact model without substitution".into());
+    }
+    Ok(())
+}
+
 fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
     match fs::read_to_string(root.join("client.key")) {
         Ok(value) if valid_key(value.trim()) => return Ok(value.trim().to_owned()),
@@ -175,10 +196,7 @@ fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("cannot read deploy probe client.key: {error}").into()),
     }
-    let config: toml::Value = std::str::from_utf8(config)
-        .ok()
-        .and_then(|text| toml::from_str(text).ok())
-        .ok_or("cannot read client key references from candidate configuration")?;
+    let config = candidate_toml(config)?;
     config
         .get("server")
         .and_then(|server| server.get("client_keys"))

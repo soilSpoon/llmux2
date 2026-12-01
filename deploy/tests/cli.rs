@@ -126,7 +126,7 @@ fn serve_handoff_probe(
 }
 
 fn handoff_probe_case(legacy: bool, models: Vec<ModelReply>) -> (Output, String, Vec<String>) {
-    handoff_probe_case_options(legacy, models, false, "free", &[])
+    handoff_probe_case_options(legacy, models, false, "free", "", &[])
 }
 
 fn handoff_probe_case_options(
@@ -134,12 +134,13 @@ fn handoff_probe_case_options(
     models: Vec<ModelReply>,
     use_candidate_key: bool,
     billing: &'static str,
+    config_extra: &str,
     options: &[&str],
 ) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    let toml = format!("[server]\nclient_keys = ['file:other.key']\n[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = '{billing}'\n");
+    let toml = format!("[server]\nclient_keys = ['file:other.key']\n[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = '{billing}'\n{config_extra}");
     for name in ["llmux.toml", "llmux-a.toml"] {
         fs::write(root.join(name), &toml).unwrap();
     }
@@ -244,7 +245,7 @@ fn handoff_probe_skips_models_not_allowed_for_its_key() {
 #[test]
 fn handoff_probe_uses_configured_key_when_default_file_is_missing() {
     let (output, calls, chats) =
-        handoff_probe_case_options(false, vec![("probe", CHAT_OK)], true, "free", &[]);
+        handoff_probe_case_options(false, vec![("probe", CHAT_OK)], true, "free", "", &[]);
     assert!(
         output.status.success(),
         "{}",
@@ -257,7 +258,7 @@ fn handoff_probe_uses_configured_key_when_default_file_is_missing() {
 fn handoff_probe_accepts_a_billed_only_candidate_with_probe_opt_in() {
     let models = vec![("not-selected", CHAT_OK), ("probe", CHAT_OK)];
     let (output, calls, chats) =
-        handoff_probe_case_options(false, models.clone(), false, "billed", &[]);
+        handoff_probe_case_options(false, models.clone(), false, "billed", "", &[]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         chats.is_empty(),
@@ -270,6 +271,7 @@ fn handoff_probe_accepts_a_billed_only_candidate_with_probe_opt_in() {
         models,
         false,
         "billed",
+        "",
         &["--probe-billed-model", "probe"],
     );
     assert!(
@@ -279,6 +281,24 @@ fn handoff_probe_accepts_a_billed_only_candidate_with_probe_opt_in() {
     );
     assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_refuses_a_billed_model_that_can_be_substituted() {
+    let extra = "[[models]]\nname = 'substitute'\n[[models.deployments]]\nid = 'other-leg'\nbilling = 'billed'\n[[model_upgrades]]\nrequest = 'probe'\nsupply = 'substitute'\n";
+    let (output, calls, chats) = handoff_probe_case_options(
+        false,
+        vec![("probe", CHAT_OK), ("substitute", CHAT_OK)],
+        false,
+        "billed",
+        extra,
+        &["--probe-billed-model", "probe"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("model upgrade"));
+    assert!(chats.is_empty());
+    assert!(!calls.contains("start llmux2@b.service"));
+    assert!(!calls.contains("stop llmux2@a.service"));
 }
 
 #[test]
