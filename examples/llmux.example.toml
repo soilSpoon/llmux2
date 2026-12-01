@@ -160,6 +160,33 @@ timeout_ms = 120000
 # upstream_model = "default"
 # timeout_ms = 120000
 
+# Kiro CLI V3 over ACP. Use the installed binary's absolute path and an isolated
+# sandbox home containing that account's Kiro sign-in. `kiro_v3` seeds and
+# verifies `_meta.kiro.modelId` / the `model` config option, so a deployment
+# fails instead of silently using Kiro's default or fallback model. Keep
+# `mcpServers` empty (the bridge does so) and do not enable trusted tools.
+# [[credentials]]
+# id = "kiro"
+# kind = "acp_agent"
+# provider = "acp_agent"
+# command = "/usr/local/bin/kiro-cli"
+# args = ["acp", "--agent-engine=v3"]
+# home = "/var/lib/llmux/kiro-home"
+# cwd = "/var/lib/llmux/kiro-work"
+# turn_timeout_ms = 120000
+# session_mode = "per_request"
+# model_selection = "kiro_v3"
+#
+# [[models]]
+# name = "kiro-sonnet"
+# capabilities = { stream = true }
+#
+# [[models.deployments]]
+# id = "kiro-claude-sonnet-4.5"
+# credential = "kiro"
+# upstream_model = "claude-sonnet-4.5"
+# timeout_ms = 120000
+
 # A daily internal-spend guard for an account allowance this gateway shares
 # with outside traffic (for example a Morph Ultra key also sold directly).
 # Every `poll_interval_secs` the guard reads today's per-model account usage

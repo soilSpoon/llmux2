@@ -21,6 +21,20 @@ pub enum AcpSessionMode {
     Persistent,
 }
 
+/// How the bridge asks the agent to use the deployment's exact upstream model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AcpModelSelection {
+    /// Put `model` at the top level of `session/new`, the behavior existing
+    /// ACP agent integrations already consume.
+    #[default]
+    TopLevel,
+    /// Kiro CLI V3: seed `_meta.kiro.modelId` on `session/new`, then use the
+    /// advertised `model` session config option when confirmation is needed.
+    /// The turn fails unless the reported current model is exactly the one
+    /// requested; the CLI default is never accepted as a substitute.
+    KiroV3,
+}
+
 /// The process one `acp_agent` credential spawns. Holds no secrets in its
 /// fields' names; `env` values may carry them, so the spec is never logged.
 #[derive(Clone)]
@@ -46,6 +60,7 @@ pub struct AcpAgentSpec {
     /// `authMethods` require it before `session/new`; a cached sign-in makes
     /// the call a silent token refresh, an absent one fails the spawn.
     pub auth_method: Option<String>,
+    pub model_selection: AcpModelSelection,
 }
 
 impl AcpAgentSpec {

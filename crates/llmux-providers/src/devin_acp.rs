@@ -12,9 +12,9 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use llmux_types::{
-    header_request_id, parse_devin_models, provider, AuthMaterial, BuildError, Deployment,
-    DevinModel, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter, ProviderKind,
-    SseEvent, Support, UpstreamError,
+    header_request_id, parse_devin_models, provider, AcpModelSelection, AuthMaterial, BuildError,
+    Deployment, DevinModel, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
+    ProviderKind, SseEvent, Support, UpstreamError,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -346,7 +346,10 @@ impl Session {
     ) -> Result<(String, Option<Value>), UpstreamError> {
         let cwd = config.home.to_string_lossy().into_owned();
         self.inner.handshake(None).await?;
-        let result = self.inner.chat_turn(&cwd, model, prompt).await;
+        let result = self
+            .inner
+            .chat_turn(&cwd, model, prompt, AcpModelSelection::TopLevel)
+            .await;
         self.inner.kill();
         let (text, usage) = result?;
         Ok((strip_summary(&text).to_owned(), usage))
