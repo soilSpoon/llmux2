@@ -370,11 +370,14 @@ pub(crate) fn labelled_turns(messages: &[Value]) -> Vec<(String, String)> {
 /// Reads the current value of the standard `model` session config option
 /// from a `session/new` or `session/set_config_option` response.
 fn current_model_config(response: &Value) -> Option<&str> {
-    response["configOptions"].as_array()?.iter().find_map(|option| {
-        (option["configId"] == "model")
-            .then(|| option["currentValue"].as_str())
-            .flatten()
-    })
+    response["configOptions"]
+        .as_array()?
+        .iter()
+        .find_map(|option| {
+            (option["configId"] == "model")
+                .then(|| option["currentValue"].as_str())
+                .flatten()
+        })
 }
 
 /// One JSON-RPC conversation with a spawned agent CLI. Speaks ACP: newline-

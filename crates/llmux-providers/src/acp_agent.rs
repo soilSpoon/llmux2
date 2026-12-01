@@ -115,7 +115,9 @@ impl AcpAgent {
                 AcpSessionMode::PerRequest => {
                     let mut session = spawn_ready(spec).await?;
                     session.set_chunks(chunks);
-                    let out = session.chat_turn(&cwd, model, prompt, spec.model_selection).await;
+                    let out = session
+                        .chat_turn(&cwd, model, prompt, spec.model_selection)
+                        .await;
                     session.kill();
                     out
                 }
@@ -143,7 +145,10 @@ impl AcpAgent {
                         None => spawn_ready(spec).await?,
                     };
                     session.set_chunks(chunks);
-                    match session.chat_turn(&cwd, model, prompt, spec.model_selection).await {
+                    match session
+                        .chat_turn(&cwd, model, prompt, spec.model_selection)
+                        .await
+                    {
                         Ok(out) => {
                             // The stream sender must be dropped before caching:
                             // a session cached with a live sender holds the
@@ -662,9 +667,18 @@ done
             assert_eq!(out["choices"][0]["message"]["content"], "selected");
             let log =
                 std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
-            let new_line = log.lines().find(|line| line.contains("session/new")).unwrap();
-            assert!(new_line.contains(r#""modelId":"claude-sonnet-4.5""#), "{new_line}");
-            assert!(!new_line.contains(r#""model":"claude-sonnet-4.5""#), "{new_line}");
+            let new_line = log
+                .lines()
+                .find(|line| line.contains("session/new"))
+                .unwrap();
+            assert!(
+                new_line.contains(r#""modelId":"claude-sonnet-4.5""#),
+                "{new_line}"
+            );
+            assert!(
+                !new_line.contains(r#""model":"claude-sonnet-4.5""#),
+                "{new_line}"
+            );
             let order = |m: &str| log.find(m).unwrap_or_else(|| panic!("{m} in {log}"));
             assert!(
                 order("session/new") < order("session/set_config_option")

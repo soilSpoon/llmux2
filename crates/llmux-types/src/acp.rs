@@ -21,7 +21,6 @@ pub enum AcpSessionMode {
     Persistent,
 }
 
-
 /// How the bridge asks the agent to use the deployment's exact upstream model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AcpModelSelection {

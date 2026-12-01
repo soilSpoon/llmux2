@@ -1152,15 +1152,14 @@ impl RawConfig {
                             }
                         })
                         .transpose()?;
-                    let model_selection = match model_selection.as_deref().unwrap_or("top_level") {
-                        "top_level" => llmux_types::AcpModelSelection::TopLevel,
-                        "kiro_v3" => llmux_types::AcpModelSelection::KiroV3,
-                        _ => {
-                            return Err(invalid(
+                    let model_selection =
+                        match model_selection.as_deref().unwrap_or("top_level") {
+                            "top_level" => llmux_types::AcpModelSelection::TopLevel,
+                            "kiro_v3" => llmux_types::AcpModelSelection::KiroV3,
+                            _ => return Err(invalid(
                                 "acp_agent model_selection must be \"top_level\" or \"kiro_v3\"",
-                            ))
-                        }
-                    };
+                            )),
+                        };
                     acp_agents.insert(
                         id,
                         AcpAgentSpec {
