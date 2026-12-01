@@ -64,6 +64,17 @@ must also succeed, but cannot identify the new slot under SO_REUSEPORT: the old
 slot might answer it. Only after both checks does deployment stop/drain the old
 slot and record/enable the new one for boot.
 
+Before staging either file, the tool compares the candidate with the running
+slot's TOML by deployment ID. Changing the billing class of an existing leg
+blocks deployment and lists the transitions. After reviewing them, rerun with
+one `--ack-billing-change LEG:FROM:TO` per change (for example,
+`--ack-billing-change workers-20b:free:billed`). The acknowledgments must
+match the transitions in that run. Missing `billing` means `billed`;
+`owned_subscription` is a distinct class. New and removed IDs do not count as
+changes. An unreadable or invalid billing baseline blocks deployment even with
+acknowledgments. With no running slot, first install and recovery have no live
+baseline to compare.
+
 Pass `--canary SECONDS` to hold the handoff: after the new slot is stable and
 healthy, both slots keep running and the kernel splits new connections between
 them over the shared SO_REUSEPORT listener (roughly half reach the new build).

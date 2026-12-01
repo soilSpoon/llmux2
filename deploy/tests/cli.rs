@@ -220,7 +220,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) touch_marker=yes; echo \"$touch_marker\" > \"$HOME/started\"; exit 4;;\nesac\n");
+    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) : > \"$HOME/started\"; exit 4;;\nesac\n");
     executable(
         &root.join("bin/llmux-server"),
         "#!/bin/sh\necho 127.0.0.1:8080\n",
@@ -238,6 +238,12 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
             "deploy",
             "--ack-billing-change=first:billed:free",
             "--ack-billing-change=second:billed:free",
+        ],
+        vec![
+            "deploy",
+            "--ack-billing-change=first:free:billed",
+            "--ack-billing-change=second:billed:free",
+            "--ack-billing-change=removed:free:billed",
         ],
     ] {
         let output = home.run(false, &args);

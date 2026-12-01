@@ -44,6 +44,18 @@ decoded body bytes equal exactly `ok`, respecting Content-Length and chunked
 framing. systemctl and configuration checks SHALL have 130- and 120-second
 deadlines respectively.
 
+#### Scenario: An existing deployment changes billing class
+
+WHEN exactly one slot is active and an existing deployment ID changes billing
+class between that slot's TOML and the candidate
+THEN the tool SHALL report the ID and both classes and refuse to stage or start
+the new slot unless every transition is explicitly acknowledged with a matching
+`--ack-billing-change LEG:FROM:TO` and no stale acknowledgments are supplied.
+An omitted billing class SHALL mean `billed`, `owned_subscription` SHALL be
+distinct, and additions and removals SHALL not count as flips. If the tool
+cannot read the active slot's billing classes, it SHALL refuse to stage the
+candidate. With no active slot, deployment SHALL not require a billing baseline.
+
 #### Scenario: Failed handoff before old-slot stop
 
 WHEN the new slot fails to start, remain stable, or become healthy

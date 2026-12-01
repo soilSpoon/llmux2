@@ -132,10 +132,10 @@ impl Fixture {
         }
     }
     fn deploy(&mut self) -> Result<String> {
-        self.ops.deploy(&self.binary, &self.config, 0.0)
+        self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
-        self.ops.deploy(&self.binary, &self.config, seconds)
+        self.ops.deploy(&self.binary, &self.config, seconds, &[])
     }
     fn called(&self, action: &str, slot: &str) -> bool {
         self.ops
@@ -207,10 +207,12 @@ fn billing_guard_rejects_flips_before_staging_against_the_running_slot() {
             error.contains(&format!("test-leg: {transition}")),
             "{error}"
         );
-        assert_eq!(
-            f.ops.runtime.calls,
-            [vec!["is-active", "a"], vec!["is-active", "b"]]
-        );
+        assert!(f
+            .ops
+            .runtime
+            .calls
+            .iter()
+            .all(|call| matches!(call[0].as_str(), "check" | "is-active")));
         assert_eq!(
             fs::read(f.temp.0.join("bin/llmux-server-a")).unwrap(),
             b"rollback binary"
