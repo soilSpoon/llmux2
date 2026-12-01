@@ -472,11 +472,17 @@ mod tests {
         const KEY: &str = "synthetic-candidate-only";
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("read -r line")
+            .arg("printf 'ready\\n'; read -r line")
             .env(NAME, KEY)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
         let config = format!(
             "[server]\nclient_keys = ['env:{NAME}']\n\
              [[models]]\nname = 'probe'\nallowed_keys = ['env:{NAME}']\n\
