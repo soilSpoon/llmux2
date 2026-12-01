@@ -137,19 +137,58 @@ fn handoff_probe_case_options(
     config_extra: &str,
     options: &[&str],
 ) -> (Output, String, Vec<String>) {
+    handoff_probe_fixture(
+        legacy,
+        models,
+        use_candidate_key,
+        billing,
+        config_extra,
+        options,
+        &[],
+    )
+}
+
+fn handoff_probe_fixture(
+    legacy: bool,
+    models: Vec<ModelReply>,
+    use_candidate_key: bool,
+    billing: &'static str,
+    config_extra: &str,
+    options: &[&str],
+    routes: &[(&str, &str, Option<&str>)],
+) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    let toml = format!("[server]\nclient_keys = ['file:other.key']\n[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = '{billing}'\n{config_extra}");
-    for name in ["llmux.toml", "llmux-a.toml"] {
-        fs::write(root.join(name), &toml).unwrap();
-    }
     let (key_file, key) = if use_candidate_key {
         ("other.key", "synthetic-candidate-key")
     } else {
         ("client.key", "synthetic-test-key")
     };
+    let mut toml = format!("[server]\nclient_keys = ['file:{key_file}', 'file:restricted.key']\n");
     fs::write(root.join(key_file), format!("{key}\n")).unwrap();
+    fs::write(root.join("key-copy"), format!("{key}\r\n")).unwrap();
+    fs::write(root.join("restricted.key"), "synthetic-restricted-key\n").unwrap();
+    for (model, _) in &models {
+        let route = routes.iter().find(|(id, _, _)| id == model);
+        let upstream = route.map_or_else(
+            || format!("https://{model}.example.invalid/v1"),
+            |(_, url, _)| (*url).into(),
+        );
+        toml.push_str(&format!("[[models]]\nname = '{model}'\n"));
+        if let Some((_, _, Some(reference))) = route {
+            toml.push_str(&format!("allowed_keys = ['{reference}']\n"));
+        }
+        toml.push_str(&format!(
+            "[[models.deployments]]\nid = '{model}-leg'\n\
+             auth = 'none'\nprovider = 'openai_compat'\nbase_url = '{upstream}'\n\
+             upstream_model = '{model}'\nbilling = '{billing}'\n",
+        ));
+    }
+    toml.push_str(config_extra);
+    for name in ["llmux.toml", "llmux-a.toml"] {
+        fs::write(root.join(name), &toml).unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -196,13 +235,189 @@ fn handoff_probe_case_options(
 
 #[test]
 fn handoff_probe_rejects_a_healthy_candidate_whose_chat_returns_502() {
-    let (output, calls, chats) =
-        handoff_probe_case(false, vec![("probe", (502, "{}")), ("second", CHAT_OK)]);
+    // No second model is available, so a 502 must leave the old slot serving.
+    let (output, calls, chats) = handoff_probe_case(false, vec![("probe", (502, "{}"))]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 502"));
     assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@b.service"));
     assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_tries_another_independent_free_upstream_after_502() {
+    let (output, calls, chats) = handoff_probe_fixture(
+        false,
+        vec![
+            ("probe", (502, "{}")),
+            ("same-host", CHAT_OK),
+            ("second", CHAT_OK),
+        ],
+        false,
+        "free",
+        "",
+        &[],
+        &[
+            ("probe", "https://SHARED.example.invalid/v1", None),
+            ("same-host", "https://shared.example.invalid/other", None),
+        ],
+    );
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert_eq!(chats, ["probe", "second"]);
+    assert!(log
+        .lines()
+        .any(|l| l.contains("probe") && l.contains("HTTP 502")));
+    assert!(log
+        .lines()
+        .any(|l| l.contains("second") && l.contains("HTTP 200")));
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_aborts_after_three_failed_free_chats() {
+    let (output, calls, chats) = handoff_probe_case(
+        false,
+        vec![
+            ("probe", (502, "secret-upstream-test-message")),
+            ("second", (503, "{}")),
+            ("third", (200, r#"{"choices":[{}]}"#)),
+            ("fourth", CHAT_OK),
+        ],
+    );
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(chats, ["probe", "second", "third"]);
+    assert!(log.contains("HTTP 502") && log.contains("HTTP 503") && log.contains("no completion"));
+    assert!(!log.contains("secret-upstream-test-message"));
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_does_not_reserve_attempts_or_hosts_for_restricted_models() {
+    let denied = (403, r#"{"error":{"code":"model_not_allowed"}}"#);
+    let (output, calls, chats) = handoff_probe_fixture(
+        false,
+        vec![
+            ("restricted", denied),
+            ("restricted-two", denied),
+            ("restricted-three", denied),
+            ("probe", CHAT_OK),
+        ],
+        true,
+        "free",
+        "",
+        &[],
+        &[
+            (
+                "restricted",
+                "https://shared.example.invalid/v1",
+                Some("file:restricted.key"),
+            ),
+            (
+                "restricted-two",
+                "https://other.example.invalid/v1",
+                Some("file:restricted.key"),
+            ),
+            (
+                "restricted-three",
+                "https://third.example.invalid/v1",
+                Some("file:restricted.key"),
+            ),
+            (
+                "probe",
+                "https://shared.example.invalid/v1",
+                Some("file:key-copy"),
+            ),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["probe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_skips_workers_ai_even_when_a_model_has_another_free_leg() {
+    let workers = "https://API.CLOUDFLARE.COM./client/v4/accounts/fake/ai/v1";
+    let mixed_leg = format!(
+        "[[models.deployments]]\nid = 'mixed-workers'\nauth = 'none'\nprovider = 'openai_compat'\n\
+         base_url = '{workers}'\nupstream_model = 'mixed'\nbilling = 'free'\n"
+    );
+    let (output, calls, chats) = handoff_probe_fixture(
+        false,
+        vec![
+            ("workers", (502, "{}")),
+            ("safe", CHAT_OK),
+            ("mixed", CHAT_OK),
+        ],
+        false,
+        "free",
+        &mixed_leg,
+        &[
+            "--probe-free-model",
+            "workers",
+            "--probe-free-model",
+            "mixed",
+            "--probe-free-model",
+            "safe",
+        ],
+        &[("workers", workers, None)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["safe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+
+    let (output, _, chats) = handoff_probe_fixture(
+        false,
+        vec![("workers", CHAT_OK), ("safe", CHAT_OK)],
+        false,
+        "free",
+        "",
+        &[],
+        &[("workers", workers, None)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["safe"]);
+}
+
+#[test]
+fn handoff_probe_uses_only_specified_free_models_in_order() {
+    let (output, calls, chats) = handoff_probe_case_options(
+        false,
+        vec![
+            ("unlisted", CHAT_OK),
+            ("second", CHAT_OK),
+            ("first", (502, "{}")),
+        ],
+        false,
+        "free",
+        "",
+        &[
+            "--probe-free-model",
+            "first",
+            "--probe-free-model",
+            "second",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["first", "second"]);
+    assert!(calls.contains("stop llmux2@a.service"));
 }
 
 #[test]
@@ -285,7 +500,7 @@ fn handoff_probe_accepts_a_billed_only_candidate_with_probe_opt_in() {
 
 #[test]
 fn handoff_probe_refuses_a_billed_model_that_can_be_substituted() {
-    let extra = "[[models]]\nname = 'substitute'\n[[models.deployments]]\nid = 'other-leg'\nbilling = 'billed'\n[[model_upgrades]]\nrequest = 'probe'\nsupply = 'substitute'\n";
+    let extra = "[[model_upgrades]]\nrequest = 'probe'\nsupply = 'substitute'\n";
     let (output, calls, chats) = handoff_probe_case_options(
         false,
         vec![("probe", CHAT_OK), ("substitute", CHAT_OK)],

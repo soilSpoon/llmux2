@@ -40,9 +40,20 @@ header. A healthy response SHALL be HTTP 200 with body `ok` and SHALL NOT
 indicate HTTP/1 drain by closing the connection.
 When replacing a live slot, the tool SHALL authenticate model discovery and
 a non-streaming chat with the local probe key or, if its file is absent, the
-first usable candidate `server.client_keys` reference. The default probe
-SHALL only send free-only requests. Only a 403 with `model_not_allowed` SHALL
-allow it to try another eligible free model. An explicit
+first usable candidate `server.client_keys` reference. The tool SHALL resolve
+environment key references from the candidate process, not the deploy shell.
+The default probe
+SHALL only send free-only requests and SHALL try up to three canonical free
+models in catalog order, excluding Claude, models with upgrade substitutions,
+models whose configured `allowed_keys` exclude the probe key, and models with
+any free leg at the official Workers AI API.
+Selected models SHALL have disjoint sets of configured free
+upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
+restrict eligibility and set preference order, without bypassing the
+free-only, Workers AI exclusion, or upstream checks. The tool SHALL log each attempted model,
+its possible free upstream hosts and outcome, without credentials or
+response bodies. An unsuccessful attempt SHALL advance to the next
+selected model unless the candidate indicates it is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
 request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
@@ -53,8 +64,8 @@ on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.
 After the last probe and before stopping the old slot, the new unit SHALL
 still be active, with the same MainPID and zero restarts. Health shall have
-two-second connect and HTTP deadlines. Model discovery and chat SHALL each
-have a 30-second deadline, shared across all attempts for chat. Systemctl and
+two-second connect and HTTP deadlines. Model discovery and each chat attempt
+SHALL have a separate 30-second deadline. Systemctl and
 configuration checks SHALL have 130- and 120-second deadlines respectively.
 
 #### Scenario: An existing deployment changes billing class
@@ -75,6 +86,13 @@ WHEN the new slot fails to start, remain stable, return healthy, or serve
 the authenticated chat probe
 THEN deployment SHALL stop the new slot and leave the old slot unchanged,
 reporting cleanup failures separately.
+
+#### Scenario: A free upstream fails the readiness chat
+
+WHEN a readiness chat fails and another selected model has disjoint configured
+free upstreams
+THEN the tool SHALL log the failure and try that model before refusing to
+promote the slot, without exceeding three attempts per probe window.
 
 #### Scenario: Roll back to an older build
 
