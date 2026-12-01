@@ -81,7 +81,11 @@ credential = "raon"
 base_url = "{}/v1"
 upstream_model = "raon-1-mini"
 "#,
-        if stream { "capabilities = { stream = true }" } else { "" },
+        if stream {
+            "capabilities = { stream = true }"
+        } else {
+            ""
+        },
         upstream
     )
 }
