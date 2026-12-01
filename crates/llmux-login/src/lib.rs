@@ -10,7 +10,11 @@ use axum::{
     Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{
+    decode, decode_header,
+    jwk::{AlgorithmParameters, JwkSet},
+    Algorithm, DecodingKey, Validation,
+};
 use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -573,7 +577,24 @@ async fn validate_identity(
     let key = jwks
         .find(header.kid.as_deref().ok_or(Error::IdToken)?)
         .ok_or(Error::IdToken)?;
-    let key = DecodingKey::from_jwk(key).map_err(|_| Error::IdToken)?;
+    let key = if let AlgorithmParameters::RSA(params) = &key.algorithm {
+        let modulus = URL_SAFE_NO_PAD
+            .decode(&params.n)
+            .map_err(|_| Error::IdToken)?;
+        let Some(&first) = modulus.first().filter(|&&byte| byte != 0) else {
+            return Err(Error::IdToken);
+        };
+        let bits = modulus.len() * 8 - first.leading_zeros() as usize;
+        if !(2048..=8192).contains(&bits) {
+            return Err(Error::IdToken);
+        }
+        let exponent = URL_SAFE_NO_PAD
+            .decode(&params.e)
+            .map_err(|_| Error::IdToken)?;
+        DecodingKey::from_rsa_raw_components(&modulus, &exponent)
+    } else {
+        DecodingKey::from_jwk(key).map_err(|_| Error::IdToken)?
+    };
     let mut validation = Validation::new(flow.id_token_alg);
     validation.set_audience(&[client]);
     validation.set_issuer(&[issuer]);
