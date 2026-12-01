@@ -65,6 +65,12 @@ pub struct Observation {
     pub done_seen: bool,
     pub malformed_stream: bool,
     pub response_model: Option<String>,
+    /// True when any usage frame was malformed, even if a later frame was valid.
+    pub malformed_usage: bool,
+    /// True when any usage frame contradicted free zero-cost usage.
+    pub cost_concern: bool,
+    /// True when any model field contradicted the requested model.
+    pub model_mismatch: bool,
     pub total_timeout: bool,
     pub idle_timeout: bool,
     pub transport_failure: bool,
@@ -112,6 +118,13 @@ pub fn classify(observation: &Observation) -> TerminalClass {
     if observation.malformed_stream {
         return TerminalClass::MalformedStreamSyntax;
     }
+    // Contradictory facts are affirmative evidence and survive later frames.
+    if observation.malformed_usage {
+        return TerminalClass::MalformedUsage;
+    }
+    if observation.cost_concern {
+        return TerminalClass::CostConcern;
+    }
     let Some(usage) = observation.usage.as_ref() else {
         return TerminalClass::HttpSuccessMissingUsage;
     };
@@ -120,10 +133,13 @@ pub fn classify(observation: &Observation) -> TerminalClass {
         UsageFacts::CostConcern => return TerminalClass::CostConcern,
         UsageFacts::Free => {}
     }
-    if let Some(model) = observation.response_model.as_deref() {
-        if !names_the_probe_model(model) {
-            return TerminalClass::AuthenticityConcern;
-        }
+    if observation.model_mismatch
+        || observation
+            .response_model
+            .as_deref()
+            .is_some_and(|model| !names_the_probe_model(model))
+    {
+        return TerminalClass::AuthenticityConcern;
     }
     if !observation.done_seen {
         return TerminalClass::MissingDone;
@@ -156,6 +172,25 @@ enum UsageFacts {
     Free,
     Malformed,
     CostConcern,
+}
+
+/// Record a model field without erasing an earlier contradiction.
+pub fn record_model(observation: &mut Observation, model: &str) {
+    if !names_the_probe_model(model) {
+        observation.model_mismatch = true;
+    }
+    observation.response_model = Some(model.to_owned());
+}
+
+/// Record the latest usage frame while retaining malformed and cost facts
+/// from every earlier usage frame.
+pub fn record_usage(observation: &mut Observation, usage: Value) {
+    match usage_facts(&usage) {
+        UsageFacts::Malformed => observation.malformed_usage = true,
+        UsageFacts::CostConcern => observation.cost_concern = true,
+        UsageFacts::Free => {}
+    }
+    observation.usage = Some(usage);
 }
 
 fn usage_facts(usage: &Value) -> UsageFacts {

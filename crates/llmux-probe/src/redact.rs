@@ -51,14 +51,44 @@ fn redact_body(value: &mut Value) {
 /// Replace every supplied secret and every credential-shaped token, then bound
 /// the excerpt so a provider cannot grow the record.
 pub fn redact_text(raw: &str, secrets: &[(&str, &str)]) -> String {
+    redact_string(raw, secrets)
+        .chars()
+        .take(EXCERPT_MAX_CHARS)
+        .collect()
+}
+
+/// Redact every string key and string value in structured evidence without
+/// applying the excerpt length cap. Numeric cost facts remain numeric.
+pub fn redact_json(value: &mut Value, secrets: &[(&str, &str)]) {
+    match value {
+        Value::String(text) => *text = redact_string(text, secrets),
+        Value::Array(items) => {
+            for item in items {
+                redact_json(item, secrets);
+            }
+        }
+        Value::Object(object) => {
+            let entries = std::mem::take(object)
+                .into_iter()
+                .map(|(key, mut item)| {
+                    redact_json(&mut item, secrets);
+                    (redact_string(&key, secrets), item)
+                })
+                .collect();
+            *object = entries;
+        }
+        _ => {}
+    }
+}
+
+fn redact_string(raw: &str, secrets: &[(&str, &str)]) -> String {
     let mut text = raw.to_owned();
     for (secret, placeholder) in secrets {
         if !secret.is_empty() {
             text = text.replace(secret, placeholder);
         }
     }
-    let text = scrub_tokens(&text);
-    text.chars().take(EXCERPT_MAX_CHARS).collect()
+    scrub_tokens(&text)
 }
 
 fn scrub_tokens(text: &str) -> String {

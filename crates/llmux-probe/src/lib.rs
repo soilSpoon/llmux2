@@ -30,12 +30,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use classify::{classify, Observation, TerminalClass};
+pub use classify::{classify, record_model, record_usage, Observation, TerminalClass};
 pub use evidence::{
     EndpointEvidence, Evidence, HttpEvidence, LimitEvidence, RequestEvidence, ResponseEvidence,
     TimingEvidence, EVIDENCE_SCHEMA,
 };
-pub use redact::{canonical_redacted_body, redact_text, sha256_hex};
+pub use redact::{canonical_redacted_body, redact_json, redact_text, sha256_hex};
 
 /// Design v8 §6.2 item 5.
 pub const CAPTURE_CAP_BYTES: usize = 65_536;
@@ -295,16 +295,10 @@ pub async fn run_probe(config: &ProbeConfig, mode: Mode) -> Evidence {
     let client = Client::builder(TokioExecutor::new()).build(connector);
     let upstream = Request::from_parts(parts, Full::new(body));
 
-    let exchange = async move {
-        let response = match client.request(upstream).await {
-            Ok(response) => response,
-            Err(_) => return Capture::transport(),
-        };
-        read_response(config, response, started).await
-    };
-    let capture = match tokio::time::timeout(config.total_timeout, exchange).await {
-        Ok(capture) => capture,
+    let capture = match tokio::time::timeout(config.total_timeout, client.request(upstream)).await {
         Err(_) => Capture::total_timeout(),
+        Ok(Err(_)) => Capture::transport(),
+        Ok(Ok(response)) => read_response(config, response, started).await,
     };
 
     let class = classify(&capture.observation);
@@ -399,7 +393,8 @@ async fn read_response(
     capture.observation.http_status = Some(status.as_u16());
     capture.observation.http_version = Some(version.clone());
     capture.observation.content_type = content_type.clone();
-    capture.request_id = llmux_types::header_request_id(&headers).map(|id| id.to_string());
+    capture.request_id =
+        llmux_types::header_request_id(&headers).map(|id| redact_text(id.as_ref(), &secrets));
     capture.http = Some(HttpEvidence {
         status: status.as_u16(),
         version,
@@ -407,32 +402,55 @@ async fn read_response(
         selected_headers: selected_headers(&headers, &secrets),
     });
 
-    let raw = read_body(response.into_body(), config.idle_timeout, &mut capture).await;
+    let sse = status.is_success() && is_event_stream(content_type.as_deref());
+    let deadline = started + config.total_timeout;
+    let raw = read_body(
+        response.into_body(),
+        config.idle_timeout,
+        deadline,
+        &mut capture,
+        &secrets,
+        sse,
+    )
+    .await;
     let text = String::from_utf8_lossy(&raw);
     capture.excerpt = redact_text(&text, &secrets);
 
     if !status.is_success() {
         capture.error_body = Some(redact_text(&text, &secrets));
-        return capture;
     }
-    if !is_event_stream(content_type.as_deref()) {
-        return capture;
-    }
-    parse_sse(&text, &mut capture, &secrets);
     capture
 }
 
-async fn read_body(mut body: Incoming, idle: Duration, capture: &mut Capture) -> Vec<u8> {
+async fn read_body(
+    mut body: Incoming,
+    idle: Duration,
+    deadline: Instant,
+    capture: &mut Capture,
+    secrets: &[(&str, &str)],
+    sse: bool,
+) -> Vec<u8> {
     let mut raw = Vec::new();
-    loop {
+    let mut parser = sse.then(SseParser::default);
+    let mut terminal = false;
+    'read: loop {
         if raw.len() >= CAPTURE_CAP_BYTES {
             capture.capture_truncated = true;
             capture.observation.capture_truncated = true;
             break;
         }
-        match tokio::time::timeout(idle, body.frame()).await {
+        let total_remaining = deadline.saturating_duration_since(Instant::now());
+        if total_remaining.is_zero() {
+            capture.observation.total_timeout = true;
+            break;
+        }
+        match tokio::time::timeout(idle.min(total_remaining), body.frame()).await {
             Err(_) => {
-                capture.observation.idle_timeout = true;
+                if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    capture.observation.total_timeout = true;
+                } else {
+                    capture.observation.idle_timeout = true;
+                }
                 break;
             }
             Ok(None) => break,
@@ -452,9 +470,28 @@ async fn read_body(mut body: Incoming, idle: Duration, capture: &mut Capture) ->
                     break;
                 }
                 raw.extend_from_slice(&data);
-                if String::from_utf8_lossy(&raw).contains("data: [DONE]") {
-                    break;
+                if let Some(parser) = parser.as_mut() {
+                    let events = match parser.push(&data) {
+                        Ok(events) => events,
+                        Err(()) => {
+                            capture.observation.malformed_stream = true;
+                            break 'read;
+                        }
+                    };
+                    for event in events {
+                        if process_event(event, capture, secrets) {
+                            terminal = true;
+                            break 'read;
+                        }
+                    }
                 }
+            }
+        }
+    }
+    if sse && !terminal {
+        if let Some(parser) = parser.as_ref() {
+            if !parser.at_clean_eof() {
+                capture.observation.malformed_stream = true;
             }
         }
     }
@@ -462,59 +499,115 @@ async fn read_body(mut body: Incoming, idle: Duration, capture: &mut Capture) ->
     raw
 }
 
-fn parse_sse(text: &str, capture: &mut Capture, secrets: &[(&str, &str)]) {
-    let mut rest = text;
-    while let Some((frame, consumed)) = next_frame(rest) {
-        rest = &rest[consumed..];
-        if process_frame(frame, capture, secrets) {
-            return;
+#[derive(Default)]
+struct SseParser {
+    pending: Vec<u8>,
+    line: Vec<u8>,
+    data: Option<String>,
+    event: Option<String>,
+    skip_lf: bool,
+    first_line: bool,
+}
+
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+impl SseParser {
+    /// Feed one transport chunk. LF, CRLF, and CR all terminate lines; events
+    /// are emitted only on a blank line, never by a substring in the body.
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ()> {
+        self.pending.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        let mut pos = 0;
+        while pos < self.pending.len() {
+            if self.skip_lf {
+                if self.pending[pos] == b'\n' {
+                    pos += 1;
+                }
+                self.skip_lf = false;
+                if pos >= self.pending.len() {
+                    break;
+                }
+            }
+            let Some(offset) = self.pending[pos..]
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+            else {
+                break;
+            };
+            let end = pos + offset;
+            self.line.extend_from_slice(&self.pending[pos..end]);
+            let delimiter = self.pending[end];
+            pos = end + 1;
+            if delimiter == b'\r' {
+                if pos < self.pending.len() && self.pending[pos] == b'\n' {
+                    pos += 1;
+                } else if pos == self.pending.len() {
+                    self.skip_lf = true;
+                }
+            }
+            if let Some(event) = self.finish_line()? {
+                events.push(event);
+            }
         }
+        self.pending.drain(..pos);
+        Ok(events)
     }
-    let tail = rest.trim();
-    if !tail.is_empty() {
-        process_frame(tail, capture, secrets);
+
+    fn finish_line(&mut self) -> Result<Option<SseEvent>, ()> {
+        let mut line = std::str::from_utf8(&self.line).map_err(|_| ())?.to_owned();
+        self.line.clear();
+        if !self.first_line {
+            self.first_line = true;
+            if let Some(rest) = line.strip_prefix('\u{feff}') {
+                line = rest.to_owned();
+            }
+        }
+        if line.is_empty() {
+            let event = self.event.take();
+            return Ok(self.data.take().map(|data| SseEvent { event, data }));
+        }
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        let (field, value) = line
+            .split_once(':')
+            .map_or((line.as_str(), ""), |(field, value)| (field, value));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "data" => {
+                if let Some(data) = self.data.as_mut() {
+                    data.push('\n');
+                    data.push_str(value);
+                } else {
+                    self.data = Some(value.to_owned());
+                }
+            }
+            "event" => self.event = Some(value.to_owned()),
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// A partial line or an undispatched data frame at EOF is malformed input,
+    /// not success evidence.
+    fn at_clean_eof(&self) -> bool {
+        self.pending.is_empty()
+            && self.line.is_empty()
+            && self.data.is_none()
+            && self.event.is_none()
     }
 }
 
-/// Return the next complete SSE frame and how many bytes it consumes.
-fn next_frame(text: &str) -> Option<(&str, usize)> {
-    let lf = text.find("\n\n").map(|index| (index, 2));
-    let crlf = text.find("\r\n\r\n").map(|index| (index, 4));
-    let (index, width) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(left), None) => left,
-        (None, Some(right)) => right,
-        (None, None) => return None,
-    };
-    Some((&text[..index], index + width))
-}
-
-/// Process one frame. Returns true when the stream reached a terminal frame.
-fn process_frame(frame: &str, capture: &mut Capture, secrets: &[(&str, &str)]) -> bool {
-    let mut data_lines = Vec::new();
-    for line in frame.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if let Some(event) = line.strip_prefix("event:") {
-            if event.trim() == "error" {
-                capture.observation.mid_stream_error = true;
-            }
-        }
+/// Process one complete SSE event. Returns true only for protocol-terminal
+/// events: [DONE], an error frame, or malformed event JSON.
+fn process_event(event: SseEvent, capture: &mut Capture, secrets: &[(&str, &str)]) -> bool {
+    if event.event.as_deref() == Some("error") {
+        capture.observation.mid_stream_error = true;
     }
-    if data_lines.is_empty() {
-        return false;
-    }
-    let data = data_lines.join("\n");
+    let data = event.data;
     if data.trim() == "[DONE]" {
         capture.observation.done_seen = true;
         push_event(capture, "done");
@@ -524,12 +617,12 @@ fn process_frame(frame: &str, capture: &mut Capture, secrets: &[(&str, &str)]) -
         Ok(value) => value,
         Err(_) => {
             capture.observation.malformed_stream = true;
-            return false;
+            return true;
         }
     };
     let Some(object) = value.as_object() else {
         capture.observation.malformed_stream = true;
-        return false;
+        return true;
     };
     if object.get("error").is_some_and(|error| !error.is_null()) {
         capture.observation.mid_stream_error = true;
@@ -537,13 +630,17 @@ fn process_frame(frame: &str, capture: &mut Capture, secrets: &[(&str, &str)]) -
         push_event(capture, "error");
         return true;
     }
+    if capture.observation.mid_stream_error {
+        push_event(capture, "error");
+        return true;
+    }
     if let Some(id) = object.get("id").and_then(Value::as_str) {
         if capture.stream_id.is_none() {
-            capture.stream_id = Some(id.to_owned());
+            capture.stream_id = Some(redact_text(id, secrets));
         }
     }
     if let Some(model) = object.get("model").and_then(Value::as_str) {
-        capture.observation.response_model = Some(model.to_owned());
+        record_model(&mut capture.observation, model);
     }
 
     let mut recognised = false;
@@ -582,6 +679,8 @@ fn process_frame(frame: &str, capture: &mut Capture, secrets: &[(&str, &str)]) -
         }
     }
     if let Some(usage) = object.get("usage").filter(|usage| !usage.is_null()) {
+        let mut usage = usage.clone();
+        redact_json(&mut usage, secrets);
         if let Some(opencode) = usage.get("opencode").and_then(Value::as_object) {
             for key in ["list_cost", "allowance"] {
                 if let Some(value) = opencode.get(key) {
@@ -589,7 +688,7 @@ fn process_frame(frame: &str, capture: &mut Capture, secrets: &[(&str, &str)]) -
                 }
             }
         }
-        capture.observation.usage = Some(usage.clone());
+        record_usage(&mut capture.observation, usage);
         push_event(capture, "usage");
         recognised = true;
     }
