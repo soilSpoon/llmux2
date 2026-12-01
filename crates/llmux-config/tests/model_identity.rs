@@ -770,6 +770,24 @@ provider = "openai_compat"
 base_url = "https://packet.example/v1"
 upstream_model = "deepseek-v4.1-flash-1017"
 billing = "free"
+[[models]]
+name = "deepseek-v4-flash-0813"
+[[models.deployments]]
+id = "snapshot-0813"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://snapshot.example/v1"
+upstream_model = "deepseek-v4-flash-0813"
+billing = "free"
+[[models]]
+name = "deepseek-v4.2-flash"
+[[models.deployments]]
+id = "v42-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://v42.example/v1"
+upstream_model = "deepseek-v4.2-flash"
+billing = "free"
 {upgrades}"#
     )
 }
@@ -858,23 +876,31 @@ supply_deployments = ["packet-1017-free"]
 
 #[test]
 fn unapproved_deepseek_directions_and_snapshots_stay_rejected() {
-    for (request, supply) in [
-        ("deepseek-v4-flash-0731", "deepseek-v4-flash"),
-        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"),
-        ("deepseek-v4-flash", "deepseek-v4-flash-0813"),
-        ("deepseek-v4.1-flash", "deepseek-v4.2-flash"),
+    for (request, supply, leg) in [
+        ("deepseek-v4-flash-0731", "deepseek-v4-flash", "exact-free"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "apinex-41-free"),
+        ("deepseek-v4-flash", "deepseek-v4-flash-0813", "snapshot-0813"),
+        ("deepseek-v4.1-flash", "deepseek-v4.2-flash", "v42-free"),
     ] {
         let input = deepseek_config(&format!(
             r#"
 [[model_upgrades]]
 request = "{request}"
 supply = "{supply}"
-supply_deployments = ["dahl-0731-free"]
+supply_deployments = ["{leg}"]
 "#
         ));
+        let error = parse_deepseek_upgrades(&input)
+            .err()
+            .unwrap_or_else(|| panic!("{request} <- {supply} must stay rejected"));
+        let message = error.to_string();
         assert!(
-            parse_deepseek_upgrades(&input).is_err(),
-            "{request} <- {supply} must stay rejected"
+            message.contains("rejected:"),
+            "{request} <- {supply} must reach the shape check: {message}"
+        );
+        assert!(
+            !message.contains("must name deployments of the supply model"),
+            "{request} <- {supply} must not fail only on leg ownership: {message}"
         );
     }
 }
