@@ -565,6 +565,41 @@ supply = "muse-spark-1.3"
     RuntimeConfig::parse(&input)
 }
 
+// 2026-12-01 review: omission keeps the legacy all-supply-legs behavior for a
+// standard pair, but an explicit empty selection must not silently reopen them.
+#[test]
+fn standard_upgrade_empty_selection_is_rejected_and_omission_uses_supply_legs() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = |selection: &str| {
+        format!(
+            r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+{selection}"#
+        )
+    };
+    let config = RuntimeConfig::parse(&input(""))
+        .unwrap_or_else(|error| panic!("an omitted selection must keep legacy behavior: {error}"));
+    let request = config.model_names["muse-spark-1.2"];
+    assert_eq!(config.model_upgrade_deployments[&request].len(), 1);
+    let error = RuntimeConfig::parse(&input("supply_deployments = []"))
+        .err()
+        .unwrap_or_else(|| panic!("an explicit empty selection must be rejected"));
+    assert!(error.to_string().contains("supply_deployments"), "{error}");
+}
+
 // 2026-11-30 review blocker: an upgrade must not expose a restricted supply to
 // keys that only the request model allows.
 #[test]
@@ -647,9 +682,55 @@ fn explicit_upgrade_rejects_a_non_streaming_supply_for_a_streaming_request() {
     assert!(parse_upgrade_stream(false, false).is_ok());
 }
 
-// 2026-11-30 review: a pair may not feed another pair.
+// 2026-12-01 user decision: overlapping upgrade graphs are allowed, but a
+// request evaluates only its direct pair. A supply that is itself upgrade-only
+// does not forward the request to the next hop. The request model keeps its
+// own direct deployment here so the graph itself is servable.
 #[test]
-fn explicit_upgrade_rejects_chains() {
+fn overlapping_upgrade_graph_is_not_transitive() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "exact"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models]]
+name = "muse-spark-1.4"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.4"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.3"
+supply = "muse-spark-1.4"
+"#;
+    let config = RuntimeConfig::parse(input)
+        .unwrap_or_else(|error| panic!("an overlapping one-hop graph must parse: {error}"));
+    let request = config.model_names["muse-spark-1.2"];
+    assert!(
+        config.model_upgrade_deployments[&request].is_empty(),
+        "muse-spark-1.2 must not inherit muse-spark-1.4 through muse-spark-1.3"
+    );
+}
+
+// 2026-12-01 review: with the one-hop rule, a request whose only supply is
+// itself upgrade-only resolves to zero candidates. The model can never serve,
+// so validation must reject the configuration instead of accepting a
+// statically unservable model.
+#[test]
+fn upgrade_only_request_with_empty_one_hop_supply_is_rejected() {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
     let input = r#"[server]
 client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
@@ -672,8 +753,265 @@ supply = "muse-spark-1.3"
 request = "muse-spark-1.3"
 supply = "muse-spark-1.4"
 "#;
-    let error = RuntimeConfig::parse(input)
-        .err()
-        .unwrap_or_else(|| panic!("a chained upgrade must be rejected"));
-    assert!(error.to_string().contains("chain"), "{error}");
+    let error = RuntimeConfig::parse(input).err().unwrap_or_else(|| {
+        panic!("a model with no direct leg and zero one-hop suppliers must be rejected")
+    });
+    assert!(
+        error.to_string().contains("at least one deployment"),
+        "{error}"
+    );
+}
+
+fn parse_deepseek_upgrades(input: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    RuntimeConfig::parse(input)
+}
+
+fn deepseek_config(upgrades: &str) -> String {
+    format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "deepseek-v4-flash"
+[[models.deployments]]
+id = "exact-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://exact.example/v1"
+upstream_model = "deepseek-v4-flash"
+billing = "free"
+[[models]]
+name = "deepseek-v4-flash-0731"
+[[models.deployments]]
+id = "dahl-0731-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://dahl.example/v1"
+upstream_model = "deepseek-v4-flash-0731"
+billing = "free"
+[[models.deployments]]
+id = "paid-0731"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://paid.example/v1"
+upstream_model = "deepseek-v4-flash-0731"
+billing = "billed"
+[[models]]
+name = "deepseek-v4.1-flash"
+[[models.deployments]]
+id = "apinex-41-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.example/v1"
+upstream_model = "deepseek-v4.1-flash"
+billing = "free"
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+id = "packet-1017-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://packet.example/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+billing = "free"
+[[models]]
+name = "deepseek-v4-flash-0813"
+[[models.deployments]]
+id = "snapshot-0813"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://snapshot.example/v1"
+upstream_model = "deepseek-v4-flash-0813"
+billing = "free"
+[[models]]
+name = "deepseek-v4.2-flash"
+[[models.deployments]]
+id = "v42-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://v42.example/v1"
+upstream_model = "deepseek-v4.2-flash"
+billing = "free"
+{upgrades}"#
+    )
+}
+
+fn upgrade_ids(config: &RuntimeConfig, request: &str) -> Vec<String> {
+    let request_idx = config.model_names[request];
+    config.model_upgrade_deployments[&request_idx]
+        .iter()
+        .map(|idx| config.deployments[idx.0 as usize].id.to_string())
+        .collect()
+}
+
+// 2026-12-01 user decision: only these four DeepSeek pairs may cross the
+// snapshot/two-part-version shape, and each must name the economically vetted
+// supply deployments instead of opening every leg on the supply canonical.
+#[test]
+fn approved_deepseek_upgrades_accept_multiple_supplies_and_selected_legs() {
+    let input = deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = ["dahl-0731-free"]
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash"
+supply_deployments = ["apinex-41-free"]
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+"#,
+    );
+    let config = parse_deepseek_upgrades(&input)
+        .unwrap_or_else(|error| panic!("approved DeepSeek upgrades must parse: {error}"));
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4-flash"),
+        ["dahl-0731-free", "apinex-41-free", "packet-1017-free"]
+    );
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4.1-flash"),
+        ["packet-1017-free"]
+    );
+}
+
+#[test]
+fn deepseek_upgrades_require_selected_supply_legs() {
+    for upgrades in [
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+"#,
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = []
+"#,
+    ] {
+        let error = parse_deepseek_upgrades(&deepseek_config(upgrades))
+            .err()
+            .unwrap_or_else(|| panic!("an unscoped DeepSeek upgrade must be rejected"));
+        assert!(error.to_string().contains("supply_deployments"), "{error}");
+    }
+}
+
+#[test]
+fn deepseek_upgrade_supply_legs_must_belong_to_the_supply_model() {
+    let error = parse_deepseek_upgrades(&deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = ["packet-1017-free"]
+"#,
+    ))
+    .err()
+    .unwrap_or_else(|| panic!("a leg outside the supply canonical must be rejected"));
+    assert!(error.to_string().contains("supply model"), "{error}");
+}
+
+#[test]
+fn unapproved_deepseek_directions_and_snapshots_stay_rejected() {
+    // A same-line higher version is the standard upgrade shape from #248, not
+    // one of the four 12/01 exceptions. It stays a valid shape and is still
+    // only enabled by an explicit `[[model_upgrades]]` entry, so the case that
+    // pins the exception list here is the cross-line shape (v4 -> v4.2).
+    for (request, supply, leg, reason) in [
+        (
+            "deepseek-v4-flash-0731",
+            "deepseek-v4-flash",
+            "exact-free",
+            "date snapshot selectors are never substituted",
+        ),
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash",
+            "apinex-41-free",
+            "date snapshot selectors are never substituted",
+        ),
+        (
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-0813",
+            "snapshot-0813",
+            "date snapshot selectors are never substituted",
+        ),
+        (
+            "deepseek-v4-flash",
+            "deepseek-v4.2-flash",
+            "v42-free",
+            "model shape is not an exact same-line version upgrade",
+        ),
+    ] {
+        let input = deepseek_config(&format!(
+            r#"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+supply_deployments = ["{leg}"]
+"#
+        ));
+        let error = parse_deepseek_upgrades(&input)
+            .err()
+            .unwrap_or_else(|| panic!("{request} <- {supply} must stay rejected"));
+        let message = error.to_string();
+        assert!(
+            message.contains(reason),
+            "{request} <- {supply} must be rejected by that shape check: {message}"
+        );
+        assert!(
+            !message.contains("must name deployments of the supply model"),
+            "{request} <- {supply} must not fail only on leg ownership: {message}"
+        );
+    }
+}
+
+#[test]
+fn deepseek_same_line_upgrade_beyond_the_four_pairs_is_shape_valid_when_configured() {
+    // #248 keeps same-line higher versions a valid shape for any explicitly
+    // configured pair. The 12/01 decision only widens the shape exceptions for
+    // the four pairs, so this boundary is pinned separately: a later reading of
+    // "only four pairs" would fail here instead of silently tightening #248.
+    let config = parse_deepseek_upgrades(&deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.2-flash"
+supply_deployments = ["v42-free"]
+"#,
+    ))
+    .unwrap_or_else(|error| panic!("a same-line higher version is a valid shape: {error}"));
+    assert_eq!(upgrade_ids(&config, "deepseek-v4.1-flash"), ["v42-free"]);
+}
+
+#[test]
+fn deepseek_overlapping_graph_does_not_add_the_next_hop() {
+    let input = deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash"
+supply_deployments = ["apinex-41-free"]
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+"#,
+    );
+    let config = parse_deepseek_upgrades(&input).unwrap();
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4-flash"),
+        ["apinex-41-free"]
+    );
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4.1-flash"),
+        ["packet-1017-free"]
+    );
 }

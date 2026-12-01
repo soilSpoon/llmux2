@@ -145,6 +145,20 @@ pub enum UpgradeSubstitutionConflict {
     AmbiguousShape,
 }
 
+/// Operator-approved exceptions to the strict same-line shape. Listing a pair
+/// here never enables it by itself; the operator still has to configure the
+/// exact `[[model_upgrades]]` pair and select its supply deployments.
+pub const APPROVED_UPGRADE_SHAPE_EXCEPTIONS: [(&str, &str); 4] = [
+    ("deepseek-v4-flash", "deepseek-v4-flash-0731"),
+    ("deepseek-v4-flash", "deepseek-v4.1-flash"),
+    ("deepseek-v4-flash", "deepseek-v4.1-flash-1017"),
+    ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+];
+
+pub fn approved_upgrade_shape_exception(request: &str, supply: &str) -> bool {
+    APPROVED_UPGRADE_SHAPE_EXCEPTIONS.contains(&(request, supply))
+}
+
 impl UpgradeSubstitutionConflict {
     pub fn reason(self) -> &'static str {
         match self {
@@ -168,6 +182,9 @@ pub fn upgrade_substitution_conflict(
     request: &str,
     supply: &str,
 ) -> Option<UpgradeSubstitutionConflict> {
+    if approved_upgrade_shape_exception(request, supply) {
+        return None;
+    }
     if request == supply
         || request.contains('/')
         || request.contains(':')

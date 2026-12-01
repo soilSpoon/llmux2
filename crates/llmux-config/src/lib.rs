@@ -3,8 +3,9 @@
 mod model_identity;
 
 pub use model_identity::{
-    model_identity_conflict, snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
-    UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
+    approved_upgrade_shape_exception, model_identity_conflict, snapshot_retarget,
+    upgrade_substitution_conflict, IdentityConflict, UpgradeSubstitutionConflict, SERVING_VARIANTS,
+    SKU_TOKENS,
 };
 
 use http::{HeaderName, Uri};
@@ -389,6 +390,7 @@ struct RawConfig {
 struct RawModelUpgrade {
     request: String,
     supply: String,
+    supply_deployments: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1550,12 +1552,8 @@ impl RawConfig {
             });
         }
 
-        let mut model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> = HashMap::new();
-        let mut upgrade_requests = HashSet::new();
-        let chained_supplies: HashSet<String> = raw_model_upgrades
-            .iter()
-            .map(|upgrade| upgrade.request.clone())
-            .collect();
+        let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
+        let mut upgrade_pairs = HashSet::new();
         for upgrade in raw_model_upgrades {
             if upgrade.request.is_empty() || upgrade.supply.is_empty() {
                 return Err(invalid(
@@ -1571,14 +1569,11 @@ impl RawConfig {
                     upgrade.request, upgrade.supply
                 )));
             };
-            if !upgrade_requests.insert(upgrade.request.clone()) {
+            if !upgrade_pairs.insert((upgrade.request.clone(), upgrade.supply.clone())) {
                 return Err(invalid(&format!(
-                    "model upgrade request {} must be unique",
-                    upgrade.request
+                    "model upgrade {} -> {} must be unique",
+                    upgrade.request, upgrade.supply
                 )));
-            }
-            if chained_supplies.contains(&upgrade.supply) {
-                return Err(invalid("model upgrade chains are not supported"));
             }
             if let Some(conflict) = upgrade_substitution_conflict(&upgrade.request, &upgrade.supply)
             {
@@ -1587,6 +1582,17 @@ impl RawConfig {
                     upgrade.request,
                     upgrade.supply,
                     conflict.reason()
+                )));
+            }
+            if approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                && upgrade
+                    .supply_deployments
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+            {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} requires explicit supply_deployments",
+                    upgrade.request, upgrade.supply
                 )));
             }
             match (
@@ -1620,13 +1626,58 @@ impl RawConfig {
                     upgrade.request, upgrade.supply
                 )));
             }
-            model_upgrade_deployments.insert(
-                request_idx,
-                canonical_models[supply_idx].deployments.clone(),
-            );
+            let supply_deployments = match &upgrade.supply_deployments {
+                None => canonical_models[supply_idx].deployments.to_vec(),
+                Some(ids) if ids.is_empty() => {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} supply_deployments must be omitted or name at least one deployment",
+                        upgrade.request, upgrade.supply
+                    )));
+                }
+                Some(ids) => {
+                    let mut seen = HashSet::new();
+                    let mut selected = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        if id.is_empty() || !seen.insert(id.clone()) {
+                            return Err(invalid(&format!(
+                                "model upgrade {} -> {} supply_deployments must be nonempty and unique",
+                                upgrade.request, upgrade.supply
+                            )));
+                        }
+                        let Some(&idx) = canonical_models[supply_idx]
+                            .deployments
+                            .iter()
+                            .find(|idx| deployments[idx.0 as usize].id.as_ref() == id.as_str())
+                        else {
+                            return Err(invalid(&format!(
+                                "model upgrade {} -> {} supply_deployments must name deployments of the supply model",
+                                upgrade.request, upgrade.supply
+                            )));
+                        };
+                        selected.push(idx);
+                    }
+                    selected
+                }
+            };
+            model_upgrade_deployments
+                .entry(request_idx)
+                .or_default()
+                .extend(supply_deployments);
         }
+        let model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> =
+            model_upgrade_deployments
+                .into_iter()
+                .map(|(idx, deployments)| (idx, deployments.into_boxed_slice()))
+                .collect();
         for (index, model) in canonical_models.iter().enumerate() {
-            if model.deployments.is_empty() && !model_upgrade_deployments.contains_key(&index) {
+            // An upgrade pair only counts as supply when it resolves to at
+            // least one deployment. With the one-hop rule a pair onto an
+            // upgrade-only supply yields zero candidates, so the model would
+            // be accepted yet statically unservable.
+            let has_upgrade_supply = model_upgrade_deployments
+                .get(&index)
+                .is_some_and(|deployments| !deployments.is_empty());
+            if model.deployments.is_empty() && !has_upgrade_supply {
                 return Err(invalid(
                     "each model needs at least one deployment or an explicit model upgrade",
                 ));
