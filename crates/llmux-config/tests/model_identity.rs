@@ -565,6 +565,41 @@ supply = "muse-spark-1.3"
     RuntimeConfig::parse(&input)
 }
 
+// 2026-12-01 review: omission keeps the legacy all-supply-legs behavior for a
+// standard pair, but an explicit empty selection must not silently reopen them.
+#[test]
+fn standard_upgrade_empty_selection_is_rejected_and_omission_uses_supply_legs() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = |selection: &str| {
+        format!(
+            r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+{selection}"#
+        )
+    };
+    let config = RuntimeConfig::parse(&input(""))
+        .unwrap_or_else(|error| panic!("an omitted selection must keep legacy behavior: {error}"));
+    let request = config.model_names["muse-spark-1.2"];
+    assert_eq!(config.model_upgrade_deployments[&request].len(), 1);
+    let error = RuntimeConfig::parse(&input("supply_deployments = []"))
+        .err()
+        .unwrap_or_else(|| panic!("an explicit empty selection must be rejected"));
+    assert!(error.to_string().contains("supply_deployments"), "{error}");
+}
+
 // 2026-11-30 review blocker: an upgrade must not expose a restricted supply to
 // keys that only the request model allows.
 #[test]
