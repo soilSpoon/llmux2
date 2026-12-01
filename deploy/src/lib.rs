@@ -1,4 +1,5 @@
 pub mod alert;
+mod billing;
 mod cli;
 mod host;
 
@@ -160,7 +161,13 @@ impl<R: Runtime> Deployment<R> {
         }
         Ok(())
     }
-    pub fn deploy(&mut self, binary: &Path, config: &Path, canary: f64) -> Result<String> {
+    pub fn deploy(
+        &mut self,
+        binary: &Path,
+        config: &Path,
+        canary: f64,
+        billing_acks: &[String],
+    ) -> Result<String> {
         let resolve = |path: &Path| -> io::Result<PathBuf> {
             Ok(fs::canonicalize(path).unwrap_or(if path.is_absolute() {
                 path.to_owned()
@@ -179,6 +186,12 @@ impl<R: Runtime> Deployment<R> {
             );
         }
         let old = active.first().map(String::as_str);
+        let candidate = fs::read(config)?;
+        if let Some(slot) = old {
+            billing::check(&self.root, slot, &candidate, billing_acks)?;
+        } else if !billing_acks.is_empty() {
+            return Err("cannot acknowledge billing changes without an active slot".into());
+        }
         let idle = match old {
             Some("a") => "b",
             Some(_) => "a",
@@ -193,17 +206,13 @@ impl<R: Runtime> Deployment<R> {
         };
         let target_binary = self.root.join(format!("bin/llmux-server-{idle}"));
         let target_config = self.root.join(format!("llmux-{idle}.toml"));
-        for (source, target, mode) in [
-            (&binary, &target_binary, 0o700),
-            (&config, &target_config, 0o600),
-        ] {
-            let mut incoming = File::open(source)?;
-            atomic_write(
-                target,
-                |output| io::copy(&mut incoming, output).map(|_| ()),
-                mode,
-            )?;
-        }
+        let mut source_binary = File::open(binary)?;
+        atomic_write(
+            &target_binary,
+            |output| io::copy(&mut source_binary, output).map(|_| ()),
+            0o700,
+        )?;
+        atomic_write(&target_config, |output| output.write_all(&candidate), 0o600)?;
         if self.runtime.check(&target_binary, &target_config)? != listen {
             return Err("installed configuration changed its listen address".into());
         }

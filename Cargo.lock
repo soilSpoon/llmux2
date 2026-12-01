@@ -950,6 +950,7 @@ name = "llmux2-ops"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "llmux-types",
  "serde",
  "serde_json",
  "toml",
