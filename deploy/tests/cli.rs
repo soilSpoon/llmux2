@@ -65,6 +65,11 @@ fn cli_help_and_argument_errors_do_not_touch_the_host() {
         (false, vec!["deploy", "--canary=-1"], "invalid value"),
         (false, vec!["deploy", "--canary=nan"], "invalid value"),
         (false, vec!["deploy", "--canary=inf"], "invalid value"),
+        (
+            false,
+            vec!["deploy", "--ack-billing-change", "--config=x:y"],
+            "expected one argument",
+        ),
         (false, vec!["deploy", "--other"], "unrecognized arguments"),
         (false, vec!["status", "extra"], "unrecognized arguments"),
         (true, vec!["status"], "unrecognized arguments"),
@@ -226,7 +231,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
         "#!/bin/sh\necho 127.0.0.1:8080\n",
     );
     let config = |first, second| {
-        format!("[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nbilling = '{first}'\n[[models.deployments]]\nid = 'second'\nbilling = '{second}'\n")
+        format!("[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nbilling = '{first}'\n[[models.deployments]]\nid = '-second'\nbilling = '{second}'\n")
     };
     fs::write(root.join("llmux-a.toml"), config("free", "billed")).unwrap();
     fs::write(root.join("llmux.toml"), config("billed", "free")).unwrap();
@@ -237,12 +242,12 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
         vec![
             "deploy",
             "--ack-billing-change=first:billed:free",
-            "--ack-billing-change=second:billed:free",
+            "--ack-billing-change=-second:billed:free",
         ],
         vec![
             "deploy",
             "--ack-billing-change=first:free:billed",
-            "--ack-billing-change=second:billed:free",
+            "--ack-billing-change=-second:billed:free",
             "--ack-billing-change=removed:free:billed",
         ],
     ] {
@@ -250,7 +255,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{error}");
         assert!(error.contains("first: free -> billed"), "{error}");
-        assert!(error.contains("second: billed -> free"), "{error}");
+        assert!(error.contains("-second: billed -> free"), "{error}");
         assert!(error.contains("--ack-billing-change"), "{error}");
         assert!(!home.0.join("started").exists());
         assert!(!root.join("llmux-b.toml").exists());
@@ -262,7 +267,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
             "deploy",
             "--ack-billing-change=first:free:billed",
             "--ack-billing-change",
-            "second:billed:free",
+            "-second:billed:free",
         ],
     );
     let error = String::from_utf8(output.stderr).unwrap();

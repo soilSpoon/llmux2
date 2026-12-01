@@ -161,7 +161,14 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         } else {
             index += 1;
             args.get(index)
-                .filter(|s| !s.as_bytes().starts_with(b"-") || flag == "--canary")
+                .filter(|s| {
+                    let value = s.as_bytes();
+                    !value.starts_with(b"-")
+                        || flag == "--canary"
+                        || (flag == "--ack-billing-change"
+                            && value.contains(&b':')
+                            && !value.contains(&b'='))
+                })
                 .map(OsString::as_os_str)
                 .ok_or_else(|| {
                     format!("argument {}: expected one argument", flag.to_string_lossy())
