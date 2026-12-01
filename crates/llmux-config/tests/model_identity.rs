@@ -684,7 +684,8 @@ fn explicit_upgrade_rejects_a_non_streaming_supply_for_a_streaming_request() {
 
 // 2026-12-01 user decision: overlapping upgrade graphs are allowed, but a
 // request evaluates only its direct pair. A supply that is itself upgrade-only
-// does not forward the request to the next hop.
+// does not forward the request to the next hop. The request model keeps its
+// own direct deployment here so the graph itself is servable.
 #[test]
 fn overlapping_upgrade_graph_is_not_transitive() {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
@@ -692,6 +693,12 @@ fn overlapping_upgrade_graph_is_not_transitive() {
 client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
 [[models]]
 name = "muse-spark-1.2"
+[[models.deployments]]
+id = "exact"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.2"
 [[models]]
 name = "muse-spark-1.3"
 [[models]]
@@ -715,6 +722,43 @@ supply = "muse-spark-1.4"
     assert!(
         config.model_upgrade_deployments[&request].is_empty(),
         "muse-spark-1.2 must not inherit muse-spark-1.4 through muse-spark-1.3"
+    );
+}
+
+// 2026-12-01 review: with the one-hop rule, a request whose only supply is
+// itself upgrade-only resolves to zero candidates. The model can never serve,
+// so validation must reject the configuration instead of accepting a
+// statically unservable model.
+#[test]
+fn upgrade_only_request_with_empty_one_hop_supply_is_rejected() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models]]
+name = "muse-spark-1.4"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.4"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.3"
+supply = "muse-spark-1.4"
+"#;
+    let error = RuntimeConfig::parse(input).err().unwrap_or_else(|| {
+        panic!("a model with no direct leg and zero one-hop suppliers must be rejected")
+    });
+    assert!(
+        error.to_string().contains("at least one deployment"),
+        "{error}"
     );
 }
 
