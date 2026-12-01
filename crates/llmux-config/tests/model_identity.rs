@@ -880,19 +880,31 @@ fn unapproved_deepseek_directions_and_snapshots_stay_rejected() {
     // one of the four 12/01 exceptions. It stays a valid shape and is still
     // only enabled by an explicit `[[model_upgrades]]` entry, so the case that
     // pins the exception list here is the cross-line shape (v4 -> v4.2).
-    for (request, supply, leg) in [
-        ("deepseek-v4-flash-0731", "deepseek-v4-flash", "exact-free"),
+    for (request, supply, leg, reason) in [
+        (
+            "deepseek-v4-flash-0731",
+            "deepseek-v4-flash",
+            "exact-free",
+            "date snapshot selectors are never substituted",
+        ),
         (
             "deepseek-v4.1-flash-1017",
             "deepseek-v4.1-flash",
             "apinex-41-free",
+            "date snapshot selectors are never substituted",
         ),
         (
             "deepseek-v4-flash",
             "deepseek-v4-flash-0813",
             "snapshot-0813",
+            "date snapshot selectors are never substituted",
         ),
-        ("deepseek-v4-flash", "deepseek-v4.2-flash", "v42-free"),
+        (
+            "deepseek-v4-flash",
+            "deepseek-v4.2-flash",
+            "v42-free",
+            "model shape is not an exact same-line version upgrade",
+        ),
     ] {
         let input = deepseek_config(&format!(
             r#"
@@ -907,8 +919,8 @@ supply_deployments = ["{leg}"]
             .unwrap_or_else(|| panic!("{request} <- {supply} must stay rejected"));
         let message = error.to_string();
         assert!(
-            message.contains("rejected:"),
-            "{request} <- {supply} must reach the shape check: {message}"
+            message.contains(reason),
+            "{request} <- {supply} must be rejected by that shape check: {message}"
         );
         assert!(
             !message.contains("must name deployments of the supply model"),
