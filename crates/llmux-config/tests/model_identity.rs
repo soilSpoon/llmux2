@@ -677,3 +677,158 @@ supply = "muse-spark-1.4"
         .unwrap_or_else(|| panic!("a chained upgrade must be rejected"));
     assert!(error.to_string().contains("chain"), "{error}");
 }
+
+
+fn parse_deepseek_upgrades(input: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    RuntimeConfig::parse(input)
+}
+
+fn deepseek_config(upgrades: &str) -> String {
+    format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "deepseek-v4-flash"
+[[models.deployments]]
+id = "exact-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://exact.example/v1"
+upstream_model = "deepseek-v4-flash"
+billing = "free"
+[[models]]
+name = "deepseek-v4-flash-0731"
+[[models.deployments]]
+id = "dahl-0731-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://dahl.example/v1"
+upstream_model = "deepseek-v4-flash-0731"
+billing = "free"
+[[models.deployments]]
+id = "paid-0731"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://paid.example/v1"
+upstream_model = "deepseek-v4-flash-0731"
+billing = "billed"
+[[models]]
+name = "deepseek-v4.1-flash"
+[[models.deployments]]
+id = "apinex-41-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.example/v1"
+upstream_model = "deepseek-v4.1-flash"
+billing = "free"
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+id = "packet-1017-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://packet.example/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+billing = "free"
+{upgrades}"#
+    )
+}
+
+fn upgrade_ids(config: &RuntimeConfig, request: &str) -> Vec<String> {
+    let request_idx = config.model_names[request];
+    config.model_upgrade_deployments[&request_idx]
+        .iter()
+        .map(|idx| config.deployments[idx.0 as usize].id.to_string())
+        .collect()
+}
+
+// 2026-12-01 user decision: only these four DeepSeek pairs may cross the
+// snapshot/two-part-version shape, and each must name the economically vetted
+// supply deployments instead of opening every leg on the supply canonical.
+#[test]
+fn approved_deepseek_upgrades_accept_multiple_supplies_and_selected_legs() {
+    let input = deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = ["dahl-0731-free"]
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash"
+supply_deployments = ["apinex-41-free"]
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+"#,
+    );
+    let config = parse_deepseek_upgrades(&input).unwrap_or_else(|error| panic!("approved DeepSeek upgrades must parse: {error}"));
+    assert_eq!(upgrade_ids(&config, "deepseek-v4-flash"), ["dahl-0731-free", "apinex-41-free", "packet-1017-free"]);
+    assert_eq!(upgrade_ids(&config, "deepseek-v4.1-flash"), ["packet-1017-free"]);
+}
+
+#[test]
+fn deepseek_upgrades_require_selected_supply_legs() {
+    for upgrades in [
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+"#,
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = []
+"#,
+    ] {
+        let error = parse_deepseek_upgrades(&deepseek_config(upgrades))
+            .err()
+            .unwrap_or_else(|| panic!("an unscoped DeepSeek upgrade must be rejected"));
+        assert!(error.to_string().contains("supply_deployments"), "{error}");
+    }
+}
+
+#[test]
+fn deepseek_upgrade_supply_legs_must_belong_to_the_supply_model() {
+    let error = parse_deepseek_upgrades(&deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = ["packet-1017-free"]
+"#,
+    ))
+    .err()
+    .unwrap_or_else(|| panic!("a leg outside the supply canonical must be rejected"));
+    assert!(error.to_string().contains("supply model"), "{error}");
+}
+
+#[test]
+fn unapproved_deepseek_directions_and_snapshots_stay_rejected() {
+    for (request, supply) in [
+        ("deepseek-v4-flash-0731", "deepseek-v4-flash"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"),
+        ("deepseek-v4-flash", "deepseek-v4-flash-0813"),
+        ("deepseek-v4.1-flash", "deepseek-v4.2-flash"),
+    ] {
+        let input = deepseek_config(&format!(
+            r#"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+supply_deployments = ["dahl-0731-free"]
+"#
+        ));
+        assert!(
+            parse_deepseek_upgrades(&input).is_err(),
+            "{request} <- {supply} must stay rejected"
+        );
+    }
+}
