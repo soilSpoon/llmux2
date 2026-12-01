@@ -203,10 +203,15 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str) -> Result<()> {
     let body = json!({"model": model, "messages": [{"role":"user","content":probe::PROMPT}],
         "max_tokens":probe::TOKEN_LIMIT, "stream":false})
     .to_string();
-    if !probe::usable(
-        "chat",
-        &request("POST", "/v1/chat/completions", Some(&body))?.body,
-    ) {
+    let completion: Value =
+        serde_json::from_slice(&request("POST", "/v1/chat/completions", Some(&body))?.body)?;
+    if !completion["choices"].as_array().is_some_and(|choices| {
+        choices.iter().any(|choice| {
+            choice["message"]["content"]
+                .as_str()
+                .is_some_and(|content| !content.trim().is_empty())
+        })
+    }) {
         return Err("new slot chat probe returned no completion".into());
     }
     Ok(())

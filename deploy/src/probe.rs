@@ -713,7 +713,7 @@ fn probe(
     )
 }
 
-pub(crate) fn usable(format: &str, body: &[u8]) -> bool {
+fn usable(format: &str, body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };

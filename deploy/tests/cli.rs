@@ -47,7 +47,9 @@ fn executable(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat_status: u16) -> bool {
+const CHAT_OK: (u16, &str) = (200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+
+fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat: (u16, &str)) -> bool {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -89,7 +91,7 @@ fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat_status: u16) -
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
                 "probe"
             );
-            (chat_status, r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+            chat
         }
         _ => panic!("unexpected request path"),
     };
@@ -108,7 +110,7 @@ fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat_status: u16) -
     path == "/v1/chat/completions"
 }
 
-fn handoff_probe_case(legacy: bool, chat_status: u16) -> (Output, String, usize) {
+fn handoff_probe_case(legacy: bool, chat: (u16, &'static str)) -> (Output, String, usize) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
@@ -137,7 +139,7 @@ fn handoff_probe_case(legacy: bool, chat_status: u16) -> (Output, String, usize)
             if stream.peek(&mut marker).unwrap() == 0 {
                 break;
             }
-            chats += usize::from(serve_handoff_probe(&mut stream, legacy, chat_status));
+            chats += usize::from(serve_handoff_probe(&mut stream, legacy, chat));
         }
         chats
     });
@@ -153,7 +155,7 @@ fn handoff_probe_case(legacy: bool, chat_status: u16) -> (Output, String, usize)
 
 #[test]
 fn handoff_probe_rejects_a_healthy_candidate_whose_chat_returns_502() {
-    let (output, calls, chats) = handoff_probe_case(false, 502);
+    let (output, calls, chats) = handoff_probe_case(false, (502, "{}"));
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 502"));
     assert_eq!(chats, 1);
@@ -163,7 +165,7 @@ fn handoff_probe_rejects_a_healthy_candidate_whose_chat_returns_502() {
 
 #[test]
 fn handoff_probe_promotes_pre_pid_build_that_can_serve_chat() {
-    let (output, calls, chats) = handoff_probe_case(true, 200);
+    let (output, calls, chats) = handoff_probe_case(true, CHAT_OK);
     assert!(
         output.status.success(),
         "{}",
@@ -171,6 +173,16 @@ fn handoff_probe_promotes_pre_pid_build_that_can_serve_chat() {
     );
     assert_eq!(chats, 1);
     assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_rejects_200_without_a_chat_message() {
+    let (output, calls, chats) = handoff_probe_case(false, (200, r#"{"choices":[{}]}"#));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no completion"));
+    assert_eq!(chats, 1);
+    assert!(calls.contains("stop llmux2@b.service"));
+    assert!(!calls.contains("stop llmux2@a.service"));
 }
 #[test]
 fn cli_help_and_argument_errors_do_not_touch_the_host() {
