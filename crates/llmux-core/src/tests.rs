@@ -694,6 +694,24 @@ async fn stale_auth_refresh_keeps_the_held_permit() {
 }
 
 #[tokio::test]
+async fn stale_auth_unrecoverable_reports_exhaustion_not_invalid_request() {
+    // A credential that dies at build time makes the candidate unavailable,
+    // so a request that then only meets incompatible candidates exhausts
+    // instead of failing as invalid input.
+    let (executor, adapter, credential, _server) = fixture(vec![], false).await;
+    credential.dead.store(true, Ordering::Relaxed);
+    adapter
+        .build_errors
+        .lock()
+        .unwrap()
+        .push_back(BuildError::UnsupportedConversion);
+    assert!(matches!(
+        executor.execute(request()).await,
+        Err(GatewayError::AllCandidatesExhausted { .. })
+    ));
+}
+
+#[tokio::test]
 async fn expired_deployments_are_skipped() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![],

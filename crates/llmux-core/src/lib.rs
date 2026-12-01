@@ -1533,6 +1533,10 @@ impl Executor {
                                     if dep.expires_at.is_none_or(|end| SystemTime::now() < end) {
                                         binding.disabled.store(true, Ordering::Relaxed);
                                     }
+                                    // A credential that cannot be built or
+                                    // refreshed makes the candidate
+                                    // unavailable, not the request invalid.
+                                    unavailable = true;
                                 }
                                 (
                                     _,
