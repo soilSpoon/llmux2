@@ -1248,6 +1248,8 @@ impl Executor {
                                 )
                             {
                                 unavailable = true;
+                            }
+                            if cooling {
                                 last_transient = None;
                             }
                             break;

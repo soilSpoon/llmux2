@@ -720,6 +720,38 @@ async fn stale_auth_unrecoverable_reports_exhaustion_not_invalid_request() {
 }
 
 #[tokio::test]
+async fn a_skipped_candidate_does_not_mask_an_earlier_transient() {
+    // A timeout on one leg followed only by skipped and incompatible
+    // candidates still returns the upstream error, not a bare exhaustion.
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::Timeout],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [
+            None,
+            Some(SystemTime::now() - Duration::from_secs(60)),
+            None,
+        ],
+        [None; 3],
+    )
+    .await;
+    adapter
+        .build_errors
+        .lock()
+        .unwrap()
+        .push_back(BuildError::UnsupportedConversion);
+    assert!(matches!(
+        executor.execute(request()).await,
+        Err(GatewayError::Client(UpstreamError::Timeout))
+    ));
+}
+
+#[tokio::test]
 async fn expired_deployments_are_skipped() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![],
