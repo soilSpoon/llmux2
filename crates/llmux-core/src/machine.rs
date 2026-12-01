@@ -86,6 +86,9 @@ pub(crate) struct State {
     pub attempts: u32,
     pub max_attempts: u32,
     pub refreshed: bool,
+    /// The refresh came from a build-time auth failure, so the deployment's
+    /// permit is still held and re-admission would double-charge the quota.
+    pub refresh_for_build: bool,
 }
 
 impl State {
@@ -95,6 +98,7 @@ impl State {
             attempts: 0,
             max_attempts,
             refreshed: false,
+            refresh_for_build: false,
         }
     }
 
@@ -102,6 +106,7 @@ impl State {
     pub fn select(&mut self) {
         self.phase = Phase::Select;
         self.refreshed = false;
+        self.refresh_for_build = false;
     }
 
     fn exhausted(&self) -> bool {
@@ -135,6 +140,7 @@ impl State {
                     }
                 } else {
                     self.refreshed = true;
+                    self.refresh_for_build = true;
                     self.phase = P::Refresh;
                     Effect::Refresh
                 }
@@ -156,6 +162,7 @@ impl State {
             (P::Send, E::Result(Outcome::Refreshable { can_refresh })) => {
                 if can_refresh && !self.refreshed {
                     self.refreshed = true;
+                    self.refresh_for_build = false;
                     self.phase = P::Refresh;
                     return Effect::Refresh;
                 }
@@ -180,8 +187,16 @@ impl State {
                 stop_groups: false,
             },
             (P::Refresh, E::Refreshed(true)) => {
-                self.phase = P::Admit;
-                Effect::Admit
+                // A build-time refresh never sent anything, so the held permit
+                // still covers the attempt: rebuild instead of re-admitting,
+                // which would charge the deployment's quota a second time.
+                if self.refresh_for_build {
+                    self.phase = P::Build;
+                    Effect::Build
+                } else {
+                    self.phase = P::Admit;
+                    Effect::Admit
+                }
             }
             (P::Refresh, E::Refreshed(false)) => Effect::Apply {
                 outcome: Outcome::AuthFatal,
@@ -205,6 +220,7 @@ mod tests {
             attempts,
             max_attempts: 3,
             refreshed,
+            refresh_for_build: false,
         }
     }
 
@@ -266,6 +282,23 @@ mod tests {
                 at(P::Build, 0, false),
                 E::Built(Built::Unsupported),
                 F::Incompatible,
+                P::Build,
+                0,
+            ),
+            (
+                at(P::Build, 0, false),
+                E::Built(Built::Auth),
+                F::Refresh,
+                P::Refresh,
+                0,
+            ),
+            (
+                at(P::Build, 0, true),
+                E::Built(Built::Auth),
+                F::Apply {
+                    outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
                 P::Build,
                 0,
             ),
@@ -396,6 +429,16 @@ mod tests {
                 E::Refreshed(true),
                 F::Admit,
                 P::Admit,
+                1,
+            ),
+            (
+                State {
+                    refresh_for_build: true,
+                    ..at(P::Refresh, 1, true)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
                 1,
             ),
             (
