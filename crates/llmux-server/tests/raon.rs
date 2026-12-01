@@ -61,15 +61,17 @@ async fn chat(State(mock): State<Arc<RaonMock>>, headers: HeaderMap, body: Bytes
 }
 
 fn config(upstream: &str, stream: bool) -> String {
+    std::env::set_var("RAON_TEST_CLIENT_KEY", "synthetic-client-key");
+    std::env::set_var("RAON_TEST_UPSTREAM_KEY", "synthetic-raon-key");
     format!(
         r#"
 [server]
-client_keys = ["literal-client-key"]
+client_keys = ["env:RAON_TEST_CLIENT_KEY"]
 [[credentials]]
 id = "raon"
 kind = "api_key"
 provider = "openai_compat"
-key = "synthetic-raon-key"
+key = "env:RAON_TEST_UPSTREAM_KEY"
 [[models]]
 name = "raon-mini"
 {}
@@ -96,7 +98,7 @@ async fn gateway(config: &str) -> TestServer {
 
 async fn post_chat(gateway: &TestServer, outbound: Value) -> http::Response<axum::body::Body> {
     let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
-        .header(header::AUTHORIZATION, "Bearer literal-client-key")
+        .header(header::AUTHORIZATION, "Bearer synthetic-client-key")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(
             serde_json::to_vec(&outbound).unwrap(),
