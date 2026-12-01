@@ -86,8 +86,9 @@ pub(crate) struct State {
     pub attempts: u32,
     pub max_attempts: u32,
     pub refreshed: bool,
-    /// The refresh came from a build-time auth failure, so the deployment's
-    /// permit is still held and re-admission would double-charge the quota.
+    /// The refresh came from a build-time auth failure: a successful refresh
+    /// rebuilds before re-admission so a credential that stays dead is never
+    /// charged a second admission.
     pub refresh_for_build: bool,
 }
 
@@ -187,9 +188,9 @@ impl State {
                 stop_groups: false,
             },
             (P::Refresh, E::Refreshed(true)) => {
-                // A build-time refresh never sent anything, so the held permit
-                // still covers the attempt: rebuild instead of re-admitting,
-                // which would charge the deployment's quota a second time.
+                // A build-time refresh rebuilds first: the gate re-admits the
+                // deployment against the current quota report only once the
+                // refreshed credential can actually build a request.
                 if self.refresh_for_build {
                     self.phase = P::Build;
                     Effect::Build

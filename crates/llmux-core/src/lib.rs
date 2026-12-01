@@ -1493,12 +1493,10 @@ impl Executor {
                             return result.map(|_| unreachable!("abort follows an error"));
                         }
                         Effect::Refresh => {
-                            // A build-time refresh keeps the permit: nothing
-                            // was sent, so re-admission would charge the
-                            // deployment's quota twice for one request.
-                            if !machine.refresh_for_build {
-                                drop(permit.take());
-                            }
+                            // Always release the permit across a refresh: a
+                            // quota report that lands during the wait must see
+                            // the send counted against it.
+                            drop(permit.take());
                             let refreshed = match binding.auth.as_ref() {
                                 Some(source) => {
                                     match timeout_at(deadline, source.refresh()).await {

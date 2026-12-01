@@ -674,9 +674,9 @@ async fn stale_auth_failed_refresh_disables_credential_and_falls_back() {
 }
 
 #[tokio::test]
-async fn stale_auth_refresh_keeps_the_held_permit() {
-    // A build-time refresh never sent anything, so the held permit still
-    // covers the attempt: re-admission would double-charge the rpm window.
+async fn stale_auth_refresh_readmits_before_sending() {
+    // A build-time refresh retries through admission like a send-phase
+    // retry: the rpm window decides, and a denied retry falls back.
     let (mut executor, adapter, credential, _server) = fixture(vec![], false).await;
     executor.bindings[0].limits = Arc::new(DeploymentLimits::new(llmux_types::QuotaSpec {
         rpm: Some(1),
@@ -684,12 +684,12 @@ async fn stale_auth_refresh_keeps_the_held_permit() {
     }));
     credential.stale.store(true, Ordering::Relaxed);
     let response = executor.execute(request()).await.unwrap();
-    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(response.deployment.as_ref(), "dep1");
     assert_eq!(response.attempts, 1);
     assert_eq!(credential.refreshes.load(Ordering::Relaxed), 1);
     assert_eq!(
         *adapter.calls.lock().unwrap(),
-        vec![("dep0".into(), "1".into())]
+        vec![("dep0".into(), "1".into()), ("dep1".into(), "1".into())]
     );
 }
 
@@ -700,11 +700,13 @@ async fn stale_auth_unrecoverable_reports_exhaustion_not_invalid_request() {
     // instead of failing as invalid input.
     let (executor, adapter, credential, _server) = fixture(vec![], false).await;
     credential.dead.store(true, Ordering::Relaxed);
-    adapter
-        .build_errors
-        .lock()
-        .unwrap()
-        .push_back(BuildError::UnsupportedConversion);
+    for _ in 0..2 {
+        adapter
+            .build_errors
+            .lock()
+            .unwrap()
+            .push_back(BuildError::UnsupportedConversion);
+    }
     assert!(matches!(
         executor.execute(request()).await,
         Err(GatewayError::AllCandidatesExhausted { .. })
