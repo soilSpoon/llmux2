@@ -1655,10 +1655,11 @@ impl RawConfig {
                 .or_default()
                 .extend(supply_deployments);
         }
-        let model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> = model_upgrade_deployments
-            .into_iter()
-            .map(|(idx, deployments)| (idx, deployments.into_boxed_slice()))
-            .collect();
+        let model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> =
+            model_upgrade_deployments
+                .into_iter()
+                .map(|(idx, deployments)| (idx, deployments.into_boxed_slice()))
+                .collect();
         for (index, model) in canonical_models.iter().enumerate() {
             if model.deployments.is_empty() && !model_upgrade_deployments.contains_key(&index) {
                 return Err(invalid(
