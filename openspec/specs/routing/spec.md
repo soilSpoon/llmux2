@@ -163,7 +163,7 @@ The gateway MAY serve a lower-version canonical request from a higher-version
 supply only when the operator explicitly configures the exact pair with
 `[[model_upgrades]]` `request` and `supply`. Both entries SHALL name existing
 canonical models, not aliases or the catch-all. Validation SHALL reject a
-missing model, duplicate request, chain, equal or reverse version, cross-family
+missing model, duplicate pair, equal or reverse version, cross-family
 or SKU change, Claude tier substitution (including `sonnet-4.5` →
 `sonnet-4.6`), any date-snapshot substitution, serving-variant substitution,
 unclear extra numeric tokens, namespace/tag-shaped names, changed packaging or
@@ -179,7 +179,16 @@ inferred from ascending names, benchmark claims, response-contract assumptions,
 or already deployed legs. Neither side may carry an all-digit token outside
 the two version components (`-128`, `-12345`) or a packaging token
 (`preview`, `instruct`, `fp8`, `turbo`, `versatile`, `beta`, `alpha`, `rc`,
-`latest`, `experimental`).
+`latest`, `experimental`). Four operator-approved DeepSeek pairs are excepted
+from the snapshot and two-part-shape rules only when explicitly configured:
+`deepseek-v4-flash` ← `deepseek-v4-flash-0731`, `deepseek-v4.1-flash`, or
+`deepseek-v4.1-flash-1017`, and `deepseek-v4.1-flash` ←
+`deepseek-v4.1-flash-1017`. Those exception pairs SHALL name nonempty
+`supply_deployments`, each a deployment of the supply canonical, so approval
+does not open unpriced or uneconomic legs merely because they share the supply
+model. Other pairs keep the previous default of using every supply deployment
+when `supply_deployments` is omitted. Multiple supplies for one request and an
+overlapping graph are allowed, but substitution remains one hop only.
 
 Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
@@ -191,7 +200,8 @@ eligibility rules, after which upgrade supply may serve. Upgrade supply SHALL
 count as an offered leg for model discovery and free-only admission, while the
 request log SHALL keep the client-requested canonical `model` separate from the
 provider-native `upstream_model` of the serving leg. The substitution is one
-hop only and SHALL NOT be transitive.
+hop only and SHALL NOT be transitive, even when the supply model has its own
+explicit upgrade pair.
 
 #### Scenario: Only the explicit muse upgrade is accepted
 
@@ -220,6 +230,20 @@ THEN validation rejects the pair as a model upgrade error.
 WHEN a configured pair is reverse, equal, cross-family, a Claude tier change,
 `sonnet-4.5` → `sonnet-4.6`, snapshot-bearing, serving-variant-bearing,
 preview/packaging-changing, or numerically ambiguous
+THEN validation rejects the config as a model upgrade error.
+
+#### Scenario: Approved DeepSeek graph uses only selected supply legs
+
+WHEN config contains the approved DeepSeek pairs with `supply_deployments`
+THEN validation accepts multiple supplies for `deepseek-v4-flash`
+AND only the named deployments of each supply canonical become upgrade candidates
+AND an overlapping pair on `deepseek-v4.1-flash` does not make
+`deepseek-v4.1-flash-1017` a transitive candidate for `deepseek-v4-flash`.
+
+#### Scenario: DeepSeek exception requires selected legs
+
+WHEN an approved DeepSeek exception pair omits `supply_deployments`, names an
+empty list, duplicates a leg, or names a deployment outside the supply canonical
 THEN validation rejects the config as a model upgrade error.
 
 #### Scenario: Unconfigured higher version still rejected

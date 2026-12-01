@@ -647,9 +647,11 @@ fn explicit_upgrade_rejects_a_non_streaming_supply_for_a_streaming_request() {
     assert!(parse_upgrade_stream(false, false).is_ok());
 }
 
-// 2026-11-30 review: a pair may not feed another pair.
+// 2026-12-01 user decision: overlapping upgrade graphs are allowed, but a
+// request evaluates only its direct pair. A supply that is itself upgrade-only
+// does not forward the request to the next hop.
 #[test]
-fn explicit_upgrade_rejects_chains() {
+fn overlapping_upgrade_graph_is_not_transitive() {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
     let input = r#"[server]
 client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
@@ -672,12 +674,14 @@ supply = "muse-spark-1.3"
 request = "muse-spark-1.3"
 supply = "muse-spark-1.4"
 "#;
-    let error = RuntimeConfig::parse(input)
-        .err()
-        .unwrap_or_else(|| panic!("a chained upgrade must be rejected"));
-    assert!(error.to_string().contains("chain"), "{error}");
+    let config = RuntimeConfig::parse(input)
+        .unwrap_or_else(|error| panic!("an overlapping one-hop graph must parse: {error}"));
+    let request = config.model_names["muse-spark-1.2"];
+    assert!(
+        config.model_upgrade_deployments[&request].is_empty(),
+        "muse-spark-1.2 must not inherit muse-spark-1.4 through muse-spark-1.3"
+    );
 }
-
 
 fn parse_deepseek_upgrades(input: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
@@ -768,9 +772,16 @@ supply = "deepseek-v4.1-flash-1017"
 supply_deployments = ["packet-1017-free"]
 "#,
     );
-    let config = parse_deepseek_upgrades(&input).unwrap_or_else(|error| panic!("approved DeepSeek upgrades must parse: {error}"));
-    assert_eq!(upgrade_ids(&config, "deepseek-v4-flash"), ["dahl-0731-free", "apinex-41-free", "packet-1017-free"]);
-    assert_eq!(upgrade_ids(&config, "deepseek-v4.1-flash"), ["packet-1017-free"]);
+    let config = parse_deepseek_upgrades(&input)
+        .unwrap_or_else(|error| panic!("approved DeepSeek upgrades must parse: {error}"));
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4-flash"),
+        ["dahl-0731-free", "apinex-41-free", "packet-1017-free"]
+    );
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4.1-flash"),
+        ["packet-1017-free"]
+    );
 }
 
 #[test]
@@ -831,4 +842,29 @@ supply_deployments = ["dahl-0731-free"]
             "{request} <- {supply} must stay rejected"
         );
     }
+}
+
+#[test]
+fn deepseek_overlapping_graph_does_not_add_the_next_hop() {
+    let input = deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash"
+supply_deployments = ["apinex-41-free"]
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+"#,
+    );
+    let config = parse_deepseek_upgrades(&input).unwrap();
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4-flash"),
+        ["apinex-41-free"]
+    );
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4.1-flash"),
+        ["packet-1017-free"]
+    );
 }
