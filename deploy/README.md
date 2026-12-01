@@ -67,7 +67,8 @@ uses `$HOME/llmux2/client.key` to list the new slot's models and complete a
 short, non-streaming chat. If that file is absent, it uses the first readable
 `file:` or `env:` entry in the candidate's `server.client_keys`. By default,
 both requests are free-only. Chat tries up to three canonical free models in
-catalog order, skipping Claude and models with upgrade substitutions. The
+catalog order, skipping Claude, models with upgrade substitutions, and
+models whose configured `allowed_keys` do not include the probe key. The
 selected models must have nonoverlapping sets of configured free upstream
 hostnames (ports and paths do not distinguish upstreams). A failed chat
 tries the next selected model; the first HTTP 200 with nonempty assistant

@@ -155,19 +155,32 @@ fn handoff_probe_fixture(
     billing: &'static str,
     config_extra: &str,
     options: &[&str],
-    upstreams: &[(&str, &str)],
+    routes: &[(&str, &str, Option<&str>)],
 ) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    let mut toml = "[server]\nclient_keys = ['file:other.key']\n".to_owned();
+    let (key_file, key) = if use_candidate_key {
+        ("other.key", "synthetic-candidate-key")
+    } else {
+        ("client.key", "synthetic-test-key")
+    };
+    let mut toml = format!("[server]\nclient_keys = ['file:{key_file}', 'file:restricted.key']\n");
+    fs::write(root.join(key_file), format!("{key}\n")).unwrap();
+    fs::write(root.join("key-copy"), format!("{key}\r\n")).unwrap();
+    fs::write(root.join("restricted.key"), "synthetic-restricted-key\n").unwrap();
     for (model, _) in &models {
-        let upstream = upstreams.iter().find(|(id, _)| id == model).map_or_else(
+        let route = routes.iter().find(|(id, _, _)| id == model);
+        let upstream = route.map_or_else(
             || format!("https://{model}.example.invalid/v1"),
-            |(_, url)| (*url).into(),
+            |(_, url, _)| (*url).into(),
         );
+        toml.push_str(&format!("[[models]]\nname = '{model}'\n"));
+        if let Some((_, _, Some(reference))) = route {
+            toml.push_str(&format!("allowed_keys = ['{reference}']\n"));
+        }
         toml.push_str(&format!(
-            "[[models]]\nname = '{model}'\n[[models.deployments]]\nid = '{model}-leg'\n\
+            "[[models.deployments]]\nid = '{model}-leg'\n\
              auth = 'none'\nprovider = 'openai_compat'\nbase_url = '{upstream}'\n\
              upstream_model = '{model}'\nbilling = '{billing}'\n",
         ));
@@ -176,12 +189,6 @@ fn handoff_probe_fixture(
     for name in ["llmux.toml", "llmux-a.toml"] {
         fs::write(root.join(name), &toml).unwrap();
     }
-    let (key_file, key) = if use_candidate_key {
-        ("other.key", "synthetic-candidate-key")
-    } else {
-        ("client.key", "synthetic-test-key")
-    };
-    fs::write(root.join(key_file), format!("{key}\n")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -250,8 +257,8 @@ fn handoff_probe_tries_another_independent_free_upstream_after_502() {
         "",
         &[],
         &[
-            ("probe", "https://SHARED.example.invalid/v1"),
-            ("same-host", "https://shared.example.invalid/other"),
+            ("probe", "https://SHARED.example.invalid/v1", None),
+            ("same-host", "https://shared.example.invalid/other", None),
         ],
     );
     let log = String::from_utf8_lossy(&output.stderr);
@@ -283,6 +290,53 @@ fn handoff_probe_aborts_after_three_failed_free_chats() {
     assert!(log.contains("HTTP 502") && log.contains("HTTP 503") && log.contains("no completion"));
     assert!(!log.contains("secret-upstream-test-message"));
     assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_does_not_reserve_attempts_or_hosts_for_restricted_models() {
+    let denied = (403, r#"{"error":{"code":"model_not_allowed"}}"#);
+    let (output, calls, chats) = handoff_probe_fixture(
+        false,
+        vec![
+            ("restricted", denied),
+            ("restricted-two", denied),
+            ("restricted-three", denied),
+            ("probe", CHAT_OK),
+        ],
+        true,
+        "free",
+        "",
+        &[],
+        &[
+            (
+                "restricted",
+                "https://shared.example.invalid/v1",
+                Some("file:restricted.key"),
+            ),
+            (
+                "restricted-two",
+                "https://other.example.invalid/v1",
+                Some("file:restricted.key"),
+            ),
+            (
+                "restricted-three",
+                "https://third.example.invalid/v1",
+                Some("file:restricted.key"),
+            ),
+            (
+                "probe",
+                "https://shared.example.invalid/v1",
+                Some("file:key-copy"),
+            ),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["probe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
 }
 
 #[test]

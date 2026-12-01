@@ -196,6 +196,20 @@ fn upgrade_requests(config: &toml::Value) -> impl Iterator<Item = &str> {
         .filter_map(|upgrade| upgrade.get("request").and_then(toml::Value::as_str))
 }
 
+fn resolve_key_reference(root: &Path, reference: &str) -> Option<String> {
+    let (kind, name) = reference.split_once(':')?;
+    if name.is_empty() {
+        return None;
+    }
+    let mut value = match kind {
+        "file" => fs::read_to_string(root.join(name)).ok()?,
+        "env" => std::env::var(name).ok()?,
+        _ => return None,
+    };
+    value.truncate(value.trim_end_matches(['\r', '\n']).len());
+    valid_key(&value).then_some(value)
+}
+
 fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
     match fs::read_to_string(root.join("client.key")) {
         Ok(value) if valid_key(value.trim()) => return Ok(value.trim().to_owned()),
@@ -211,32 +225,45 @@ fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
         .into_iter()
         .flatten()
         .filter_map(toml::Value::as_str)
-        .find_map(|reference| {
-            let (kind, name) = reference.split_once(':')?;
-            if name.is_empty() {
-                return None;
-            }
-            let value = match kind {
-                "file" => fs::read_to_string(root.join(name)).ok()?,
-                "env" => std::env::var(name).ok()?,
-                _ => return None,
-            };
-            let key = value.trim_end_matches(['\r', '\n']);
-            valid_key(key).then(|| key.to_owned())
-        })
+        .find_map(|reference| resolve_key_reference(root, reference))
         .ok_or_else(|| "no usable candidate client key for the deploy probe".into())
 }
 
-fn free_probe_upstreams(config: &[u8]) -> Result<HashMap<String, BTreeSet<String>>> {
+fn free_probe_upstreams(
+    root: &Path,
+    config: &[u8],
+    key: &str,
+) -> Result<HashMap<String, BTreeSet<String>>> {
     let toml = candidate_toml(config)?;
     let upgrades: BTreeSet<_> = upgrade_requests(&toml).collect();
+    // Discovery can list models that reject the authenticated key at chat time.
+    let restricted: BTreeSet<_> = toml
+        .get("models")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let allowed = model.get("allowed_keys")?.as_array()?;
+            let authorized = allowed
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(|reference| resolve_key_reference(root, reference).as_deref() == Some(key));
+            if authorized {
+                return None;
+            }
+            model.get("name")?.as_str()
+        })
+        .collect();
     let inventory = std::str::from_utf8(config)
         .ok()
         .and_then(|text| ConfigInventory::parse(text).ok())
         .ok_or("cannot read candidate upstream inventory for the deploy probe")?;
     let mut routes = HashMap::new();
     for model in inventory.models {
-        if upgrades.contains(model.name.as_ref()) || probe::scarce_claude(&model.name) {
+        if upgrades.contains(model.name.as_ref())
+            || restricted.contains(model.name.as_ref())
+            || probe::scarce_claude(&model.name)
+        {
             continue;
         }
         // Routing can use any free leg, not just the first configured one.
@@ -331,7 +358,7 @@ pub(super) fn inference(
             }
         }
         ProbeModels::Free(pinned) => {
-            let mut routes = free_probe_upstreams(config)?;
+            let mut routes = free_probe_upstreams(root, config, &key)?;
             let ordered = if pinned.is_empty() {
                 models
             } else {
