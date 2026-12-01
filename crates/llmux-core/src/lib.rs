@@ -1233,7 +1233,20 @@ impl Executor {
                             }
                             trace
                                 .record_candidate_skip(skip_log_key.unwrap_or("admission_limited"));
-                            if cooling {
+                            // An ineligible candidate that is closed, parked
+                            // or expired is unavailable, not evidence that the
+                            // request itself is invalid.
+                            if cooling
+                                || matches!(
+                                    skip_reason,
+                                    Some(
+                                        SkipReason::Disabled
+                                            | SkipReason::BudgetParked
+                                            | SkipReason::NotProvisioned
+                                            | SkipReason::Expired
+                                    )
+                                )
+                            {
                                 unavailable = true;
                                 last_transient = None;
                             }

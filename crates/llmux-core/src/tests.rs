@@ -711,6 +711,12 @@ async fn stale_auth_unrecoverable_reports_exhaustion_not_invalid_request() {
         executor.execute(request()).await,
         Err(GatewayError::AllCandidatesExhausted { .. })
     ));
+    // The retry reports the same outcome: a credential that died for the
+    // first request skips as disabled, which is still unavailability.
+    assert!(matches!(
+        executor.execute(request()).await,
+        Err(GatewayError::AllCandidatesExhausted { .. })
+    ));
 }
 
 #[tokio::test]
