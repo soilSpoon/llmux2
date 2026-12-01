@@ -32,6 +32,7 @@ struct Fake {
     active: BTreeSet<String>,
     calls: Vec<Vec<String>>,
     healthy: bool,
+    healthy_pid: u32,
     fail_start: bool,
     fail_check: bool,
     states: VecDeque<Value>,
@@ -46,6 +47,7 @@ impl Default for Fake {
             active: BTreeSet::from(["a".into()]),
             calls: vec![],
             healthy: true,
+            healthy_pid: 1234,
             fail_start: false,
             fail_check: false,
             states: VecDeque::new(),
@@ -95,7 +97,7 @@ impl Runtime for Fake {
     }
     fn health(&mut self, _: &str) -> Result<bool> {
         self.health_calls += 1;
-        Ok(self.healthy)
+        Ok(self.healthy && self.healthy_pid != 0)
     }
     fn sleep(&mut self, seconds: f64) {
         self.waits.push(seconds);
@@ -280,6 +282,14 @@ fn failed_health_keeps_old() {
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
     assert!(!f.called("stop", "a"));
     assert!(f.called("stop", "b"));
+}
+#[test]
+fn shared_health_from_old_slot_does_not_allow_handoff() {
+    let mut f = Fixture::new();
+    f.ops.runtime.healthy_pid = 5678;
+    assert!(f.deploy().unwrap_err().to_string().contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
 }
 #[test]
 fn failed_start_keeps_old() {

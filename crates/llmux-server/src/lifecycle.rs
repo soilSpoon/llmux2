@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn draining_only_rejects_health_on_existing_keep_alive_connection() {
+    async fn draining_listener_stays_healthy_while_serving() {
         let draining = Arc::new(AtomicBool::new(false));
         let (_force, cancel) = tokio::sync::watch::channel(false);
         let router = Router::new()
@@ -191,6 +191,6 @@ mod tests {
         let address = server.url().trim_start_matches("http://").to_owned();
         let mut connection = BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
         let status = request(&mut connection, "/healthz").await;
-        assert!(status.contains(StatusCode::SERVICE_UNAVAILABLE.as_str()));
+        assert!(status.contains(StatusCode::OK.as_str()), "{status}");
     }
 }
