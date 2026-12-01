@@ -175,6 +175,8 @@ fn cli_deploy_options_and_defaults_reach_the_checker_in_root() {
 #[test]
 fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
     let home = Home::new();
+    let root = home.0.join("llmux2");
+    fs::create_dir(&root).unwrap();
     home.systemctl("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2\" in\nis-active) if [ \"$3\" = llmux2@a.service ]; then echo active; exit 0; else echo inactive; exit 3; fi;;\nshow) printf 'ActiveState=failed\\nNRestarts=0\\nMainPID=4321\\n';;\nesac\n");
     let binary = home.0.join("source-bin");
     executable(
@@ -182,7 +184,9 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
         "#!/bin/sh\n[ \"$1\" = --check ] || exit 9\necho 127.0.0.1:8080\n",
     );
     let config = home.0.join("source.toml");
-    fs::write(&config, "config").unwrap();
+    let toml = "[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'leg'\n";
+    fs::write(&config, toml).unwrap();
+    fs::write(root.join("llmux-a.toml"), toml).unwrap();
     let output = home.run(
         false,
         &[
@@ -208,6 +212,60 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
     assert_eq!(
         fs::read(home.0.join("llmux2/bin/llmux-server-b")).unwrap(),
         fs::read(binary).unwrap()
+    );
+}
+
+#[test]
+fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
+    let home = Home::new();
+    let root = home.0.join("llmux2");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) touch_marker=yes; echo \"$touch_marker\" > \"$HOME/started\"; exit 4;;\nesac\n");
+    executable(
+        &root.join("bin/llmux-server"),
+        "#!/bin/sh\necho 127.0.0.1:8080\n",
+    );
+    let config = |first, second| {
+        format!("[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nbilling = '{first}'\n[[models.deployments]]\nid = 'second'\nbilling = '{second}'\n")
+    };
+    fs::write(root.join("llmux-a.toml"), config("free", "billed")).unwrap();
+    fs::write(root.join("llmux.toml"), config("billed", "free")).unwrap();
+
+    for args in [
+        vec!["deploy"],
+        vec!["deploy", "--ack-billing-change", "first:free:billed"],
+        vec![
+            "deploy",
+            "--ack-billing-change=first:billed:free",
+            "--ack-billing-change=second:billed:free",
+        ],
+    ] {
+        let output = home.run(false, &args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains("first: free -> billed"), "{error}");
+        assert!(error.contains("second: billed -> free"), "{error}");
+        assert!(error.contains("--ack-billing-change"), "{error}");
+        assert!(!home.0.join("started").exists());
+        assert!(!root.join("llmux-b.toml").exists());
+    }
+
+    let output = home.run(
+        false,
+        &[
+            "deploy",
+            "--ack-billing-change=first:free:billed",
+            "--ack-billing-change",
+            "second:billed:free",
+        ],
+    );
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(error.contains("systemctl start b failed"), "{error}");
+    assert!(home.0.join("started").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("llmux-b.toml")).unwrap(),
+        config("billed", "free")
     );
 }
 
