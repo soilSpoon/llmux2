@@ -49,7 +49,7 @@ limits and stats machinery covers them.
 
 ### Offers tracked on 2026-12-01
 
-The scan found **54 temporary/free deployments** across six sources: 52 live
+The scan found **45 temporary/free deployments** across six sources: 43 live
 and two parked with an `expires_at` in the past because NVIDIA pulled their
 Free Endpoint markers. They
 ship as `[[models.deployments]]` in
@@ -68,7 +68,7 @@ guard rather than a verified entitlement.
 | XPLabs / Experiential free core | `explabs-gpt-6-luna`, `explabs-deepseek-v4.1-flash` | Recurring free plan for card/payment-verified organizations: 10 RPM / 250K input TPM per model and 1M tokens/day per account [XE1]. Shared guard `rpm = 10`, `tpm = 250000`, `tpd = 900000`; no expiry. The upstream uses the documented `<slug>:free` spelling so the provider stops at the free allowance instead of continuing on credits. The old `platform.xplabs.ai` host returned Vercel 404 in this scan, while the Experiential docs host is live. The directory still lists `gpt-6-luna-decisions:free`, but that model serves only `POST /v1/decisions` — "not a chat or streaming model" — so it is not configured. |
 | packet.ai Token Factory | `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, `packet-qwen2.5-1.5b-instruct` | The page now reads "Free at launch (one month), then billed per 1M tokens"; the explicit December 16 wording is gone, so all three conservatively expire at `2026-12-16T00:00:00Z` (one month from the mid-November launch) rather than risking paid traffic [P1]. No rate limit is published, so the example shares a conservative `rpm = 20` guard. |
 | OpenCode free pool | `opencode-big-pickle`, `opencode-seaglass-alpha-free`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-beam-free`, `opencode-flint-40b-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free` | Live free-priced chat IDs in the 2026-11-30 catalog, “for a limited time” with no provider end date [Z1]. No `expires_at` is configured: the scan's next recheck is only a horizon, while `expires_at` would hard-stop the route. They use the native keyless `opencode` adapter and share `rpm = 5`. Tidepool is documented but absent from the live catalog, so it is not configured. `jev-1.13-free` appeared at zero price in the 2026-12-01 catalog but is typed `decision`, not chat, so it is not configured either. |
-| NVIDIA NIM free endpoints | Live: `nvidia-mistral-large-4`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni`, `nvidia-kimi-k3`, `nvidia-glm-5.1`, `nvidia-glm-5.2`, `nvidia-step-3.5-flash`, `nvidia-step-3.7-flash`, `nvidia-mistral-small-4`, `nvidia-qwen3.5-397b`, `nvidia-nemotron-3-super`, `nvidia-nemotron-3-nano`. Parked: `nvidia-kimi-k3.1-pro`, `nvidia-glm-5.3-flash` (their build.nvidia.com pages no longer resolve to a model page or a Free Endpoint marker, so they carry `expires_at = 2026-12-01T00:00:00Z` instead of serving possibly billed traffic). | Each checked model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. No announced end or numerical official limit; shared conservative guard `rpm = 20`. Non-chat free endpoints seen in the same pass (embed, translate, safety, starcoder2, cosmos, gliner, ising, nvclip) are not configured. |
+| NVIDIA NIM free endpoints | Live: `nvidia-mistral-large-4`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni`. Parked: `nvidia-kimi-k3.1-pro`, `nvidia-glm-5.3-flash` (their build.nvidia.com pages no longer resolve to a model page or a Free Endpoint marker, so they carry `expires_at = 2026-12-01T00:00:00Z` instead of serving possibly billed traffic). | Each checked model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. No announced end or numerical official limit; shared conservative guard `rpm = 20`. Non-chat free endpoints seen in the same pass (embed, translate, safety, starcoder2, cosmos, gliner, ising, nvclip) are not configured. Nine more page-advertised chat models — Kimi K3, GLM 5.1, GLM 5.2, Step 3.5 Flash, Step 3.7 Flash, Mistral Small 4, Qwen3.5 397B, Nemotron 3 Super, Nemotron 3 Nano — show "Free Endpoint" markers but are flagged `Deprecated` on their pages and absent from the integrate catalog, so they are excluded rather than parked. |
 | freemodel.in Free plan | `freemodel-gpt-6.2-astra`, `freemodel-gpt-6-luna`, `freemodel-grok-4.6`, `freemodel-grok-4.7`, `freemodel-claude-haiku-5.5`, `freemodel-glm-5.3-flash`, `freemodel-qwen3.8-omni-flash`, `freemodel-deepseek-v4.1-flash-1017` | Free plan: 1M tokens per 30-day cycle, 30 RPM, 400K TPM, 3 parallel requests [F2]. Shared guard `rpm = 30`, `tpm = 400000`, fixed 1M-token 30-day window, and `concurrent = 3` shared on the credential. `gpt-6.2-astra` counts at 1.5× per the plan page, so its effective window is ~667K model tokens. The fixed-window anchor is account-specific; edit it to the cycle start shown in the freemodel dashboard. |
 | OpenRouter free variants | `openrouter-ernie-5.5-flash-preview`, `openrouter-lfm-3-1.7b`, `openrouter-particle-1`, `openrouter-flint-v1.0`, `openrouter-nemotron-3.5-super-vl`, `openrouter-nemotron-3.5-lightning`, `openrouter-nemotron-3-ultra`, `openrouter-nemotron-3-nano-omni`, `openrouter-gemma-4-26b-a4b-it`, `openrouter-gemma-4-31b-it`, `openrouter-free-router` | `:free` variants priced zero in the 2026-11-30 catalog, plus `openrouter/free` [O2]. Shared exact no-credit account ceiling `rpm = 20`, `rpd = 50` [O1]. Lyria audio entries were excluded because they are not chat models. |
 
@@ -107,7 +107,9 @@ Caveats that decide whether you can send real prompts to each one:
   checked model-page availability metadata and the official integrate catalog, not
   successful generation with an account key. Ended markers are parked with a past
   `expires_at` rather than deleted, so the evidence rows stay readable and the
-  legs cannot serve possibly billed traffic.
+  legs cannot serve possibly billed traffic. Page-advertised models that the
+  integrate catalog does not serve (Deprecated flag, absent ID) are excluded
+  outright instead.
 - **freemodel.in** is a third-party aggregator. Its own plan page is the only
   clear entitlement; upstream provider logging, training and resale terms are
   **unverified**. The 1M cap counts prompt and reply together and requests pause
@@ -386,11 +388,14 @@ page only exposes account-specific limits, no number is invented.
   with a free API endpoint” and availability “Free Endpoint Available”. The scanned
   live chat set is Mistral Large 4, Nemotron 3.5 Bolt E4B, MiniMax
   M3.1 Flash, Nemotron 3.5 Super VL, Step 5 Preview, Nemotron 3.5
-  Lightning, Laguna XS 2.1, Nemotron 3 Ultra, Nemotron 3 Nano Omni, Kimi K3,
-  GLM 5.1, GLM 5.2, Step 3.5 Flash, Step 3.7 Flash, Mistral Small 4,
-  Qwen3.5 397B, Nemotron 3 Super and Nemotron 3 Nano. The `moonshotai/kimi-k3.1-pro`
-  and `z-ai/glm-5.3-flash` pages now return the generic NIM landing instead of a
-  model page, so their deployments are parked with a past `expires_at`. Endpoint used in the
+  Lightning, Laguna XS 2.1, Nemotron 3 Ultra and Nemotron 3 Nano Omni. Nine
+  further chat pages carry the Free Endpoint marker but flag the model
+  `Deprecated` and are absent from the catalog's 30-model list, so they are
+  not configured: Kimi K3, GLM 5.1, GLM 5.2, Step 3.5 Flash, Step 3.7 Flash,
+  Mistral Small 4, Qwen3.5 397B, Nemotron 3 Super, Nemotron 3 Nano. The
+  `moonshotai/kimi-k3.1-pro` and `z-ai/glm-5.3-flash` pages now return the
+  generic NIM landing instead of a model page, so their deployments are
+  parked with a past `expires_at`. Endpoint used in the
   sample code: `https://integrate.api.nvidia.com/v1/chat/completions` with
   `Authorization: Bearer $NVIDIA_API_KEY`. The quickstart [N1] still states no
   numerical rate limit.
