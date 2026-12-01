@@ -853,7 +853,17 @@ Raon is an OpenAI-compatible Chat Completions upstream: configure the existing
 bearer API key, and exact upstream model id `raon-1-mini` (262,144-token combined
 context). The ready-to-copy isolated example is `examples/llmux.raon.example.toml`;
 it is intentionally keyless and uses `env:RAON_API_KEY`. Do not duplicate `/v1`
-in the base URL. Raon currently advertises a time-limited free offer, but the
-account-specific price, quota, and expiry must be verified after authentication
-before production use. Its reasoning output is returned in the OpenAI-compatible
+in the base URL.
+
+The example is inert by default. Its credential has `disabled = true`, and its
+deployment carries a parked sentinel `expires_at`. The sentinel is not a
+provider-published end time. Raon currently advertises a time-limited free
+offer. As of 2026-12-01, the official docs say the model is "free for a
+limited time" but do not publish an end time. Before enabling the example,
+replace `expires_at` with the provider-published end time when one exists. If
+none exists, choose a short internal re-verification time. Also verify the
+account-specific price, quota, and expiry after authentication before
+production use. Do not convert the lane to billed automatically when the
+sentinel or chosen expiry passes. Re-verify the offer and update the config
+instead. Its reasoning output is returned in the OpenAI-compatible
 `message.reasoning` field and counts toward `max_tokens`.
