@@ -367,17 +367,23 @@ pub(crate) fn labelled_turns(messages: &[Value]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Reads the current value of the standard `model` session config option
-/// from a `session/new` or `session/set_config_option` response.
-fn current_model_config(response: &Value) -> Option<&str> {
+/// Reads the current value of a session config option from a `session/new` or
+/// `session/set_config_option` response.
+fn current_config_value<'a>(response: &'a Value, id: &str) -> Option<&'a str> {
     response["configOptions"]
         .as_array()?
         .iter()
         .find_map(|option| {
-            (option["id"] == "model")
+            (option["id"] == id)
                 .then(|| option["currentValue"].as_str())
                 .flatten()
         })
+}
+
+/// Reads the current value of the standard `model` session config option
+/// from a `session/new` or `session/set_config_option` response.
+fn current_model_config(response: &Value) -> Option<&str> {
+    current_config_value(response, "model")
 }
 
 /// One JSON-RPC conversation with a spawned agent CLI. Speaks ACP: newline-
@@ -557,6 +563,30 @@ impl AcpSession {
         Ok(())
     }
 
+    /// Sets and verifies one Kiro session option. A missing or different
+    /// reported value fails closed because the next prompt would otherwise run
+    /// with the agent's persisted default.
+    async fn set_verified_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), UpstreamError> {
+        let updated = self
+            .call(
+                "session/set_config_option",
+                json!({"sessionId":session_id,"configId":config_id,"value":value}),
+            )
+            .await?;
+        if current_config_value(&updated, config_id) != Some(value) {
+            return Err(UpstreamError::Server {
+                status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
+            });
+        }
+        Ok(())
+    }
+
     /// One chat turn: a fresh `session/new` in `ask` mode (the agent's own
     /// tools stay off agent-side — a structural bound, unlike prompt wording),
     /// then `session/prompt` collecting chunks until `end_turn`. Returns the
@@ -608,6 +638,20 @@ impl AcpSession {
                     status: StatusCode::NOT_FOUND,
                     body: Bytes::new(),
                 });
+            }
+        }
+        if model_selection == AcpModelSelection::KiroV3 {
+            // These are the safety/privacy values observed in Kiro's official
+            // config options. Persisted user defaults must not re-enable tool
+            // autopilot, cross-session features, or content collection.
+            for (config_id, value) in [
+                ("autopilot", "off"),
+                ("sessionToolsMessaging", "off"),
+                ("memoryReflection", "off"),
+                ("contentCollection", "disabled"),
+            ] {
+                self.set_verified_config_option(&session_id, config_id, value)
+                    .await?;
             }
         }
         // Sent without awaiting: CLIs that predate the method never reply, and
