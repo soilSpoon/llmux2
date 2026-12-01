@@ -1,4 +1,4 @@
-use llmux2_ops::{Deployment, Result, Runtime};
+use llmux2_ops::{Deployment, ProbeModels, Result, Runtime};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -110,7 +110,7 @@ impl Runtime for Fake {
         let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
         Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
     }
-    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8], _: Option<&str>) -> Result<()> {
+    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8], _: ProbeModels<'_>) -> Result<()> {
         self.inference_pids.push(pid.to_owned());
         match self.inference_errors.pop_front().flatten() {
             Some(error) => Err(error.into()),
@@ -155,8 +155,13 @@ impl Fixture {
         self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
-        self.ops
-            .deploy(&self.binary, &self.config, seconds, &[], None)
+        self.ops.deploy(
+            &self.binary,
+            &self.config,
+            seconds,
+            &[],
+            ProbeModels::Free(&[]),
+        )
     }
     fn called(&self, action: &str, slot: &str) -> bool {
         self.ops

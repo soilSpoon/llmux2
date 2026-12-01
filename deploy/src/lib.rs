@@ -17,6 +17,13 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Copy)]
+pub enum ProbeModels<'a> {
+    Free(&'a [String]),
+    Billed(&'a str),
+}
+
 pub trait Runtime {
     fn systemctl(&mut self, action: &str, slot: &str) -> Result<Value>;
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
@@ -27,7 +34,7 @@ pub trait Runtime {
         listen: &str,
         pid: &str,
         config: &[u8],
-        probe_billed_model: Option<&str>,
+        probes: ProbeModels<'_>,
     ) -> Result<()>;
     fn sleep(&mut self, seconds: f64);
 }
@@ -195,7 +202,7 @@ impl<R: Runtime> Deployment<R> {
         config: &Path,
         canary: f64,
         billing_acks: &[String],
-        probe_billed_model: Option<&str>,
+        probes: ProbeModels<'_>,
     ) -> Result<String> {
         let resolve = |path: &Path| -> io::Result<PathBuf> {
             Ok(fs::canonicalize(path).unwrap_or(if path.is_absolute() {
@@ -218,7 +225,7 @@ impl<R: Runtime> Deployment<R> {
         let candidate = fs::read(config)?;
         if let Some(slot) = old {
             billing::check(&self.root, slot, &candidate, billing_acks)?;
-            if let Some(model) = probe_billed_model {
+            if let ProbeModels::Billed(model) = probes {
                 handoff::check_billed_model(&candidate, model)?;
             }
         } else if !billing_acks.is_empty() {
@@ -273,7 +280,7 @@ impl<R: Runtime> Deployment<R> {
             self.wait_for_slot_health(&listen, &pid)?;
             if old.is_some() {
                 self.runtime
-                    .slot_inference(&listen, &pid, &candidate, probe_billed_model)?;
+                    .slot_inference(&listen, &pid, &candidate, probes)?;
             }
             let mut canary_left = canary;
             while canary_left > 0.0 {
@@ -289,7 +296,7 @@ impl<R: Runtime> Deployment<R> {
                 if canary > 0.0 {
                     self.wait_for_slot_health(&listen, &pid)?;
                     self.runtime
-                        .slot_inference(&listen, &pid, &candidate, probe_billed_model)?;
+                        .slot_inference(&listen, &pid, &candidate, probes)?;
                 }
                 let state = self.runtime.systemctl("show", idle)?;
                 if stable_pid(&state) != Some(pid.as_str()) {

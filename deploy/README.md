@@ -66,17 +66,27 @@ closing the connection for drain. When replacing a live slot, the tool also
 uses `$HOME/llmux2/client.key` to list the new slot's models and complete a
 short, non-streaming chat. If that file is absent, it uses the first readable
 `file:` or `env:` entry in the candidate's `server.client_keys`. By default,
-both requests are free-only and chat uses a canonical free model (excluding
-Claude). The tool skips models that explicitly reject the key and requires
-nonempty chat content from the model it can use. First install and recovery
-use health only.
+both requests are free-only. Chat tries up to three canonical free models in
+catalog order, skipping Claude and models with upgrade substitutions. The
+selected models must have nonoverlapping sets of configured free upstream
+hostnames (ports and paths do not distinguish upstreams). A failed chat
+tries the next selected model; the first HTTP 200 with nonempty assistant
+content passes. Each attempt has its own 30-second deadline and logs its
+model, possible hosts and outcome, not credentials or response bodies.
+If the slot signals drain, the handoff aborts immediately. First install and
+recovery use health only.
+
+Repeat `--probe-free-model MODEL` up to three times to restrict the probe to
+those canonical free models in the specified order and avoid reserved
+capacity. Choose models whose free legs all avoid the reserved routes;
+the restriction does not change the live routing configuration.
 
 For a billed-only configuration, pass `--probe-billed-model MODEL` to
 authorize one potentially billed chat request to that exact canonical model
 per probe window. The probe key must have access. The tool refuses a selected
 model with an upgrade substitution before starting the candidate. With a
-canary there are two probe windows. No eligible model or an unsuccessful
-probe aborts the handoff.
+canary there are two probe windows. No eligible model, or failure of all
+selected chats, aborts the handoff.
 The deploy user must be able to inspect the candidate's sockets in procfs.
 
 Before staging either file, the tool compares the candidate with the running

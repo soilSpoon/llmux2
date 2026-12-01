@@ -1,6 +1,6 @@
 use crate::{
     alert::{self, Thresholds},
-    Deployment, Host, Result,
+    Deployment, Host, ProbeModels, Result,
 };
 use std::{
     env,
@@ -31,11 +31,12 @@ enum Action {
         config: Option<PathBuf>,
         canary: f64,
         billing_acks: Vec<String>,
+        probe_free_models: Vec<String>,
         probe_billed_model: Option<String>,
     },
     Help(String),
 }
-const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-billed-model MODEL]";
+const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL]";
 
 fn usage(tool: Tool) -> &'static str {
     match tool {
@@ -137,6 +138,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let mut config = None;
     let mut canary = 0.0;
     let mut billing_acks = Vec::new();
+    let mut probe_free_models = Vec::new();
     let mut probe_billed_model = None;
     let mut index = 1;
     while index < args.len() {
@@ -150,7 +152,9 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         let target = match flag.to_str() {
             Some("--binary") => Some(&mut binary),
             Some("--config") => Some(&mut config),
-            Some("--canary" | "--ack-billing-change" | "--probe-billed-model") => None,
+            Some(
+                "--canary" | "--ack-billing-change" | "--probe-free-model" | "--probe-billed-model",
+            ) => None,
             _ => {
                 return Err(format!(
                     "unrecognized arguments: {}",
@@ -193,6 +197,21 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                         .to_owned(),
                 );
             }
+            None if flag == "--probe-free-model" => {
+                let model = value
+                    .to_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or("argument --probe-free-model: expected a model name")?;
+                if probe_free_models.len() == crate::handoff::MAX_FREE_PROBES
+                    || probe_free_models.iter().any(|existing| existing == model)
+                {
+                    return Err(
+                        "argument --probe-free-model: expected up to three distinct model names"
+                            .into(),
+                    );
+                }
+                probe_free_models.push(model.to_owned());
+            }
             None => {
                 canary = value
                     .to_str()
@@ -208,11 +227,15 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         }
         index += 1;
     }
+    if probe_billed_model.is_some() && !probe_free_models.is_empty() {
+        return Err("--probe-free-model and --probe-billed-model cannot be combined".into());
+    }
     Ok(Action::Deploy {
         binary,
         config,
         canary,
         billing_acks,
+        probe_free_models,
         probe_billed_model,
     })
 }
@@ -256,6 +279,7 @@ fn execute(action: Action) -> Result<()> {
             config,
             canary,
             billing_acks,
+            probe_free_models,
             probe_billed_model,
         } => {
             let slot = deployment.deploy(
@@ -263,7 +287,9 @@ fn execute(action: Action) -> Result<()> {
                 &config.unwrap_or_else(|| root.join("llmux.toml")),
                 canary,
                 &billing_acks,
-                probe_billed_model.as_deref(),
+                probe_billed_model
+                    .as_deref()
+                    .map_or(ProbeModels::Free(&probe_free_models), ProbeModels::Billed),
             )?;
             println!("active slot: {slot}");
         }

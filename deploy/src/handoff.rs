@@ -1,6 +1,9 @@
-use crate::{host::socket_address, probe, scoped_address_parts, Result};
+use crate::{host::socket_address, probe, scoped_address_parts, ProbeModels, Result};
+use llmux_config::ConfigInventory;
+use llmux_types::Billing;
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{self, BufRead, BufReader},
     net::{IpAddr, SocketAddr, TcpStream},
@@ -11,6 +14,7 @@ use std::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MAX_FREE_PROBES: usize = 3;
 
 struct Candidate {
     addr: SocketAddr,
@@ -177,16 +181,19 @@ fn candidate_toml(config: &[u8]) -> Result<toml::Value> {
 
 pub(super) fn check_billed_model(config: &[u8], model: &str) -> Result<()> {
     let config = candidate_toml(config)?;
-    if config
+    if upgrade_requests(&config).any(|request| request == model) {
+        return Err("billed probe model has a configured model upgrade; choose an exact model without substitution".into());
+    }
+    Ok(())
+}
+
+fn upgrade_requests(config: &toml::Value) -> impl Iterator<Item = &str> {
+    config
         .get("model_upgrades")
         .and_then(toml::Value::as_array)
         .into_iter()
         .flatten()
-        .any(|upgrade| upgrade.get("request").and_then(toml::Value::as_str) == Some(model))
-    {
-        return Err("billed probe model has a configured model upgrade; choose an exact model without substitution".into());
-    }
-    Ok(())
+        .filter_map(|upgrade| upgrade.get("request").and_then(toml::Value::as_str))
 }
 
 fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
@@ -220,13 +227,57 @@ fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
         .ok_or_else(|| "no usable candidate client key for the deploy probe".into())
 }
 
+fn free_probe_upstreams(config: &[u8]) -> Result<HashMap<String, BTreeSet<String>>> {
+    let toml = candidate_toml(config)?;
+    let upgrades: BTreeSet<_> = upgrade_requests(&toml).collect();
+    let inventory = std::str::from_utf8(config)
+        .ok()
+        .and_then(|text| ConfigInventory::parse(text).ok())
+        .ok_or("cannot read candidate upstream inventory for the deploy probe")?;
+    let mut routes = HashMap::new();
+    for model in inventory.models {
+        if upgrades.contains(model.name.as_ref()) || probe::scarce_claude(&model.name) {
+            continue;
+        }
+        // Routing can use any free leg, not just the first configured one.
+        let hosts: Option<BTreeSet<_>> = model
+            .deployments
+            .into_iter()
+            .filter(|leg| leg.billing == Billing::Free)
+            .map(|leg| {
+                let url = url::Url::parse(&leg.base_url).ok()?;
+                Some(url.host_str()?.trim_end_matches('.').to_owned())
+            })
+            .collect();
+        if let Some(hosts) = hosts.filter(|hosts| !hosts.is_empty()) {
+            routes.insert(model.name.to_string(), hosts);
+        }
+    }
+    Ok(routes)
+}
+
+fn completion_failure(response: &probe::Response) -> Option<&'static str> {
+    let Ok(completion) = serde_json::from_slice::<Value>(&response.body) else {
+        return Some("invalid chat response");
+    };
+    (!completion["choices"].as_array().is_some_and(|choices| {
+        choices.iter().any(|choice| {
+            choice["message"]["content"]
+                .as_str()
+                .is_some_and(|content| !content.trim().is_empty())
+        })
+    }))
+    .then_some("no completion")
+}
+
 pub(super) fn inference(
     root: &Path,
     listen: &str,
     pid: &str,
     config: &[u8],
-    probe_billed_model: Option<&str>,
+    probes: ProbeModels<'_>,
 ) -> Result<()> {
+    let free_only = matches!(probes, ProbeModels::Free(_));
     let key = probe_key(root, config)?;
     let candidate = Candidate::new(listen, pid)?;
     let addr = candidate.addr.to_string();
@@ -235,21 +286,17 @@ pub(super) fn inference(
             let stream = candidate
                 .connect(deadline)?
                 .ok_or("cannot connect inference probe to new slot")?;
-            let response = probe::request_on(
+            probe::request_on(
                 stream,
                 &addr,
                 method,
                 path,
                 Some(&key),
                 body,
-                probe_billed_model.is_none(),
+                free_only,
                 true,
                 deadline,
-            )?;
-            if draining(&response) {
-                return Err("new slot began draining during the inference probe".into());
-            }
-            Ok(response)
+            )
         };
     let discovery = request(
         "GET",
@@ -257,6 +304,9 @@ pub(super) fn inference(
         None,
         Instant::now() + INFERENCE_TIMEOUT,
     )?;
+    if draining(&discovery) {
+        return Err("new slot began draining during the inference probe".into());
+    }
     require_ok(&discovery, "/v1/models")?;
     let catalog: Value = serde_json::from_slice(&discovery.body)?;
     let models = catalog["data"]
@@ -266,43 +316,83 @@ pub(super) fn inference(
         .filter_map(|entry| {
             let model = entry["id"].as_str()?;
             let canonical = entry["root"].as_str().is_none_or(|root| root == model);
-            let eligible = match probe_billed_model {
-                Some(selected) => model == selected && entry["billing"] == "billed",
-                None => entry["billing"] == "free" && !probe::scarce_claude(model),
+            let eligible = match probes {
+                ProbeModels::Billed(selected) => model == selected && entry["billing"] == "billed",
+                ProbeModels::Free(_) => entry["billing"] == "free",
             };
             (canonical && eligible).then_some(model)
-        });
-    let deadline = Instant::now() + INFERENCE_TIMEOUT;
-    for model in models {
+        })
+        .collect::<Vec<_>>();
+    let mut attempts = Vec::new();
+    match probes {
+        ProbeModels::Billed(_) => {
+            if let Some(model) = models.first() {
+                attempts.push((*model, BTreeSet::new()));
+            }
+        }
+        ProbeModels::Free(pinned) => {
+            let mut routes = free_probe_upstreams(config)?;
+            let ordered = if pinned.is_empty() {
+                models
+            } else {
+                pinned
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|model| models.contains(model))
+                    .collect()
+            };
+            let mut used = BTreeSet::new();
+            for model in ordered {
+                if let Some(hosts) = routes.remove(model).filter(|hosts| used.is_disjoint(hosts)) {
+                    used.extend(hosts.iter().cloned());
+                    attempts.push((model, hosts));
+                    if attempts.len() == MAX_FREE_PROBES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if attempts.is_empty() {
+        return Err(match probes {
+            ProbeModels::Billed(_) => "new slot does not list the selected canonical billed model for the deploy probe key",
+            ProbeModels::Free(_) => "new slot exposes no eligible free model for the deploy probe key and selected models; only use --probe-billed-model MODEL to authorize a potentially billed chat",
+        }.into());
+    }
+    let count = attempts.len();
+    for (index, (model, hosts)) in attempts.into_iter().enumerate() {
         let body = json!({"model": model, "messages": [{"role":"user","content":probe::PROMPT}],
             "max_tokens":probe::TOKEN_LIMIT, "stream":false})
         .to_string();
-        let path = "/v1/chat/completions";
-        let response = request("POST", path, Some(&body), deadline)?;
-        if probe_billed_model.is_none()
-            && response.status == 403
-            && serde_json::from_slice::<Value>(&response.body)
-                .is_ok_and(|body| body["error"]["code"] == "model_not_allowed")
-        {
-            continue;
+        let result = request(
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+            Instant::now() + INFERENCE_TIMEOUT,
+        );
+        let (outcome, success, is_draining) = match result {
+            Ok(response) if draining(&response) => ("candidate draining".to_owned(), false, true),
+            Ok(response) if response.status != 200 => {
+                (format!("HTTP {}", response.status), false, false)
+            }
+            Ok(response) => match completion_failure(&response) {
+                Some(reason) => (format!("HTTP 200: {reason}"), false, false),
+                None => ("HTTP 200: completion".to_owned(), true, false),
+            },
+            Err(_) => ("request failed".to_owned(), false, false),
+        };
+        eprintln!(
+            "llmux2: readiness chat {}/{count} model={model:?} free_upstreams={hosts:?}: {outcome}",
+            index + 1
+        );
+        if is_draining {
+            return Err("new slot began draining during the inference probe".into());
         }
-        require_ok(&response, path)?;
-        let completion: Value = serde_json::from_slice(&response.body)?;
-        if completion["choices"].as_array().is_some_and(|choices| {
-            choices.iter().any(|choice| {
-                choice["message"]["content"]
-                    .as_str()
-                    .is_some_and(|content| !content.trim().is_empty())
-            })
-        }) {
+        if success {
             return Ok(());
         }
-        return Err("new slot chat probe returned no completion".into());
     }
-    Err(match probe_billed_model {
-        Some(_) => "new slot does not list the selected canonical billed model for the deploy probe key",
-        None => "new slot exposes no eligible free model for the deploy probe key; only use --probe-billed-model MODEL to authorize a potentially billed chat",
-    }.into())
+    Err(format!("new slot readiness chat failed on all {count} selected model(s)").into())
 }
 
 #[cfg(test)]
