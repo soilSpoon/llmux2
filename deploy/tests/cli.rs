@@ -48,15 +48,20 @@ fn executable(path: &Path, text: &str) {
 }
 
 const CHAT_OK: (u16, &str) = (200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+type ModelReply = (&'static str, (u16, &'static str));
 
-fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat: (u16, &str)) -> bool {
+fn serve_handoff_probe(
+    stream: &mut TcpStream,
+    legacy: bool,
+    models: &[ModelReply],
+) -> Option<String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let mut request = BufReader::new(&mut *stream);
     let mut line = String::new();
     if request.read_line(&mut line).unwrap() == 0 {
-        return false;
+        return None;
     }
     let mut pid = None;
     let mut key = false;
@@ -79,19 +84,24 @@ fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat: (u16, &str)) 
     let mut body = vec![0; length];
     request.read_exact(&mut body).unwrap();
     let path = line.split_whitespace().nth(1).unwrap();
+    let mut chat = None;
     let (status, body) = match path {
-        "/healthz" => (200, "ok"),
+        "/healthz" => (200, "ok".to_owned()),
         "/v1/models" => {
             assert!(key);
-            (200, r#"{"data":[{"id":"probe","billing":"free"}]}"#)
+            let entries: Vec<_> = models
+                .iter()
+                .map(|(id, _)| serde_json::json!({"id": id, "billing": "free"}))
+                .collect();
+            (200, serde_json::json!({"data": entries}).to_string())
         }
         "/v1/chat/completions" => {
             assert!(key && free_only);
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
-                "probe"
-            );
-            chat
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let model = body["model"].as_str().unwrap();
+            let (_, (status, reply)) = models.iter().find(|(id, _)| *id == model).unwrap();
+            chat = Some(model.to_owned());
+            (*status, (*reply).to_owned())
         }
         _ => panic!("unexpected request path"),
     };
@@ -107,10 +117,10 @@ fn serve_handoff_probe(stream: &mut TcpStream, legacy: bool, chat: (u16, &str)) 
         }
     }
     write!(stream, "\r\n{body}").unwrap();
-    path == "/v1/chat/completions"
+    chat
 }
 
-fn handoff_probe_case(legacy: bool, chat: (u16, &'static str)) -> (Output, String, usize) {
+fn handoff_probe_case(legacy: bool, models: Vec<ModelReply>) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
@@ -131,7 +141,7 @@ fn handoff_probe_case(legacy: bool, chat: (u16, &'static str)) -> (Output, Strin
         std::process::id()
     ));
     let worker = thread::spawn(move || {
-        let mut chats = 0;
+        let mut chats = Vec::new();
         // An empty connection wakes accept after the helper exits.
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -139,7 +149,7 @@ fn handoff_probe_case(legacy: bool, chat: (u16, &'static str)) -> (Output, Strin
             if stream.peek(&mut marker).unwrap() == 0 {
                 break;
             }
-            chats += usize::from(serve_handoff_probe(&mut stream, legacy, chat));
+            chats.extend(serve_handoff_probe(&mut stream, legacy, &models));
         }
         chats
     });
@@ -155,34 +165,50 @@ fn handoff_probe_case(legacy: bool, chat: (u16, &'static str)) -> (Output, Strin
 
 #[test]
 fn handoff_probe_rejects_a_healthy_candidate_whose_chat_returns_502() {
-    let (output, calls, chats) = handoff_probe_case(false, (502, "{}"));
+    let (output, calls, chats) =
+        handoff_probe_case(false, vec![("probe", (502, "{}")), ("second", CHAT_OK)]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 502"));
-    assert_eq!(chats, 1);
+    assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@b.service"));
     assert!(!calls.contains("stop llmux2@a.service"));
 }
 
 #[test]
 fn handoff_probe_promotes_pre_pid_build_that_can_serve_chat() {
-    let (output, calls, chats) = handoff_probe_case(true, CHAT_OK);
+    let (output, calls, chats) = handoff_probe_case(true, vec![("probe", CHAT_OK)]);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(chats, 1);
+    assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@a.service"));
 }
 
 #[test]
 fn handoff_probe_rejects_200_without_a_chat_message() {
-    let (output, calls, chats) = handoff_probe_case(false, (200, r#"{"choices":[{}]}"#));
+    let (output, calls, chats) =
+        handoff_probe_case(false, vec![("probe", (200, r#"{"choices":[{}]}"#))]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("no completion"));
-    assert_eq!(chats, 1);
+    assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@b.service"));
     assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_skips_models_not_allowed_for_its_key() {
+    let denied = (403, r#"{"error":{"code":"model_not_allowed"}}"#);
+    let (output, calls, chats) =
+        handoff_probe_case(false, vec![("restricted", denied), ("probe", CHAT_OK)]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["restricted", "probe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
 }
 #[test]
 fn cli_help_and_argument_errors_do_not_touch_the_host() {

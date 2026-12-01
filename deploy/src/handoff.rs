@@ -10,6 +10,7 @@ use std::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const INFERENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Candidate {
     addr: SocketAddr,
@@ -30,8 +31,8 @@ impl Candidate {
         })
     }
 
-    fn connect(&self) -> io::Result<Option<TcpStream>> {
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
+    fn connect(&self, deadline: Instant) -> io::Result<Option<TcpStream>> {
+        let deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
         for _ in 0..60 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -139,7 +140,7 @@ fn draining(response: &probe::Response) -> bool {
 
 pub(super) fn health(listen: &str, pid: &str) -> Result<bool> {
     let candidate = Candidate::new(listen, pid)?;
-    let Some(stream) = candidate.connect()? else {
+    let Some(stream) = candidate.connect(Instant::now() + CONNECT_TIMEOUT)? else {
         return Ok(false);
     };
     let response = probe::request_on(
@@ -156,6 +157,13 @@ pub(super) fn health(listen: &str, pid: &str) -> Result<bool> {
     Ok(response.is_ok_and(|r| r.status == 200 && r.body == b"ok" && !draining(&r)))
 }
 
+fn require_ok(response: &probe::Response, path: &str) -> Result<()> {
+    if response.status != 200 {
+        return Err(format!("new slot {path} probe returned HTTP {}", response.status).into());
+    }
+    Ok(())
+}
+
 pub(super) fn inference(root: &Path, listen: &str, pid: &str) -> Result<()> {
     let key = fs::read_to_string(root.join("client.key"))
         .map_err(|error| format!("cannot read deploy probe client.key: {error}"))?;
@@ -164,57 +172,74 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str) -> Result<()> {
         return Err("invalid deploy probe client.key".into());
     }
     let candidate = Candidate::new(listen, pid)?;
-    let request = |method, path, body| -> Result<probe::Response> {
-        let stream = candidate
-            .connect()?
-            .ok_or("cannot connect inference probe to new slot")?;
-        let response = probe::request_on(
-            stream,
-            &candidate.addr.to_string(),
-            method,
-            path,
-            Some(key),
-            body,
-            true,
-            true,
-            Instant::now() + Duration::from_secs(30),
-        )?;
-        if response.status != 200 {
-            return Err(format!("new slot {path} probe returned HTTP {}", response.status).into());
-        }
-        if draining(&response) {
-            return Err("new slot began draining during the inference probe".into());
-        }
-        Ok(response)
-    };
-    let catalog: Value = serde_json::from_slice(&request("GET", "/v1/models", None)?.body)?;
-    let model = catalog["data"]
+    let addr = candidate.addr.to_string();
+    let request =
+        |method: &str, path: &str, body: Option<&str>, deadline| -> Result<probe::Response> {
+            let stream = candidate
+                .connect(deadline)?
+                .ok_or("cannot connect inference probe to new slot")?;
+            let response = probe::request_on(
+                stream,
+                &addr,
+                method,
+                path,
+                Some(key),
+                body,
+                true,
+                true,
+                deadline,
+            )?;
+            if draining(&response) {
+                return Err("new slot began draining during the inference probe".into());
+            }
+            Ok(response)
+        };
+    let discovery = request(
+        "GET",
+        "/v1/models",
+        None,
+        Instant::now() + INFERENCE_TIMEOUT,
+    )?;
+    require_ok(&discovery, "/v1/models")?;
+    let catalog: Value = serde_json::from_slice(&discovery.body)?;
+    let models = catalog["data"]
         .as_array()
         .into_iter()
         .flatten()
-        .find_map(|entry| {
+        .filter_map(|entry| {
             let model = entry["id"].as_str()?;
             (entry["billing"] == "free"
                 && entry["root"].as_str().is_none_or(|root| root == model)
                 && !probe::scarce_claude(model))
             .then_some(model)
-        })
-        .ok_or("new slot exposes no eligible free model for the deploy probe")?;
-    let body = json!({"model": model, "messages": [{"role":"user","content":probe::PROMPT}],
-        "max_tokens":probe::TOKEN_LIMIT, "stream":false})
-    .to_string();
-    let completion: Value =
-        serde_json::from_slice(&request("POST", "/v1/chat/completions", Some(&body))?.body)?;
-    if !completion["choices"].as_array().is_some_and(|choices| {
-        choices.iter().any(|choice| {
-            choice["message"]["content"]
-                .as_str()
-                .is_some_and(|content| !content.trim().is_empty())
-        })
-    }) {
+        });
+    let deadline = Instant::now() + INFERENCE_TIMEOUT;
+    for model in models {
+        let body = json!({"model": model, "messages": [{"role":"user","content":probe::PROMPT}],
+            "max_tokens":probe::TOKEN_LIMIT, "stream":false})
+        .to_string();
+        let path = "/v1/chat/completions";
+        let response = request("POST", path, Some(&body), deadline)?;
+        if response.status == 403
+            && serde_json::from_slice::<Value>(&response.body)
+                .is_ok_and(|body| body["error"]["code"] == "model_not_allowed")
+        {
+            continue;
+        }
+        require_ok(&response, path)?;
+        let completion: Value = serde_json::from_slice(&response.body)?;
+        if completion["choices"].as_array().is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                choice["message"]["content"]
+                    .as_str()
+                    .is_some_and(|content| !content.trim().is_empty())
+            })
+        }) {
+            return Ok(());
+        }
         return Err("new slot chat probe returned no completion".into());
     }
-    Ok(())
+    Err("new slot exposes no eligible free model usable by the deploy probe key".into())
 }
 
 #[cfg(test)]

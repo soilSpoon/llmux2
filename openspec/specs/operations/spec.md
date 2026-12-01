@@ -39,15 +39,17 @@ server-side accepted socket. It SHALL NOT require a version-specific response
 header. A healthy response SHALL be HTTP 200 with body `ok` and SHALL NOT
 indicate HTTP/1 drain by closing the connection.
 When replacing a live slot, the tool SHALL also use the local probe key for
-authenticated free-only model discovery and a non-streaming chat on one
-eligible model marked free. It SHALL require HTTP 200 with a completion.
+authenticated free-only model discovery and a non-streaming chat on an
+eligible model marked free. It SHALL require HTTP 200 with nonempty chat
+message content. Only a 403 with `model_not_allowed` SHALL cause the tool to
+try another eligible model; other failures SHALL abort the handoff.
 For an optional `--canary SECONDS` window, both slots SHALL keep running
 on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.
 After the last probe and before stopping the old slot, the new unit SHALL
 still be active, with the same MainPID and zero restarts. Health shall have
-two-second connect and HTTP deadlines; each authenticated request shall
-have a 30-second HTTP deadline after connection. Systemctl and configuration
+two-second connect and HTTP deadlines. Model discovery and chat SHALL each
+have a 30-second deadline, shared across all attempts for chat. Systemctl and configuration
 checks SHALL have 130- and 120-second deadlines respectively.
 
 #### Scenario: An existing deployment changes billing class
