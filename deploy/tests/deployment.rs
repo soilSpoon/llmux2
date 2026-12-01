@@ -32,6 +32,10 @@ struct Fake {
     active: BTreeSet<String>,
     calls: Vec<Vec<String>>,
     healthy: bool,
+    healthy_pid: u32,
+    health_pids: VecDeque<u32>,
+    inference_pids: Vec<String>,
+    inference_errors: VecDeque<Option<&'static str>>,
     fail_start: bool,
     fail_check: bool,
     states: VecDeque<Value>,
@@ -46,6 +50,10 @@ impl Default for Fake {
             active: BTreeSet::from(["a".into()]),
             calls: vec![],
             healthy: true,
+            healthy_pid: 1234,
+            health_pids: VecDeque::new(),
+            inference_pids: vec![],
+            inference_errors: VecDeque::new(),
             fail_start: false,
             fail_check: false,
             states: VecDeque::new(),
@@ -97,6 +105,18 @@ impl Runtime for Fake {
         self.health_calls += 1;
         Ok(self.healthy)
     }
+    fn slot_health(&mut self, _: &str, pid: &str) -> Result<bool> {
+        self.health_calls += 1;
+        let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
+        Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
+    }
+    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8], _: Option<&str>) -> Result<()> {
+        self.inference_pids.push(pid.to_owned());
+        match self.inference_errors.pop_front().flatten() {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
     fn sleep(&mut self, seconds: f64) {
         self.waits.push(seconds);
     }
@@ -135,7 +155,8 @@ impl Fixture {
         self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
-        self.ops.deploy(&self.binary, &self.config, seconds, &[])
+        self.ops
+            .deploy(&self.binary, &self.config, seconds, &[], None)
     }
     fn called(&self, action: &str, slot: &str) -> bool {
         self.ops
@@ -282,6 +303,55 @@ fn failed_health_keeps_old() {
     assert!(f.called("stop", "b"));
 }
 #[test]
+fn shared_health_from_old_slot_does_not_allow_handoff() {
+    let mut f = Fixture::new();
+    f.ops.runtime.healthy_pid = 5678;
+    assert!(f.deploy().unwrap_err().to_string().contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn new_slot_must_answer_again_after_canary() {
+    let mut f = Fixture::new();
+    f.ops.runtime.health_pids.push_back(1234);
+    f.ops.runtime.healthy_pid = 5678;
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn failed_inference_after_canary_keeps_old_slot() {
+    let mut f = Fixture::new();
+    f.ops.runtime.inference_errors = [None, Some("new slot chat probe returned HTTP 502")].into();
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("HTTP 502"));
+    assert_eq!(f.ops.runtime.inference_pids, ["1234", "1234"]);
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn new_slot_must_still_be_active_after_final_health_check() {
+    let mut f = Fixture::new();
+    f.ops.runtime.states = std::iter::repeat_with(stable)
+        .take(9)
+        .chain([json!({"ActiveState":"deactivating","NRestarts":"0","MainPID":"1234"})])
+        .collect();
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("new slot"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
 fn failed_start_keeps_old() {
     let mut f = Fixture::new();
     f.ops.runtime.fail_start = true;
@@ -366,7 +436,7 @@ fn canary_window_observes_new_slot_before_handoff() {
             .iter()
             .filter(|v| v == &&["show", "b"])
             .count(),
-        10
+        11
     );
     let waits: Vec<f64> = f.ops.runtime.waits.clone();
     assert_eq!(waits.len(), 6 + 3);
@@ -539,7 +609,7 @@ fn installed_check_runs_before_start_and_sampling_is_exact() {
         checks[1].1[1],
         f.temp.0.join("bin/llmux-server-b").display().to_string()
     );
-    assert_eq!(calls.iter().filter(|c| c == &&["show", "b"]).count(), 7);
+    assert_eq!(calls.iter().filter(|c| c == &&["show", "b"]).count(), 8);
     assert_eq!(f.ops.runtime.waits, vec![0.5; 6]);
     assert_eq!(f.ops.runtime.health_calls, 1);
     for (path, mode) in [

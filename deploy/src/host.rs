@@ -36,7 +36,7 @@ pub fn health(listen: &str) -> Result<bool> {
         let mut stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        write!(stream, "GET /healthz HTTP/1.0\r\nHost: {}\r\n\r\n", address)?;
+        write!(stream, "GET /healthz HTTP/1.0\r\nHost: {address}\r\n\r\n")?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         Read::by_ref(&mut reader).take(65537).read_line(&mut line)?;
@@ -199,7 +199,11 @@ fn health_body(
         }
     }
 }
-fn socket_address(host: IpAddr, port: u16, scope: Option<&str>) -> io::Result<SocketAddr> {
+pub(crate) fn socket_address(
+    host: IpAddr,
+    port: u16,
+    scope: Option<&str>,
+) -> io::Result<SocketAddr> {
     let Some(scope) = scope else {
         return Ok(SocketAddr::new(host, port));
     };
@@ -277,6 +281,18 @@ impl Runtime for Host {
     }
     fn health(&mut self, listen: &str) -> Result<bool> {
         health(listen)
+    }
+    fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool> {
+        crate::handoff::health(listen, pid)
+    }
+    fn slot_inference(
+        &mut self,
+        listen: &str,
+        pid: &str,
+        config: &[u8],
+        probe_billed_model: Option<&str>,
+    ) -> Result<()> {
+        crate::handoff::inference(&self.root, listen, pid, config, probe_billed_model)
     }
     fn sleep(&mut self, seconds: f64) {
         thread::sleep(Duration::from_secs_f64(seconds));

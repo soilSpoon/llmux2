@@ -14,8 +14,8 @@ use std::{
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 const MAX_BODY: u64 = 1_048_576;
-const PROMPT: &str = "Reply with the single word: ok";
-const TOKEN_LIMIT: u64 = 16;
+pub(crate) const PROMPT: &str = "Reply with the single word: ok";
+pub(crate) const TOKEN_LIMIT: u64 = 16;
 
 #[derive(Debug)]
 struct Options {
@@ -196,10 +196,10 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     Ok(Some(options))
 }
 
-struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
     peer: std::net::SocketAddr,
 }
 
@@ -386,8 +386,27 @@ fn request(
         return Err(format!("'{listen}' resolved to no addresses").into());
     }
     let stream = connect(addresses.into_iter(), deadline)?;
+    request_on(
+        stream, listen, method, path, key, body, free_only, false, deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_on(
+    stream: TcpStream,
+    listen: &str,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: Option<&str>,
+    free_only: bool,
+    keep_alive: bool,
+    deadline: Instant,
+) -> Result<Response> {
     let peer = stream.peer_addr()?;
-    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: {listen}\r\nConnection: close\r\n");
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let mut text =
+        format!("{method} {path} HTTP/1.1\r\nHost: {listen}\r\nConnection: {connection}\r\n");
     if let Some(key) = key {
         text += &format!("Authorization: Bearer {key}\r\n");
     }
@@ -667,7 +686,7 @@ fn retry_after(response: &Response) -> Option<u64> {
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
-fn scarce_claude(model: &str) -> bool {
+pub(crate) fn scarce_claude(model: &str) -> bool {
     model.to_ascii_lowercase().contains("claude")
 }
 

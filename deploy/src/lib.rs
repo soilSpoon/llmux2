@@ -1,6 +1,7 @@
 pub mod alert;
 mod billing;
 mod cli;
+mod handoff;
 mod host;
 
 pub use cli::{main_entry, Tool};
@@ -20,8 +21,26 @@ pub trait Runtime {
     fn systemctl(&mut self, action: &str, slot: &str) -> Result<Value>;
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
     fn health(&mut self, listen: &str) -> Result<bool>;
+    fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
+    fn slot_inference(
+        &mut self,
+        listen: &str,
+        pid: &str,
+        config: &[u8],
+        probe_billed_model: Option<&str>,
+    ) -> Result<()>;
     fn sleep(&mut self, seconds: f64);
 }
+
+fn stable_pid(state: &Value) -> Option<&str> {
+    let pid = state["MainPID"].as_str()?;
+    (state["ActiveState"] == "active"
+        && state["NRestarts"] == "0"
+        && pid.bytes().all(|c| c.is_ascii_digit())
+        && pid.bytes().any(|c| c != b'0'))
+    .then_some(pid)
+}
+
 pub fn atomic_write(
     path: &Path,
     writer: impl FnOnce(&mut File) -> io::Result<()>,
@@ -161,12 +180,22 @@ impl<R: Runtime> Deployment<R> {
         }
         Ok(())
     }
+    fn wait_for_slot_health(&mut self, listen: &str, pid: &str) -> Result<()> {
+        for _ in 0..60 {
+            if self.runtime.slot_health(listen, pid)? {
+                return Ok(());
+            }
+            self.runtime.sleep(0.5);
+        }
+        Err("new slot health check timed out".into())
+    }
     pub fn deploy(
         &mut self,
         binary: &Path,
         config: &Path,
         canary: f64,
         billing_acks: &[String],
+        probe_billed_model: Option<&str>,
     ) -> Result<String> {
         let resolve = |path: &Path| -> io::Result<PathBuf> {
             Ok(fs::canonicalize(path).unwrap_or(if path.is_absolute() {
@@ -189,6 +218,9 @@ impl<R: Runtime> Deployment<R> {
         let candidate = fs::read(config)?;
         if let Some(slot) = old {
             billing::check(&self.root, slot, &candidate, billing_acks)?;
+            if let Some(model) = probe_billed_model {
+                handoff::check_billed_model(&candidate, model)?;
+            }
         } else if !billing_acks.is_empty() {
             return Err("cannot acknowledge billing changes without an active slot".into());
         }
@@ -225,51 +257,44 @@ impl<R: Runtime> Deployment<R> {
                     self.runtime.sleep(0.5);
                 }
                 let state = self.runtime.systemctl("show", idle)?;
-                let current_pid = state["MainPID"].as_str().unwrap_or("");
-                if state["ActiveState"] != "active"
-                    || state["NRestarts"] != "0"
-                    || current_pid.is_empty()
-                    || !current_pid.bytes().all(|c| c.is_ascii_digit())
-                    || !current_pid.bytes().any(|c| c != b'0')
-                    || last_pid.as_deref().is_some_and(|pid| pid != current_pid)
-                {
-                    return Err(
-                        "new slot did not remain active without restarts during settle window"
-                            .into(),
-                    );
+                match stable_pid(&state) {
+                    Some(current) if last_pid.as_deref().is_none_or(|pid| pid == current) => {
+                        last_pid = Some(current.to_owned());
+                    }
+                    _ => {
+                        return Err(
+                            "new slot did not remain active without restarts during settle window"
+                                .into(),
+                        );
+                    }
                 }
-                last_pid = Some(current_pid.to_owned());
-            }
-            let mut healthy = false;
-            for _ in 0..60 {
-                if self.runtime.health(&listen)? {
-                    healthy = true;
-                    break;
-                }
-                self.runtime.sleep(0.5);
-            }
-            if !healthy {
-                return Err("new slot health check timed out".into());
             }
             let pid = last_pid.unwrap_or_default();
+            self.wait_for_slot_health(&listen, &pid)?;
+            if old.is_some() {
+                self.runtime
+                    .slot_inference(&listen, &pid, &candidate, probe_billed_model)?;
+            }
             let mut canary_left = canary;
             while canary_left > 0.0 {
                 let step = canary_left.min(0.5);
                 self.runtime.sleep(step);
                 canary_left -= step;
                 let state = self.runtime.systemctl("show", idle)?;
-                let current_pid = state["MainPID"].as_str().unwrap_or("");
-                if state["ActiveState"] != "active"
-                    || state["NRestarts"] != "0"
-                    || current_pid.is_empty()
-                    || !current_pid.bytes().all(|c| c.is_ascii_digit())
-                    || !current_pid.bytes().any(|c| c != b'0')
-                    || current_pid != pid
-                {
+                if stable_pid(&state) != Some(pid.as_str()) {
                     return Err("new slot did not remain stable during the canary window".into());
                 }
             }
             if let Some(old) = old {
+                if canary > 0.0 {
+                    self.wait_for_slot_health(&listen, &pid)?;
+                    self.runtime
+                        .slot_inference(&listen, &pid, &candidate, probe_billed_model)?;
+                }
+                let state = self.runtime.systemctl("show", idle)?;
+                if stable_pid(&state) != Some(pid.as_str()) {
+                    return Err("new slot did not remain active through the handoff check".into());
+                }
                 stopping_old = true;
                 self.runtime.systemctl("stop", old)?;
             }
