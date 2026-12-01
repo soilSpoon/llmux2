@@ -1,5 +1,5 @@
 //! Reviewed per-provider free-tier conditions. Every row cites an official
-//! source; the footnote ids match `Shared/free-prospecting/free-providers.md`.
+//! source; the footnote ids match `docs/free-providers.md`.
 //! The table gives the emitted config the limits a provider documents so the
 //! gateway throttles a free leg client-side instead of learning the cap from
 //! a 429, marks the free-by-definition cases (OpenRouter `:free` variants,
@@ -73,22 +73,25 @@ const TABLE: &[Conditions] = &[
         shared: Some("kilo-anonymous"),
         expires_at: None,
     },
-    // freemodel.in Free plan: 60 RPM / 100K TPM [F2]. The 1M tokens/month
-    // cap is not expressible. Plan-gated — a key could be on a paid plan, so
-    // the free tag still needs --free-providers evidence.
+    // freemodel.in Free plan: 30 RPM / 400K TPM / 1M tokens per rolling
+    // 30-day cycle [F2]. The cycle anchor is account-specific, so use the
+    // closest safe sliding token bound: 33,333 tokens/day never exceeds the
+    // average monthly allowance. Plan-gated — a key could be on a paid plan,
+    // so the free tag still needs --free-providers evidence.
     Conditions {
         host: "freemodel.in",
         model_suffix: None,
         model_prefix: None,
         anonymous_only: false,
         asserts_free: false,
-        quota: &[("rpm", 60), ("tpm", 100_000)],
+        quota: &[("rpm", 30), ("tpm", 400_000), ("tpd", 33_333)],
         shared: Some("freemodel-free"),
         expires_at: None,
     },
-    // Cohere trial Command A family: 20 RPM [C1]. The 1,000 calls/month cap
-    // is not expressible. [C1] rates the Command A family only, so the row
-    // is scoped to `command-a*` leaves.
+    // Cohere trial Command A family: 20 RPM [C1]. The 1,000 calls/month
+    // cap has no verified reset phase, so no client-side monthly cap is
+    // emitted. [C1] rates the Command A family only, so the row is scoped
+    // to `command-a*` leaves.
     Conditions {
         host: "api.cohere.ai",
         model_suffix: None,
@@ -111,7 +114,8 @@ const TABLE: &[Conditions] = &[
         expires_at: None,
     },
     // packet.ai Token Factory: $0 until 2026-12-16, then paid [P1]. Rate
-    // limit unverified — the free legs just expire with the promo.
+    // limit and exact cutoff time unverified — the free legs conservatively
+    // expire at the start of the stated end date.
     Conditions {
         host: "api.packet.ai",
         model_suffix: None,
@@ -120,7 +124,7 @@ const TABLE: &[Conditions] = &[
         asserts_free: false,
         quota: &[],
         shared: None,
-        expires_at: Some("2026-12-16T23:59:59Z"),
+        expires_at: Some("2026-12-16T00:00:00Z"),
     },
 ];
 

@@ -33,22 +33,62 @@ Production hosts SHALL NOT require Python or Cargo for deployment or recovery.
 The tools SHALL serialize through the same deployment lock, use private atomic
 file replacement, preserve the source and installed configuration checks,
 observe seven stable unit samples at half-second intervals, and try health up
-to sixty times before stopping the old slot. Deployment SHALL accept an
-optional `--canary SECONDS` window: after the new slot is stable and healthy,
-both slots SHALL keep running and share the SO_REUSEPORT listener while the
-tool verifies the new unit keeps the same PID with zero restarts for the whole
-window before the old slot stops. A canary failure SHALL stop the new slot and
-leave the old slot serving. The health probe SHALL use a
-two-second TCP connect/read timeout and accept only HTTP 200 whose first up-to-three
-decoded body bytes equal exactly `ok`, respecting Content-Length and chunked
-framing. systemctl and configuration checks SHALL have 130- and 120-second
-deadlines respectively.
+to sixty times per health window. Before sending any deployment probe, the
+tool SHALL verify through Linux procfs that the observed MainPID owns the
+server-side accepted socket. It SHALL NOT require a version-specific response
+header. A healthy response SHALL be HTTP 200 with body `ok` and SHALL NOT
+indicate HTTP/1 drain by closing the connection.
+When replacing a live slot, the tool SHALL authenticate model discovery and
+a non-streaming chat with the local probe key or, if its file is absent, the
+first usable candidate `server.client_keys` reference. The default probe
+SHALL only send free-only requests. Only a 403 with `model_not_allowed` SHALL
+allow it to try another eligible free model. An explicit
+`--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
+request per window to the named canonical billed model. The tool SHALL refuse
+to stage a candidate if its selected billed probe model has an upgrade
+substitution. In either mode, the tool SHALL require HTTP 200 with nonempty
+chat message content.
+For an optional `--canary SECONDS` window, both slots SHALL keep running
+on the SO_REUSEPORT listener while the tool checks the new unit's PID and
+restarts. Both probes SHALL pass before and after the window.
+After the last probe and before stopping the old slot, the new unit SHALL
+still be active, with the same MainPID and zero restarts. Health shall have
+two-second connect and HTTP deadlines. Model discovery and chat SHALL each
+have a 30-second deadline, shared across all attempts for chat. Systemctl and
+configuration checks SHALL have 130- and 120-second deadlines respectively.
+
+#### Scenario: An existing deployment changes billing class
+
+WHEN exactly one slot is active and an existing deployment ID changes billing
+class between that slot's TOML and the candidate
+THEN the tool SHALL report the ID and both classes and refuse to stage or start
+the new slot unless every transition is explicitly acknowledged with a matching
+`--ack-billing-change LEG:FROM:TO` and no stale acknowledgments are supplied.
+An omitted billing class SHALL mean `billed`, `owned_subscription` SHALL be
+distinct, and additions and removals SHALL not count as flips. If the tool
+cannot read the active slot's billing classes, it SHALL refuse to stage the
+candidate. With no active slot, deployment SHALL not require a billing baseline.
 
 #### Scenario: Failed handoff before old-slot stop
 
-WHEN the new slot fails to start, remain stable, or become healthy
+WHEN the new slot fails to start, remain stable, return healthy, or serve
+the authenticated chat probe
 THEN deployment SHALL stop the new slot and leave the old slot unchanged,
 reporting cleanup failures separately.
+
+#### Scenario: Roll back to an older build
+
+WHEN a candidate supports model billing markers and free-only chat probes
+but serves only plain `200 ok` on `/healthz`
+THEN deployment SHALL use the same socket ownership, inference and stability
+checks before promoting it; no PID header or alternate helper is needed.
+
+#### Scenario: Grace on the shared listener
+
+WHEN the outgoing slot receives SIGTERM but still accepts connections during
+its configured drain grace
+THEN it SHALL keep serving `/healthz` with HTTP 200 and body `ok`, while closing
+HTTP/1 keep-alive connections after each response.
 
 #### Scenario: Canary window aborts before handoff
 
@@ -148,20 +188,29 @@ SHALL distinguish pre-send policy skips (`free_only_billed` and
 `unsupported_format`, `expired`, `context_length`, `unsupported_conversion`,
 `output_token_limit`, and `upstream_unavailable`), cooldowns (`cooldown`),
 and the exact admission
-limit when one is known (`rpm_limited`, `rpd_limited`, `tpm_limited`,
+limit when one is known (`rpm_limited`, `rph_limited`, `rpd_limited`, `tpm_limited`,
 `tpd_limited`, `fixed_request_quota`, `fixed_token_quota`,
-`concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
+`observed_quota`, `concurrency_limited`, or `limit_probe`). Each record SHALL also carry a `legs` list
 with one entry per upstream send, in send order — including each body
 repaired and resent to the same deployment — naming that leg's
 deployment ID and provider and its outcome — `routed` when the leg served
 the response, otherwise the failure kind — so failover legs that the
-last-attempted fields hide stay visible. When the leg received an upstream
+last-attempted fields hide stay visible. Each send SHALL also name the exact
+provider-native `upstream_model` it used, and the record SHALL carry the final
+attempt's `upstream_model` beside the client-requested canonical `model`; the
+two differ only through explicit routing configuration such as an approved
+same-line upgrade. When the leg received an upstream
 HTTP response, the leg SHALL carry the exact numeric `status`. A leg whose
 broad outcome is `bad_request` because the upstream reported that the model
 is absent SHALL also carry `error_detail: "model_not_found"`; the broad
 outcome remains unchanged for backward compatibility. Local provider
 invocations and sends that never receive a response SHALL omit `status`. An
-attempt whose request could not be built SHALL leave no leg. Each record
+attempt whose request could not be built SHALL leave no leg and the record
+SHALL carry `build_error` naming the build failure kind — `invalid_auth`,
+`invalid_uri`, `invalid_request`, `unsupported_conversion`,
+`unsupported_format`, `invalid_body`, or `provider_contract_violation` — so a
+credential or conversion failure is not indistinguishable from a gateway bug
+under the `internal` failure kind the response surface keeps. Each record
 SHALL also carry a fingerprint of
 the gateway client key used (a `key_<16 hex>` hash keyed by the configured
 key set, never the key itself), the server-assigned `traffic_class` for that
@@ -202,7 +251,11 @@ contain no credentials, request bodies, prompts, or response bodies. When
 
 #### Scenario: Failover legs recorded
 - WHEN a request fails over from one deployment to another
-- THEN `legs` lists both sends in order — the failed leg's deployment, provider and failure kind, then the serving leg's with `routed`.
+- THEN `legs` lists both sends in order — the failed leg's deployment, provider, upstream model and failure kind, then the serving leg's with `routed`.
+
+#### Scenario: Build failure attributed without a leg
+- WHEN a send fails because the adapter cannot build the upstream request (for example an `invalid_auth` credential failure)
+- THEN the record keeps `error_kind: "internal"`, carries `build_error` with the build failure kind (such as `"invalid_auth"`), and lists no leg.
 
 #### Scenario: Provider flag traced by upstream ID
 - WHEN an upstream response carries `anthropic-request-id`, `x-request-id` or `request-id`, or a provider-owned body carries `id` or `request_id` (including in an error body)
@@ -506,8 +559,15 @@ importer SHALL mark each emitted deployment `billing = "free"` or
 `"billed"` (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
 entry may also name one upstream `model` id, marking only that leg free on a
-mixed node — and commercial, quota-capped, and OmniRoute fallback legs are
-billed —
+mixed node; a builtin commercial provider's legs are free only when a
+`kind = "connection"` entry names that key's export connection id (a free
+plan is account state, so provider ids and hosts never vouch for it), and
+Workers AI legs only when a `kind = "workers-account"` entry names the
+Cloudflare account id in the leg's endpoint, since only that account's
+Workers Free plan rules out paid overage; entries without `kind` name
+provider-node ids or hosts, each kind matches only its own identity type, and
+an unknown kind aborts the import — and commercial,
+quota-capped, and OmniRoute fallback legs are otherwise billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
 `free` only when every non-fallback leg is free. Each `/v1/models` entry
@@ -545,6 +605,81 @@ WHEN `--sweep` runs against a catalog of N models
 THEN every listed non-scarce model marked `free` is probed exactly once, billed
 models are skipped without an upstream call, scarce Claude-family models are catalog-only unless `--probe-scarce` is present, and the rotation cursor is
 unchanged, so recurring probes keep their place.
+
+### Requirement: Trusted-config regeneration guard
+
+The scheduled import SHALL pass the recorded active slot's config as
+`--trusted-config`. A catalog combo can remain present in the export while
+all of its imported legs collapse (for example because their only connection
+is parked or billed-only); without a guard the model shell then disappears
+before overlay-supplied free legs can attach. When the export plus overlay
+lose a model whose trusted config carries an eligible non-fallback
+`billing = "free"` deployment for the same model version, the importer SHALL
+reconstruct the trusted model shell and aliases first, then attach the
+trusted free deployments plus the credential rows and shared-quota rows
+needed by those deployments before validation. Eligibility is config-structural: the trusted
+deployment is unexpired and its credential is not config-disabled. The
+importer SHALL NOT mix model versions, resurrect Antigravity or direct
+Anthropic-provider routes, reactivate user-approved interruptions or names in
+`--exclude-models`, or copy credential values (secret references only). The
+direct-Anthropic host check SHALL parse the URL host and compare the exact
+canonical host case-insensitively, with a trailing root dot treated as the
+same host; lookalike suffix hosts SHALL NOT be blocked merely for containing
+the Anthropic host as a substring. An
+agent credential whose environment contains literal values SHALL fail closed
+rather than copy those values; disabled completion SHALL copy only fields
+structurally required for the credential kind, not optional policy,
+allowlist, quota, or agent-environment fields. A regenerated credential
+naming the same id SHALL retain the trusted authentication identity unless it
+is explicitly disabled. For an ACP agent that identity includes the command,
+args, environment, working directory, home directory, and authentication
+method: `home` selects the CLI config/credential directory, `env` can carry
+credential references, and `args`, `cwd`, and `auth_method` affect what
+authenticates and how. Identity comparison SHALL use runtime defaults:
+omitted empty `args`/`env` equal explicit empty collections, and omitted `cwd`
+uses the row's `home`. A disable-only overlay row MAY be completed from the
+trusted credential without clearing that stop. Trusted model key restrictions
+SHALL be preserved whenever the regenerated config contains the model, even
+when every trusted free route is explicitly stopped, or the import SHALL fail
+closed. Restored free routes SHALL be ordered ahead of billed
+routes for ordinary failover while preserving their existing priority ties and relative rank. Literal deployment header values SHALL NOT be
+copied because they may be credential material; operators must use
+`env:`/`file:` references. When the export contains no importable models,
+the empty-catalog failure SHALL be evaluated only after overlay and trusted
+restoration.
+
+If a trusted free route conflicts with a regenerated route identity or no
+eligible same-version free route survives and the loss is not an explicit
+config stop, import SHALL fail before writing the output configuration. A
+credential disabled in the regenerated config or a deployment expiry in the
+regenerated config is an explicit stop and SHALL NOT be reactivated. Such a
+stopped trusted deployment SHALL NOT be reinserted or header-reconciled; the
+regenerated route state, including an intentionally changed or removed
+header, remains authoritative. Names in the dead-route exclusion list SHALL
+NOT count as same-version evidence through trusted aliases. Repeated
+regeneration using the previous output as the next trusted config SHALL be
+byte-for-byte idempotent.
+
+#### Scenario: Lost approved free route survives regeneration
+
+WHEN the running config serves `claude-haiku-5.5` through an unexpired free
+same-version deployment and a later export plus overlay omit that model
+THEN regeneration restores the model, its aliases, free deployment,
+credential reference, key restriction, and shared-quota dependency before
+validation, with free capacity ordered ahead of billed capacity.
+
+#### Scenario: Unsafe regeneration fails closed
+
+WHEN regeneration would drop such a model or a regenerated deployment id
+conflicts with the trusted free route's upstream identity
+THEN import fails and writes no regressed output configuration.
+
+#### Scenario: Intentional stop stays stopped
+
+WHEN the trusted route is expired, its credential is disabled, the model is
+in the dead-route exclusion list, or the regenerated config explicitly
+disables or expires every restored path
+THEN regeneration proceeds without making that model available again.
 
 ### Requirement: Free-model discovery scan
 
@@ -590,14 +725,210 @@ WHEN `--scan-free` runs without `--scan-key-file`
 THEN candidates are reported with `verdict=unverified` and no upstream
 request is made.
 
+### Requirement: Free-leg lifecycle verification
+
+`llmux-import --verify-free CONFIG` SHALL re-verify every deployment the
+config explicitly marks `billing = "free"` and SHALL print one JSON report.
+Free is the explicit marker only: quota or expiry metadata without that marker
+SHALL NOT admit a leg into verification, matching free-only routing, and the
+verifier SHALL send no request for a billed or unmarked deployment. Each row
+SHALL identify the deployment (`leg_id`, `canonical_model`, provider kind) and
+its `capacity_ref` (`base_url_host`, `upstream_model`, `credential_scope` —
+the credential id, or `anonymous`), and SHALL report `classification`,
+`tombstone_candidate`, `evidence_source`, `probed`, normalized evidence
+(`cost`, `error_class`, `http_status`, `observed_at`, `probed_at`),
+`expires_at` when present, and a machine-operable `reason` for an
+inconclusive or skipped check. Credential values and configured header values
+SHALL never appear in the report.
+
+Lifecycle evidence SHALL be judged once per exact upstream capacity ref, not
+per canonical row: rows that share host, upstream model, credential scope,
+base path (ignoring a trailing slash), and configured headers SHALL share one
+verdict and at most one metadata read and
+one probe, while the same model under another credential is separate
+capacity. A wildcard deployment (`upstream_model = "*"`) has no fixed upstream
+model, so it SHALL be `unknown` with a reason and no upstream request.
+
+Verification SHALL prefer cheaper evidence in this order, because checking
+must not spend the scarce free quota it protects: passive buyer observations,
+then free provider metadata, then an active chat probe. Passive evidence is
+read from the gateway request log given by `--verify-free-request-log PATH`
+(tail only). The newest attempt-leg outcome for any leg on the capacity ref
+within the last 24 hours, from a record whose `traffic_class` is not
+`synthetic_probe`, decides the verdict. Records older than the config file's
+modification time SHALL be ignored, because the importer assigns leg ids by
+position and an earlier record may describe other capacity under the same id.
+Once a leg's `expires_at` has passed, records from before that expiry SHALL be
+ignored for its capacity ref. Otherwise: `routed` is `still_free`, and
+`rate_limited` or `quota_exhausted` is `quota_drained`. Other outcomes
+(network, 5xx, timeout, auth, not-found) and older records are not lifecycle
+evidence and fall through. When passive evidence decides a capacity ref, the
+verifier SHALL send no metadata or chat request for it. Provider metadata such
+as a model catalog or quota endpoint is the next source. A catalog listing
+SHALL NOT by itself classify a leg `still_free`, because listing does not
+prove servability. Catalog absence MAY classify `promo_ended` only for a
+reviewed metadata adapter whose catalog is known to be complete for the free
+ids. Experiential's catalog is not such evidence for free ids because it omits
+`:free` ids. Providers without a reviewed metadata adapter SHALL remain
+inconclusive rather than using absence as removal evidence.
+
+An active one-token chat probe SHALL run only within the per-run budget the
+operator grants with `--verify-free-probe-budget N`, counted per capacity
+ref. The default budget is 0 and SHALL make no chat-completion request; a
+capacity ref left without budget SHALL be `unknown` with a reason. The budget
+is for capacity the operator considers important and sparse in buyer
+traffic, because request-capped free tiers count even tiny probes against the
+same quota as buyer traffic. The verifier SHALL NOT blind-probe even within a
+budget. A capacity ref probes only when its host is in the reviewed probe-safe
+table and the deployment can use the OpenAI chat-completions probe shape with either a static API-key credential or
+explicit anonymous access. Every other leg SHALL be `unknown` with
+`probed = false` and a reason; no chat request SHALL be made for it. A host
+joins the table only with per-account evidence that a probe cannot spend
+money. Failing closed for a zero-balance account is not enough, because a
+funded account is charged the moment a discount ends and the verifier cannot
+see the balance. The table currently holds loopback test fixtures only, so
+production verification relies on passive and metadata evidence. Metadata
+reads and probes SHALL carry the deployment's configured headers before the
+bearer key, as the gateway adapter does, so they see the buyer's account and
+organization context.
+
+A probe that returns `usage.cost == 0` (or less) SHALL classify the leg
+`still_free`. Positive cost, a billing class answer (`insufficient_credits`,
+402, or payment/credit failure), or provider termination (`model_not_allowed`,
+`model_not_granted`, or 404/not-found) SHALL classify it `promo_ended`. A 429,
+cooldown, quota, or rate-limit class answer, with any status, SHALL classify
+it `quota_drained`, even when the error text also contains billing words. A
+5xx SHALL be `unknown` with `error_class = "server_error"` even when its text
+names billing ("billing service unavailable"), because it is the upstream
+failing rather than an answer about the offer. Any other result, including
+network errors and timeouts, SHALL be `unknown` with normalized evidence. When the config row's `expires_at` has already
+passed but passive or probe evidence says it still serves free, the
+classification SHALL be `promo_extended`, signalling either an extended
+promotion or stale expiry metadata rather than an end.
+
+Only `promo_ended` SHALL set `tombstone_candidate = true`. A tombstone
+suppresses publication — routing, `/v1/models` advertising, and config
+regeneration — and SHALL NOT delete the config or recovery-source row; a later
+`still_free` or `promo_extended` verdict for the same capacity ref is the
+recovery signal that lifts it. `quota_drained` and `unknown` SHALL never set
+it: quota exhaustion, cooldowns, transport failures, and missing traffic park
+capacity and recover automatically, they are not removal evidence.
+
+Lifecycle probes SHALL use the same minimal one-token chat request and safety
+bounds as discovery probes: https or loopback-http base URLs only, a 20-second
+deadline, and a 64 KiB response-body cap. Metadata reads SHALL use the same
+transport policy and deadline, with a 1 MiB catalog cap.
+
+#### Scenario: Default verification does not spend a probe
+
+WHEN a configured free leg has no passive buyer observation and its metadata
+is missing or inconclusive, and no probe budget is granted
+THEN its row reports `classification = "unknown"`, `probed = false`, and the
+reason, and the verifier makes no chat-completion request.
+
+#### Scenario: Buyer traffic decides without an upstream request
+
+WHEN the request log holds a buyer `routed` attempt on a free leg from an hour
+ago, and a later buyer `rate_limited` 429 attempt on another free leg
+THEN the first row reports `still_free` and the second `quota_drained` with
+`evidence_source = "passive_buyer"`, `tombstone_candidate = false`, and the
+observation time, and the verifier sends no request for either.
+
+#### Scenario: Probe, stale, pre-config, and pre-expiry traffic are not buyer evidence
+
+WHEN the only request-log records for a free leg are a `synthetic_probe`
+record, a buyer record older than 24 hours, a buyer record older than the
+config file, or, for a leg whose `expires_at` has passed, a buyer record from
+before that expiry
+THEN the verifier falls through to metadata and the probe budget for it.
+
+#### Scenario: One verdict per exact capacity ref
+
+WHEN two canonical rows route to the same upstream host, upstream model, and
+credential, and a third uses the same model under another credential
+THEN the first two rows share one `capacity_ref` and one probe, and the third
+is judged separately.
+
+#### Scenario: The probe budget caps chat requests per run
+
+WHEN three free capacity refs need a probe and `--verify-free-probe-budget 1`
+is passed
+THEN exactly one chat request is sent and the other two rows are `unknown`
+with a reason naming the exhausted budget.
+
+#### Scenario: Billed and unmarked deployments are never touched
+
+WHEN a config holds an explicitly free, an explicitly billed, and an unmarked
+deployment and a probe budget is granted
+THEN only the free deployment appears in the report and receives requests.
+
+#### Scenario: Metadata absence ends a promo without a probe
+
+WHEN a reviewed metadata catalog no longer lists a configured free model
+THEN its row reports `classification = "promo_ended"`,
+`evidence_source = "free_metadata"`, `tombstone_candidate = true`, and
+`probed = false`.
+
+#### Scenario: Metadata presence is not free evidence
+
+WHEN a reviewed metadata catalog still lists a configured free model but no
+passive or probe evidence is available
+THEN its row reports `classification = "unknown"` rather than `still_free`,
+because a catalog listing does not prove servability.
+
+#### Scenario: Cost-positive free leg becomes a tombstone candidate
+
+WHEN a probe budget is granted and a configured free leg probes successfully
+with `usage.cost > 0`
+THEN its row reports `classification = "promo_ended"`,
+`tombstone_candidate = true`, the observed cost, and the probe time.
+
+#### Scenario: Quota exhaustion and cooldown park, never tombstone
+
+WHEN a probe returns 429 with a quota error, or 403 with a cooldown error
+whose text also mentions billing
+THEN its row reports `classification = "quota_drained"` and
+`tombstone_candidate = false`.
+
+#### Scenario: A billing-worded 5xx is not a promo end
+
+WHEN a probe returns 503 with "billing service unavailable"
+THEN its row reports `classification = "unknown"`,
+`error_class = "server_error"`, and `tombstone_candidate = false`.
+
+#### Scenario: Unknown probe policy makes no upstream call
+
+WHEN a probe budget is granted for a configured free leg whose host is not in
+the reviewed probe-safe table (today, any non-loopback host, Experiential
+included)
+THEN the row reports `classification = "unknown"`, `probed = false`, and the
+reason, and the verifier makes no upstream request for that leg.
+
+#### Scenario: Wildcard deployment is not verified
+
+WHEN a free catch-all deployment has `upstream_model = "*"`
+THEN its row reports `unknown` with a wildcard reason and the verifier sends
+no request for it.
+
+#### Scenario: Expired promo still free signals extension
+
+WHEN a configured free leg with an `expires_at` in the past is still served
+free by buyer traffic or a budgeted probe
+THEN its row reports `classification = "promo_extended"` rather than
+`still_free`, so stale expiry metadata or a real extension can be reviewed.
+
 ### Requirement: Reviewed free-tier conditions
 
 The importer SHALL keep a reviewed table of provider-documented free-tier
 conditions (`src/free_conditions.rs`), each row citing its official source,
 and SHALL stamp what the table documents onto emitted free legs: `quota`
-fields the `QuotaSpec` shape can express (rpm/rpd/tpm/tpd — hourly, monthly,
-and wall-clock-anchored caps are documented in the row but not emitted), and
-`expires_at` for time-boxed free offers. A row whose documented cap is one
+fields the `QuotaSpec` shape can express. Sliding rpm/rpd/tpm/tpd caps are
+emitted directly; hourly, monthly, and wall-clock-anchored caps whose exact
+window shape or reset phase is unverified are documented in the row and either
+approximated by a strictly safer sliding bound or omitted. Fixed anchored
+windows are representable in `[[shared_quotas]]`, but the importer does not
+emit them today. The table also stamps `expires_at` for time-boxed free
+offers. A row whose documented cap is one
 account-wide (or per-IP) allowance SHALL instead name a `[[shared_quotas]]`
 family: the emitted config carries one `[[shared_quotas]]` row per family
 and each matching leg binds it with `shared_quota`, so two legs on the same
@@ -618,6 +949,27 @@ free
 THEN its deployment carries the documented `quota` fields — or a
 `shared_quota` binding when the row's cap is one account allowance — so the
 gateway throttles the leg instead of learning the cap from a 429.
+
+#### Scenario: Free-plan evidence binds to one account
+
+WHEN `--free-providers` has a `kind = "connection"` entry naming a builtin
+key's export connection id with `model = "gemini-3.1-flash-lite"`, or a
+`kind = "workers-account"` entry naming a Cloudflare account id with a
+Workers AI model
+THEN only those legs on that key or account emit `billing = "free"`; other
+models, other keys of the same provider or host, other Cloudflare accounts,
+provider-id or host rows, and a node id claiming the Cloudflare prefix stay
+billed.
+
+#### Scenario: Free-plan evidence kinds never cross
+
+WHEN a `--free-providers` entry without `kind` names a string that equals a
+builtin key's export connection id or a Cloudflare account id, or a
+`connection` or `workers-account` entry names a string that equals a custom
+provider-node id
+THEN that leg stays `billing = "billed"`; and an entry with an unknown `kind`
+or a `workers-account` value that is not a 32-hex account id aborts the
+import.
 
 #### Scenario: Free variant marks itself
 
@@ -661,6 +1013,36 @@ the reviewed Morph Ultra scope.
 WHEN the same export imports without `--morph-ultra`
 THEN existing Morph deployments keep their prior behavior, because not every
 Morph key is an Ultra-plan key.
+
+### Requirement: Build commit is observable
+
+`llmux-server` SHALL embed the commit it was built from: an explicit
+`LLMUX_BUILD_SHA` build environment value, otherwise `git rev-parse HEAD` of
+the checkout, otherwise `unknown`. An explicit value SHALL be at most 64
+characters of `[0-9A-Za-z._+-]`; any other value, including one that is not
+UTF-8 (which SHALL NOT read as unset), SHALL fail the build, since
+the commit is sent as a header and an invalid header byte would turn every
+health check into a 500. It SHALL expose that value as the
+`x-llmux-build` header on `/healthz` (the body stays exactly `ok`), as
+`commit` in `GET /admin/status`, and through `llmux-server --version` (or
+`-V`), which prints `llmux-server <version> (<commit>)` and exits 0 without
+loading a config. The build script SHALL watch only git paths that exist (a
+packed-only branch through its nearest existing ref directory, so the next
+commit's loose ref is noticed) and SHALL NOT include a dirty marker, so builds
+stay cached between commits yet never report a stale commit.
+
+#### Scenario: A non-UTF-8 override fails the build
+
+WHEN `LLMUX_BUILD_SHA` holds bytes that are not UTF-8
+THEN the build script fails with a message naming `LLMUX_BUILD_SHA` and
+UTF-8, instead of falling back to git or `unknown`.
+
+#### Scenario: Merged but not deployed is mechanical
+
+WHEN an operator compares `curl -sI http://127.0.0.1:8090/healthz` header
+`x-llmux-build` against `origin/main`
+THEN a merged commit that is not an ancestor of the running commit is known
+to be undeployed, without reading binary names or logs.
 
 ### Requirement: Simple and extensible
 

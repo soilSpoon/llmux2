@@ -572,6 +572,8 @@ mod tests {
             models: models.iter().map(|s| s.to_string()).collect(),
             blocked: blocked.iter().map(|s| s.to_string()).collect(),
             free_only: false,
+            billed_allow: Box::default(),
+            owned_subscription: false,
             traffic_class: None,
         };
         let p = policy(&["claude-*", "vendor/*"], &["vendor/blocked-*"]);

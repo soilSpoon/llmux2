@@ -16,10 +16,12 @@ mod free_conditions;
 mod morph;
 mod nous;
 mod policy;
+mod regen_guard;
 mod replacements;
 mod secondary;
 mod upstream;
 mod validation;
+pub mod verify_free;
 mod xplabs;
 
 /// Upstream ids in the reviewed XPLabs free map — the "already listed"
@@ -28,6 +30,7 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
+use llmux_config::snapshot_retarget;
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -86,6 +89,12 @@ pub struct ImportOptions<'a> {
     /// their aliases are pruned, and with `--omniroute-fallback` they land in
     /// the catch-all's `exclude` so the wildcard never serves them again.
     pub exclude_models: Option<&'a Path>,
+    /// Trusted active configuration from the running slot. When regeneration
+    /// loses a model whose trusted config carries eligible same-version free
+    /// routes, those routes and aliases are restored; an unsafe loss fails
+    /// generation before any output is written. Secret references are copied
+    /// only as references, never resolved into the generated config.
+    pub trusted_config: Option<&'a Path>,
     /// JSON list of `{"provider": ..., "evidence": ...}` entries marking
     /// custom provider legs free: `provider` matches the provider-node id or
     /// the connection's base-url host, and `evidence` must record how the
@@ -357,6 +366,74 @@ fn renumber_deployments(deployments: &mut [Value], name: &str, ids: &mut HashSet
         if !uniform {
             dep["priority"] = json!(sequential);
             sequential += 1;
+        }
+    }
+}
+
+/// Merge legs evicted from undated combos into their dated canonical. A leg
+/// that already serves that canonical wins, so a free route is neither
+/// duplicated nor deleted; a new free leg is placed ahead of billed legs.
+fn merge_relocated(
+    models: &mut Vec<Value>,
+    relocated: BTreeMap<String, Vec<Value>>,
+    round_robin: &HashSet<String>,
+    deployment_ids: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    for (target, legs) in relocated {
+        let index = match models
+            .iter()
+            .position(|model| string(model, "name") == target)
+        {
+            Some(index) => index,
+            None => {
+                warnings.push(format!(
+                    "canonical {target}: created for legs moved out of undated combos"
+                ));
+                models.push(json!({"name":target,"aliases":[],"deployments":[]}));
+                models.len() - 1
+            }
+        };
+        let Some(deployments) = models[index]["deployments"].as_array_mut() else {
+            continue;
+        };
+        let mut added = false;
+        for leg in legs {
+            // Full deployment identity, so two anonymous legs that differ only
+            // by headers are distinct routes and neither is dropped.
+            let duplicate = deployments
+                .iter()
+                .any(|existing| deployment_identity(existing) == deployment_identity(&leg));
+            if duplicate {
+                warnings.push(format!(
+                    "canonical {target}: kept its existing {} leg instead of duplicating the moved one",
+                    string(&leg, "upstream_model")
+                ));
+                continue;
+            }
+            let free = string(&leg, "billing") == "free";
+            let position = if free {
+                deployments
+                    .iter()
+                    .position(|existing| string(existing, "billing") != "free")
+                    .unwrap_or(deployments.len())
+            } else {
+                deployments.len()
+            };
+            let mut leg = leg;
+            leg["id"] = unique(&format!("{target}-{position}"), deployment_ids).into();
+            if round_robin.contains(&target) {
+                leg["priority"] = 0.into();
+            }
+            deployments.insert(position, leg);
+            added = true;
+        }
+        // Round-robin encodes its strategy as equal priorities; never rewrite
+        // them, and leave priorities alone when nothing was added.
+        if added && !round_robin.contains(&target) {
+            for (position, dep) in deployments.iter_mut().enumerate() {
+                dep["priority"] = position.into();
+            }
         }
     }
 }
@@ -1030,12 +1107,216 @@ fn merge_credentials(existing: &mut Vec<Value>, extra: &[Value]) {
     }
 }
 
+/// Routing fields an overlay author may set that `deployment_identity` does not
+/// compare. An overlay leg that names one explicitly is a distinct route unless
+/// the survivor already carries the same value.
+const OVERLAY_ROUTING_FIELDS: [&str; 7] = [
+    "auth",
+    "provider",
+    "fallback",
+    "priority",
+    "priority_boost",
+    "priority_boost_until",
+    "nonstream_max_output_tokens",
+];
+
+/// True when the overlay leg adds no route the survivor does not already serve.
+/// Absent routing fields mean "no opinion", so a verbatim repeat still merges,
+/// and a field spelled out with its default value (`priority = 0`,
+/// `fallback = false`) is the same as leaving it out.
+fn overlay_leg_matches(existing: &Value, overlay: &Value) -> bool {
+    deployment_identity(existing) == deployment_identity(overlay)
+        && OVERLAY_ROUTING_FIELDS
+            .iter()
+            .all(|field| overlay_field_matches(existing, overlay, field))
+}
+
+fn overlay_field_matches(existing: &Value, overlay: &Value, field: &str) -> bool {
+    match overlay.get(field) {
+        None | Some(Value::Null) => true,
+        Some(value) => match field {
+            // A default spelled out is the same route. A value of the wrong
+            // type is not a default: keep the leg so config validation rejects
+            // the overlay instead of silently merging it away.
+            "priority" => value.as_i64().is_some_and(|priority| {
+                existing
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    == priority
+            }),
+            "fallback" => value.as_bool().is_some_and(|fallback| {
+                existing
+                    .get("fallback")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    == fallback
+            }),
+            _ => existing.get(field) == Some(value),
+        },
+    }
+}
+
+/// `aliases` and `exclude` must be string lists; a scalar would otherwise be
+/// silently discarded while the import still succeeds.
+fn overlay_string_list(name: &str, field: &str, value: &Value) -> Result<(), String> {
+    let valid = value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "site overlay model {name}: {field} must be an array of strings"
+        ))
+    }
+}
+
+/// Merge two string lists without losing either side's entries.
+fn union_strings(existing: &Value, extra: &Value) -> Value {
+    let mut merged: Vec<Value> = existing.as_array().cloned().unwrap_or_default();
+    for item in extra.as_array().into_iter().flatten() {
+        if !merged.iter().any(|current| current == item) {
+            merged.push(item.clone());
+        }
+    }
+    Value::Array(merged)
+}
+
+/// Upsert overlay models by name: an overlay row for a model the export already
+/// emits (or that snapshot relocation created) merges its deployments into that
+/// row instead of defining the name twice.
+fn merge_overlay_models(
+    existing: &mut Vec<Value>,
+    extra: &[Value],
+    redirected: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let mut ids: HashSet<String> = existing
+        .iter()
+        .flat_map(|model| array(model, "deployments").iter())
+        .map(|deployment| string(deployment, "id").to_owned())
+        .collect();
+    for row in extra {
+        let name = string(row, "name");
+        if let Some(deployments) = row.get("deployments") {
+            if !deployments.is_array() {
+                return Err(format!(
+                    "site overlay model {name}: deployments must be an array of tables ([[models.deployments]])"
+                ));
+            }
+        }
+        let deployments = array(row, "deployments");
+        for field in ["aliases", "exclude"] {
+            if let Some(value) = row.get(field) {
+                overlay_string_list(name, field, value)?;
+            }
+        }
+        let target = existing
+            .iter_mut()
+            .find(|model| string(model, "name") == name);
+        let Some(target) = target else {
+            for deployment in deployments {
+                ids.insert(string(deployment, "id").to_owned());
+            }
+            existing.push(row.clone());
+            continue;
+        };
+        if let (Some(fields), Some(row)) = (target.as_object_mut(), row.as_object()) {
+            for (field, value) in row {
+                if field == "name" || field == "deployments" {
+                    continue;
+                }
+                // Aliases and catch-all exclusions are access surfaces: merge
+                // them so neither the export nor the site loses a name.
+                let merged = if field == "aliases" || field == "exclude" {
+                    Some(union_strings(
+                        fields.get(field).unwrap_or(&Value::Null),
+                        value,
+                    ))
+                } else {
+                    None
+                };
+                fields.insert(field.clone(), merged.unwrap_or_else(|| value.clone()));
+            }
+        }
+        let Some(target_deployments) = target["deployments"].as_array_mut() else {
+            continue;
+        };
+        for deployment in deployments {
+            let mut deployment = deployment.clone();
+            let id = string(&deployment, "id").to_owned();
+            // A leg that repeats a route already on the target is dropped, but
+            // a budget guard naming its id must follow the survivor: validation
+            // rejects an unknown deployment id.
+            if let Some(survivor) = target_deployments
+                .iter()
+                .find(|current| overlay_leg_matches(current, &deployment))
+            {
+                ids.insert(id.clone());
+                let survivor_id = string(survivor, "id").to_owned();
+                if survivor_id != id {
+                    redirected.push((id, survivor_id));
+                }
+                continue;
+            }
+            if ids.contains(&id) {
+                let renamed_id = unique(&format!("{name}-overlay"), &mut ids);
+                deployment["id"] = renamed_id.clone().into();
+                redirected.push((id, renamed_id));
+            } else {
+                ids.insert(id);
+            }
+            target_deployments.push(deployment);
+        }
+    }
+    Ok(())
+}
+
+/// A renamed or dropped overlay deployment keeps its budget-guard reference in
+/// step, and a guard never lists the same surviving leg twice.
+fn rewrite_guard_ids(config: &mut serde_json::Map<String, Value>, redirected: &[(String, String)]) {
+    let Some(guards) = config
+        .get_mut("budget_guards")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for guard in guards {
+        let Some(deployments) = guard.get_mut("deployments").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for deployment in deployments.iter_mut() {
+            let Some(current) = deployment.as_str() else {
+                continue;
+            };
+            if let Some((_, new)) = redirected.iter().find(|(old, _)| old == current) {
+                *deployment = new.clone().into();
+            }
+        }
+        let mut seen = HashSet::new();
+        deployments.retain(|deployment| match deployment.as_str() {
+            Some(id) => seen.insert(id.to_owned()),
+            None => true,
+        });
+    }
+}
+
 fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
     let (config, overlay) = match (config.as_object_mut(), overlay.as_object()) {
         (Some(config), Some(overlay)) => (config, overlay),
         _ => return Err("site overlay must be a TOML table".to_owned()),
     };
+    let mut redirected = Vec::new();
     for (key, value) in overlay {
+        if key == "models" {
+            if let (Some(existing), Value::Array(extra)) = (
+                config.get_mut("models").and_then(Value::as_array_mut),
+                &value,
+            ) {
+                merge_overlay_models(existing, extra, &mut redirected)?;
+                continue;
+            }
+        }
         match (config.get_mut(key), value) {
             (Some(Value::Object(existing)), Value::Object(extra)) => {
                 for (inner, inner_value) in extra {
@@ -1053,6 +1334,9 @@ fn merge_overlay(config: &mut Value, overlay: Value) -> Result<(), String> {
                 config.insert(key.clone(), value.clone());
             }
         }
+    }
+    if !redirected.is_empty() {
+        rewrite_guard_ids(config, &redirected);
     }
     Ok(())
 }
@@ -1082,6 +1366,17 @@ pub fn import_with_fallback(
             ..Default::default()
         },
     )
+}
+
+fn no_importable_models_error(warnings: &[String]) -> String {
+    if warnings
+        .iter()
+        .any(|warning| warning.contains("--omniroute-fallback"))
+    {
+        "no importable models; pass --omniroute-fallback and --omniroute-key to keep serving DuckDuckGo and Cloudflare Playground through OmniRoute".into()
+    } else {
+        "no importable models; no configuration written".into()
+    }
 }
 
 pub fn import_with_options(
@@ -1220,6 +1515,11 @@ pub fn import_with_options(
             )
         })
         .transpose()?;
+    let trusted = options
+        .trusted_config
+        .map(|path| regen_guard::load(path, &dir, &mut warnings))
+        .transpose()?
+        .flatten();
     // Connections resolving to this gateway's own listen port through a
     // container host alias are the OmniRoute -> llmux2 bridge; importing
     // them would loop requests. Guard the port the emitted config actually
@@ -1725,6 +2025,10 @@ pub fn import_with_options(
     let mut shared_quotas: BTreeMap<&'static str, &'static [(&'static str, u32)]> = BTreeMap::new();
     context.reset_usage();
     let mut deployment_ids = HashSet::new();
+    // Dated legs evicted from undated combos, keyed by their dated canonical.
+    let mut relocated: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    // Canonicals emitted with round-robin keep equal priorities after a merge.
+    let mut round_robin: HashSet<String> = HashSet::new();
     for name in order {
         if dead.contains(&name) {
             if let Some(drop) = approved_drops::lookup(&name) {
@@ -1891,6 +2195,23 @@ pub fn import_with_options(
                 "combo {name}: dropped non-chat model {model} (no chat endpoint)"
             ));
         }
+        // A leg whose upstream names a release-date snapshot cannot serve an
+        // undated canonical (config validation rejects the mix). Move it to the
+        // same-version dated canonical instead of dropping the supply; the
+        // merge below keeps an identical leg that already lives there.
+        deployments.retain(|dep| {
+            let upstream = string(dep, "upstream_model");
+            match snapshot_retarget(&name, upstream) {
+                Some(target) => {
+                    warnings.push(format!(
+                        "combo {name}: moved dated leg {upstream} to canonical {target}"
+                    ));
+                    relocated.entry(target).or_default().push(dep.clone());
+                    false
+                }
+                None => true,
+            }
+        });
         if deployments.is_empty() {
             warnings.push(format!("combo {name}: skipped: no deployments"));
             // A combo that collapsed entirely into dead references is dead
@@ -1904,8 +2225,18 @@ pub fn import_with_options(
             dep["id"] = unique(&format!("{name}-{i}"), &mut deployment_ids).into();
             dep["priority"] = if strategy == "round-robin" { 0 } else { i }.into();
         }
+        if strategy == "round-robin" {
+            round_robin.insert(name.to_string());
+        }
         models.push(json!({"name":name,"aliases":[],"deployments":deployments}));
     }
+    merge_relocated(
+        &mut models,
+        relocated,
+        &round_robin,
+        &mut deployment_ids,
+        &mut warnings,
+    );
     // Combos that collapsed during emit can leave aliases pointing at them:
     // sweep again so those names also join the catch-all exclusion set.
     aliases.retain(|alias, target| {
@@ -2008,14 +2339,8 @@ pub fn import_with_options(
         .iter()
         .map(|model| array(model, "deployments").len())
         .sum();
-    if models.is_empty() {
-        if warnings
-            .iter()
-            .any(|warning| warning.contains("--omniroute-fallback"))
-        {
-            return Err("no importable models; pass --omniroute-fallback and --omniroute-key to keep serving DuckDuckGo and Cloudflare Playground through OmniRoute".into());
-        }
-        return Err("no importable models; no configuration written".into());
+    if models.is_empty() && trusted.is_none() && overlay.is_none() {
+        return Err(no_importable_models_error(&warnings));
     }
     let mut client_keys = Vec::new();
     let mut key_policies = Vec::new();
@@ -2194,6 +2519,15 @@ pub fn import_with_options(
                 }
             }
         }
+    }
+    if let Some(trusted) = &trusted {
+        regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
+    }
+    if config["models"]
+        .as_array()
+        .is_none_or(|models| models.is_empty())
+    {
+        return Err(no_importable_models_error(&warnings));
     }
     validation::validate(&config, &dir)?;
     if let Some(path) = options.canonical_map {

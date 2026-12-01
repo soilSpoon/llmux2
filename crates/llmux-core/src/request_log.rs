@@ -148,6 +148,7 @@ pub struct PendingStreamRecord {
     pub model: Box<str>,
     pub deployment: Option<Box<str>>,
     pub provider: Option<Box<str>>,
+    pub upstream_model: Option<Box<str>>,
     pub client_key: Option<Box<str>>,
     pub image_count: u32,
     pub upstream_request_id: Option<Box<str>>,
@@ -166,6 +167,7 @@ impl PendingStreamRecord {
             model: &self.model,
             deployment: self.deployment.as_deref(),
             provider: self.provider.as_deref(),
+            upstream_model: self.upstream_model.as_deref(),
             client_key: self.client_key.as_deref(),
             image_count: self.image_count,
             upstream_request_id: self.upstream_request_id.as_deref(),
@@ -175,6 +177,7 @@ impl PendingStreamRecord {
             outcome: "routed",
             error_kind: None,
             last_upstream_error_kind: None,
+            build_error: None,
             candidate_selection: self.candidate_selection,
             quota_remaining: self.quota_remaining,
             usage,
@@ -245,6 +248,9 @@ impl Drop for UsageCaptureStream {
 pub struct AttemptLeg {
     pub deployment: Box<str>,
     pub provider: Box<str>,
+    /// Provider-native model id sent upstream on this attempt. It can differ
+    /// from the requested canonical model only through an explicit config rule.
+    pub upstream_model: Box<str>,
     pub outcome: &'static str,
     /// Exact upstream HTTP status when this leg received one. Local provider
     /// invocations and sends that never received a response omit it.
@@ -277,6 +283,11 @@ pub struct RequestRecord<'a> {
     pub deployment: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<&'a str>,
+    /// Provider-native model id of the final attempt. `model` remains the
+    /// client-requested canonical name; compare the two to observe approved
+    /// substitutions in operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<&'a str>,
     /// Fingerprint of the gateway client key; never the key itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_key: Option<&'a str>,
@@ -296,6 +307,12 @@ pub struct RequestRecord<'a> {
     /// aggregate routing error hides it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_upstream_error_kind: Option<&'a str>,
+    /// Why the upstream request could not be built when `error_kind` is
+    /// `internal` and no leg was sent: a credential that could not produce
+    /// auth material, a malformed upstream URI, or a request the adapter
+    /// could not convert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_error: Option<&'a str>,
     /// Candidate-selection accounting for this request. Present once the
     /// router has resolved a model and entered candidate selection.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -428,6 +445,22 @@ pub fn error_kind(error: &GatewayError) -> &'static str {
     }
 }
 
+/// Why a deployment's request build failed, for `build_error` on the record.
+/// A build failure sends nothing upstream, so it leaves no leg and would
+/// otherwise be indistinguishable from a gateway bug under `internal`.
+pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
+    use llmux_types::BuildError as E;
+    match error {
+        E::UnsupportedFormat => "unsupported_format",
+        E::UnsupportedConversion => "unsupported_conversion",
+        E::ProviderContractViolation => "provider_contract_violation",
+        E::InvalidBody => "invalid_body",
+        E::InvalidRequest(_) => "invalid_request",
+        E::InvalidUri(_) => "invalid_uri",
+        E::InvalidAuth => "invalid_auth",
+    }
+}
+
 /// The same vocabulary for an upstream error seen mid-attempt.
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
@@ -474,6 +507,7 @@ mod tests {
                 model: "shared",
                 deployment: Some("dep"),
                 provider: Some("openai_compat"),
+                upstream_model: Some("upstream"),
                 client_key: Some("key_ab12"),
                 image_count: 2,
                 upstream_request_id: Some("msg_01Xy"),
@@ -482,6 +516,7 @@ mod tests {
                     AttemptLeg {
                         deployment: "dep-a".into(),
                         provider: "openai_compat".into(),
+                        upstream_model: "upstream".into(),
                         outcome: "rate_limited",
                         status: None,
                         error_detail: None,
@@ -489,6 +524,7 @@ mod tests {
                     AttemptLeg {
                         deployment: "dep".into(),
                         provider: "openai_compat".into(),
+                        upstream_model: "upstream".into(),
                         outcome: "routed",
                         status: None,
                         error_detail: None,
@@ -498,6 +534,7 @@ mod tests {
                 outcome: "routed",
                 error_kind: None,
                 last_upstream_error_kind: None,
+                build_error: None,
                 candidate_selection: None,
                 usage: None,
                 quota_remaining: Some(QuotaRemaining {
@@ -522,8 +559,8 @@ mod tests {
             assert_eq!(
                 parsed["legs"],
                 serde_json::json!([
-                    {"deployment": "dep-a", "provider": "openai_compat", "outcome": "rate_limited"},
-                    {"deployment": "dep", "provider": "openai_compat", "outcome": "routed"},
+                    {"deployment": "dep-a", "provider": "openai_compat", "upstream_model": "upstream", "outcome": "rate_limited"},
+                    {"deployment": "dep", "provider": "openai_compat", "upstream_model": "upstream", "outcome": "routed"},
                 ])
             );
         }
@@ -559,6 +596,7 @@ mod tests {
             model: "shared",
             deployment: None,
             provider: None,
+            upstream_model: None,
             client_key: None,
             image_count: 0,
             upstream_request_id: None,
@@ -568,6 +606,7 @@ mod tests {
             outcome: "error",
             error_kind: Some("rate_limited"),
             last_upstream_error_kind: None,
+            build_error: None,
             candidate_selection: None,
             usage: None,
             quota_remaining: None,
@@ -597,6 +636,7 @@ mod tests {
             model: "shared",
             deployment: None,
             provider: None,
+            upstream_model: None,
             client_key: None,
             image_count: 0,
             upstream_request_id: None,
@@ -606,6 +646,7 @@ mod tests {
             outcome: "routed",
             error_kind: None,
             last_upstream_error_kind: None,
+            build_error: None,
             candidate_selection: None,
             usage: None,
             quota_remaining: None,

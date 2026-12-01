@@ -43,7 +43,9 @@ struct Adapter {
     calls: Mutex<Vec<(Arc<str>, Arc<str>)>>,
     cool_on_build: Mutex<Option<Arc<DeploymentLimits>>>,
     cool_on_repair: Mutex<Option<Arc<DeploymentLimits>>>,
+    park_on_repair: Mutex<Option<Arc<AtomicU64>>>,
     wire_calls: Arc<AtomicUsize>,
+    wire_model: Mutex<Option<Arc<str>>>,
 }
 
 #[async_trait]
@@ -61,6 +63,14 @@ impl ProviderAdapter for Adapter {
             InboundFormat::AnthropicMessages => Support::Convert,
             _ => Support::Passthrough,
         }
+    }
+
+    fn upstream_model_for_attempt(&self, _req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        self.wire_model
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| dep.upstream_model.clone())
     }
 
     async fn build_request(
@@ -133,6 +143,12 @@ impl ProviderAdapter for Adapter {
     }
 
     fn repair_rejected(&self, _: &Bytes, _: &UpstreamError) -> Option<Bytes> {
+        if let Some(park) = self.park_on_repair.lock().unwrap().take() {
+            // Land a budget park at the exact point between the rejected send
+            // and its repaired resend.
+            park.store(u64::MAX, Ordering::Relaxed);
+            return Some(Bytes::from_static(b"repaired"));
+        }
         let limits = self.cool_on_repair.lock().unwrap().take()?;
         limits.cool_down(Duration::from_secs(30));
         Some(Bytes::from_static(b"repaired"))
@@ -224,7 +240,9 @@ async fn fixture_full(
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
+        park_on_repair: Mutex::new(None),
         wire_calls,
+        wire_model: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -301,6 +319,7 @@ async fn fixture_full(
         },
         api_keys: HashMap::new(),
         shared_quotas: HashMap::new(),
+        subscription_guards: HashMap::new(),
         credential_quotas: HashMap::from([("second".into(), second_quota)]),
         credential_meta: HashMap::new(),
         oauth: HashMap::new(),
@@ -324,6 +343,8 @@ async fn fixture_full(
             })
             .collect(),
         deployments,
+        model_upgrade_deployments: HashMap::new(),
+        budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -370,6 +391,7 @@ fn request() -> GatewayRequest {
         client_key: Some("key_testfp".into()),
         image_count: 2,
         free_only: false,
+        owned_subscription: false,
     }
 }
 
@@ -977,6 +999,7 @@ async fn transient_errors_fall_back() {
     for error in [
         UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         },
         UpstreamError::Timeout,
         UpstreamError::Connect,
@@ -995,6 +1018,7 @@ async fn exhausted_transient_errors_return_last_error() {
         vec![
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             },
             UpstreamError::Connect,
             UpstreamError::Timeout,
@@ -1082,6 +1106,44 @@ async fn cooldown_before_repair_returns_original_rejection_without_resending() {
     .await;
     adapter.status.store(400, Ordering::Relaxed);
     *adapter.cool_on_repair.lock().unwrap() = Some(executor.bindings[0].limits.clone());
+
+    let result = executor.execute_attributed(request()).await;
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 1);
+    let Err(error) = result else {
+        panic!("expected the original rejection");
+    };
+    assert_eq!(error.attempts, 1);
+    assert!(matches!(
+        error.error,
+        GatewayError::Client(UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body,
+        }) if body == rejection
+    ));
+}
+
+#[tokio::test]
+async fn budget_park_before_repair_resend_skips_the_resend() {
+    // A repair resend is another upstream send. A park that lands after the
+    // rejection but before the resend must stop it exactly like a cooldown.
+    let rejection = Bytes::from_static(b"deprecated parameter");
+    let (executor, adapter, _, _server) = fixture_with_models(
+        vec![UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: rejection.clone(),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            rpm: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    adapter.status.store(400, Ordering::Relaxed);
+    *adapter.park_on_repair.lock().unwrap() =
+        Some(executor.bindings[0].budget_parked_until.clone());
 
     let result = executor.execute_attributed(request()).await;
     assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 1);
@@ -1385,7 +1447,9 @@ async fn fixture_shared_group(
         calls: Mutex::new(Vec::new()),
         cool_on_build: Mutex::new(None),
         cool_on_repair: Mutex::new(None),
+        park_on_repair: Mutex::new(None),
         wire_calls,
+        wire_model: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -1459,6 +1523,7 @@ async fn fixture_shared_group(
             .iter()
             .map(|(name, spec)| (Arc::from(*name), spec.clone()))
             .collect(),
+        subscription_guards: HashMap::new(),
         credential_quotas: HashMap::new(),
         credential_meta: HashMap::new(),
         oauth: HashMap::new(),
@@ -1482,6 +1547,8 @@ async fn fixture_shared_group(
             })
             .collect(),
         deployments,
+        model_upgrade_deployments: HashMap::new(),
+        budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -2068,6 +2135,317 @@ async fn remaining_rate_limit_headers_keep_the_deployment() {
     assert_eq!(second.deployment.as_ref(), "dep0");
 }
 
+/// A provider that reported one request left is not sent a second one
+/// before its stated reset: the gateway counts its own admissions against
+/// the observed remaining budget and routes around the leg ahead of the 429,
+/// naming the reason in the request log.
+#[tokio::test]
+async fn observed_remaining_budget_skips_the_leg_before_the_provider_429s() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    *adapter.observed.lock().unwrap() = Some(LimitObservation {
+        remaining_requests: Some(1),
+        reset_requests: Some(Duration::from_secs(60)),
+        ..LimitObservation::default()
+    });
+
+    executor.execute(request()).await.unwrap();
+    executor
+        .execute(request())
+        .await
+        .expect("the one reported remaining request is still sent");
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the observed budget is spent until the provider's reset");
+    assert!(matches!(
+        &error,
+        GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+    ));
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        2,
+        "no upstream send once the observed budget is spent"
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[2]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"observed_quota": 1})
+    );
+    let retry_ms = lines[2]["candidate_selection"]["retry_after_ms"]
+        .as_u64()
+        .expect("the reset is a known wait");
+    assert!(
+        (55_000..=60_000).contains(&retry_ms),
+        "retry is the provider's reported reset: {retry_ms}"
+    );
+}
+
+fn observe_one_remaining(adapter: &Adapter) {
+    *adapter.observed.lock().unwrap() = Some(LimitObservation {
+        remaining_requests: Some(1),
+        reset_requests: Some(Duration::from_secs(60)),
+        ..LimitObservation::default()
+    });
+}
+
+fn call_order(adapter: &Adapter) -> Vec<String> {
+    adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect()
+}
+
+/// The provider's budget belongs to the upstream route, not to one config
+/// variant of it: a sibling that differs only in its configured quota
+/// binding must not keep sending after the route's reported budget is spent.
+#[tokio::test]
+async fn observed_budget_is_shared_by_siblings_on_one_upstream_route() {
+    let (executor, adapter, _, _server) = fixture_shared_group(
+        &[("a", &[0, 1, 2])],
+        &[(
+            "fam",
+            llmux_types::QuotaSpec {
+                rpm: Some(100),
+                ..Default::default()
+            },
+        )],
+        [Some("fam"), None, None],
+        ["first", "first", "second"],
+        ["upstream", "upstream", "upstream"],
+        std::array::from_fn(|_| Default::default()),
+        None,
+    )
+    .await;
+    observe_one_remaining(&adapter);
+    for _ in 0..3 {
+        executor
+            .execute(GatewayRequest {
+                model: "a".into(),
+                ..request()
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep2"]);
+}
+
+/// A leg whose one static header is `Authorization` when no credential is
+/// named, and `OpenAI-Organization` under a named credential.
+fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Deployment {
+    let name = if credential.is_empty() {
+        http::header::AUTHORIZATION
+    } else {
+        http::HeaderName::from_static("openai-organization")
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(name, http::HeaderValue::from_static(header));
+    Deployment {
+        headers,
+        fallback: false,
+        idx: DeploymentIdx(idx),
+        id: format!("dep{idx}").into(),
+        provider: ProviderKind("fake".into()),
+        credential: credential.into(),
+        base_url: "http://upstream.test/v1".parse().unwrap(),
+        upstream_model: "upstream".into(),
+        strip_request_fields: Box::default(),
+        priority: 0,
+        quota: llmux_types::QuotaSpec {
+            rpm: Some(rpm),
+            ..Default::default()
+        },
+        shared_quota: None,
+        timeout: Duration::from_secs(1),
+        max_context: None,
+        nonstream_max_output_tokens: None,
+        expires_at: None,
+        priority_boost: None,
+        priority_boost_until: None,
+        billing: Billing::Billed,
+    }
+}
+
+/// Without a named credential, static headers are what pick the upstream
+/// account: legs that authenticate as different accounts keep separate
+/// observed budgets, while legs with the same headers share one. Even under
+/// a named credential, static headers such as `OpenAI-Organization` can pick
+/// a different budget, so differing headers keep budgets apart: splitting
+/// too finely only costs one 429, sharing too broadly blocks another account.
+#[test]
+fn observed_budget_is_not_shared_across_static_auth_accounts() {
+    let deps = [
+        // Header-only differences: every other route field, quota included,
+        // is identical, so nothing but the headers can keep budgets apart.
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 10),
+        route_leg(2, "", "Bearer account-one", 30),
+        route_leg(3, "named", "org-one", 10),
+        route_leg(4, "named", "org-two", 10),
+        route_leg(5, "named", "org-one", 30),
+    ];
+    let (mut shared, mut caps, mut local, mut slots) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let limits: Vec<_> = deps
+        .iter()
+        .map(|dep| {
+            Executor::shared_limits(
+                &mut shared,
+                &mut caps,
+                &mut local,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                dep,
+            )
+        })
+        .collect();
+    let observed: Vec<_> = deps
+        .iter()
+        .map(|dep| Executor::observed_slot(&mut slots, dep))
+        .collect();
+    assert!(
+        Arc::ptr_eq(&limits[0], &limits[1]) && Arc::ptr_eq(&limits[3], &limits[4]),
+        "header-only variants keep sharing cooldowns, strikes and concurrency"
+    );
+    let spent = LimitObservation {
+        remaining_requests: Some(0),
+        reset_requests: Some(Duration::from_secs(60)),
+        ..LimitObservation::default()
+    };
+    observed[0].observe(spent, Duration::from_secs(86_400));
+    let now = Instant::now();
+    assert!(
+        observed[1].window(now).is_none(),
+        "another account's report must not spend this account's budget"
+    );
+    assert!(
+        observed[2].window(now).is_some(),
+        "the same account on a quota variant shares the route's budget"
+    );
+    observed[3].observe(spent, Duration::from_secs(86_400));
+    assert!(
+        observed[4].window(now).is_none(),
+        "a different organization header under one credential keeps its budget"
+    );
+    assert!(
+        observed[5].window(now).is_some(),
+        "a named credential's quota variants with the same headers share one budget"
+    );
+}
+
+/// The binding's admission paths — first sends and repaired resends — both
+/// draw on the route's observed budget.
+#[tokio::test]
+async fn binding_send_and_repair_share_the_observed_budget() {
+    let (executor, _adapter, _, _server) = fixture(Vec::new(), false).await;
+    let binding = &executor.bindings[0];
+    binding.observed.observe(
+        LimitObservation {
+            remaining_requests: Some(2),
+            reset_requests: Some(Duration::from_secs(60)),
+            ..LimitObservation::default()
+        },
+        Duration::from_secs(86_400),
+    );
+    let first = binding.admit(0).expect("first send");
+    assert!(binding.admit_repair(0), "repair resend");
+    drop(first);
+    assert_eq!(
+        binding.admit(0).err(),
+        Some(limits::AdmissionDenial::ObservedQuota)
+    );
+    let now = Instant::now();
+    assert!(binding.available_at(now, 0) > now + Duration::from_secs(50));
+}
+
+/// An explicit quota-exhaustion reset is recorded as an error-sourced empty
+/// window next to the credential cooldown; an unhinted backoff is only an
+/// estimate and records none.
+#[tokio::test(start_paused = true)]
+async fn quota_error_reset_records_an_empty_window() {
+    let (default, max, quota_max) = (
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+        Duration::from_secs(86_400),
+    );
+    let limits = DeploymentLimits::new(Default::default());
+    let observed = ObservedSlot::default();
+    let now = Instant::now();
+    cool_credential(
+        &limits,
+        &observed,
+        &[],
+        Some(SystemTime::now() + Duration::from_secs(3_600)),
+        default,
+        max,
+        quota_max,
+    );
+    let window = observed.window(now).expect("error window");
+    assert_eq!(
+        (window.remaining(), window.source),
+        (0, WindowSource::QuotaError)
+    );
+    assert_eq!(Some(window.reset_at), limits.cooldown_until(now));
+
+    let limits = DeploymentLimits::new(Default::default());
+    let observed = ObservedSlot::default();
+    cool_credential(&limits, &observed, &[], None, default, max, quota_max);
+    assert!(observed.window(now).is_none());
+}
+
+/// A catch-all leg forwards whatever model the client named, and each
+/// upstream model can have its own budget: one model's reported budget must
+/// not block the others on the same leg.
+#[tokio::test]
+async fn catch_all_legs_do_not_share_one_observed_budget_across_models() {
+    let (executor, adapter, _, _server) = fixture_shared_group(
+        &[("a", &[0, 2])],
+        &[],
+        [None, None, None],
+        ["first", "first", "second"],
+        ["*", "upstream", "upstream"],
+        std::array::from_fn(|_| Default::default()),
+        None,
+    )
+    .await;
+    observe_one_remaining(&adapter);
+    for _ in 0..3 {
+        executor
+            .execute(GatewayRequest {
+                model: "a".into(),
+                ..request()
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(call_order(&adapter), ["dep0", "dep0", "dep0"]);
+}
+
 #[tokio::test]
 async fn rate_limit_headers_on_error_responses_do_not_cool_down() {
     let (executor, adapter, _, _server) = fixture(Vec::new(), false).await;
@@ -2175,6 +2553,74 @@ async fn committed_stream_quota_cools_shared_credential_without_replay() {
         assert_eq!(next.deployment.as_ref(), expected, "{kind:?}");
         assert_eq!(adapter.calls.lock().unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn committed_stream_deployment_quota_cools_only_that_deployment_without_replay() {
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("a", &[0, 2]), ("b", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(_), Err(UpstreamError::DeploymentQuotaExhausted { .. })],
+    ));
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        1,
+        "the committed stream reached the client as a terminal error without replay"
+    );
+
+    let now = Instant::now();
+    assert_eq!(
+        executor.bindings[0].limits.cooldown_scope(now),
+        Some("deployment")
+    );
+    assert_eq!(executor.bindings[0].limits.quota_cooldown_until(now), None);
+    assert!(executor.bindings[1].limits.cooldown_until(now).is_none());
+
+    let next = executor
+        .execute(GatewayRequest {
+            model: "b".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next.deployment.as_ref(),
+        "dep1",
+        "the same credential's sibling deployment stays eligible"
+    );
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
@@ -2474,6 +2920,47 @@ async fn exhausted_quota_cools_every_deployment_on_the_credential() {
         ["dep0", "dep2"],
         "dep1 shares dep0's exhausted credential"
     );
+}
+
+#[tokio::test]
+async fn deployment_quota_exhaustion_cools_only_the_refusing_deployment() {
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::DeploymentQuotaExhausted { reset_at: None }],
+        false,
+        [None; 3],
+        &[("a", &[0]), ("b", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let to = |model: &str| GatewayRequest {
+        model: model.into(),
+        ..request()
+    };
+    assert!(executor.execute(to("a")).await.is_err());
+    executor.execute(to("b")).await.unwrap();
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(
+        served,
+        ["dep0", "dep1"],
+        "deployment quota must not cool dep0's credential peer"
+    );
+    let now = Instant::now();
+    assert_eq!(
+        executor.bindings[0].limits.cooldown_scope(now),
+        Some("deployment")
+    );
+    assert!(executor.bindings[1].limits.cooldown_until(now).is_none());
 }
 
 #[tokio::test]
@@ -2856,6 +3343,7 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
     let error = executor
         .execute(GatewayRequest {
             free_only: true,
+            owned_subscription: false,
             ..request()
         })
         .await
@@ -3149,6 +3637,7 @@ async fn request_log_writes_stream_record_on_first_upstream_error() {
         model: "model".into(),
         deployment: Some("dep0".into()),
         provider: Some("test".into()),
+        upstream_model: None,
         client_key: None,
         image_count: 0,
         upstream_request_id: None,
@@ -3278,8 +3767,8 @@ async fn request_log_lists_every_attempt_leg() {
     assert_eq!(
         record["legs"],
         serde_json::json!([
-            {"deployment": "dep0", "provider": "test", "outcome": "rate_limited", "status": 200},
-            {"deployment": "dep2", "provider": "test", "outcome": "routed", "status": 200},
+            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "rate_limited", "status": 200},
+            {"deployment": "dep2", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200},
         ])
     );
 }
@@ -3367,10 +3856,43 @@ async fn request_log_lists_repair_resends_for_one_attempt() {
     assert_eq!(
         lines[0]["legs"],
         serde_json::json!([
-            {"deployment": "dep0", "provider": "test", "outcome": "bad_request", "status": 200},
-            {"deployment": "dep0", "provider": "test", "outcome": "routed", "status": 200},
+            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "bad_request", "status": 200},
+            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200},
         ])
     );
+}
+
+#[tokio::test]
+async fn request_log_uses_adapter_attempt_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    *adapter.wire_model.lock().unwrap() = Some("adapter-wire".into());
+
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["upstream_model"], "adapter-wire");
+    assert_eq!(lines[0]["legs"][0]["upstream_model"], "adapter-wire");
 }
 
 #[tokio::test]
@@ -3484,6 +4006,7 @@ async fn request_log_omits_legs_when_the_build_never_sent() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["attempts"], 1);
     assert_eq!(lines[0]["error_kind"], "internal");
+    assert_eq!(lines[0]["build_error"], "invalid_auth");
     assert_eq!(lines[0]["legs"], serde_json::json!([]));
 }
 
@@ -3493,6 +4016,7 @@ async fn deployment_stats_count_outgoing_handoffs() {
         vec![
             UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             },
             UpstreamError::RateLimited {
                 retry_after: Some(Duration::from_secs(1)),
@@ -3611,6 +4135,22 @@ async fn passthrough_deployment_cooled_during_build_is_recalled_at_the_gate() {
     assert_eq!(result.deployment.as_ref(), "dep2");
 }
 
+fn budget_guard(credential: &str, deployments: &[&str]) -> llmux_config::BudgetGuard {
+    llmux_config::BudgetGuard {
+        id: "internal".into(),
+        credential: credential.into(),
+        deployments: deployments.iter().map(|dep| Arc::from(*dep)).collect(),
+        usage_url: "https://usage.example/api/v1/account/usage"
+            .parse()
+            .unwrap(),
+        usage_format: llmux_config::UsageFormat::Morph,
+        internal_budget_usd: 10.0,
+        external_models: Box::new([]),
+        prices: HashMap::new(),
+        poll_interval: Duration::from_secs(600),
+    }
+}
+
 struct HangingCredential;
 
 #[async_trait]
@@ -3622,6 +4162,263 @@ impl CredentialSource for HangingCredential {
     async fn refresh(&self) -> Result<(), AuthError> {
         std::future::pending().await
     }
+}
+
+#[tokio::test]
+async fn budget_park_skips_the_credential_scope_and_logs_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let until = SystemTime::now() + Duration::from_secs(3600);
+
+    assert_eq!(
+        executor.park_budget_guard(&budget_guard("first", &[]), until),
+        2
+    );
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "parked legs must not reach the upstream"
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"budget_parked": 2})
+    );
+}
+
+#[tokio::test]
+async fn budget_park_covers_listed_deployments_and_lapses_at_reset() {
+    let (executor, _adapter, _, _server) = fixture(Vec::new(), false).await;
+    let now = SystemTime::now();
+    let until = now + Duration::from_secs(3600);
+    // Credential "second" is dep2; dep0 rides along as an extra listed leg.
+    assert_eq!(
+        executor.park_budget_guard(&budget_guard("second", &["dep0"]), until),
+        2
+    );
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(executor.budget_parked_until("dep0", now), Some(until));
+    assert_eq!(executor.budget_parked_until("dep2", now), Some(until));
+    assert_eq!(executor.budget_parked_until("dep1", now), None);
+    // A shorter re-park never shortens an active park.
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        now + Duration::from_secs(60),
+    );
+    assert_eq!(executor.budget_parked_until("dep2", now), Some(until));
+    // At the reset instant the park has lapsed without any further call.
+    assert_eq!(executor.budget_parked_until("dep2", until), None);
+    assert_eq!(executor.budget_parked_until("unknown", now), None);
+    assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
+}
+
+#[tokio::test]
+async fn budget_park_landing_during_spool_read_is_honored_before_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = llmux_types::SpoolStore::open(dir.path(), 4096).unwrap();
+    let replay = store
+        .spool_bytes(br#"{"model":"model","messages":[]}"#)
+        .unwrap();
+    let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let executor = Arc::new(executor);
+    let replay_path = replay.path().to_path_buf();
+    let (started, release) = install_materialize_gate(&replay_path);
+    let routing = tokio::spawn({
+        let executor = executor.clone();
+        let mut req = request();
+        req.body = Bytes::new();
+        async move {
+            executor
+                .execute_attributed_with_replay(req, Some(replay))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .unwrap();
+    // dep0 was selected and is reading its body when the guard parks it.
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    release.notify_one();
+    // The fallback leg rereads the spooled body through the same gate.
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("the request moves on to the next leg");
+    release.notify_one();
+    let routed = routing.await.unwrap().unwrap();
+    clear_materialize_gate(&replay_path);
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        1,
+        "only the fallback leg reaches the upstream; the parked leg was built but never sent"
+    );
+}
+
+#[tokio::test]
+async fn budget_parked_legs_do_not_count_as_context_fits() {
+    let (executor, adapter, _, _server) =
+        fixture_with_context(Vec::new(), false, [Some(1000), Some(1000), Some(100_000)]).await;
+    executor.park_budget_guard(
+        &budget_guard("second", &[]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let error = executor
+        .execute(sized_request(5000, None))
+        .await
+        .err()
+        .expect("only the parked leg fits");
+    assert!(
+        matches!(
+            error,
+            GatewayError::ContextLengthExceeded { limit: 1000, .. }
+        ),
+        "the caller needs the context error to truncate for the smaller legs, got {error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn budget_park_sets_the_retry_hint() {
+    // Only leg parked for an hour: the hint is the reset, not "ready now".
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(
+        &budget_guard("first", &[]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let Err(GatewayError::AllCandidatesExhausted {
+        attempts: 0,
+        retry_after: Some(wait),
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(3590), "{wait:?}");
+
+    // A sooner unparked fallback still drives the hint (its cooldown is
+    // capped by the fixture's 5 s `cooldown.max`).
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(
+        &budget_guard("second", &["dep0"]),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(
+        wait > Duration::ZERO && wait <= Duration::from_secs(5),
+        "{wait:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_hint_keeps_both_the_observed_budget_wait_and_the_park_clamp() {
+    // The merge of the observed-budget change and this guard changed the same
+    // line of the hint. Each side alone silently drops the other wait, so the
+    // hint must be the later of the two on one leg.
+    let parked_until = |secs: u64| SystemTime::now() + Duration::from_secs(secs);
+    let observed_spent = |binding: &Binding, secs: u64| {
+        binding.observed.observe(
+            LimitObservation {
+                remaining_requests: Some(0),
+                reset_requests: Some(Duration::from_secs(secs)),
+                ..LimitObservation::default()
+            },
+            Duration::from_secs(86_400),
+        );
+    };
+
+    // Observed budget outlasts the park: the hint is the observed reset.
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(&budget_guard("second", &["dep0"]), parked_until(10));
+    observed_spent(&executor.bindings[0], 60);
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(50), "{wait:?}");
+
+    // Park outlasts the observed budget: the hint is the park end.
+    let (executor, _adapter, _, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    executor.park_budget_guard(&budget_guard("second", &["dep0"]), parked_until(3600));
+    observed_spent(&executor.bindings[0], 60);
+    let Err(GatewayError::AllCandidatesExhausted {
+        retry_after: Some(wait),
+        ..
+    }) = executor.execute(request()).await
+    else {
+        panic!("expected exhaustion with a retry hint")
+    };
+    assert!(wait > Duration::from_secs(3590), "{wait:?}");
 }
 
 #[tokio::test]

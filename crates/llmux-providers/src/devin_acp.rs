@@ -12,9 +12,9 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use llmux_types::{
-    header_request_id, parse_devin_models, provider, AuthMaterial, BuildError, Deployment,
-    DevinModel, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter, ProviderKind,
-    SseEvent, Support, UpstreamError,
+    header_request_id, parse_devin_models, provider, AcpModelSelection, AuthMaterial, BuildError,
+    Deployment, DevinModel, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
+    ProviderKind, SseEvent, Support, UpstreamError,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -83,6 +83,7 @@ pub async fn list_models(config: &DevinAcpConfig) -> Result<Vec<DevinModel>, Ups
     if models.is_empty() {
         return Err(UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         });
     }
     Ok(models)
@@ -345,7 +346,10 @@ impl Session {
     ) -> Result<(String, Option<Value>), UpstreamError> {
         let cwd = config.home.to_string_lossy().into_owned();
         self.inner.handshake(None).await?;
-        let result = self.inner.chat_turn(&cwd, model, prompt).await;
+        let result = self
+            .inner
+            .chat_turn(&cwd, model, prompt, AcpModelSelection::TopLevel)
+            .await;
         self.inner.kill();
         let (text, usage) = result?;
         Ok((strip_summary(&text).to_owned(), usage))
@@ -419,6 +423,17 @@ impl ProviderAdapter for DevinAcp {
         }
     }
 
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        let configured = crate::upstream_model(req, dep);
+        serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|body| effort_tier(&body))
+            .map_or_else(
+                || configured.into(),
+                |tier| model_for(configured, Some(tier)).into(),
+            )
+    }
+
     /// The executor requires a request; this one is never sent because `invoke` answers.
     async fn build_request(
         &self,
@@ -443,6 +458,7 @@ impl ProviderAdapter for DevinAcp {
     ) -> Result<GatewayResponse, UpstreamError> {
         Err(UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         })
     }
 
@@ -1003,6 +1019,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             }
         }
 
@@ -1047,6 +1064,23 @@ mod tests {
                 complete_model(chat_body(json!("max")), "swe-2").await,
                 "swe-2"
             );
+        }
+
+        #[tokio::test]
+        async fn attempt_model_matches_the_model_tier_served() {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = DevinAcp::new(script(dir.path(), "ok"));
+            let req = request(chat_body(json!("max")));
+            let deployment = dep("swe-2-high");
+            let reported = adapter.upstream_model_for_attempt(&req, &deployment);
+            let GatewayResponse::Complete { body, .. } =
+                adapter.serve(&req, &deployment).await.unwrap()
+            else {
+                panic!("expected a complete response");
+            };
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reported.as_ref(), "swe-2-max");
+            assert_eq!(body["model"].as_str().unwrap(), reported.as_ref());
         }
 
         #[tokio::test]

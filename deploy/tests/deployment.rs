@@ -32,6 +32,10 @@ struct Fake {
     active: BTreeSet<String>,
     calls: Vec<Vec<String>>,
     healthy: bool,
+    healthy_pid: u32,
+    health_pids: VecDeque<u32>,
+    inference_pids: Vec<String>,
+    inference_errors: VecDeque<Option<&'static str>>,
     fail_start: bool,
     fail_check: bool,
     states: VecDeque<Value>,
@@ -46,6 +50,10 @@ impl Default for Fake {
             active: BTreeSet::from(["a".into()]),
             calls: vec![],
             healthy: true,
+            healthy_pid: 1234,
+            health_pids: VecDeque::new(),
+            inference_pids: vec![],
+            inference_errors: VecDeque::new(),
             fail_start: false,
             fail_check: false,
             states: VecDeque::new(),
@@ -97,6 +105,18 @@ impl Runtime for Fake {
         self.health_calls += 1;
         Ok(self.healthy)
     }
+    fn slot_health(&mut self, _: &str, pid: &str) -> Result<bool> {
+        self.health_calls += 1;
+        let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
+        Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
+    }
+    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8], _: Option<&str>) -> Result<()> {
+        self.inference_pids.push(pid.to_owned());
+        match self.inference_errors.pop_front().flatten() {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
     fn sleep(&mut self, seconds: f64) {
         self.waits.push(seconds);
     }
@@ -107,13 +127,22 @@ struct Fixture {
     binary: PathBuf,
     config: PathBuf,
 }
+const FREE_CONFIG: &str = r#"
+[[models]]
+name = "test-model"
+[[models.deployments]]
+id = "test-leg"
+billing = "free"
+"#;
+
 impl Fixture {
     fn new() -> Self {
         let temp = Temp::new();
         let binary = temp.0.join("source-bin");
         let config = temp.0.join("source.toml");
         fs::write(&binary, b"binary").unwrap();
-        fs::write(&config, "config").unwrap();
+        fs::write(&config, FREE_CONFIG).unwrap();
+        fs::write(temp.0.join("llmux-a.toml"), FREE_CONFIG).unwrap();
         let ops = Deployment::new(temp.0.clone(), Fake::default());
         Self {
             temp,
@@ -123,10 +152,11 @@ impl Fixture {
         }
     }
     fn deploy(&mut self) -> Result<String> {
-        self.ops.deploy(&self.binary, &self.config, 0.0)
+        self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
-        self.ops.deploy(&self.binary, &self.config, seconds)
+        self.ops
+            .deploy(&self.binary, &self.config, seconds, &[], None)
     }
     fn called(&self, action: &str, slot: &str) -> bool {
         self.ops
@@ -147,7 +177,7 @@ fn handoff_installs_idle_slot_and_records_reboot_target() {
     );
     assert_eq!(
         fs::read_to_string(f.temp.0.join("llmux-b.toml")).unwrap(),
-        "config"
+        FREE_CONFIG
     );
     let record: Value =
         serde_json::from_slice(&fs::read(f.temp.0.join("active.json")).unwrap()).unwrap();
@@ -161,6 +191,100 @@ fn handoff_installs_idle_slot_and_records_reboot_target() {
     assert!(f.called("disable", "a"));
     assert_eq!(f.deploy().unwrap(), "a");
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+}
+
+#[test]
+fn billing_guard_rejects_flips_before_staging_against_the_running_slot() {
+    for (live_billing, candidate_billing, transition) in [
+        ("\nbilling = \"free\"", "", "free -> billed"),
+        ("", "\nbilling = \"free\"", "billed -> free"),
+        (
+            "\nbilling = \"free\"",
+            "\nbilling = \"owned_subscription\"",
+            "free -> owned_subscription",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        f.ops.runtime.active = BTreeSet::from(["b".into()]);
+        let base = FREE_CONFIG
+            .trim_end_matches("billing = \"free\"\n")
+            .trim_end();
+        let candidate = format!("{base}{candidate_billing}");
+        let live = format!("{base}{live_billing}");
+        let record = r#"{"slot":"a","listen":"127.0.0.1:8080"}"#;
+        fs::create_dir(f.temp.0.join("bin")).unwrap();
+        fs::write(f.temp.0.join("bin/llmux-server-a"), b"rollback binary").unwrap();
+        fs::write(
+            f.temp.0.join("llmux-a.toml"),
+            format!("# rollback\n{candidate}"),
+        )
+        .unwrap();
+        fs::write(f.temp.0.join("llmux-b.toml"), &live).unwrap();
+        fs::write(f.temp.0.join("active.json"), record).unwrap();
+        fs::write(&f.config, &candidate).unwrap();
+
+        let error = f.deploy_canary(1.0).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("test-leg: {transition}")),
+            "{error}"
+        );
+        assert!(f
+            .ops
+            .runtime
+            .calls
+            .iter()
+            .all(|call| matches!(call[0].as_str(), "check" | "is-active")));
+        assert_eq!(
+            fs::read(f.temp.0.join("bin/llmux-server-a")).unwrap(),
+            b"rollback binary"
+        );
+        assert_eq!(
+            fs::read_to_string(f.temp.0.join("llmux-a.toml")).unwrap(),
+            format!("# rollback\n{candidate}")
+        );
+        assert_eq!(
+            fs::read_to_string(f.temp.0.join("llmux-b.toml")).unwrap(),
+            live
+        );
+        assert_eq!(
+            fs::read_to_string(f.temp.0.join("active.json")).unwrap(),
+            record
+        );
+    }
+}
+
+#[test]
+fn billing_guard_rejects_an_unavailable_or_invalid_live_baseline() {
+    for invalid in [None, Some("\"synthetic-secret\""), Some("models = []")] {
+        let mut f = Fixture::new();
+        let path = f.temp.0.join("llmux-a.toml");
+        if let Some(invalid) = invalid {
+            fs::write(&path, invalid).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        let error = f.deploy().unwrap_err().to_string();
+        assert!(error.contains("active slot a"), "{error}");
+        assert!(!error.contains("synthetic-secret"), "{error}");
+        assert!(!f.called("start", "b"));
+        assert!(!f.temp.0.join("llmux-b.toml").exists());
+    }
+}
+
+#[test]
+fn billing_guard_allows_unchanged_ids_and_ignores_additions_and_removals() {
+    let mut f = Fixture::new();
+    fs::write(
+        f.temp.0.join("llmux-a.toml"),
+        FREE_CONFIG.to_owned() + "[[models.deployments]]\nid = 'removed'\nbilling = 'free'\n[[models.deployments]]\nid = 'default-billed'\n",
+    )
+    .unwrap();
+    fs::write(
+        &f.config,
+        "[[models]]\nname = 'renamed-model'\n[[models.deployments]]\nid = 'default-billed'\nbilling = 'billed'\n[[models.deployments]]\nid = 'test-leg'\nbilling = 'free'\n[[models.deployments]]\nid = 'added'\nbilling = 'billed'\n",
+    )
+    .unwrap();
+    assert_eq!(f.deploy().unwrap(), "b");
 }
 #[test]
 fn first_install() {
@@ -177,6 +301,55 @@ fn failed_health_keeps_old() {
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
     assert!(!f.called("stop", "a"));
     assert!(f.called("stop", "b"));
+}
+#[test]
+fn shared_health_from_old_slot_does_not_allow_handoff() {
+    let mut f = Fixture::new();
+    f.ops.runtime.healthy_pid = 5678;
+    assert!(f.deploy().unwrap_err().to_string().contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn new_slot_must_answer_again_after_canary() {
+    let mut f = Fixture::new();
+    f.ops.runtime.health_pids.push_back(1234);
+    f.ops.runtime.healthy_pid = 5678;
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("health"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn failed_inference_after_canary_keeps_old_slot() {
+    let mut f = Fixture::new();
+    f.ops.runtime.inference_errors = [None, Some("new slot chat probe returned HTTP 502")].into();
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("HTTP 502"));
+    assert_eq!(f.ops.runtime.inference_pids, ["1234", "1234"]);
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
+fn new_slot_must_still_be_active_after_final_health_check() {
+    let mut f = Fixture::new();
+    f.ops.runtime.states = std::iter::repeat_with(stable)
+        .take(9)
+        .chain([json!({"ActiveState":"deactivating","NRestarts":"0","MainPID":"1234"})])
+        .collect();
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("new slot"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
 }
 #[test]
 fn failed_start_keeps_old() {
@@ -263,7 +436,7 @@ fn canary_window_observes_new_slot_before_handoff() {
             .iter()
             .filter(|v| v == &&["show", "b"])
             .count(),
-        10
+        11
     );
     let waits: Vec<f64> = f.ops.runtime.waits.clone();
     assert_eq!(waits.len(), 6 + 3);
@@ -436,7 +609,7 @@ fn installed_check_runs_before_start_and_sampling_is_exact() {
         checks[1].1[1],
         f.temp.0.join("bin/llmux-server-b").display().to_string()
     );
-    assert_eq!(calls.iter().filter(|c| c == &&["show", "b"]).count(), 7);
+    assert_eq!(calls.iter().filter(|c| c == &&["show", "b"]).count(), 8);
     assert_eq!(f.ops.runtime.waits, vec![0.5; 6]);
     assert_eq!(f.ops.runtime.health_calls, 1);
     for (path, mode) in [

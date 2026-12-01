@@ -146,7 +146,9 @@ block.
 
 Free-tier quota evidence (`FreeUsageLimitError` in any supported envelope, or
 HTTP 402) SHALL be classified as exhausted quota and SHALL NOT fall back to a
-billed or OmniRoute leg for any caller, including an unrestricted key. A 403
+billed or OmniRoute leg for any caller, including an unrestricted key.
+The gateway SHALL NOT advertise a retry time earlier than the terminal quota
+cooldown based on a billed or fallback leg that the cooldown blocks. A 403
 free-tier client-gate refusal SHALL be surfaced to the caller rather than
 treated as a refreshable credential failure. Image inputs SHALL fail as a
 terminal invalid request before any upstream call or fallback because
@@ -184,10 +186,12 @@ THEN the gateway SHALL send the credential as `Api-Key`, never as
 Authorization, and SHALL forward the deployment's configured
 `x-deepai-code-theos` header unchanged, because the lane refuses a request
 without it.
-AND a `403` whose code or type is `theos_exhausted` or `theos_insufficient`
-SHALL be classified as a spent quota rather than an unusable credential, while
-`social_login_required` and `machine_required` SHALL remain credential
-refusals.
+AND a `403` whose code or type is `theos_exhausted` SHALL be classified as a
+spent credential quota rather than an unusable credential, while
+`theos_insufficient` SHALL be classified as deployment-scoped quota exhaustion.
+When the error carries the lane's RFC3339 `refresh_at`, that timestamp SHALL be
+the reset hint. `social_login_required` and `machine_required` SHALL remain
+credential refusals.
 
 #### Scenario: DeepAI text response
 
@@ -195,6 +199,20 @@ WHEN a configured `deepai` deployment receives a text chat request
 and DeepAI returns a string `output`
 THEN the gateway returns the output as assistant text and identifies the
 configured upstream model in the response.
+
+### Requirement: OpenAI Responses cached-token usage
+
+When converting native OpenAI Responses usage to Chat Completions usage,
+including before Anthropic Messages conversion, the adapter SHALL map a
+nonnegative integer `usage.input_tokens_details.cached_tokens` to
+`usage.prompt_tokens_details.cached_tokens`. It SHALL NOT add token details
+when the count is absent or invalid.
+
+#### Scenario: Responses completion has cached input
+
+WHEN an upstream `response.completed` reports a cached-token count
+THEN the converted non-streaming usage and the terminal streaming usage,
+when emitted, include that count without changing the token totals.
 
 ### Requirement: Freebuff via Codebuff Chat Completions
 
@@ -403,7 +421,8 @@ and speaking ACP JSON-RPC on its stdio (`initialize`, `session/new`,
 `session/set_mode` "ask", `session/prompt`). The credential SHALL declare the
 child's `command` as an absolute path, plus `args`, an `env` allowlist, a
 sandbox `home`, an optional `cwd` defaulting to `home`, an optional
-`turn_timeout_ms`, an optional `session_mode`, and an optional `auth_method`.
+`turn_timeout_ms`, an optional `session_mode`, an optional `auth_method`, and
+an optional `model_selection`.
 The child SHALL run under a
 scrubbed environment whose `HOME` and XDG directories point at `home` (so the
 CLI resolves its own config and sign-ins there), with only the declared `env`
@@ -427,6 +446,29 @@ handshake SHALL call `authenticate` with it after `initialize` and before any
 refresh, while an agent that is not signed in SHALL fail or stall the spawn
 (and thus the turn, bound by `turn_timeout`) rather than reach `session/new`
 unauthenticated.
+
+`model_selection` SHALL default to `top_level`, preserving the existing
+`session/new` `model` field. `model_selection = "kiro_v3"` SHALL instead seed
+the exact deployment upstream id as `_meta.kiro.modelId` on `session/new`; when
+the session response does not already report that exact id as the current
+`model` config option, the bridge SHALL call `session/set_config_option` with
+`configId = "model"` and the exact id. The turn SHALL fail before
+`session/prompt` as model-not-found when selection is rejected, unreported, or
+reports any other current model; the CLI's default or fallback model SHALL NOT
+be silently used.
+
+A `model_selection = "kiro_v3"` turn SHALL also set and re-verify the account
+safety options before `session/prompt`: `autopilot = off`,
+`sessionToolsMessaging = off`, `memoryReflection = off`, and
+`contentCollection = disabled`, each through `session/set_config_option` with
+its own `configId`. The turn SHALL fail before `session/prompt` as a server
+error when a response omits the option or reports any other current value, so a
+CLI that stops advertising one of them fails closed rather than prompting with
+the persisted user default. Tool approvals SHALL stay denied on this path: a
+`session/request_permission` SHALL still be answered `cancelled`, and the
+session's `cwd` SHALL remain the credential's configured work directory rather
+than its sandbox `home`.
+
 
 Reply chunks from `session/update` `agent_message_chunk` notifications SHALL
 stream as OpenAI deltas and aggregate into the non-streamed completion;
@@ -481,6 +523,15 @@ WHEN the credential declares `home` and `env` entries
 THEN the child sees `HOME` and the XDG dirs inside `home`, plus exactly the
 declared variables, with the parent's other environment scrubbed.
 
+#### Scenario: Kiro safety options are confirmed before the prompt
+
+WHEN a `model_selection = "kiro_v3"` turn creates its session
+THEN the bridge sets `autopilot`, `sessionToolsMessaging`, `memoryReflection`,
+and `contentCollection` to their off/disabled values, re-reads each reported
+value, and starts the session in the credential's work directory; when one
+value is missing or different, the turn fails before `session/prompt` and the
+child's reply is never requested.
+
 ### Requirement: Antigravity v1internal streaming
 
 An `antigravity` deployment SHALL send the upstream request to
@@ -526,6 +577,41 @@ deployments SHALL retain their existing request handling.
 WHEN an OpenAI Chat deployment is configured to strip an unsupported field
 THEN only the configured field is dropped, including only the `effort` member
 for `reasoning.effort` unless the enclosing object becomes empty.
+
+### Requirement: Chat Completions cache usage translated to Anthropic Messages
+
+When converting Chat Completions responses into Anthropic Messages, the
+gateway SHALL preserve upstream `cache_read_input_tokens` and
+`cache_creation_input_tokens` when present. The `cache_creation` breakdown
+SHALL be preserved in the full message (including `message_start` if already
+known) and omitted from `message_delta.usage`. If the upstream does not
+provide `cache_read_input_tokens`, the gateway SHALL use the
+cached-token count from `prompt_tokens_details` or `input_tokens_details`.
+If the upstream does not provide `cache_creation_input_tokens`, the gateway
+SHALL use the cache-write count from `prompt_tokens_details` or
+`input_tokens_details` when present.
+Messages `input_tokens` SHALL count only uncached input, excluding reported
+cache reads and writes. OpenAI `prompt_tokens` is total input, so reported
+cache reads and writes SHALL be subtracted from it. An already Messages-shaped
+`input_tokens` accompanying Messages cache counters is already uncached and
+SHALL NOT be reduced again; `input_tokens` with cache counts in
+`input_tokens_details` or `prompt_tokens_details` and no Messages cache
+fields is total input, so its reported cache reads and writes SHALL be
+subtracted. Missing cache counts SHALL remain absent unless already reported
+in an earlier frame of the same stream.
+Each usage frame SHALL update only the counts and breakdown it reports;
+omitted or null fields SHALL retain their last reported values. For
+total-input usage, the gateway SHALL calculate uncached input from the
+accumulated input total and cache counts, even if they arrive in separate
+frames. The same field rules apply to complete JSON usage, with missing token
+counts defaulting to zero and missing cache fields omitted.
+
+#### Scenario: JSON and streaming Messages cache accounting
+
+WHEN an OpenAI-compatible upstream reports 4,081 prompt tokens, including
+3,840 cached tokens, in a completion or a final stream usage event
+THEN the Messages usage reports `input_tokens = 241` and
+`cache_read_input_tokens = 3840`.
 
 ### Requirement: Anthropic sampling parameter compatibility
 
@@ -652,6 +738,23 @@ THEN the request carries `x-xai-token-auth: xai-grok-cli`,
 unless the deployment's `headers` already set the same header, and no other
 host receives those identity headers.
 
+#### Scenario: xAI subscription proxy 403
+
+WHEN an xAI deployment whose base URL host is `cli-chat-proxy.grok.com`
+answers 403
+THEN an HTML body keeps the shared transient (WAF) classification; a body
+naming an account action (`suspend`, `banned`, `terminated`, `deactivated`)
+is a fatal auth failure that disables the credential; otherwise a body naming
+a spent allowance (`limit`, `quota`, `credit`, `usage`, `exceeded`) is
+`QuotaExhausted` without a reset hint even if it also names an auth word; a
+body naming only a token
+rejection (`invalid token`, `token expired`, `session expired`,
+`unauthenticated`, `unauthorized`, …) is a refreshable auth failure (refresh
+once, then fatal); any other 403 is a spent weekly/credit plan allowance
+(`QuotaExhausted` without a reset hint), so the credential is parked and
+recovers without operator action. Other statuses and other hosts keep the
+shared classification.
+
 #### Scenario: Nous Portal subscription deployment
 
 WHEN a deployment uses a `nous_portal` credential created by `llmux-login nous`
@@ -680,8 +783,9 @@ without a User-Agent with HTTP 403.
 
 WHEN an `openai_compat` upstream answers 403 with an HTML body
 THEN it is classified as a transient server error and the credential stays
-enabled; a 403 with a JSON or plain body remains a non-refreshable auth failure
-and a 401 remains refreshable.
+enabled; a JSON 403 whose code or type is `rate_limit_exceeded` is a transient
+rate limit with any retry hint, other 403 JSON or plain bodies remain
+non-refreshable auth failures, and a 401 remains refreshable.
 
 #### Scenario: Nous login keeps polling through transient portal responses
 

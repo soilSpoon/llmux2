@@ -24,9 +24,9 @@ edition = "2021"
 publish = false
 
 [workspace.dependencies]
-base64 = "0.22"
+base64 = "0.23.1"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
-jsonwebtoken = "9.3"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 sha2 = "0.11"
 tempfile = "3"

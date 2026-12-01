@@ -10,6 +10,10 @@ pub enum UpstreamError {
     RateLimited { retry_after: Option<Duration> },
     #[error("quota exhausted")]
     QuotaExhausted { reset_at: Option<SystemTime> },
+    /// The credential still has capacity, but this deployment cannot serve
+    /// until its own provider window resets.
+    #[error("deployment quota exhausted")]
+    DeploymentQuotaExhausted { reset_at: Option<SystemTime> },
     /// The credential is valid but the provider does not provision API
     /// access for this deployment (for example a plan without an API
     /// allowance). Retrying can never succeed until the config or the
@@ -25,7 +29,7 @@ pub enum UpstreamError {
     #[error("context too long")]
     ContextLength,
     #[error("server error ({status})")]
-    Server { status: StatusCode },
+    Server { status: StatusCode, body: Bytes },
     #[error("timeout")]
     Timeout,
     #[error("connect error")]
@@ -53,7 +57,9 @@ impl UpstreamError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::RateLimited { .. } => ErrorKind::RateLimited,
-            Self::QuotaExhausted { .. } => ErrorKind::QuotaExhausted,
+            Self::QuotaExhausted { .. } | Self::DeploymentQuotaExhausted { .. } => {
+                ErrorKind::QuotaExhausted
+            }
             Self::NotProvisioned => ErrorKind::NotProvisioned,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,

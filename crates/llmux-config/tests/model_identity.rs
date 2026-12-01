@@ -1,0 +1,679 @@
+use llmux_config::{model_identity_conflict, snapshot_retarget, RuntimeConfig};
+
+fn parse_pair(canonical: &str, upstream: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{canonical}"
+[[models.deployments]]
+id = "deployment"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{upstream}"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+fn assert_allowed(canonical: &str, upstream: &str) {
+    assert!(
+        parse_pair(canonical, upstream).is_ok(),
+        "{canonical} should allow {upstream}"
+    );
+}
+
+fn assert_rejected(canonical: &str, upstream: &str) {
+    let error = parse_pair(canonical, upstream)
+        .err()
+        .unwrap_or_else(|| panic!("{canonical} should reject {upstream}"));
+    let message = error.to_string();
+    assert!(
+        message.contains("model identity mismatch"),
+        "unexpected error for {canonical} -> {upstream}: {message}"
+    );
+    assert!(message.contains(canonical), "{message}");
+    assert!(message.contains(upstream), "{message}");
+}
+
+#[test]
+fn punctuation_case_and_namespace_spellings_are_the_same_version() {
+    for upstream in [
+        "deepseek-v4-1-flash",
+        "DeepSeek/DeepSeek-V4.1-Flash",
+        "deepseek-ai/deepseek-v4.1-flash:free",
+        "deepseek-ai-v4-1-flash",
+    ] {
+        assert_allowed("deepseek-v4.1-flash", upstream);
+    }
+    assert_allowed("4-1-flash", "4.1-flash");
+    assert_allowed("openrouter/mistralai/mistral-large-4-0", "mistral-large-4");
+    assert_allowed("deepseek-r1-05-28", "deepseek/deepseek-r1-0528");
+    assert_allowed("deepseek-r1-10-28", "deepseek/deepseek-r1-1028");
+}
+
+#[test]
+fn numeric_version_mismatch_is_rejected() {
+    for (canonical, upstream) in [
+        ("4-5", "4.6"),
+        ("deepseek-v4.5-flash", "deepseek-v4-6-flash"),
+        ("deepseek-v4-1-flash", "deepseek/deepseek-v4.2-flash:free"),
+        ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-6"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+#[test]
+fn anthropic_family_mismatch_is_rejected() {
+    for (canonical, upstream) in [
+        ("claude-haiku-5.5", "anthropic/claude-sonnet-5-5"),
+        ("claude-sonnet-5.5", "claude-opus-5-5"),
+        ("claude-fable-5.1", "claude-opus-5-1-thinking"),
+        ("claude-3-haiku", "claude-3-opus-20240229"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+#[test]
+fn same_version_serving_variants_are_allowed() {
+    for (canonical, upstream) in [
+        ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-5-low"),
+        ("claude-opus-5.5", "claude-opus-5-5-high"),
+        ("claude-fable-5.1", "claude-fable-5-1-thinking"),
+        ("claude-sonnet-4.5-low", "claude-sonnet-4-5-high"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+#[test]
+fn opaque_or_incomplete_names_are_not_judged() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash", "morph-dsv41flash"),
+        ("deepseek-v4.1-flash-1017", "morph-dsv41flash-1017"),
+        ("big-pickle", "big-pickle"),
+        ("claude-sonnet", "claude-sonnet-4-6"),
+        ("swe-2", "swe-2-high"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+// WO-306 B1: every numeric version component is identity evidence, not just
+// the first two.
+#[test]
+fn every_numeric_version_component_is_compared() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1.1-flash", "deepseek-v4.1.2-flash"),
+        ("mistral-4.1.0", "mistral-4.1.1"),
+        ("qwen-2.5.1", "qwen/qwen-2-5-3:free"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+    for (canonical, upstream) in [
+        ("deepseek-v4.1.1-flash", "DeepSeek/DeepSeek-V4_1_1-Flash"),
+        ("mistral-4.1.0", "mistral-4-1"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+// WO-306 B2: family/SKU tokens after the version, and extra tokens on either
+// side, are identity evidence.
+#[test]
+fn post_version_and_extra_sku_tokens_are_compared() {
+    for (canonical, upstream) in [
+        (
+            "llama-4-scout-17b-16e-instruct",
+            "@cf/meta/llama-4-maverick-17b-16e-instruct",
+        ),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+        ("deepseek-v4.1-flash", "deepseek-vision-v4.1-flash"),
+        ("deepseek-vision-v4.1-flash", "deepseek-v4.1-flash"),
+        ("gemini-3.1-flash", "google/gemini-3-1-pro"),
+        ("claude-opus-5.5", "claude-fable-5-5"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+// WO-306 B3: generic (non-Claude) family tokens before the version must be
+// compared, so removing the family comparison fails this test.
+#[test]
+fn non_claude_pre_version_family_mismatch_is_rejected() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash", "qwen-v4.1-flash"),
+        ("mistral-large-4", "mistralai/mistral-small-4"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+// Only -low/-high/-thinking may differ; any other trailing token is a SKU.
+#[test]
+fn serving_variant_allowlist_is_exact() {
+    for (canonical, upstream) in [
+        ("gpt-5.1-codex", "openai/gpt-5.1-codex-max"),
+        ("gpt-5.1", "gpt-5-1-mini"),
+        ("claude-sonnet-4.5", "claude-sonnet-4-5-medium"),
+        ("gemini-3.1", "gemini-3-1-pro"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+    for sku in llmux_config::SKU_TOKENS {
+        assert_rejected("acme-4.1", &format!("acme-4.1-{sku}"));
+        assert_rejected(&format!("acme-4.1-{sku}"), "acme-4-1");
+    }
+    for variant in ["low", "high", "thinking"] {
+        assert_allowed("acme-4.1", &format!("acme-4.1-{variant}"));
+    }
+}
+
+// Claude tier tokens conflict even when one name omits the version.
+#[test]
+fn claude_tier_mismatch_without_version_is_rejected() {
+    assert_rejected("claude-sonnet", "claude-opus-4-6");
+}
+
+// Vendor prefixes and packaging words on one side only are not evidence of a
+// different model; production canonical rows rely on this.
+#[test]
+fn one_sided_vendor_and_packaging_tokens_are_not_judged() {
+    for (canonical, upstream) in [
+        ("runcrate-glm-5.3-flash", "zai-org/GLM-5.3-Flash"),
+        ("llama-3.3-70b", "llama-3.3-70b-versatile"),
+        (
+            "deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1017-free",
+        ),
+        ("gemini-3-flash", "gemini-3-flash-preview"),
+        (
+            "morph-kimi-k3-abliterated",
+            "uniboshi/kimi-k3-abliterated-v1",
+        ),
+        ("runcrate-deepseek-v4.1-flash", "deepseek-v4.1-flash-free"),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+// Review round on 41a50ce: date detection must not depend on trailing `.0`
+// components, and `v<N>` before the version is identity evidence (only a
+// revision tag after the version run is ignored).
+#[test]
+fn split_date_detection_ignores_trailing_zero_components() {
+    assert_allowed("acme-4.1.10.12", "acme-4.1.10.12.0");
+    assert_rejected("deepseek-r1-05-28", "deepseek-r1");
+}
+
+#[test]
+fn revision_tags_are_ignored_only_after_the_version() {
+    assert_allowed("acme-4.1", "acme-4.1-v2");
+    assert_rejected("acme-v10-4.1", "acme-v11-4.1");
+}
+
+// 2026-11-30 user decision: fast/ultrafast are serving-speed grades of the
+// same version. They may fall back to the base model or to each other only
+// when every version and date-snapshot token still matches; they never
+// substitute across numeric versions, snapshots, or families.
+#[test]
+fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek/deepseek-v4.1-flash-1017-free",
+        ),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017-fast"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017-ultrafast",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-v4.1-flash-1017-fast",
+        ),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1028"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-0731"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash-1017-ultrafast", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.2-flash-1017"),
+        ("deepseek-v4.1-flash-1017-fast", "qwen-v4.1-flash-1017"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+}
+
+#[test]
+fn date_snapshots_are_not_substituted() {
+    for (canonical, upstream) in [
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1028"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-0731"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+        ("deepseek-r1-05-28", "deepseek-r1"),
+    ] {
+        assert_rejected(canonical, upstream);
+    }
+
+    for (canonical, upstream) in [
+        ("deepseek-r1-05-28", "deepseek/deepseek-r1-0528"),
+        ("deepseek-r1-10-28", "deepseek/deepseek-r1-1028"),
+        // 8-digit upstream revision pins are release metadata, not the
+        // MMDD snapshot selectors the user rule covers: an undated
+        // canonical alias may map to its dated upstream revision.
+        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("claude-3-haiku", "claude-3-haiku-20240307"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ),
+    ] {
+        assert_allowed(canonical, upstream);
+    }
+}
+
+// Family identity lives before the version run. A vendor prefix on one side
+// (`nvidia-`) and post-version packaging tokens on the other (`-1t-a52b`)
+// are not evidence of different models when the shared family and version
+// match. Pre-version family differences and post-version size differences
+// still reject.
+#[test]
+fn vendor_prefix_and_packaging_across_positions_are_not_family_conflicts() {
+    assert_allowed(
+        "nvidia-mistral-large-4",
+        "mistralai/mistral-large-4-1t-a52b",
+    );
+    assert_rejected("nvidia-mistral-large-4", "qwen-mistral-large-4-1t-a52b");
+    assert_rejected(
+        "llama-4-scout-17b-16e-instruct",
+        "llama-4-scout-70b-16e-instruct",
+    );
+}
+
+// The importer must place a dated upstream under its dated canonical. The
+// retarget helper is the single place that decides the dated spelling, so it
+// also has to refuse every mix the guard rejects for another reason.
+#[test]
+fn snapshot_retarget_names_the_dated_canonical() {
+    use llmux_config::snapshot_retarget;
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017").as_deref(),
+        Some("deepseek-v4.1-flash-1017")
+    );
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash-fast", "deepseek-v4-1-flash-1017").as_deref(),
+        Some("deepseek-v4.1-flash-1017-fast")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-ultrafast",
+            "deepseek-v4-1-flash-1017-fast"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-1017-ultrafast")
+    );
+    assert_eq!(
+        snapshot_retarget("deepseek-v4-flash", "deepseek-ai/DeepSeek-V4-Flash-0731").as_deref(),
+        Some("deepseek-v4-flash-0731")
+    );
+    // An undated upstream inside a dated canonical keeps the undated supply on
+    // its own canonical instead of claiming a snapshot it does not serve.
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash").as_deref(),
+        Some("deepseek-v4.1-flash")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek/deepseek-v4.1-flash"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-fast")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-ai/DeepSeek-V4.1-Flash:free"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-ultrafast")
+    );
+    for (canonical, upstream) in [
+        // Two different snapshots never mix.
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-1-flash-1028"),
+        // Different numeric version or family.
+        ("deepseek-v4.1-flash", "deepseek-v4-flash-0731"),
+        ("deepseek-v4.1-flash", "deepseek-v4-1-pro-1017"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-flash"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-1-pro"),
+        // Nothing to retarget: no snapshot on either side.
+        ("deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"),
+        // Eight-digit revision pins and opaque names stay release metadata.
+        ("claude-haiku-4.5", "claude-haiku-4-5-20251001"),
+        ("plain", "vendor/anything-1017"),
+    ] {
+        assert_eq!(
+            snapshot_retarget(canonical, upstream),
+            None,
+            "{canonical} -> {upstream}"
+        );
+    }
+}
+
+// A `:tag` is stripped from identity, so a snapshot must land inside the name
+// and outside the tag or the generated canonical still reads as undated.
+#[test]
+fn snapshot_retarget_keeps_the_pricing_tag_outside_the_snapshot() {
+    use llmux_config::snapshot_retarget;
+    assert_eq!(
+        snapshot_retarget("deepseek-v4.1-flash:free", "deepseek-v4-1-flash-1017").as_deref(),
+        Some("deepseek-v4.1-flash-1017:free")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017:free",
+            "deepseek/deepseek-v4.1-flash"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash:free")
+    );
+    assert_eq!(
+        snapshot_retarget(
+            "deepseek-v4.1-flash-1017-fast:free",
+            "deepseek/deepseek-v4.1-flash"
+        )
+        .as_deref(),
+        Some("deepseek-v4.1-flash-fast:free")
+    );
+}
+
+// The same release written `YYYYMMDD` and `YYYY-MM-DD` is one revision pin,
+// not an `MM-DD` selector: the year group is consumed whole.
+#[test]
+fn full_split_dates_are_revision_pins_not_mmdd_selectors() {
+    assert_allowed("gpt-4.1-mini-20250414", "gpt-4.1-mini-2025-04-14");
+    assert_allowed("claude-3-haiku-20240307", "claude-3-haiku-2024-03-07");
+    assert_rejected("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-2025-10-17");
+}
+
+// A retargeted leg must satisfy the same guard the importer validates the
+// emitted canonical with; otherwise the import emits a config that cannot load.
+#[test]
+fn every_retarget_target_passes_the_identity_guard() {
+    let pairs = [
+        ("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017"),
+        ("deepseek-v4.1-flash-fast", "deepseek-v4-1-flash-1017"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4-1-flash"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4-1-flash"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4-1-flash-1017"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4-1-flash-1017-ultrafast",
+        ),
+        ("deepseek-v4.1-flash:free", "deepseek-v4-1-flash-1017"),
+        ("deepseek-v4.1-flash-1017:free", "deepseek-v4-1-flash"),
+    ];
+    for (canonical, upstream) in pairs {
+        let Some(target) = snapshot_retarget(canonical, upstream) else {
+            continue;
+        };
+        assert!(
+            model_identity_conflict(&target, upstream).is_none(),
+            "retarget {canonical} -> {target} is rejected by the guard for {upstream}"
+        );
+    }
+}
+
+// 2026-11-30 user decision: explicitly configured higher versions only.
+#[test]
+fn explicit_upgrade_substitution_is_validated_narrowly() {
+    fn parse_upgrade(
+        request: &str,
+        supply: &str,
+    ) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+        std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+        let input = format!(
+            r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{supply}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+"#
+        );
+        RuntimeConfig::parse(&input)
+    }
+    assert!(
+        parse_upgrade("muse-spark-1.2", "muse-spark-1.3").is_ok(),
+        "muse-spark-1.2 -> muse-spark-1.3 must be accepted: {:?}",
+        parse_upgrade("muse-spark-1.2", "muse-spark-1.3").err()
+    );
+    assert!(parse_upgrade("muse-spark-1.2", "meta/muse-spark-1.3").is_err());
+    for (request, supply) in [
+        ("muse-spark-1.3", "muse-spark-1.2"),
+        ("muse-spark-1.2", "muse-spark-1.2"),
+        ("muse-spark-1.2", "other-spark-1.3"),
+        ("muse-spark-1.2", "muse-spark-pro-1.3"),
+        ("claude-haiku-4.5", "claude-sonnet-4.5"),
+        ("sonnet-4.5", "sonnet-4.6"),
+        ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1028"),
+        ("muse-spark-1.2-fast", "muse-spark-1.3-fast"),
+        ("muse-spark-1.2", "muse-spark-1.3-preview"),
+        ("muse-spark-1.2", "muse-spark-1.3.1"),
+        ("muse-spark-1.2-8", "muse-spark-1.3-8"),
+        ("muse-spark-1.2-128", "muse-spark-1.3-128"),
+        ("muse-spark-1.2-12345", "muse-spark-1.3-12345"),
+        ("muse-spark-1.2-preview", "muse-spark-1.3-preview"),
+        ("muse-spark-1.2-instruct", "muse-spark-1.3-instruct"),
+        ("muse-spark-v1.2", "muse-spark-k1.3"),
+        ("muse-spark-1.2", "muse-spark-v1.3"),
+        ("muse-spark-beta1.2", "muse-spark-beta1.3"),
+        ("muse-spark-rc1.2", "muse-spark-rc1.3"),
+    ] {
+        let error = parse_upgrade(request, supply)
+            .err()
+            .unwrap_or_else(|| panic!("{request} -> {supply} must be rejected"));
+        let message = error.to_string();
+        assert!(
+            message.contains("model upgrade") || message.contains("globally unique"),
+            "{request} -> {supply}: {message}"
+        );
+    }
+}
+
+fn parse_upgrade_pair(
+    request: &str,
+    supply: &str,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{supply}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+fn parse_upgrade_with_keys(
+    request_keys: Option<&[&str]>,
+    supply_keys: Option<&[&str]>,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_UPGRADE_KEY_A", "key-a");
+    std::env::set_var("LLMUX_UPGRADE_KEY_B", "key-b");
+    let keys = |keys: Option<&[&str]>| match keys {
+        Some(keys) => format!(
+            "allowed_keys = [{}]\n",
+            keys.iter()
+                .map(|key| format!("\"env:LLMUX_UPGRADE_KEY_{key}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => String::new(),
+    };
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_UPGRADE_KEY_A", "env:LLMUX_UPGRADE_KEY_B"]
+[[models]]
+name = "muse-spark-1.2"
+{}[[models]]
+name = "muse-spark-1.3"
+{}[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+        keys(request_keys),
+        keys(supply_keys)
+    );
+    RuntimeConfig::parse(&input)
+}
+
+// 2026-11-30 review blocker: an upgrade must not expose a restricted supply to
+// keys that only the request model allows.
+#[test]
+fn explicit_upgrade_requires_the_supply_allowed_keys_to_cover_the_request() {
+    assert!(parse_upgrade_with_keys(Some(&["A"]), Some(&["A", "B"])).is_ok());
+    assert!(parse_upgrade_with_keys(Some(&["A"]), None).is_ok());
+    for (request, supply) in [
+        (Some(&["A"][..]), Some(&["B"][..])),
+        (Some(&["A", "B"][..]), Some(&["A"][..])),
+        (None, Some(&["A"][..])),
+    ] {
+        let error = parse_upgrade_with_keys(request, supply)
+            .err()
+            .unwrap_or_else(|| panic!("{request:?} -> {supply:?} must be rejected"));
+        assert!(
+            error.to_string().contains("allowed_keys"),
+            "{request:?} -> {supply:?}: {error}"
+        );
+    }
+}
+
+// 2026-11-30 review: a two-part version with a prefixed major or a zero minor
+// is still the same two-part shape the rule accepts.
+#[test]
+fn explicit_upgrade_accepts_two_part_versions_with_prefix_or_zero_minor() {
+    for (request, supply) in [
+        ("muse-spark-1.0", "muse-spark-1.1"),
+        ("muse-spark-1.9", "muse-spark-2.0"),
+        ("vendor-muse-spark-v1.0", "vendor-muse-spark-v1.1"),
+        ("muse-spark-1.2", "muse-spark-1.10"),
+    ] {
+        assert!(
+            parse_upgrade_pair(request, supply).is_ok(),
+            "{request} -> {supply} must be accepted: {:?}",
+            parse_upgrade_pair(request, supply).err()
+        );
+    }
+}
+
+fn parse_upgrade_stream(
+    request_stream: bool,
+    supply_stream: bool,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[models.capabilities]
+stream = {request_stream}
+[[models]]
+name = "muse-spark-1.3"
+[models.capabilities]
+stream = {supply_stream}
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+// 2026-11-30 review: a streaming request model may not be paired with a
+// non-streaming supply; the reverse and both-non-streaming are fine.
+#[test]
+fn explicit_upgrade_rejects_a_non_streaming_supply_for_a_streaming_request() {
+    let error = parse_upgrade_stream(true, false)
+        .err()
+        .unwrap_or_else(|| panic!("streaming -> non-streaming must be rejected"));
+    assert!(error.to_string().contains("streaming"), "{error}");
+    assert!(parse_upgrade_stream(true, true).is_ok());
+    assert!(parse_upgrade_stream(false, true).is_ok());
+    assert!(parse_upgrade_stream(false, false).is_ok());
+}
+
+// 2026-11-30 review: a pair may not feed another pair.
+#[test]
+fn explicit_upgrade_rejects_chains() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "muse-spark-1.2"
+[[models]]
+name = "muse-spark-1.3"
+[[models]]
+name = "muse-spark-1.4"
+[[models.deployments]]
+id = "supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.4"
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+[[model_upgrades]]
+request = "muse-spark-1.3"
+supply = "muse-spark-1.4"
+"#;
+    let error = RuntimeConfig::parse(input)
+        .err()
+        .unwrap_or_else(|| panic!("a chained upgrade must be rejected"));
+    assert!(error.to_string().contains("chain"), "{error}");
+}

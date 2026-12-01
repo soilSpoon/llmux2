@@ -19,6 +19,13 @@ install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
 
+The server embeds its build commit from the git checkout; when building from a
+source tarball without `.git`, set `LLMUX_BUILD_SHA=<full sha>` for the build
+(otherwise it reports `unknown`). After a deploy,
+`curl -sI http://127.0.0.1:8090/healthz | grep -i x-llmux-build` (or
+`llmux-server --version`) names the running commit, so a merged change that is
+not yet deployed is a mechanical check against `origin/main`.
+
 The host administrator should persist `net.ipv4.tcp_migrate_req=1` in sysctl
 configuration. With SO_REUSEPORT, connections queued on a closing listener
 otherwise risk resets instead of migrating to the other slot. Use a Linux
@@ -52,19 +59,46 @@ Without arguments, sources are `$HOME/llmux2/bin/llmux-server` and
 `$HOME/llmux2/llmux.toml`. The tool validates and atomically copies sources to the
 idle slot, validates the installed copies, waits for systemd READY, then observes
 the new unit's ActiveState, NRestarts and MainPID for three seconds. It must
-remain active with zero restarts and the same nonzero PID. A port health probe
-must also succeed, but cannot identify the new slot under SO_REUSEPORT: the old
-slot might answer it. Only after both checks does deployment stop/drain the old
-slot and record/enable the new one for boot.
+remain active with zero restarts and the same nonzero PID. On Linux, the tool
+checks that this PID owns the accepted socket in procfs before sending each
+probe; the old slot's reply cannot pass. Health must return `200 ok` without
+closing the connection for drain. When replacing a live slot, the tool also
+uses `$HOME/llmux2/client.key` to list the new slot's models and complete a
+short, non-streaming chat. If that file is absent, it uses the first readable
+`file:` or `env:` entry in the candidate's `server.client_keys`. By default,
+both requests are free-only and chat uses a canonical free model (excluding
+Claude). The tool skips models that explicitly reject the key and requires
+nonempty chat content from the model it can use. First install and recovery
+use health only.
+
+For a billed-only configuration, pass `--probe-billed-model MODEL` to
+authorize one potentially billed chat request to that exact canonical model
+per probe window. The probe key must have access. The tool refuses a selected
+model with an upgrade substitution before starting the candidate. With a
+canary there are two probe windows. No eligible model or an unsuccessful
+probe aborts the handoff.
+The deploy user must be able to inspect the candidate's sockets in procfs.
+
+Before staging either file, the tool compares the candidate with the running
+slot's TOML by deployment ID. Changing the billing class of an existing leg
+blocks deployment and lists the transitions. After reviewing them, rerun with
+one `--ack-billing-change LEG:FROM:TO` per change (for example,
+`--ack-billing-change workers-20b:free:billed`). The acknowledgments must
+match the transitions in that run. Missing `billing` means `billed`;
+`owned_subscription` is a distinct class. New and removed IDs do not count as
+changes. An unreadable or invalid billing baseline blocks deployment even with
+acknowledgments. With no running slot, first install and recovery have no live
+baseline to compare.
 
 Pass `--canary SECONDS` to hold the handoff: after the new slot is stable and
 healthy, both slots keep running and the kernel splits new connections between
 them over the shared SO_REUSEPORT listener (roughly half reach the new build).
 For that window the new unit must keep the same PID with zero restarts; a
 failure stops the new slot and leaves the old one serving, so a bad build never
-takes the port alone. The port probe still cannot tell the two slots apart, so
-the window verifies unit state, not per-slot responses. A successful window
-promotes exactly like a plain deploy. `0` disables the window (the default).
+takes the port alone. The candidate may still receive live requests while both
+slots share the listener, including before the first probe. After the canary,
+the tool repeats both probes. It rechecks the same active PID with zero restarts
+immediately before stopping the old slot. `0` disables the window (the default).
 
 Use the same listen address across deployments. A failed start, stability or health check
 stops the new slot without stopping the old one. Both slots active is an
@@ -76,11 +110,12 @@ The guard starts the recorded slot only if neither slot is active (including
 restarting/stopping) and health fails. Restart=always and the HTTP-gated
 watchdog handle crashes and wedged processes. Slot logs are
 `$HOME/llmux2/server-a.log` and `server-b.log`; arrange log rotation externally.
-On SIGTERM the old slot immediately sends STOPPING=1 and reports healthz 503,
-but keeps accepting/serving for `server.drain_grace_ms` (default 2000 ms,
-range 0–10000; 0 disables the grace). The 10-second cap stays well below
-WatchdogSec=30 because the new slot's shared-port watchdog probe can reach
-the draining old slot's 503. Its HTTP/1 responses carry
+On SIGTERM the old slot immediately sends STOPPING=1 but keeps accepting and
+serving for `server.drain_grace_ms` (default 2000 ms, range 0–10000; 0 disables
+the grace). Its health check stays healthy while it accepts connections, so
+a proxy monitoring the shared port does not mark it down on drain. The first
+handoff from a server build without this change can still exhibit that gap;
+plan that upgrade accordingly. The draining slot's HTTP/1 responses carry
 `Connection: close`, giving keep-alive clients time to migrate before the old
 listener closes. Only then does the bounded in-flight/SSE drain start.
 Keep `server.drain_grace_ms + server.shutdown_timeout_ms` below the service's
@@ -126,6 +161,8 @@ only reports.
 Redeploy a known-good binary/config using the same command; the currently live
 slot drains only after the rollback slot is ready. Retain release artifacts
 outside the two slots (a subsequent deploy can overwrite the inactive slot).
+The same helper can roll back to older builds with free-only chat probes and
+model billing markers; no new health header is required.
 For a deliberate outage, first stop `llmux2-guard.timer`, then stop both slot
 units. To undo migration, stop the timer and both slots before re-enabling the
 old single-instance unit; that transition requires a maintenance window.
@@ -166,7 +203,11 @@ marks `billing = "free"` — models with any paid or quota-capped leg
 skipped, derived from each emitted deployment's `billing` marker rather
 than a hand-kept list, so it can never spend on billed routes. Custom
 provider legs bill by default; `--free-providers` marks a provider id or
-host free when the file records evidence for it. OmniRoute
+host free when the file records evidence for it; a free plan on a builtin
+provider key (Gemini API free tier) needs a `"kind": "connection"` entry with
+that key's export connection id, and Workers AI legs need a
+`"kind": "workers-account"` entry with the Cloudflare account id (Workers Free
+account); kinds never match each other's identities. OmniRoute
 fallback legs are billed (they forward to billed upstreams) but exempt
 from a model's `free` flag; sweep probes send `x-llmux-free-only`, under
 which billed legs are never candidates. Only an upstream's own

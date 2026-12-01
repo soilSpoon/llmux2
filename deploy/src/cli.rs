@@ -30,9 +30,13 @@ enum Action {
         binary: Option<PathBuf>,
         config: Option<PathBuf>,
         canary: f64,
+        billing_acks: Vec<String>,
+        probe_billed_model: Option<String>,
     },
     Help(String),
 }
+const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-billed-model MODEL]";
+
 fn usage(tool: Tool) -> &'static str {
     match tool {
         Tool::Guard => "usage: llmux2-guard [-h]",
@@ -113,7 +117,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
             "usage: llmux2-deploy {} {}\n",
             command.to_string_lossy(),
             if command == "deploy" {
-                "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS]"
+                DEPLOY_OPTIONS
             } else {
                 "[-h]"
             }
@@ -132,19 +136,21 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let mut binary = None;
     let mut config = None;
     let mut canary = 0.0;
+    let mut billing_acks = Vec::new();
+    let mut probe_billed_model = None;
     let mut index = 1;
     while index < args.len() {
         if args[index] == "-h" || args[index] == "--help" {
-            return Ok(Action::Help(
-                "usage: llmux2-deploy deploy [-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS]\n".into(),
-            ));
+            return Ok(Action::Help(format!(
+                "usage: llmux2-deploy deploy {DEPLOY_OPTIONS}\n"
+            )));
         }
         let bytes = args[index].as_bytes();
         let (flag, inline) = flag_value(bytes, &args[index]);
         let target = match flag.to_str() {
             Some("--binary") => Some(&mut binary),
             Some("--config") => Some(&mut config),
-            Some("--canary") => None,
+            Some("--canary" | "--ack-billing-change" | "--probe-billed-model") => None,
             _ => {
                 return Err(format!(
                     "unrecognized arguments: {}",
@@ -157,7 +163,14 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         } else {
             index += 1;
             args.get(index)
-                .filter(|s| !s.as_bytes().starts_with(b"-") || flag == "--canary")
+                .filter(|s| {
+                    let value = s.as_bytes();
+                    !value.starts_with(b"-")
+                        || flag == "--canary"
+                        || (flag == "--ack-billing-change"
+                            && value.contains(&b':')
+                            && !value.contains(&b'='))
+                })
                 .map(OsString::as_os_str)
                 .ok_or_else(|| {
                     format!("argument {}: expected one argument", flag.to_string_lossy())
@@ -165,6 +178,21 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         };
         match target {
             Some(target) => *target = Some(PathBuf::from(value)),
+            None if flag == "--ack-billing-change" => billing_acks.push(
+                value
+                    .to_str()
+                    .ok_or("argument --ack-billing-change: expected LEG:FROM:TO")?
+                    .to_owned(),
+            ),
+            None if flag == "--probe-billed-model" => {
+                probe_billed_model = Some(
+                    value
+                        .to_str()
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or("argument --probe-billed-model: expected a model name")?
+                        .to_owned(),
+                );
+            }
             None => {
                 canary = value
                     .to_str()
@@ -184,6 +212,8 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         binary,
         config,
         canary,
+        billing_acks,
+        probe_billed_model,
     })
 }
 fn flag_value<'a>(bytes: &'a [u8], arg: &'a OsString) -> (&'a OsStr, Option<&'a OsStr>) {
@@ -225,11 +255,15 @@ fn execute(action: Action) -> Result<()> {
             binary,
             config,
             canary,
+            billing_acks,
+            probe_billed_model,
         } => {
             let slot = deployment.deploy(
                 &binary.unwrap_or_else(|| root.join("bin/llmux-server")),
                 &config.unwrap_or_else(|| root.join("llmux.toml")),
                 canary,
+                &billing_acks,
+                probe_billed_model.as_deref(),
             )?;
             println!("active slot: {slot}");
         }

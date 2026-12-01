@@ -577,6 +577,25 @@ WHEN opt-in is absent or a model is unknown, deprecated, or excluded
 THEN no Workers AI deployment is emitted for that leg and a warning explains
 the omission, including for `@cf/meta/llama-3.2-1b-instruct`.
 
+#### Scenario: GLM-4.7 Flash maps to its exact Workers AI ID
+
+WHEN an opted-in Cloudflare leg targets `zai-org/glm-4.7-flash`, spelled
+bare or behind recognized Cloudflare prefixes (`cfp/`, `cfpd/`,
+`cloudflare-playground/`, `@cf/`, including stacked ones such as
+`cfpd/@cf/`, which all name the same Workers model)
+THEN it maps to the exact `@cf/zai-org/glm-4.7-flash` (a Workers Free model
+with no paid-access notice, rated 5,500 / 36,400 neurons per million input /
+output tokens) and emits that deployment only when no `--workers-ai-models`
+snapshot is given or the snapshot lists the id — a snapshot without it fails
+the mapping with `mapped model not present in Workers AI model snapshot` and
+no deployment is emitted; suffixed, case-variant, and truncated spellings,
+and spellings nested under an unrecognized namespace (`evil/`), map to no
+Workers AI model. This model does not change the free-allowance bound: the
+shared `tpd = 6500` caps estimated input only, and the next scenario's
+5x-output assumption still holds under the costliest allowed model
+(`@cf/qwen/qwen3.8-27b`); GLM-4.7 Flash's own worst case is about 1,219
+neurons per day.
+
 #### Scenario: Workers AI quota is not a spending guarantee
 
 WHEN a Workers AI deployment is emitted
@@ -592,12 +611,14 @@ one oversized request to an idle deployment.
 Documentation warns that these are not account-wide neuron accounting or a
 guarantee against paid overage.
 
-#### Scenario: Retired Llama bridge target
+#### Scenario: Retired Llama bridge target fails closed
 
 WHEN an opted-in Cloudflare bridge leg targets `meta/llama-3.1-8b-instruct`
-THEN it uses the reviewed current 3B `@cf/ibm-granite/granite-4.0-h-micro`
-instead of sending the retired upstream ID. Documentation SHALL disclose the
-checkpoint and size change. Other excluded deprecated models remain excluded.
+THEN no Workers AI deployment is emitted for that leg. The importer SHALL NOT
+substitute `@cf/ibm-granite/granite-4.0-h-micro` under the Llama canonical
+name, because a different family or checkpoint cannot satisfy that model SKU;
+Granite may be emitted only for a canonical Granite route. Other excluded
+deprecated models remain excluded.
 
 #### Scenario: Optional Workers AI snapshot
 

@@ -20,22 +20,213 @@ THEN a client requesting `m` is served by whichever deployment routing selects.
 
 ### Requirement: Same-model serving only
 
-Every deployment under one canonical model SHALL serve that same model.
-Same-family variant upstream IDs (`A-1`, `A-2` under canonical `A`) MAY map to
-it; a different model (`B-1`) SHALL NOT. When no deployment of the requested
-model can serve, the gateway SHALL return the existing exhausted error rather
-than substituting another canonical model — even a stronger one.
+Every deployment under one canonical model SHALL serve that same model. A
+different numeric version is a different model even inside one family, and a
+different family SHALL NOT satisfy the canonical SKU. When no deployment of
+the requested model or an explicitly configured upgrade supply can serve, the
+gateway SHALL return the existing exhausted error rather than substituting
+another canonical model — even a stronger one.
 
-#### Scenario: Variant upstream ID serves the canonical
+Config validation SHALL conservatively compare canonical model names with each
+deployment's `upstream_model` before runtime. The comparison SHALL normalize
+ASCII case, `/` provider namespaces, `:` tags, and `-`/`_`/`.` punctuation so
+spellings such as `deepseek-v4.1-flash` and
+`nvidia/DeepSeek-V4-1-Flash-NVFP4` carry the same family and version evidence.
+When both names yield interpretable evidence, the comparison SHALL reject the
+deployment if any numeric version component differs after trailing `.0`
+components are dropped (for example `4-5` versus `4.6`, or `4.1.1` versus
+`4.1.2`). It SHALL also reject the deployment when a valid release-date
+snapshot differs or appears on only one side (for example `1017` versus
+`1028`, `0731`, or no snapshot). Split month/day spellings and compact MMDD
+spellings of the same date carry the same snapshot evidence. It SHALL reject
+the deployment as a family/SKU mismatch when
+each name carries an identity token the other lacks, wherever the token
+appears (for example `llama-4-scout` versus `llama-4-maverick`, `flash` versus
+`pro`, or `deepseek` versus `qwen`), or when a known SKU token such as
+`vision`, `pro`, `flash`, `mini`, `max`, `medium`, `coder`, `codex`, or a Claude
+tier (`haiku`, `sonnet`, `opus`, `fable`) appears on only one side. Differing
+Claude tier tokens SHALL be rejected even when one name omits the version.
+Only these tokens SHALL be ignored: the serving variants `low`, `high`, and
+`thinking`; the `free` pricing tag; non-date numeric release metadata outside
+the version run; and `v<N>` revision tags after the version run. The speed
+grades `fast` and `ultrafast` are serving-speed grades of the same version:
+they SHALL be ignored when the rest of the version and snapshot evidence
+matches, whether the other side is the base model or the other speed grade.
+An unknown token on only one side, such
+as a vendor prefix or a packaging word like `preview` or `instruct`, is not
+explicit evidence of another model and SHALL NOT by itself reject the
+deployment. Opaque, abbreviated, or incomplete IDs that do not yield
+comparable evidence SHALL remain accepted rather than being forced to fail;
+the guard disproves explicit mismatches but does not prove exact SKU or
+variant identity.
 
-WHEN canonical `A` maps a deployment whose upstream ID is `A-2`
-THEN a request for `A` may be served by that deployment.
+#### Scenario: Punctuation-only spelling is the same version
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
+`deepseek-v4-1-flash`
+THEN config validation accepts the deployment.
+
+#### Scenario: Cross-version upstream rejected
+
+WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
+`anthropic/claude-sonnet-4-6`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Cross-family upstream rejected
+
+WHEN canonical `claude-haiku-5.5` maps a deployment whose upstream ID is
+`claude-sonnet-5-5`
+THEN config validation rejects the config even though the numeric versions
+match.
+
+#### Scenario: Version-first Claude tier mismatch rejected
+
+WHEN canonical `claude-3-haiku` maps a deployment whose upstream ID is
+`claude-3-opus-20240229`
+THEN config validation rejects the config even though both numeric versions are
+3.
+
+#### Scenario: Split and compact release dates are equivalent
+
+WHEN canonical `deepseek-r1-05-28` maps a deployment whose upstream ID is
+`deepseek/deepseek-r1-0528`
+THEN config validation accepts the deployment.
+
+#### Scenario: Same-version serving variant accepted
+
+WHEN canonical `claude-sonnet-4.5` maps a deployment whose upstream ID is
+`claude-sonnet-4-5-low`
+THEN config validation accepts the deployment.
+
+#### Scenario: Same-snapshot speed grade falls back to base model
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` or
+`deepseek-v4.1-flash-1017-ultrafast` maps a deployment whose upstream ID is
+`deepseek-v4.1-flash-1017`
+THEN config validation accepts the deployment.
+
+#### Scenario: Speed grade cannot cross snapshots or omit the snapshot
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
+upstream ID is `deepseek-v4.1-flash-1028`, `deepseek-v4.1-flash-0731`, or
+`deepseek-v4.1-flash`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Fast and ultrafast satisfy one another at the same snapshot
+
+WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
+upstream ID is `deepseek-v4.1-flash-1017-ultrafast`
+THEN config validation accepts the deployment.
+
+#### Scenario: Third version component compared
+
+WHEN canonical `deepseek-v4.1.1-flash` maps a deployment whose upstream ID is
+`deepseek-v4.1.2-flash`
+THEN config validation rejects the config as a model identity mismatch.
+
+#### Scenario: Post-version SKU mismatch rejected
+
+WHEN canonical `llama-4-scout-17b-16e-instruct` maps a deployment whose
+upstream ID is `@cf/meta/llama-4-maverick-17b-16e-instruct`
+THEN config validation rejects the config even though both versions are 4.
+
+#### Scenario: One-sided SKU token rejected
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
+`deepseek-vision-v4.1-flash`
+THEN config validation rejects the config.
+
+#### Scenario: Opaque upstream alias not judged
+
+WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is an
+opaque alias that exposes no comparable family and version
+THEN config validation accepts it and leaves exact identity to operator or
+import review.
+
+#### Scenario: Underdetermined variant upstream ID serves the canonical
+
+WHEN canonical `A` has no interpretable numeric version and maps a deployment
+whose upstream ID is `A-2`
+THEN the conservative guard does not reject the deployment and a request for
+`A` may be served by it.
 
 #### Scenario: Exhausted model never substitutes
 
-WHEN every deployment of the requested model is ineligible
+WHEN every deployment of the requested model and every explicitly configured
+upgrade supply deployment is ineligible
 THEN the gateway returns the exhausted error and does not route the request to
 a different canonical model.
+
+### Requirement: Explicit same-line upgrade substitution
+
+The gateway MAY serve a lower-version canonical request from a higher-version
+supply only when the operator explicitly configures the exact pair with
+`[[model_upgrades]]` `request` and `supply`. Both entries SHALL name existing
+canonical models, not aliases or the catch-all. Validation SHALL reject a
+missing model, duplicate request, chain, equal or reverse version, cross-family
+or SKU change, Claude tier substitution (including `sonnet-4.5` →
+`sonnet-4.6`), any date-snapshot substitution, serving-variant substitution,
+unclear extra numeric tokens, namespace/tag-shaped names, changed packaging or
+preview tokens, and a version shape other than the same two numeric components.
+Validation SHALL also reject the pair when the requested model supports
+streaming and the supply model does not, and when the request model's
+`allowed_keys` is not a subset of the supply model's `allowed_keys` (an
+unrestricted request model with a restricted supply model SHALL also be
+rejected). Every `allowed_keys` boundary is therefore preserved for routing,
+listing, admission and context checks: a key allowed only on the request model
+never reaches capacity the supply model restricts. The approval is never
+inferred from ascending names, benchmark claims, response-contract assumptions,
+or already deployed legs. Neither side may carry an all-digit token outside
+the two version components (`-128`, `-12345`) or a packaging token
+(`preview`, `instruct`, `fp8`, `turbo`, `versatile`, `beta`, `alpha`, `rc`,
+`latest`, `experimental`).
+
+Candidates SHALL be ranked free same-version, free higher-version supply,
+billed same-version, billed higher-version supply; within each class normal
+priority ordering applies and only legs eligible under `billing`, owner and
+`free_only` rules take part. A configuration without `[[model_upgrades]]` SHALL
+keep its previous ordering exactly, including the free-only `billed_allow`
+exception. A same-version leg that is unavailable is skipped by the normal
+eligibility rules, after which upgrade supply may serve. Upgrade supply SHALL
+count as an offered leg for model discovery and free-only admission, while the
+request log SHALL keep the client-requested canonical `model` separate from the
+provider-native `upstream_model` of the serving leg. The substitution is one
+hop only and SHALL NOT be transitive.
+
+#### Scenario: Only the explicit muse upgrade is accepted
+
+WHEN config contains `[[model_upgrades]]` with `request = "muse-spark-1.2"`
+and `supply = "muse-spark-1.3"` and both canonical models exist
+THEN validation accepts the pair.
+
+#### Scenario: Candidate classes rank free before billed
+
+WHEN `muse-spark-1.2` has an eligible free same-version deployment, an
+eligible billed same-version deployment, and an explicit `muse-spark-1.3`
+supply with one free and one billed deployment
+THEN the request tries free same-version, then free upgrade supply, then
+billed same-version, then billed upgrade supply
+AND a same-version leg that is unavailable is skipped by the normal
+eligibility rules.
+
+#### Scenario: Restricted supply keeps its key boundary
+
+WHEN the supply model lists `allowed_keys` that do not cover every key of the
+request model, or the request model is unrestricted
+THEN validation rejects the pair as a model upgrade error.
+
+#### Scenario: Forbidden upgrade shapes rejected
+
+WHEN a configured pair is reverse, equal, cross-family, a Claude tier change,
+`sonnet-4.5` → `sonnet-4.6`, snapshot-bearing, serving-variant-bearing,
+preview/packaging-changing, or numerically ambiguous
+THEN validation rejects the config as a model upgrade error.
+
+#### Scenario: Unconfigured higher version still rejected
+
+WHEN no explicit `[[model_upgrades]]` pair exists
+THEN a deployment or route must not use a different numeric version to satisfy
+a canonical model.
 
 ### Requirement: Configured catch-all route
 
@@ -375,10 +566,11 @@ AND does not route the request to a different model.
 
 ### Requirement: Adaptive free-leg advertising
 
-A client key whose `key_policies` entry sets `free_only = true` SHALL be
+A client key whose `key_policies` entry sets `free_only = true` SHALL, outside
+its `billed_allow` exceptions, be
 advertised a canonical model only while at least one usable free
 (non-billed) deployment exists for it, and SHALL never have a request routed
-to a billed leg — equivalent to `x-llmux-free-only: true` on every request.
+to a billed leg.
 A usable free deployment is non-fallback, zero-cost, able to serve OpenAI
 chat, and able to admit the shared minimum-cost OpenAI chat request when the
 list is built: its credential is not disabled, it is not expired or parked as
@@ -394,11 +586,32 @@ be recomputed automatically whenever deployment or runtime eligibility
 changes, never maintained by hand. Keys without the flag see every
 configured name their policy allows.
 
+Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
+(canonical or alias, never the catch-all) with at least one free,
+non-fallback deployment that config keeps eligible — it has not expired, and
+its credential does not start disabled unless an admin override has
+re-enabled it until the next reload. Any other name, including one that
+would only reach the catch-all, SHALL get the unknown-model 404
+`model_not_found` before any upstream call, so the requestable set matches
+what `/v1/models` can ever advertise and recomputes on every config load.
+The refusal SHALL still be written to the request log as a zero-attempt
+`unknown_model` row so demand for unserved names stays measurable.
+Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
+credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
+while parked, its requests stay retryable (429), and both return without
+a config change once a free leg is usable again.
+
 #### Scenario: Billed-only model hidden from a free-only key
 
-WHEN every deployment of a model is billed
-THEN a free-only key's `/v1/models` omits it and its requests fail without
-an upstream call.
+WHEN every deployment of a model is billed and the key has no exception for it
+THEN a free-only key's `/v1/models` omits it and its requests get 404
+`model_not_found` without an upstream call.
+
+#### Scenario: Parked free leg keeps admission
+
+WHEN a model's only free deployment is parked at runtime
+THEN a free-only key's `/v1/models` omits it, its requests get a retryable
+429, and both recover when the leg is usable again.
 
 #### Scenario: One free leg keeps the model listed
 
@@ -418,3 +631,59 @@ WHEN a model's only free deployment cannot admit even a minimal request
 because its quota or cooldown is active
 THEN the model drops out of a free-only key's `/v1/models` list until that
 leg or another usable free leg can admit again.
+
+### Requirement: Billed-model exceptions for free-only keys
+
+An exact, case-sensitive requested name in a free-only key's `billed_allow`
+list SHALL be advertised and may route to billed legs when the name is
+configured and has a billed deployment. Aliases SHALL require separate list
+entries. Routing SHALL try eligible free legs before billed legs, preserving
+priority within each group. The exception SHALL NOT override normal access rules or deployment
+eligibility checks, allow the catch-all to match an unknown name, or opt the
+key into owned-subscription legs. An explicit `x-llmux-free-only: true` SHALL
+disable the exception for that request, including model listing.
+
+#### Scenario: Only the explicitly listed billed name is admitted
+
+WHEN a free-only key lists a configured billed-only name in `billed_allow`
+THEN its `/v1/models` includes that name and a request may use its billed leg
+AND the key does not gain billed access through an unlisted alias or a
+request with `x-llmux-free-only: true`.
+
+### Requirement: Owned subscription capacity behind free-only keys
+
+A deployment MAY set `billing = "owned_subscription"` for capacity of a
+flat-rate subscription the operator owns. Such a leg is not free: the
+`x-llmux-free-only` header and a free-only key without the opt-in SHALL skip
+it exactly like a billed leg, and `GET /v1/models` SHALL keep labelling a
+model `billed` unless every non-fallback leg is `free`, so probes and sweeps
+never spend the subscription. A free-only key whose policy sets
+`owned_subscription = true` SHALL treat owned-subscription legs as usable for
+routing and for adaptive free-leg advertising, unless the request itself
+carries `x-llmux-free-only: true`: that explicit header SHALL override the
+key's opt-in for both routing and `GET /v1/models`, and a `GET /v1/models`
+carrying it SHALL list only models with a usable free leg, whatever the key.
+On an OpenAI-compatible owned leg, the client spend knobs that free legs drop
+(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`)
+SHALL also be dropped. The opt-in SHALL NOT change
+which canonical model a leg serves: an owned leg configured under one model
+never serves a request for another.
+
+#### Scenario: Probe never reaches an owned leg
+
+WHEN a model's only leg is `owned_subscription`
+THEN a free-only key without the opt-in, and any request carrying
+`x-llmux-free-only: true`, neither sees it in `/v1/models` nor reaches
+upstream, while the opted-in key is advertised and served the model.
+
+#### Scenario: Explicit free-only header overrides the opt-in
+
+WHEN the opted-in key sends `x-llmux-free-only: true`
+THEN an owned-only model is neither listed by `/v1/models` nor reaches
+upstream; with the header absent or `false` the key's opt-in applies.
+
+#### Scenario: Opt-in does not cross model identity
+
+WHEN the opted-in key requests a model whose only leg is billed, while an
+owned leg exists on a different version of that family
+THEN the request fails without an upstream call.

@@ -9,7 +9,7 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use llmux_login::{Endpoints, Flow, PendingLogin};
+use llmux_login::{Endpoints, Error, Flow, PendingLogin};
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -25,6 +25,8 @@ use url::Url;
 // Public, disposable RSA fixtures used only to sign fake issuer responses.
 const KEY: &[u8] = include_bytes!("fixtures/rsa.pem");
 const WRONG_KEY: &[u8] = include_bytes!("fixtures/wrong-rsa.pem");
+const SHORT_RSA_KEY: &[u8] = include_bytes!("fixtures/short-rsa.pem");
+const SHORT_RSA_MODULUS: &str = "ppTbkNI50nBKo_HX7-bi634SMq-rPa2-n71xLNfdtXI5_ecuhYwrbNW4FnPAUuCzRFGJkfkHmvfG-Wk9QdA6cHgwXldxS9OQJXPNWUolwbO8kuvi7uIQRgExbYJCUJgStSiILfW6zcnDbKihP8I60AWf0163cIcKsLx1o0gTPd0";
 const MODULUS: &str = "lIUhiRxKLC2-f2qvAx3XHqKOcWkfMc_gpurKIihs_f3L8mU4fveMmfoHgjKxqVLV7DDCApS73ncc35nz72Q7LcwraEY4CQhge0X7U6hZKhWDuZjumDIkWmlS49cUAsDGmGsgsWVKkDCtpEoTBa9c5rMHYD8TzzuMLi2LQdJ6seehDF_a346avgruQHk6WmID_T54zI2bUcFmMgiwsKLMYXKDl2z3C3el5INMl00A0P_sjcqxNb4Sy3DNPVQJ0F7nxfvpz9g6SiQgmtcNe6Vxsr6OIYolFbaRyJergKmyAACY7aVB_gvYERQhy0GDpQIEW66KMxlIXqLMDlmUYBvAjw";
 const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -79,10 +81,10 @@ async fn token(State(state): State<Arc<Mutex<Fake>>>, body: String) -> (StatusCo
         "subject" => claims["sub"] = json!("other-account"),
         _ => {}
     }
-    let key = if fake.mode == "signature" {
-        WRONG_KEY
-    } else {
-        KEY
+    let key = match fake.mode {
+        "signature" => WRONG_KEY,
+        "short_rsa" => SHORT_RSA_KEY,
+        _ => KEY,
     };
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("test-key".into());
@@ -102,7 +104,10 @@ async fn fixture() -> (TestServer, Arc<Mutex<Fake>>, Endpoints) {
             let fake = state.lock().await;
             Json(json!({"issuer":fake.issuer,"jwks_uri":format!("{}/jwks",fake.issuer)}))
         }))
-        .route("/jwks", get(|| async { Json(json!({"keys":[{"kty":"RSA","kid":"test-key","use":"sig","alg":"RS256","n":MODULUS,"e":"AQAB"}]})) }))
+        .route("/jwks", get(|State(state): State<Arc<Mutex<Fake>>>| async move {
+            let modulus = if state.lock().await.mode == "short_rsa" { SHORT_RSA_MODULUS } else { MODULUS };
+            Json(json!({"keys":[{"kty":"RSA","kid":"test-key","use":"sig","alg":"RS256","n":modulus,"e":"AQAB"}]}))
+        }))
         .with_state(state.clone());
     let server = TestServer::start(router).await.unwrap();
     state.lock().await.issuer = server.url();
@@ -374,6 +379,39 @@ async fn invalid_tokens_and_missing_plan_permission_are_rejected() {
         assert!(!dir.path().join("credentials.json").exists());
         assert!(!dir.path().join("refresh_token").exists());
     }
+}
+
+#[tokio::test]
+async fn rejects_short_rsa_issuer_key_without_writing_credentials() {
+    let (_server, fake, endpoints) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    fake.lock().await.mode = "short_rsa";
+    let pending = PendingLogin::start(dir.path(), Flow::codex(endpoints))
+        .await
+        .unwrap();
+    let params = params(&pending);
+    prepare(&fake, &params).await;
+    let complete = tokio::spawn(pending.finish());
+    assert_eq!(
+        callback(
+            &params,
+            &[
+                ("state", &params["state"]),
+                ("code", "code +&"),
+                ("client_id", "oaiapp_issued"),
+            ],
+        )
+        .await,
+        StatusCode::OK
+    );
+    let result = complete.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::IdToken)),
+        "expected ID token rejection, accepted: {}",
+        result.is_ok()
+    );
+    assert!(!dir.path().join("credentials.json").exists());
+    assert!(!dir.path().join("refresh_token").exists());
 }
 
 #[tokio::test]

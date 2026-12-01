@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use http::StatusCode;
-use llmux_types::UpstreamError;
+use llmux_types::{AcpModelSelection, UpstreamError};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -103,6 +103,7 @@ pub(crate) fn rpc_error(error: &Value) -> UpstreamError {
     } else {
         UpstreamError::Server {
             status: StatusCode::BAD_GATEWAY,
+            body: Bytes::new(),
         }
     }
 }
@@ -268,6 +269,7 @@ pub(crate) fn stage_images(
     let dir = home.join(".llmux-images").join(unique);
     std::fs::create_dir_all(&dir).map_err(|_| UpstreamError::Server {
         status: StatusCode::BAD_GATEWAY,
+        body: Bytes::new(),
     })?;
     // Held from here so a mid-loop failure (bad base64, oversized payload)
     // removes the partially-written directory too.
@@ -302,6 +304,7 @@ pub(crate) fn stage_images(
                 let path = staging.dir.join(format!("image-{}.{}", index + 1, ext));
                 std::fs::write(&path, bytes).map_err(|_| UpstreamError::Server {
                     status: StatusCode::BAD_GATEWAY,
+                    body: Bytes::new(),
                 })?;
                 entries.push(path.to_string_lossy().into_owned());
             }
@@ -362,6 +365,25 @@ pub(crate) fn labelled_turns(messages: &[Value]) -> Vec<(String, String)> {
         })
         .filter(|(_, text)| !text.is_empty())
         .collect()
+}
+
+/// Reads the current value of a session config option from a `session/new` or
+/// `session/set_config_option` response.
+fn current_config_value<'a>(response: &'a Value, id: &str) -> Option<&'a str> {
+    response["configOptions"]
+        .as_array()?
+        .iter()
+        .find_map(|option| {
+            (option["id"] == id)
+                .then(|| option["currentValue"].as_str())
+                .flatten()
+        })
+}
+
+/// Reads the current value of the standard `model` session config option
+/// from a `session/new` or `session/set_config_option` response.
+fn current_model_config(response: &Value) -> Option<&str> {
+    current_config_value(response, "model")
 }
 
 /// One JSON-RPC conversation with a spawned agent CLI. Speaks ACP: newline-
@@ -440,6 +462,8 @@ impl AcpSession {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, UpstreamError> {
         let id = self.next_id;
         self.next_id += 1;
+        let model_config_selection =
+            method == "session/set_config_option" && params["configId"] == "model";
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         loop {
@@ -456,6 +480,7 @@ impl AcpSession {
                 if line.trim_start().starts_with('{') {
                     return Err(UpstreamError::Server {
                         status: StatusCode::BAD_GATEWAY,
+                        body: Bytes::new(),
                     });
                 }
                 continue;
@@ -477,6 +502,7 @@ impl AcpSession {
                     if self.reply.len() > MAX_REPLY_BYTES {
                         return Err(UpstreamError::Server {
                             status: StatusCode::BAD_GATEWAY,
+                            body: Bytes::new(),
                         });
                     }
                 }
@@ -496,7 +522,20 @@ impl AcpSession {
                 self.write(reply).await?;
             } else if message["id"] == id {
                 if let Some(error) = message.get("error") {
-                    return Err(rpc_error(error));
+                    let classified = rpc_error(error);
+                    if model_config_selection
+                        && error["code"].as_i64() == Some(-32602)
+                        && error["message"].as_str().is_some_and(|message| {
+                            message.trim().eq_ignore_ascii_case("invalid params")
+                        })
+                        && matches!(classified, UpstreamError::Server { .. })
+                    {
+                        return Err(UpstreamError::ModelNotFound {
+                            status: StatusCode::NOT_FOUND,
+                            body: Bytes::new(),
+                        });
+                    }
+                    return Err(classified);
                 }
                 return Ok(message["result"].clone());
             }
@@ -524,6 +563,30 @@ impl AcpSession {
         Ok(())
     }
 
+    /// Sets and verifies one Kiro session option. A missing or different
+    /// reported value fails closed because the next prompt would otherwise run
+    /// with the agent's persisted default.
+    async fn set_verified_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), UpstreamError> {
+        let updated = self
+            .call(
+                "session/set_config_option",
+                json!({"sessionId":session_id,"configId":config_id,"value":value}),
+            )
+            .await?;
+        if current_config_value(&updated, config_id) != Some(value) {
+            return Err(UpstreamError::Server {
+                status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
+            });
+        }
+        Ok(())
+    }
+
     /// One chat turn: a fresh `session/new` in `ask` mode (the agent's own
     /// tools stay off agent-side — a structural bound, unlike prompt wording),
     /// then `session/prompt` collecting chunks until `end_turn`. Returns the
@@ -536,18 +599,61 @@ impl AcpSession {
         cwd: &str,
         model: &str,
         prompt: &[Value],
+        model_selection: AcpModelSelection,
     ) -> Result<(String, Option<Value>), UpstreamError> {
         self.reply.clear();
         self.announced = false;
-        let session = self
-            .call(
-                "session/new",
-                json!({"cwd":cwd,"mcpServers":[],"model":model}),
-            )
-            .await?;
-        let session_id = session["sessionId"].as_str().ok_or(UpstreamError::Server {
-            status: StatusCode::BAD_GATEWAY,
-        })?;
+        let mut new_params = json!({"cwd":cwd,"mcpServers":[]});
+        match model_selection {
+            AcpModelSelection::TopLevel => {
+                new_params["model"] = json!(model);
+            }
+            AcpModelSelection::KiroV3 => {
+                new_params["_meta"] = json!({"kiro":{"modelId":model}});
+            }
+        }
+        let session = self.call("session/new", new_params).await?;
+        let session_id = session["sessionId"]
+            .as_str()
+            .ok_or(UpstreamError::Server {
+                status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
+            })?
+            .to_owned();
+        if model_selection == AcpModelSelection::KiroV3
+            && current_model_config(&session) != Some(model)
+        {
+            // Kiro V3 does not implement `session/set_model`. The advertised
+            // config option is the explicit selection path, and its response
+            // must report the requested id exactly — a missing report or a
+            // different current model is a failed selection, not a fallback.
+            let updated = self
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId":session_id,"configId":"model","value":model}),
+                )
+                .await?;
+            if current_model_config(&updated) != Some(model) {
+                return Err(UpstreamError::ModelNotFound {
+                    status: StatusCode::NOT_FOUND,
+                    body: Bytes::new(),
+                });
+            }
+        }
+        if model_selection == AcpModelSelection::KiroV3 {
+            // These are the safety/privacy values observed in Kiro's official
+            // config options. Persisted user defaults must not re-enable tool
+            // autopilot, cross-session features, or content collection.
+            for (config_id, value) in [
+                ("autopilot", "off"),
+                ("sessionToolsMessaging", "off"),
+                ("memoryReflection", "off"),
+                ("contentCollection", "disabled"),
+            ] {
+                self.set_verified_config_option(&session_id, config_id, value)
+                    .await?;
+            }
+        }
         // Sent without awaiting: CLIs that predate the method never reply, and
         // a reply that does arrive is ignored by the prompt call's id match.
         let _ = self
@@ -565,6 +671,7 @@ impl AcpSession {
         if result["stopReason"] != "end_turn" {
             return Err(UpstreamError::Server {
                 status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
             });
         }
         Ok((

@@ -1,4 +1,4 @@
-use llmux_types::{FixedUnit, LimitObservation, QuotaSpec};
+use llmux_types::{FixedUnit, LimitObservation, QuotaSpec, SubscriptionGuard};
 use std::{
     collections::VecDeque,
     sync::{
@@ -10,6 +10,7 @@ use std::{
 use tokio::time::Instant;
 
 const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3_600);
 const DAY: Duration = Duration::from_secs(86_400);
 const CONCURRENCY_RETRY: Duration = Duration::from_secs(1);
 
@@ -19,11 +20,14 @@ pub(super) enum AdmissionDenial {
     Probe,
     Concurrency,
     RequestsPerMinute,
+    RequestsPerHour,
     RequestsPerDay,
     TokensPerMinute,
     TokensPerDay,
     FixedRequests,
     FixedTokens,
+    /// The provider-reported request budget is spent until its reset.
+    ObservedQuota,
 }
 
 impl AdmissionDenial {
@@ -33,28 +37,140 @@ impl AdmissionDenial {
             Self::Probe => "limit_probe",
             Self::Concurrency => "concurrency_limited",
             Self::RequestsPerMinute => "rpm_limited",
+            Self::RequestsPerHour => "rph_limited",
             Self::RequestsPerDay => "rpd_limited",
             Self::TokensPerMinute => "tpm_limited",
             Self::TokensPerDay => "tpd_limited",
             Self::FixedRequests => "fixed_request_quota",
             Self::FixedTokens => "fixed_token_quota",
+            Self::ObservedQuota => "observed_quota",
         }
+    }
+}
+
+/// Where an observed quota window came from. Observation is passive: the
+/// gateway reads what upstream already returned to a buyer request and
+/// never spends quota to learn a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowSource {
+    /// `x-ratelimit-remaining-*` with a reset on a successful response.
+    ResponseHeader,
+    /// A classified quota exhaustion that carried an explicit reset.
+    QuotaError,
+}
+
+/// A request window the provider reported for an upstream route: the budget
+/// it said was left, what this gateway has admitted against it since, and
+/// when the provider said it resets. The provider's cap and window start are
+/// not reported by these signals, so they are not modeled; an observation
+/// without a reset is not a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ObservedWindow {
+    pub reported_remaining: u64,
+    pub admitted_since: u64,
+    pub observed_at: Instant,
+    pub reset_at: Instant,
+    pub source: WindowSource,
+}
+
+impl ObservedWindow {
+    /// Predicted requests left before the provider would refuse.
+    pub fn remaining(&self) -> u64 {
+        self.reported_remaining.saturating_sub(self.admitted_since)
+    }
+
+    fn spent(&self, now: Instant) -> bool {
+        now < self.reset_at && self.remaining() == 0
+    }
+}
+
+/// One upstream route's observed window (provider, credential, static
+/// headers, base URL, upstream model), shared by the bindings on that route.
+/// It is kept apart from [`DeploymentLimits`] because the two are keyed
+/// differently: limits are shared across header-only variants of a route,
+/// while a header such as `OpenAI-Organization` can select another budget.
+/// Lock order is slot, then the limits' admission lock, then windows.
+#[derive(Clone, Default)]
+pub(super) struct ObservedSlot(Arc<Mutex<Option<ObservedWindow>>>);
+
+impl ObservedSlot {
+    fn lock(&self) -> MutexGuard<'_, Option<ObservedWindow>> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// A reported request budget with a reset becomes the window admissions
+    /// draw down, so the leg is skipped before a 429. The reset is capped at
+    /// `max`, the quota cap.
+    pub fn observe(&self, observed: LimitObservation, max: Duration) {
+        if let (Some(remaining), Some(reset)) =
+            (observed.remaining_requests, observed.reset_requests)
+        {
+            let reset_at = Instant::now() + reset.min(max);
+            self.record(u64::from(remaining), reset_at, WindowSource::ResponseHeader);
+        }
+    }
+
+    /// The newest report replaces the local estimate: the provider's count
+    /// already includes every request it has seen, so stacking local
+    /// charges on top would double-count.
+    pub fn record(&self, reported_remaining: u64, reset_at: Instant, source: WindowSource) {
+        *self.lock() = Some(ObservedWindow {
+            reported_remaining,
+            admitted_since: 0,
+            observed_at: Instant::now(),
+            reset_at,
+            source,
+        });
+    }
+
+    /// The live window, if the provider reported one that has not reset.
+    pub fn window(&self, now: Instant) -> Option<ObservedWindow> {
+        (*self.lock()).filter(|window| now < window.reset_at)
+    }
+
+    /// When the budget returns, if it is spent at `now`.
+    pub fn spent_until(&self, now: Instant) -> Option<Instant> {
+        self.window(now)
+            .filter(|window| window.spent(now))
+            .map(|window| window.reset_at)
+    }
+
+    /// Runs `admit` only while the budget has room and charges one upstream
+    /// send when it succeeds; the slot stays locked across both, so
+    /// concurrent admissions on the route cannot overspend the budget.
+    pub fn admit<T>(
+        &self,
+        admit: impl FnOnce() -> Result<T, AdmissionDenial>,
+    ) -> Result<T, AdmissionDenial> {
+        let now = Instant::now();
+        let mut slot = self.lock();
+        let live = slot.as_mut().filter(|window| now < window.reset_at);
+        if live.as_ref().is_some_and(|window| window.spent(now)) {
+            return Err(AdmissionDenial::ObservedQuota);
+        }
+        let admitted = admit()?;
+        if let Some(window) = live {
+            window.admitted_since = window.admitted_since.saturating_add(1);
+        }
+        Ok(admitted)
     }
 }
 
 pub(super) struct DeploymentLimits {
     baseline: Instant,
-    cooldown_until_ns: AtomicU64,
+    deployment_cooldown_until_ns: AtomicU64,
+    credential_cooldown_until_ns: AtomicU64,
     /// Serializes admission with cooldown registration: a request either
     /// charges before the cooldown lands or is refused by it, never after it.
     admission: Mutex<()>,
-    /// Whether the current cooldown is a credential-shared quota reset.
-    credential_cooldown: AtomicBool,
     /// The provider does not provision this deployment at all: it stays
     /// parked until a config reload replaces this `DeploymentLimits`.
     not_provisioned: AtomicBool,
     concurrent: Option<u32>,
     inflight: AtomicU32,
+    /// Account-wide concurrency shared with every leg on an owned
+    /// subscription's credential.
+    gate: Option<Arc<Gate>>,
     windows: Box<[Arc<Window>]>,
     limit_strikes: AtomicU32,
     /// After a limit, one request at a time probes the deployment until one succeeds.
@@ -77,27 +193,40 @@ impl DeploymentLimits {
             .filter(|window| window.span == MINUTE && matches!(window.unit, Unit::Requests))
             .map(|window| window.max.saturating_sub(window.lock(now).total()))
             .min();
-        let concurrent = self
+        let local = self
             .concurrent
             .map(|max| max.saturating_sub(self.inflight.load(Ordering::Relaxed)));
+        let account = self.gate.as_ref().map(|gate| gate.remaining());
+        let concurrent = match (local, account) {
+            (Some(local), Some(account)) => Some(local.min(account)),
+            (local, account) => local.or(account),
+        };
         crate::request_log::QuotaRemaining { rpm, concurrent }
     }
 
     #[cfg(test)]
     pub fn new(spec: QuotaSpec) -> Self {
-        Self::with_shared(spec, &[])
+        Self::with_gate(spec, &[], None)
     }
 
-    /// `shared` windows, such as a credential's quota, also bound this deployment.
+    #[cfg(test)]
     pub fn with_shared(spec: QuotaSpec, shared: &[Arc<Window>]) -> Self {
+        Self::with_gate(spec, shared, None)
+    }
+
+    /// `shared` windows, such as a credential's quota, also bound this
+    /// deployment; an owned subscription's `gate` caps its account-wide
+    /// concurrency.
+    pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
         Self {
             baseline: Instant::now(),
-            cooldown_until_ns: AtomicU64::new(0),
+            deployment_cooldown_until_ns: AtomicU64::new(0),
+            credential_cooldown_until_ns: AtomicU64::new(0),
             admission: Mutex::new(()),
-            credential_cooldown: AtomicBool::new(false),
             not_provisioned: AtomicBool::new(false),
             concurrent: spec.concurrent,
             inflight: AtomicU32::new(0),
+            gate,
             windows: Window::for_quota(spec)
                 .into_iter()
                 .chain(shared.iter().cloned())
@@ -133,6 +262,24 @@ impl DeploymentLimits {
         self.cool_down_with_scope(wait, true)
     }
 
+    /// Cools down after a quota refusal that belongs only to this deployment.
+    /// It uses the same authoritative-reset policy as credential quota, but the
+    /// cooldown scope remains deployment-local.
+    pub fn deployment_quota_limited(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+        quota_max: Duration,
+    ) -> Instant {
+        let backoff = self.strike_backoff(default);
+        let wait = match hint {
+            Some(reset) => reset.min(quota_max),
+            None => backoff.min(max),
+        };
+        self.cool_down_with_scope(wait, false)
+    }
+
     fn strike_backoff(&self, default: Duration) -> Duration {
         let counted = self.limit_strikes.load(Ordering::Relaxed);
         let strikes = if counted > 0 && self.cooldown_until(Instant::now()).is_some() {
@@ -165,14 +312,17 @@ impl DeploymentLimits {
     }
 
     pub fn cooldown_until(&self, now: Instant) -> Option<Instant> {
-        let reset =
-            self.baseline + Duration::from_nanos(self.cooldown_until_ns.load(Ordering::Relaxed));
+        self.scoped_cooldown_until(&self.deployment_cooldown_until_ns, now)
+            .max(self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now))
+    }
+
+    fn scoped_cooldown_until(&self, counter: &AtomicU64, now: Instant) -> Option<Instant> {
+        let reset = self.baseline + Duration::from_nanos(counter.load(Ordering::Relaxed));
         (reset > now).then_some(reset)
     }
 
     pub fn quota_cooldown_until(&self, now: Instant) -> Option<Instant> {
-        self.cooldown_until(now)
-            .filter(|_| self.credential_cooldown.load(Ordering::Relaxed))
+        self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now)
     }
 
     pub fn cool_down(&self, wait: Duration) -> Instant {
@@ -188,25 +338,25 @@ impl DeploymentLimits {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
         let offset = self.baseline.elapsed() + wait;
         let offset_ns = offset.as_nanos().min(u64::MAX as u128) as u64;
-        let previous = self
-            .cooldown_until_ns
-            .fetch_max(offset_ns, Ordering::Relaxed);
-        if offset_ns > previous {
-            self.credential_cooldown
-                .store(credential, Ordering::Relaxed);
-        }
+        let counter = if credential {
+            &self.credential_cooldown_until_ns
+        } else {
+            &self.deployment_cooldown_until_ns
+        };
+        let previous = counter.fetch_max(offset_ns, Ordering::Relaxed);
         self.baseline + Duration::from_nanos(offset_ns.max(previous))
     }
 
-    /// Whether the active cooldown is a credential-shared quota reset
-    /// (`"credential"`) or only this deployment's (`"deployment"`).
+    /// Whether the active cooldown includes a credential-shared quota reset
+    /// (`"credential"`) or only this deployment's (`"deployment"`). When both
+    /// windows overlap, credential scope is the operationally stronger signal
+    /// until it expires; the remaining deployment window is reported afterward.
     pub fn cooldown_scope(&self, now: Instant) -> Option<&'static str> {
-        self.cooldown_until(now)?;
-        Some(if self.credential_cooldown.load(Ordering::Relaxed) {
-            "credential"
-        } else {
-            "deployment"
-        })
+        if self.quota_cooldown_until(now).is_some() {
+            return Some("credential");
+        }
+        self.scoped_cooldown_until(&self.deployment_cooldown_until_ns, now)
+            .map(|_| "deployment")
     }
 
     pub fn mark_not_provisioned(&self) {
@@ -230,6 +380,7 @@ impl DeploymentLimits {
         if self
             .concurrent
             .is_some_and(|max| self.inflight.load(Ordering::Relaxed) >= max)
+            || self.gate.as_ref().is_some_and(|gate| gate.remaining() == 0)
             || (self.limit_strikes.load(Ordering::Relaxed) > 0
                 && self.probe.load(Ordering::Relaxed))
         {
@@ -248,7 +399,7 @@ impl DeploymentLimits {
         if self.cooldown_until(Instant::now()).is_some() {
             return Err(AdmissionDenial::Cooldown);
         }
-        let mut probe = Permit(None, None);
+        let mut probe = Permit(None, None, None);
         if self.limit_strikes.load(Ordering::Relaxed) > 0 {
             if self
                 .probe
@@ -275,10 +426,16 @@ impl DeploymentLimits {
                     Err(actual) => inflight = actual,
                 }
             }
-            Permit(Some(self.clone()), None)
+            Permit(Some(self.clone()), None, None)
         } else {
-            Permit(None, None)
+            Permit(None, None, None)
         };
+        if let Some(gate) = &self.gate {
+            if !gate.acquire() {
+                return Err(AdmissionDenial::Concurrency);
+            }
+            permit.2 = Some(gate.clone());
+        }
         self.charge_windows(tokens, Instant::now())?;
         permit.1 = probe.1.take();
         Ok(permit)
@@ -425,6 +582,7 @@ impl Window {
     fn denial(&self) -> AdmissionDenial {
         match (&self.kind, self.unit, self.span) {
             (WindowKind::Sliding(_), Unit::Requests, MINUTE) => AdmissionDenial::RequestsPerMinute,
+            (WindowKind::Sliding(_), Unit::Requests, HOUR) => AdmissionDenial::RequestsPerHour,
             (WindowKind::Sliding(_), Unit::Requests, DAY) => AdmissionDenial::RequestsPerDay,
             (WindowKind::Sliding(_), Unit::Tokens, MINUTE) => AdmissionDenial::TokensPerMinute,
             (WindowKind::Sliding(_), Unit::Tokens, DAY) => AdmissionDenial::TokensPerDay,
@@ -447,6 +605,23 @@ impl Window {
     /// passed.
     pub fn for_credential(spec: QuotaSpec) -> Vec<Arc<Self>> {
         Self::windows(spec, true)
+    }
+
+    /// An owned subscription's per-minute, per-hour and per-day request
+    /// ceilings: hard, sliding, and shared by every leg on the account.
+    pub fn for_subscription_guard(guard: &SubscriptionGuard) -> Vec<Arc<Self>> {
+        [(guard.rpm, MINUTE), (guard.rph, HOUR), (guard.rpd, DAY)]
+            .into_iter()
+            .map(|(max, span)| {
+                Arc::new(Self {
+                    max: u64::from(max),
+                    span,
+                    unit: Unit::Requests,
+                    hard: true,
+                    kind: WindowKind::Sliding(Mutex::default()),
+                })
+            })
+            .collect()
     }
 
     fn windows(spec: QuotaSpec, hard: bool) -> Vec<Arc<Self>> {
@@ -574,7 +749,11 @@ impl Window {
     }
 }
 
-pub(super) struct Permit(Option<Arc<DeploymentLimits>>, Option<Arc<DeploymentLimits>>);
+pub(super) struct Permit(
+    Option<Arc<DeploymentLimits>>,
+    Option<Arc<DeploymentLimits>>,
+    Option<Arc<Gate>>,
+);
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -583,6 +762,51 @@ impl Drop for Permit {
         }
         if let Some(limits) = &self.1 {
             limits.probe.store(false, Ordering::Relaxed);
+        }
+        if let Some(gate) = &self.2 {
+            gate.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// In-flight cap shared by every deployment on one owned subscription.
+pub(super) struct Gate {
+    max: u32,
+    inflight: AtomicU32,
+}
+
+impl Gate {
+    pub fn new(max: u32) -> Self {
+        Self {
+            max,
+            inflight: AtomicU32::new(0),
+        }
+    }
+
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
+    fn remaining(&self) -> u32 {
+        self.max
+            .saturating_sub(self.inflight.load(Ordering::Relaxed))
+    }
+
+    fn acquire(&self) -> bool {
+        let mut inflight = self.inflight.load(Ordering::Relaxed);
+        loop {
+            if inflight >= self.max {
+                return false;
+            }
+            match self.inflight.compare_exchange_weak(
+                inflight,
+                inflight + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => inflight = actual,
+            }
         }
     }
 }
@@ -613,6 +837,107 @@ mod tests {
         );
         assert_eq!(limits.cooldown_until(now), Some(now + cap));
         assert_eq!(limits.cooldown_until(now + cap), None);
+    }
+
+    fn header(remaining: u32, reset_secs: u64) -> LimitObservation {
+        LimitObservation {
+            remaining_requests: Some(remaining),
+            reset_requests: Some(Duration::from_secs(reset_secs)),
+            ..LimitObservation::default()
+        }
+    }
+
+    /// Reported remaining requests are a budget the gateway spends locally:
+    /// each admission draws one, the leg is denied once the budget is spent,
+    /// and it returns at the provider's reset. A fresh report replaces the
+    /// local estimate, and a report without a reset is not trusted as a
+    /// window (unknown stays unknown).
+    #[tokio::test(start_paused = true)]
+    async fn observed_request_budget_denies_until_reset_and_follows_new_reports() {
+        let max = Duration::from_secs(86_400);
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let slot = ObservedSlot::default();
+        let admit = || slot.admit(|| limits.admit_with_reason(0)).map(drop);
+        let start = Instant::now();
+        slot.observe(header(2, 30), max);
+        let window = slot.window(start).expect("header window");
+        assert_eq!(
+            (window.remaining(), window.reset_at, window.source),
+            (
+                2,
+                start + Duration::from_secs(30),
+                WindowSource::ResponseHeader
+            )
+        );
+        assert!(admit().is_ok());
+        assert!(admit().is_ok());
+        assert_eq!(admit().err(), Some(AdmissionDenial::ObservedQuota));
+        assert_eq!(AdmissionDenial::ObservedQuota.log_key(), "observed_quota");
+        assert_eq!(
+            slot.spent_until(start),
+            Some(start + Duration::from_secs(30))
+        );
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(slot.window(Instant::now()).is_none());
+        assert!(admit().is_ok(), "the window reset");
+
+        slot.observe(header(1, 10), max);
+        assert!(admit().is_ok());
+        slot.observe(header(5, 10), max);
+        assert!(admit().is_ok(), "the newer report replaces");
+
+        let slot = ObservedSlot::default();
+        slot.observe(
+            LimitObservation {
+                remaining_requests: Some(1),
+                ..LimitObservation::default()
+            },
+            max,
+        );
+        assert!(slot.window(Instant::now()).is_none());
+    }
+
+    /// A denial from the limits themselves does not spend the observed
+    /// budget: only a send the gateway actually admits is charged.
+    #[tokio::test(start_paused = true)]
+    async fn observed_budget_is_charged_only_for_admitted_sends() {
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec {
+            rpm: Some(1),
+            ..QuotaSpec::default()
+        }));
+        let slot = ObservedSlot::default();
+        slot.observe(header(2, 30), Duration::from_secs(86_400));
+        let admit = || slot.admit(|| limits.admit_with_reason(0)).map(drop);
+        assert!(admit().is_ok());
+        assert_eq!(admit().err(), Some(AdmissionDenial::RequestsPerMinute));
+        assert_eq!(slot.window(Instant::now()).unwrap().remaining(), 1);
+    }
+
+    /// A repaired body resent to the same deployment is another upstream
+    /// send: it spends the observed budget like a first send does.
+    #[tokio::test(start_paused = true)]
+    async fn repair_resend_spends_the_observed_budget() {
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let slot = ObservedSlot::default();
+        slot.observe(header(2, 30), Duration::from_secs(86_400));
+        assert!(
+            slot.admit(|| limits.admit_with_reason(0)).is_ok(),
+            "first send"
+        );
+        assert!(
+            slot.admit(|| limits
+                .admit_repair(0)
+                .then_some(())
+                .ok_or(AdmissionDenial::Cooldown))
+                .is_ok(),
+            "repair resend"
+        );
+        assert_eq!(
+            slot.admit(|| limits.admit_with_reason(0)).err(),
+            Some(AdmissionDenial::ObservedQuota),
+            "the repair spent the second reported request"
+        );
     }
 
     /// A provider's explicit quota reset is authoritative: it can outlast the
@@ -686,6 +1011,62 @@ mod tests {
         assert_eq!(before.cooldown_scope(now + Duration::from_secs(601)), None);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn credential_scope_survives_credential_then_deployment_overlap() {
+        let start = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.cool_down_credential(Duration::from_secs(60));
+        limits.cool_down(Duration::from_secs(120));
+
+        assert_eq!(
+            limits.cooldown_until(start),
+            Some(start + Duration::from_secs(120))
+        );
+        assert_eq!(
+            limits.quota_cooldown_until(start),
+            Some(start + Duration::from_secs(60)),
+            "the overlapping deployment cooldown must not erase the credential window"
+        );
+        assert_eq!(limits.cooldown_scope(start), Some("credential"));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let now = Instant::now();
+        assert_eq!(limits.quota_cooldown_until(now), None);
+        assert_eq!(limits.cooldown_scope(now), Some("deployment"));
+        assert_eq!(
+            limits.cooldown_until(now),
+            Some(start + Duration::from_secs(120))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credential_scope_survives_deployment_then_credential_overlap() {
+        let start = Instant::now();
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        limits.cool_down(Duration::from_secs(120));
+        limits.cool_down_credential(Duration::from_secs(60));
+
+        assert_eq!(
+            limits.cooldown_until(start),
+            Some(start + Duration::from_secs(120))
+        );
+        assert_eq!(
+            limits.quota_cooldown_until(start),
+            Some(start + Duration::from_secs(60)),
+            "a shorter credential window still has credential scope"
+        );
+        assert_eq!(limits.cooldown_scope(start), Some("credential"));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let now = Instant::now();
+        assert_eq!(limits.quota_cooldown_until(now), None);
+        assert_eq!(limits.cooldown_scope(now), Some("deployment"));
+        assert_eq!(
+            limits.cooldown_until(now),
+            Some(start + Duration::from_secs(120))
+        );
+    }
+
     #[test]
     fn stream_permit_releases_concurrency_on_drop() {
         let limits = Arc::new(DeploymentLimits::new(QuotaSpec {
@@ -730,25 +1111,39 @@ mod tests {
         near(wait(&limits, None), default);
         // A concurrent 429 that lands during the cooldown does not escalate it.
         near(wait(&limits, None), default);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(wait(&limits, None), 2 * default);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(wait(&limits, None), 4 * default);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(wait(&limits, None), max);
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(
             wait(&limits, Some(Duration::from_millis(300))),
             Duration::from_millis(300),
         );
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         limits.succeeded();
         near(wait(&limits, None), default);
         for _ in 0..40 {
-            limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+            limits
+                .deployment_cooldown_until_ns
+                .store(0, Ordering::Relaxed);
             limits.limited(None, Duration::from_millis(1), Duration::from_secs(3_600));
         }
-        limits.cooldown_until_ns.store(0, Ordering::Relaxed);
+        limits
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
         near(
             wait_with(
                 &limits,

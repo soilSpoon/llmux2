@@ -19,7 +19,7 @@ use llmux_types::{
     ProviderAdapter, ProviderKind, Support, UpstreamError,
 };
 use serde_json::{json, Value};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 /// Where the plugin's gateway listens; deployments usually name it as their
 /// base URL, and this is the fallback when they do not.
@@ -139,6 +139,10 @@ impl ProviderAdapter for AwsQuick {
             InboundFormat::OpenAiChat => Support::Passthrough,
             InboundFormat::OpenAiResponses | InboundFormat::AnthropicMessages => Support::Convert,
         }
+    }
+
+    fn upstream_model_for_attempt(&self, req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
+        agent_mode(crate::upstream_model(req, dep)).into()
     }
 
     async fn build_request(
@@ -277,6 +281,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: false,
+            owned_subscription: false,
         }
     }
 
@@ -350,6 +355,24 @@ mod tests {
         let body: Value = serde_json::from_slice(built.body()).unwrap();
         assert_eq!(body[AGENT_MODE], "smart");
         assert_eq!(body["thinking_effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn attempt_model_matches_the_agent_mode_sent() {
+        let req = request(
+            json!({"model":"quick","messages":[{"role":"user","content":"hi"}]}),
+            false,
+        );
+        let deployment = dep("unknown-model");
+        let adapter = AwsQuick::new();
+        let reported = adapter.upstream_model_for_attempt(&req, &deployment);
+        let built = adapter
+            .build_request(&req, &deployment, &AuthMaterial::None)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(built.body()).unwrap();
+        assert_eq!(reported.as_ref(), "smart");
+        assert_eq!(body[AGENT_MODE].as_str().unwrap(), reported.as_ref());
     }
 
     async fn upstream() -> (llmux_testkit::TestServer, Deployment) {

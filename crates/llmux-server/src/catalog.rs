@@ -145,12 +145,11 @@ pub(crate) fn listed_ids<'a>(
             let Some(&index) = config.model_names.get(*id) else {
                 return true;
             };
-            let model = &config.models[index];
-            let all_devin = model.deployments.iter().all(|idx| {
+            let all_devin = config.deployment_candidates(index).all(|idx| {
                 config.deployments[idx.0 as usize].provider.0.as_ref() == provider::DEVIN_ACP
             });
             !all_devin
-                || model.deployments.iter().any(|idx| {
+                || config.deployment_candidates(index).any(|idx| {
                     live.contains(config.deployments[idx.0 as usize].upstream_model.as_ref())
                 })
         });

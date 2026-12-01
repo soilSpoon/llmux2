@@ -1,10 +1,17 @@
 //! Parse and validate an immutable MVP routing configuration.
 
+mod model_identity;
+
+pub use model_identity::{
+    model_identity_conflict, snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
+};
+
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
     ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
-    ProviderKind, QuotaSpec, TrafficClass,
+    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -81,9 +88,13 @@ pub enum RemoteImages {
 pub struct KeyPolicy {
     pub models: Box<[String]>,
     pub blocked: Box<[String]>,
-    /// Free-only key: requests never route to billed legs, and `/v1/models`
-    /// advertises only models with at least one usable free leg.
+    /// Free-only key: billed legs are ineligible unless explicitly allowed.
     pub free_only: bool,
+    /// Exact requested model IDs that may use billed legs on a free-only key.
+    pub billed_allow: Box<[String]>,
+    /// Opt-in that widens a free-only key to `owned_subscription` legs. Only
+    /// valid together with `free_only`; probes and other keys never get it.
+    pub owned_subscription: bool,
     /// Server-assigned accounting class for requests authenticated by this key.
     pub traffic_class: Option<TrafficClass>,
 }
@@ -112,6 +123,48 @@ pub struct CredentialMeta {
     pub oauth: bool,
 }
 
+/// USD list price per one million tokens for one usage row.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    /// Uncached input tokens.
+    pub input: f64,
+    /// Cache-read input tokens (reported as a subset of input tokens).
+    pub cached_input: f64,
+    pub output: f64,
+}
+
+/// Account-level response body format of a budget guard's usage endpoint.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageFormat {
+    /// `GET <usage_url>?start=YYYY-MM-DD&end=YYYY-MM-DD` returning
+    /// `days[].models[]` token counts (Morph account usage).
+    #[default]
+    Morph,
+}
+
+/// Daily internal-spend guard on one account credential. The account's daily
+/// allowance is shared with traffic that never passes through this gateway;
+/// usage rows named in `external_models` are attributed to that outside
+/// traffic, every other row is internal. When the internal list-price spend for
+/// the current UTC day reaches `internal_budget_usd`, every deployment on
+/// `credential` plus the extra `deployments` is parked until the next 00:00 UTC.
+#[derive(Clone, Debug)]
+pub struct BudgetGuard {
+    pub id: Arc<str>,
+    pub credential: Arc<str>,
+    /// Extra exact deployment ids parked with the credential's deployments
+    /// (for example fallback legs that reach the same account indirectly).
+    pub deployments: Box<[Arc<str>]>,
+    pub usage_url: Uri,
+    pub usage_format: UsageFormat,
+    pub internal_budget_usd: f64,
+    pub external_models: Box<[String]>,
+    pub prices: HashMap<String, ModelPrice>,
+    pub poll_interval: Duration,
+}
+
 pub struct RuntimeConfig {
     pub server: ServerConfig,
     pub routing: RoutingConfig,
@@ -129,6 +182,9 @@ pub struct RuntimeConfig {
     /// one set of windows shared within its scope (credential, or provider
     /// plus base URL for anonymous legs).
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// Account-wide guards for owned subscriptions, keyed by credential id.
+    /// Every `owned_subscription` deployment's credential has one.
+    pub subscription_guards: HashMap<Arc<str>, SubscriptionGuard>,
     /// Credentials that start disabled on every load; the admin API can still
     /// toggle the live flag, but the config value re-applies on each reload.
     pub credential_disabled: HashSet<Arc<str>>,
@@ -139,6 +195,58 @@ pub struct RuntimeConfig {
     pub model_allowed_keys: HashMap<usize, Box<[Arc<str>]>>,
     pub models: Box<[CanonicalModel]>,
     pub deployments: Box<[Deployment]>,
+    /// Exact-model candidates first, then these explicitly approved upgrade
+    /// supply deployments, keyed by the requested canonical model index.
+    pub model_upgrade_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
+    /// `[[budget_guards]]`: daily internal-spend guards, in config order.
+    pub budget_guards: Box<[BudgetGuard]>,
+}
+
+pub struct ConfigInventory {
+    pub request_log: Option<PathBuf>,
+    pub credentials: HashMap<Arc<str>, CredentialInventory>,
+    pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    pub models: Vec<ModelInventory>,
+}
+
+pub struct CredentialInventory {
+    pub provider: ProviderKind,
+    pub quota: QuotaSpec,
+    pub disabled: bool,
+}
+
+pub struct ModelInventory {
+    pub name: Arc<str>,
+    pub aliases: Vec<Arc<str>>,
+    pub deployments: Vec<DeploymentInventory>,
+}
+
+pub struct DeploymentInventory {
+    pub id: Arc<str>,
+    pub credential: Option<Arc<str>>,
+    pub provider: ProviderKind,
+    /// Validated and URI-normalised, an omitted URL resolved to the
+    /// provider default as the runtime loader does.
+    pub base_url: String,
+    pub upstream_model: Arc<str>,
+    pub priority: i32,
+    pub quota: QuotaSpec,
+    pub shared_quota: Option<Arc<str>>,
+    pub expires_at: Option<SystemTime>,
+    pub priority_boost: Option<i32>,
+    pub priority_boost_until: Option<SystemTime>,
+    pub billing: Billing,
+}
+
+impl ConfigInventory {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
+        Self::parse(&content)
+    }
+
+    pub fn parse(content: &str) -> Result<Self, ConfigError> {
+        parse_raw(content)?.into_inventory()
+    }
 }
 
 pub struct OAuthCredential {
@@ -177,11 +285,78 @@ impl RuntimeConfig {
     }
 
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(content).map_err(|err| ConfigError::Parse {
-            offset: err.span().map_or(0, |span| span.start),
-        })?;
-        raw.into_runtime()
+        parse_raw(content)?.into_runtime()
     }
+
+    /// Whether the requested `name` (canonical or alias; never the
+    /// catch-all) has a free, non-fallback leg that has not expired at `now`
+    /// and whose credential is not disabled in config — unless
+    /// `live_enabled` reports an override re-enabling it until the next
+    /// reload. Runtime parking (cooldown, quota, not-provisioned, a credential
+    /// disabled at runtime) does not change the answer, so a parked model
+    /// stays offered and recovers without a config change.
+    pub fn has_structural_free_leg(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.has_structural_leg(name, now, live_enabled, false)
+    }
+
+    /// Exact deployments plus explicitly configured upgrade supply. The
+    /// exact class is always first in iteration order.
+    pub fn deployment_candidates(&self, index: usize) -> impl Iterator<Item = DeploymentIdx> + '_ {
+        self.models[index].deployments.iter().copied().chain(
+            self.model_upgrade_deployments
+                .get(&index)
+                .map(|deployments| &deployments[..])
+                .unwrap_or(&[])
+                .iter()
+                .copied(),
+        )
+    }
+
+    /// Whether the request may be offered `name` at all: the same config-level
+    /// leg test `/v1/models` and routing apply, with `owned_subscription` legs
+    /// counting when the request's key opted into them. Keeps an owned-only
+    /// model reachable for an opted-in free-only key while an unoffered name
+    /// stays unknown instead of a retryable 429.
+    pub fn has_structural_offered_leg(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+        owned_subscription: bool,
+    ) -> bool {
+        self.has_structural_leg(name, now, live_enabled, owned_subscription)
+    }
+
+    fn has_structural_leg(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+        owned_subscription: bool,
+    ) -> bool {
+        // The catch-all is never a lookup name, so it can never count.
+        self.model_names.get(name).is_some_and(|&index| {
+            self.deployment_candidates(index).any(|idx| {
+                let dep = &self.deployments[idx.0 as usize];
+                !dep.fallback
+                    && dep.billing.eligible(true, owned_subscription)
+                    && (!self.credential_disabled.contains(&dep.credential)
+                        || live_enabled(&dep.credential))
+                    && dep.expires_at.is_none_or(|end| now < end)
+            })
+        })
+    }
+}
+
+fn parse_raw(content: &str) -> Result<RawConfig, ConfigError> {
+    toml::from_str(content).map_err(|err| ConfigError::Parse {
+        offset: err.span().map_or(0, |span| span.start),
+    })
 }
 
 #[derive(Deserialize)]
@@ -198,7 +373,61 @@ struct RawConfig {
     /// bind to with `shared_quota`.
     #[serde(default)]
     shared_quotas: Vec<RawSharedQuota>,
+    /// `[[subscription_guards]]` — the conservative account ceiling every
+    /// `owned_subscription` leg's credential must declare.
+    #[serde(default)]
+    subscription_guards: Vec<RawSubscriptionGuard>,
     models: Vec<RawModel>,
+    #[serde(default)]
+    model_upgrades: Vec<RawModelUpgrade>,
+    #[serde(default)]
+    budget_guards: Vec<RawBudgetGuard>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelUpgrade {
+    request: String,
+    supply: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudgetGuard {
+    id: String,
+    credential: String,
+    #[serde(default)]
+    deployments: Vec<String>,
+    usage_url: String,
+    #[serde(default)]
+    usage_format: UsageFormat,
+    internal_budget_usd: f64,
+    #[serde(default)]
+    external_models: Vec<String>,
+    #[serde(default)]
+    prices: HashMap<String, ModelPrice>,
+    #[serde(default = "default_budget_poll_secs")]
+    poll_interval_secs: u64,
+}
+
+const MIN_BUDGET_POLL_SECS: u64 = 60;
+
+fn default_budget_poll_secs() -> u64 {
+    600
+}
+
+/// Every field is required: an owned subscription runs only under an explicit
+/// concurrency, per-minute, per-hour and per-day ceiling.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSubscriptionGuard {
+    credential: String,
+    concurrent: Option<u32>,
+    rpm: Option<u32>,
+    rph: Option<u32>,
+    rpd: Option<u32>,
+    trip_429s: Option<u32>,
+    trip_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +503,8 @@ struct RawKeyPolicy {
     models: Option<Vec<String>>,
     blocked: Option<Vec<String>>,
     free_only: Option<bool>,
+    billed_allow: Option<Vec<String>>,
+    owned_subscription: Option<bool>,
     traffic_class: Option<TrafficClass>,
 }
 
@@ -411,6 +642,7 @@ enum RawCredential {
         /// that require authentication before `session/new` (Antigravity's
         /// `agy acp` uses `oauth-personal`).
         auth_method: Option<String>,
+        model_selection: Option<String>,
         /// Exact upstream model ids this credential's plan covers. When set,
         /// every deployment referencing the credential must name one of them.
         allowed_upstream_models: Option<Vec<String>>,
@@ -442,6 +674,9 @@ struct RawModel {
     capabilities: Capabilities,
     #[serde(default)]
     context_overflow: ContextOverflow,
+    /// Omitted only for a canonical model whose supply is an explicit
+    /// `[[model_upgrades]]` pair; the post-loop check enforces that.
+    #[serde(default)]
     deployments: Vec<RawDeployment>,
 }
 
@@ -484,6 +719,147 @@ enum DeploymentAuth {
 }
 
 impl RawConfig {
+    fn into_inventory(self) -> Result<ConfigInventory, ConfigError> {
+        let RawConfig {
+            server,
+            credentials,
+            shared_quotas: raw_shared_quotas,
+            models,
+            ..
+        } = self;
+        let mut credential_inventories = HashMap::new();
+        let mut provider_by_id = HashMap::new();
+        for credential in credentials {
+            let (id, provider, quota, disabled) = match credential {
+                RawCredential::ApiKey {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::Oauth {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::NousPortal {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                // Secret references, state files and token material are never
+                // read here; only non-secret identity and limits are kept.
+                | RawCredential::Dahl {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::AcpAgent {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                } => (id, provider, quota, disabled),
+            };
+            let id: Arc<str> = id.as_str().into();
+            let provider = ProviderKind(provider.as_str().into());
+            provider_by_id.insert(id.clone(), provider.clone());
+            credential_inventories.insert(
+                id,
+                CredentialInventory {
+                    provider,
+                    quota,
+                    disabled,
+                },
+            );
+        }
+        let shared_quotas: HashMap<Arc<str>, QuotaSpec> = raw_shared_quotas
+            .into_iter()
+            .map(|group| (Arc::from(group.name.as_str()), group.quota))
+            .collect();
+        let mut inventory_models = Vec::new();
+        for model in models {
+            let mut inventory_deployments = Vec::new();
+            for deployment in model.deployments {
+                let credential: Option<Arc<str>> = deployment.credential.as_deref().map(Arc::from);
+                let provider = match (&credential, deployment.provider.as_deref()) {
+                    (Some(id), None) => provider_by_id
+                        .get(id.as_ref())
+                        .cloned()
+                        .ok_or_else(|| invalid("deployment references an unknown credential"))?,
+                    (None, Some(provider)) => ProviderKind(provider.into()),
+                    _ => {
+                        return Err(invalid(
+                            "deployment requires a credential, or auth = 'none' with a provider; do not combine them",
+                        ))
+                    }
+                };
+                let id: Arc<str> = deployment.id.as_str().into();
+                // Resolved and validated as the runtime does: an omitted URL
+                // and its explicit default are one route, and a URL with
+                // userinfo, a query or a fragment could carry a secret into
+                // the exported host and anonymous shared-quota scope ids.
+                let base_url = deployment
+                    .base_url
+                    .as_deref()
+                    .or_else(|| default_base_url(&provider))
+                    .ok_or_else(|| invalid("deployment requires base_url"))
+                    .and_then(upstream_uri)?
+                    .to_string();
+                if deployment
+                    .shared_quota
+                    .as_deref()
+                    .is_some_and(|name| !shared_quotas.contains_key(name))
+                {
+                    return Err(invalid("deployment references an unknown shared_quota"));
+                }
+                let expires_at = deployment
+                    .expires_at
+                    .map(|stamp| expiry(&id, stamp))
+                    .transpose()?;
+                let priority_boost_until = deployment
+                    .priority_boost_until
+                    .map(|stamp| boost_until(&id, stamp))
+                    .transpose()?;
+                inventory_deployments.push(DeploymentInventory {
+                    id,
+                    credential,
+                    provider,
+                    base_url,
+                    upstream_model: deployment.upstream_model.into(),
+                    priority: deployment.priority,
+                    quota: deployment.quota,
+                    shared_quota: deployment.shared_quota.as_deref().map(Arc::from),
+                    expires_at,
+                    priority_boost: deployment.priority_boost,
+                    priority_boost_until,
+                    billing: deployment.billing,
+                });
+            }
+            inventory_models.push(ModelInventory {
+                name: model.name.into(),
+                aliases: model.aliases.into_iter().map(Arc::from).collect(),
+                deployments: inventory_deployments,
+            });
+        }
+        Ok(ConfigInventory {
+            request_log: server.request_log,
+            credentials: credential_inventories,
+            shared_quotas,
+            models: inventory_models,
+        })
+    }
+}
+
+impl RawConfig {
     fn into_runtime(self) -> Result<RuntimeConfig, ConfigError> {
         let RawConfig {
             server,
@@ -491,7 +867,10 @@ impl RawConfig {
             cooldown,
             credentials,
             shared_quotas: raw_shared_quotas,
+            subscription_guards: raw_subscription_guards,
             models,
+            model_upgrades: raw_model_upgrades,
+            budget_guards: raw_budget_guards,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
         if server.max_request_bytes == 0 {
@@ -648,12 +1027,11 @@ impl RawConfig {
                     allowed_upstream_models,
                 ),
             };
-            if quota.concurrent.is_some()
-                || [quota.rpm, quota.rpd, quota.tpm, quota.tpd].contains(&Some(0))
+            if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                 || invalid_fixed_windows(&quota)
             {
                 return Err(invalid(
-                    "credential quota supports positive rpm, rpd, tpm, tpd and fixed windows only",
+                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only",
                 ));
             }
             if id.is_empty() || provider.is_empty() || provider_kinds.contains_key(id.as_str()) {
@@ -721,6 +1099,7 @@ impl RawConfig {
                     turn_timeout_ms,
                     session_mode,
                     auth_method,
+                    model_selection,
                     ..
                 } => {
                     if provider.0.as_ref() != provider::ACP_AGENT {
@@ -773,6 +1152,14 @@ impl RawConfig {
                             }
                         })
                         .transpose()?;
+                    let model_selection =
+                        match model_selection.as_deref().unwrap_or("top_level") {
+                            "top_level" => llmux_types::AcpModelSelection::TopLevel,
+                            "kiro_v3" => llmux_types::AcpModelSelection::KiroV3,
+                            _ => return Err(invalid(
+                                "acp_agent model_selection must be \"top_level\" or \"kiro_v3\"",
+                            )),
+                        };
                     acp_agents.insert(
                         id,
                         AcpAgentSpec {
@@ -787,6 +1174,7 @@ impl RawConfig {
                                 RawAcpSessionMode::Persistent => AcpSessionMode::Persistent,
                             },
                             auth_method,
+                            model_selection,
                         },
                     );
                 }
@@ -938,6 +1326,7 @@ impl RawConfig {
         let mut catch_all_exclude = Vec::new();
         let mut model_allowed_keys = HashMap::new();
         let mut canonical_models = Vec::new();
+        let mut canonical_indices: HashMap<Arc<str>, usize> = HashMap::new();
         let mut deployment_ids = HashSet::new();
         let mut deployments = Vec::new();
         for model in models {
@@ -982,6 +1371,7 @@ impl RawConfig {
                 model_allowed_keys.insert(canonical_models.len(), keys);
             }
             let name: Arc<str> = model.name.into();
+            canonical_indices.insert(name.clone(), canonical_models.len());
             for alias in std::iter::once(name.clone())
                 .chain(model.aliases.into_iter().map(Arc::from))
                 .filter(|_| !is_catch_all)
@@ -995,10 +1385,6 @@ impl RawConfig {
                     ));
                 }
             }
-            if model.deployments.is_empty() {
-                return Err(invalid("each model needs at least one deployment"));
-            }
-
             if model.capabilities.max_context == Some(0) {
                 return Err(invalid("max_context must be positive"));
             }
@@ -1038,7 +1424,7 @@ impl RawConfig {
                 }
                 if !dep.strip_request_fields.is_empty() {
                     match provider.0.as_ref() {
-                        provider::OPENAI | provider::OPENAI_COMPAT => {}
+                        provider::OPENAI | provider::OPENAI_COMPAT | provider::DEEPAI_CODE => {}
                         provider::ANTHROPIC
                             if dep.strip_request_fields.iter().all(|field| {
                                 matches!(
@@ -1055,7 +1441,7 @@ impl RawConfig {
                         }
                         _ => {
                             return Err(invalid(
-                                "strip_request_fields requires openai, openai_compat or anthropic",
+                                "strip_request_fields requires openai, openai_compat, deepai_code or anthropic",
                             ))
                         }
                     }
@@ -1063,26 +1449,7 @@ impl RawConfig {
                 let base_url = dep
                     .base_url
                     .as_deref()
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::OPENAI_RESPONSES)
-                            .then_some("https://api.openai.com/v1")
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::OPENCODE)
-                            .then_some(provider::OPENCODE_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::DEVIN_ACP)
-                            .then_some(provider::DEVIN_ACP_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::ACP_AGENT)
-                            .then_some(provider::ACP_AGENT_BASE_URL)
-                    })
-                    .or_else(|| {
-                        (provider.0.as_ref() == provider::AWS_QUICK)
-                            .then_some(provider::AWS_QUICK_BASE_URL)
-                    })
+                    .or_else(|| default_base_url(&provider))
                     .ok_or_else(|| invalid("deployment requires base_url"))?;
                 if dep.upstream_model.is_empty() {
                     return Err(invalid("upstream_model must not be empty"));
@@ -1091,6 +1458,15 @@ impl RawConfig {
                     return Err(invalid(
                         "upstream_model must be * exactly for catch-all deployments",
                     ));
+                }
+                if !is_catch_all {
+                    if let Some(conflict) = model_identity_conflict(&name, &dep.upstream_model) {
+                        return Err(invalid(&format!(
+                            "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({})",
+                            dep.upstream_model,
+                            conflict.reason()
+                        )));
+                    }
                 }
                 if let Some(credential) = dep.credential.as_deref() {
                     if let Some(allowed) = credential_upstream_models.get(credential) {
@@ -1174,8 +1550,97 @@ impl RawConfig {
             });
         }
 
+        let mut model_upgrade_deployments: HashMap<usize, Box<[DeploymentIdx]>> = HashMap::new();
+        let mut upgrade_requests = HashSet::new();
+        let chained_supplies: HashSet<String> = raw_model_upgrades
+            .iter()
+            .map(|upgrade| upgrade.request.clone())
+            .collect();
+        for upgrade in raw_model_upgrades {
+            if upgrade.request.is_empty() || upgrade.supply.is_empty() {
+                return Err(invalid(
+                    "model upgrade request and supply must be nonempty exact canonical model names",
+                ));
+            }
+            let (Some(&request_idx), Some(&supply_idx)) = (
+                canonical_indices.get(upgrade.request.as_str()),
+                canonical_indices.get(upgrade.supply.as_str()),
+            ) else {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} must name existing canonical models, not aliases",
+                    upgrade.request, upgrade.supply
+                )));
+            };
+            if !upgrade_requests.insert(upgrade.request.clone()) {
+                return Err(invalid(&format!(
+                    "model upgrade request {} must be unique",
+                    upgrade.request
+                )));
+            }
+            if chained_supplies.contains(&upgrade.supply) {
+                return Err(invalid("model upgrade chains are not supported"));
+            }
+            if let Some(conflict) = upgrade_substitution_conflict(&upgrade.request, &upgrade.supply)
+            {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} rejected: {}",
+                    upgrade.request,
+                    upgrade.supply,
+                    conflict.reason()
+                )));
+            }
+            match (
+                model_allowed_keys.get(&request_idx),
+                model_allowed_keys.get(&supply_idx),
+            ) {
+                (_, None) => {}
+                (None, Some(_)) => {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} rejected: the request model is unrestricted but the supply model restricts allowed_keys",
+                        upgrade.request, upgrade.supply
+                    )));
+                }
+                (Some(request_keys), Some(supply_keys)) => {
+                    if !request_keys
+                        .iter()
+                        .all(|key| supply_keys.iter().any(|supply_key| supply_key == key))
+                    {
+                        return Err(invalid(&format!(
+                            "model upgrade {} -> {} rejected: request allowed_keys must be a subset of the supply model's allowed_keys",
+                            upgrade.request, upgrade.supply
+                        )));
+                    }
+                }
+            }
+            if canonical_models[request_idx].capabilities.stream
+                && !canonical_models[supply_idx].capabilities.stream
+            {
+                return Err(invalid(&format!(
+                    "model upgrade {} -> {} rejected: supply does not support streaming",
+                    upgrade.request, upgrade.supply
+                )));
+            }
+            model_upgrade_deployments.insert(
+                request_idx,
+                canonical_models[supply_idx].deployments.clone(),
+            );
+        }
+        for (index, model) in canonical_models.iter().enumerate() {
+            if model.deployments.is_empty() && !model_upgrade_deployments.contains_key(&index) {
+                return Err(invalid(
+                    "each model needs at least one deployment or an explicit model upgrade",
+                ));
+            }
+        }
+
+        let subscription_guards =
+            resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
+        let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
+
         Ok(RuntimeConfig {
+            budget_guards,
             shared_quotas,
+            subscription_guards,
             credential_quotas,
             credential_disabled,
             server: ServerConfig {
@@ -1220,12 +1685,160 @@ impl RawConfig {
             model_allowed_keys,
             models: canonical_models.into_boxed_slice(),
             deployments: deployments.into_boxed_slice(),
+            model_upgrade_deployments,
         })
     }
 }
 
+fn budget_guards(
+    raw: Vec<RawBudgetGuard>,
+    api_keys: &HashMap<Arc<str>, ApiKey>,
+    deployments: &[Deployment],
+) -> Result<Box<[BudgetGuard]>, ConfigError> {
+    let mut ids = HashSet::new();
+    raw.into_iter()
+        .map(|guard| {
+            if guard.id.is_empty() || !ids.insert(guard.id.clone()) {
+                return Err(invalid("budget guard ids must be nonempty and unique"));
+            }
+            let id = &guard.id;
+            if !api_keys.contains_key(guard.credential.as_str()) {
+                return Err(invalid(&format!(
+                    "budget guard {id} credential must name an api_key credential"
+                )));
+            }
+            let mut extra = HashSet::new();
+            for dep in &guard.deployments {
+                if !deployments.iter().any(|known| known.id.as_ref() == dep) || !extra.insert(dep)
+                {
+                    return Err(invalid(&format!(
+                        "budget guard {id} deployments must be unique known deployment ids"
+                    )));
+                }
+            }
+            if !guard.internal_budget_usd.is_finite() || guard.internal_budget_usd <= 0.0 {
+                return Err(invalid(&format!(
+                    "budget guard {id} internal_budget_usd must be positive and finite"
+                )));
+            }
+            if guard.external_models.iter().any(String::is_empty) {
+                return Err(invalid(&format!(
+                    "budget guard {id} external_models entries must be nonempty"
+                )));
+            }
+            if guard.prices.iter().any(|(model, price)| {
+                model.is_empty()
+                    || [price.input, price.cached_input, price.output]
+                        .iter()
+                        .any(|usd| !usd.is_finite() || *usd < 0.0)
+            }) {
+                return Err(invalid(&format!(
+                    "budget guard {id} prices must name a model and be finite and non-negative"
+                )));
+            }
+            if guard.poll_interval_secs < MIN_BUDGET_POLL_SECS
+                || guard.poll_interval_secs > MAX_TIMEOUT_MS / 1000
+            {
+                return Err(invalid(&format!(
+                    "budget guard {id} poll_interval_secs must be between 60 and 86400"
+                )));
+            }
+            let usage_url = upstream_uri(&guard.usage_url).map_err(|_| {
+                invalid(&format!(
+                    "budget guard {id} usage_url must be HTTPS (HTTP only for loopback) with no credentials, query or fragment"
+                ))
+            })?;
+            Ok(BudgetGuard {
+                id: guard.id.as_str().into(),
+                credential: guard.credential.as_str().into(),
+                deployments: guard
+                    .deployments
+                    .iter()
+                    .map(|dep| Arc::from(dep.as_str()))
+                    .collect(),
+                usage_url,
+                usage_format: guard.usage_format,
+                internal_budget_usd: guard.internal_budget_usd,
+                external_models: guard.external_models.into_boxed_slice(),
+                prices: guard.prices,
+                poll_interval: Duration::from_secs(guard.poll_interval_secs),
+            })
+        })
+        .collect()
+}
+
 fn invalid(message: &str) -> ConfigError {
     ConfigError::Invalid(message.to_owned())
+}
+
+/// Resolve `[[subscription_guards]]` and require one for every credential an
+/// `owned_subscription` deployment draws on. An owned subscription is a
+/// person's account: it is only served under an explicit, complete ceiling.
+fn resolve_subscription_guards(
+    raw: Vec<RawSubscriptionGuard>,
+    credentials: &HashMap<Arc<str>, ProviderKind>,
+    deployments: &[Deployment],
+) -> Result<HashMap<Arc<str>, SubscriptionGuard>, ConfigError> {
+    let mut guards = HashMap::new();
+    for entry in raw {
+        let positive = |value: Option<u32>| value.filter(|value| *value > 0);
+        let (Some(concurrent), Some(rpm), Some(rph), Some(rpd)) = (
+            positive(entry.concurrent),
+            positive(entry.rpm),
+            positive(entry.rph),
+            positive(entry.rpd),
+        ) else {
+            return Err(invalid(
+                "subscription_guards entries need positive concurrent, rpm, rph and rpd",
+            ));
+        };
+        let Some((credential, _)) = credentials.get_key_value(entry.credential.as_str()) else {
+            return Err(invalid(
+                "subscription_guards entries must name a configured credential",
+            ));
+        };
+        let trip_429s = entry.trip_429s.unwrap_or(DEFAULT_TRIP_429S);
+        if trip_429s == 0 {
+            return Err(invalid(
+                "subscription_guards trip_429s must be positive: a zero would park the account on no signal",
+            ));
+        }
+        let trip_file = match entry.trip_file {
+            Some(path) if path.trim().is_empty() => {
+                return Err(invalid(
+                    "subscription_guards trip_file must be a nonempty path",
+                ));
+            }
+            path => path.map(Arc::from),
+        };
+        let guard = SubscriptionGuard {
+            concurrent,
+            rpm,
+            rph,
+            rpd,
+            trip_429s,
+            trip_file,
+        };
+        if guards.insert(credential.clone(), guard).is_some() {
+            return Err(invalid("subscription_guards must not repeat a credential"));
+        }
+    }
+    for dep in deployments {
+        if dep.billing != Billing::OwnedSubscription {
+            continue;
+        }
+        if dep.credential.is_empty() {
+            return Err(invalid(
+                "owned_subscription deployments need a credential: an anonymous leg has no account to guard",
+            ));
+        }
+        if !guards.contains_key(&dep.credential) {
+            return Err(invalid(
+                "owned_subscription deployments need a subscription_guards entry for their credential",
+            ));
+        }
+    }
+    Ok(guards)
 }
 
 /// Resolve `[[server.key_policies]]` entries into a `client_keys`-aligned
@@ -1249,6 +1862,28 @@ fn resolve_key_policies(
         let models = entry.models.unwrap_or_default();
         let blocked = entry.blocked.unwrap_or_default();
         let free_only = entry.free_only.unwrap_or(false);
+        let billed_allow = entry.billed_allow.unwrap_or_default();
+        let owned_subscription = entry.owned_subscription.unwrap_or(false);
+        // The opt-in only widens a free-only key; on any other key it would
+        // be a no-op that hides a misconfiguration.
+        if owned_subscription && !free_only {
+            return Err(invalid(
+                "server.key_policies owned_subscription requires free_only = true",
+            ));
+        }
+        if !billed_allow.is_empty() && !free_only {
+            return Err(invalid(
+                "server.key_policies billed_allow requires free_only = true",
+            ));
+        }
+        if billed_allow
+            .iter()
+            .any(|id| id.is_empty() || id.contains(['*', '?']))
+        {
+            return Err(invalid(
+                "server.key_policies billed_allow requires nonempty exact model IDs, not globs",
+            ));
+        }
         if models.is_empty() && blocked.is_empty() && !free_only && entry.traffic_class.is_none() {
             return Err(invalid(
                 "server.key_policies entries need a nonempty models or blocked list, free_only, or traffic_class",
@@ -1266,6 +1901,8 @@ fn resolve_key_policies(
                 models: models.into(),
                 blocked: blocked.into(),
                 free_only,
+                billed_allow: billed_allow.into(),
+                owned_subscription,
                 traffic_class: entry.traffic_class,
             })
             .is_some()
@@ -1398,6 +2035,18 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(ms))
 }
 
+/// The endpoint a deployment that omits `base_url` routes to.
+fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
+    match provider.0.as_ref() {
+        provider::OPENAI_RESPONSES => Some("https://api.openai.com/v1"),
+        provider::OPENCODE => Some(provider::OPENCODE_BASE_URL),
+        provider::DEVIN_ACP => Some(provider::DEVIN_ACP_BASE_URL),
+        provider::ACP_AGENT => Some(provider::ACP_AGENT_BASE_URL),
+        provider::AWS_QUICK => Some(provider::AWS_QUICK_BASE_URL),
+        _ => None,
+    }
+}
+
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
     if let Ok(uri) = value.parse::<Uri>() {
         if let (Some(authority), Some(_)) = (uri.authority(), uri.scheme_str()) {
@@ -1458,7 +2107,8 @@ pub fn validate_deployment_header(
     ) || (!anonymous
         && (name == http::header::AUTHORIZATION
             || (provider == provider::ANTHROPIC && name == provider::ANTHROPIC_KEY_HEADER)
-            || (provider == provider::DEEPAI && name == provider::DEEPAI_KEY_HEADER)))
+            || ((provider == provider::DEEPAI || provider == provider::DEEPAI_CODE)
+                && name == provider::DEEPAI_KEY_HEADER)))
     {
         return Err(invalid("forbidden deployment header"));
     }
@@ -1503,6 +2153,140 @@ fn resolve_reference(reference: &str) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn structural_free_leg_ignores_billed_fallback_disabled_and_expired_legs() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let leg = |name: &str, extra: &str| {
+            format!(
+                r#"
+[[models]]
+name = "{name}"
+[[models.deployments]]
+id = "{name}-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "up"
+{extra}
+"#
+            )
+        };
+        let text = [
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+[[credentials]]
+id = "off"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+disabled = true
+[[models]]
+name = "off-cred"
+[[models.deployments]]
+id = "off-leg"
+credential = "off"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "up"
+billing = "free"
+"#
+            .to_owned(),
+            leg("free", "billing = \"free\"").replace(
+                "name = \"free\"",
+                "name = \"free\"\naliases = [\"free-alias\"]",
+            ),
+            leg("billed", "billing = \"billed\""),
+            leg("unmarked", ""),
+            leg("fallback-free", "billing = \"free\"\nfallback = true"),
+            leg(
+                "dated",
+                "billing = \"free\"\nexpires_at = 2030-01-01T00:00:00Z",
+            ),
+            leg("*", "billing = \"free\"")
+                .replace("upstream_model = \"up\"", "upstream_model = \"*\"")
+                .replace("id = \"*-leg\"", "id = \"catch-all\""),
+        ]
+        .concat();
+        let config = RuntimeConfig::parse(&text).unwrap();
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let after = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        for (name, expected) in [
+            ("free", true),
+            ("free-alias", true),
+            ("billed", false),
+            ("unmarked", false),      // a missing billing marker is billed
+            ("fallback-free", false), // a free fallback leg is not own capacity
+            ("off-cred", false),      // credential starts disabled
+            ("dated", true),
+            ("*", false), // the catch-all is never free capacity
+            ("unknown", false),
+        ] {
+            assert_eq!(
+                config.has_structural_free_leg(name, before, |_| false),
+                expected,
+                "{name}"
+            );
+        }
+        assert!(
+            !config.has_structural_free_leg("dated", after, |_| false),
+            "expired"
+        );
+        // An override re-enabling a config-disabled credential counts.
+        assert!(config.has_structural_free_leg("off-cred", before, |id| id == "off"));
+    }
+
+    #[test]
+    fn structural_offered_leg_counts_owned_legs_only_when_opted_in() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "sub"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[subscription_guards]]
+credential = "sub"
+concurrent = 1
+rpm = 2
+rph = 3
+rpd = 4
+
+[[models]]
+name = "owned-only"
+[[models.deployments]]
+id = "sub-leg"
+credential = "sub"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "up"
+billing = "owned_subscription"
+
+[[models]]
+name = "billed-only"
+[[models.deployments]]
+id = "billed-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "up"
+billing = "billed"
+"#;
+        let config = RuntimeConfig::parse(text).unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        // An owned leg is not free capacity...
+        assert!(!config.has_structural_offered_leg("owned-only", now, |_| false, false));
+        // ...but it is offered once the request opted into the subscription.
+        assert!(config.has_structural_offered_leg("owned-only", now, |_| false, true));
+        // The opt-in never makes billed capacity free.
+        assert!(!config.has_structural_offered_leg("billed-only", now, |_| false, true));
+        assert!(!config.has_structural_offered_leg("unknown", now, |_| false, true));
+    }
+
     use super::*;
 
     #[test]
@@ -1521,6 +2305,9 @@ mod tests {
             validate_deployment_header("x-api-key", "value", false, provider::ANTHROPIC).is_err()
         );
         assert!(validate_deployment_header("Api-Key", "value", false, provider::DEEPAI).is_err());
+        assert!(
+            validate_deployment_header("Api-Key", "value", false, provider::DEEPAI_CODE).is_err()
+        );
         assert!(validate_deployment_header(
             "authorization",
             "value",
@@ -1625,10 +2412,12 @@ mod tests {
         );
 
         for (name, value) in [
+            ("EXPLABS_API_KEY", "example-explabs-key"),
             ("PACKET_API_KEY", "example-packet-key"),
             ("NVIDIA_API_KEY", "example-nvidia-key"),
-            ("OPENCODE_ZEN_API_KEY", "example-zen-key"),
+            ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
+            ("OPENROUTER_API_KEY", "example-openrouter-key"),
         ] {
             std::env::set_var(name, value);
         }
@@ -1636,45 +2425,119 @@ mod tests {
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let expected = [
+            "explabs-gpt-6-luna",
+            "explabs-deepseek-v4.1-flash",
+            "packet-deepseek-v4.1-flash",
+            "packet-minimax-m3.1-flash",
+            "packet-qwen2.5-1.5b-instruct",
+            "opencode-big-pickle",
+            "opencode-seaglass-alpha-free",
+            "opencode-iceman-free",
+            "opencode-deepseek-v4.1-flash-free",
+            "opencode-beam-free",
+            "opencode-flint-40b-free",
+            "opencode-hy4-flash-free",
+            "opencode-mimo-v2.6-flash-free",
+            "opencode-nemotron-3.5-lightning-free",
+            "opencode-nemotron-3.5-super-vl-free",
+            "nvidia-kimi-k3.1-pro",
+            "nvidia-mistral-large-4",
+            "nvidia-nemotron-3.5-bolt-e4b",
+            "nvidia-minimax-m3.1-flash",
+            "nvidia-nemotron-3.5-super-vl",
+            "nvidia-step-5-preview",
+            "nvidia-glm-5.3-flash",
+            "nvidia-nemotron-3.5-lightning",
+            "nvidia-laguna-xs-2.1",
+            "nvidia-nemotron-3-ultra",
+            "nvidia-nemotron-3-nano-omni",
+            "freemodel-gpt-6.2-astra",
+            "freemodel-gpt-6-luna",
+            "freemodel-grok-4.6",
+            "freemodel-grok-4.7",
+            "freemodel-claude-haiku-5.5",
+            "freemodel-glm-5.3-flash",
+            "freemodel-qwen3.8-omni-flash",
+            "freemodel-deepseek-v4.1-flash-1017",
+            "openrouter-ernie-5.5-flash-preview",
+            "openrouter-lfm-3-1.7b",
+            "openrouter-particle-1",
+            "openrouter-flint-v1.0",
+            "openrouter-nemotron-3.5-super-vl",
+            "openrouter-nemotron-3.5-lightning",
+            "openrouter-nemotron-3-ultra",
+            "openrouter-nemotron-3-nano-omni",
+            "openrouter-gemma-4-26b-a4b-it",
+            "openrouter-gemma-4-31b-it",
+            "openrouter-free-router",
+        ];
+        assert_eq!(parsed.deployments.len(), expected.len());
         let mut seen = HashSet::new();
         for dep in parsed.deployments.iter() {
             seen.insert(dep.id.to_string());
+            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
-                "packet-deepseek-v4.1-flash" | "packet-minimax-m3.1-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_465_599)), "{}", dep.id)
+                "packet-deepseek-v4.1-flash"
+                | "packet-minimax-m3.1-flash"
+                | "packet-qwen2.5-1.5b-instruct" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
                 }
-                "zen-hy4-flash" => assert_eq!(dep.expires_at, Some(expiry(1_796_083_199))),
-                "zen-deepseek-v4.1-flash" => assert_eq!(dep.expires_at, None, "{}", dep.id),
-                "opencode-big-pickle" => {
+                // Parked 2026-12-01: the build.nvidia.com pages for these two
+                // lost their Free Endpoint marker, so they are kept but
+                // expired rather than silently serving billable traffic.
+                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_083_200)), "{}", dep.id)
+                }
+                id if id.starts_with("opencode-") => {
                     assert_eq!(dep.expires_at, None, "{}", dep.id);
                     assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);
                     assert!(dep.credential.is_empty());
                     assert_eq!(dep.base_url.to_string(), provider::OPENCODE_BASE_URL);
-                    assert_eq!(dep.billing, Billing::Free);
-                    assert_eq!(dep.max_context, None);
+                    if dep.id.as_ref() == "opencode-big-pickle" {
+                        assert_eq!(dep.max_context, Some(200_000));
+                    }
                 }
-                "nvidia-gemma-4-31b" => {
-                    assert_eq!(dep.expires_at, None);
-                    assert_eq!(dep.quota.rpm, Some(20));
-                }
-                "freemodel-claude-fable-5" => {
-                    assert_eq!(dep.expires_at, None);
-                    assert_eq!(dep.quota.rpm, Some(10));
-                    assert_eq!(dep.base_url.to_string(), "https://freemodel.in/v1");
-                }
-                _ => {}
+                // The account's 3-parallel cap lives on the credential, shared
+                // by every freemodel leg, not on each deployment.
+                id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, None),
+                _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
             }
         }
-        for id in [
-            "packet-deepseek-v4.1-flash",
-            "packet-minimax-m3.1-flash",
-            "nvidia-gemma-4-31b",
-            "zen-hy4-flash",
-            "zen-deepseek-v4.1-flash",
-            "opencode-big-pickle",
-            "freemodel-claude-fable-5",
-        ] {
+        for id in expected {
             assert!(seen.contains(id), "example config is missing {id}");
+        }
+        assert_eq!(
+            parsed.credential_quotas["freemodel-key"].concurrent,
+            Some(3)
+        );
+        assert_eq!(parsed.shared_quotas["freemodel-free"].rpm, Some(30));
+        assert_eq!(parsed.shared_quotas["freemodel-free"].tpm, Some(400_000));
+        assert_eq!(
+            parsed.shared_quotas["freemodel-free"].fixed[0].max,
+            1_000_000
+        );
+        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
+        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
+        for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
+            assert!(
+                parsed.model_names.contains_key(name),
+                "legacy request name {name} must stay routable"
+            );
+        }
+        let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
+        assert_eq!(deepseek.deployments.len(), 2);
+        for (id, upstream) in [
+            ("explabs-gpt-6-luna", "gpt-6-luna:free"),
+            ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+        ] {
+            let dep = parsed
+                .deployments
+                .iter()
+                .find(|dep| dep.id.as_ref() == id)
+                .unwrap();
+            assert_eq!(dep.upstream_model.as_ref(), upstream);
         }
     }
 
@@ -1833,11 +2696,16 @@ mod tests {
 
     #[test]
     fn credential_quotas_are_shared_limits_that_must_be_positive() {
-        RuntimeConfig::parse(&config(&format!(
-            "{REQUIRED}\nquota = {{ rpm = 20, rpd = 50 }}"
+        let parsed = RuntimeConfig::parse(&config(&format!(
+            "{REQUIRED}\nquota = {{ rpm = 20, rpd = 50, concurrent = 3 }}"
         )))
         .expect("credential quota");
-        for quota in ["rpm = 0", "concurrent = 2"] {
+        assert_eq!(
+            parsed.credential_quotas["oauth"].concurrent,
+            Some(3),
+            "a credential's concurrency cap parses"
+        );
+        for quota in ["rpm = 0", "concurrent = 0"] {
             let err = RuntimeConfig::parse(&config(&format!("{REQUIRED}\nquota = {{ {quota} }}")))
                 .err()
                 .expect(quota);
@@ -2344,6 +3212,7 @@ strip_request_fields = {fields}
         assert!(RuntimeConfig::parse(&base("anthropic", r#"["temperature", "seed"]"#)).is_err());
         assert!(RuntimeConfig::parse(&base("xai", r#"["temperature"]"#)).is_err());
         assert!(RuntimeConfig::parse(&base("openai", r#"["seed", "temperature"]"#)).is_ok());
+        assert!(RuntimeConfig::parse(&base("deepai_code", r#"["seed", "temperature"]"#)).is_ok());
     }
 
     #[test]
@@ -2658,6 +3527,16 @@ upstream_model = "upstream"
         );
         assert!(RuntimeConfig::parse(&acp_config("auth_method = \"\"")).is_err());
         assert_eq!(
+            loaded.acp_agents["agent"].model_selection,
+            llmux_types::AcpModelSelection::TopLevel
+        );
+        let kiro = RuntimeConfig::parse(&acp_config("model_selection = \"kiro_v3\"")).unwrap();
+        assert_eq!(
+            kiro.acp_agents["agent"].model_selection,
+            llmux_types::AcpModelSelection::KiroV3
+        );
+        assert!(RuntimeConfig::parse(&acp_config("model_selection = \"guess\"")).is_err());
+        assert_eq!(
             loaded.deployments[0].provider.0.as_ref(),
             provider::ACP_AGENT
         );
@@ -2733,5 +3612,128 @@ upstream_model = "upstream"
         .map(|_| ())
         .unwrap_err();
         assert!(!err.to_string().contains("LLMUX_CONFIG_MISSING_ACP_SECRET"));
+    }
+
+    fn budget_guard_config(guard: &str) -> String {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_BUDGET_TEST_SECRET", "test-secret"));
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_BUDGET_TEST_SECRET"]
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_BUDGET_TEST_SECRET"
+[[credentials]]
+id = "oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "https://example.com/token"
+client_id = "client"
+refresh_token = "env:LLMUX_CONFIG_BUDGET_TEST_SECRET"
+[[models]]
+name = "model"
+[[models.deployments]]
+id = "morph-leg"
+credential = "morph"
+base_url = "https://example.com/v1"
+upstream_model = "upstream"
+[[models.deployments]]
+id = "relay-leg"
+credential = "oauth"
+base_url = "https://example.com/v1"
+upstream_model = "upstream"
+{guard}
+"#
+        )
+    }
+
+    const GUARD: &str = r#"[[budget_guards]]
+id = "morph-internal"
+credential = "morph"
+deployments = ["relay-leg"]
+usage_url = "https://api.example.com/api/v1/account/usage"
+internal_budget_usd = 10.0
+external_models = ["DeepSeek V4.1 Flash"]
+[budget_guards.prices]
+"Kimi K3.1 Pro" = { input = 2.5, cached_input = 0.29, output = 14.0 }"#;
+
+    #[test]
+    fn budget_guard_parses_with_defaults() {
+        let parsed = RuntimeConfig::parse(&budget_guard_config(GUARD)).unwrap();
+        let [guard] = &*parsed.budget_guards else {
+            panic!("expected one guard")
+        };
+        assert_eq!(guard.id.as_ref(), "morph-internal");
+        assert_eq!(guard.credential.as_ref(), "morph");
+        assert_eq!(&*guard.deployments, [Arc::from("relay-leg")]);
+        assert_eq!(guard.usage_format, UsageFormat::Morph);
+        assert_eq!(guard.internal_budget_usd, 10.0);
+        assert_eq!(&*guard.external_models, ["DeepSeek V4.1 Flash".to_owned()]);
+        assert_eq!(
+            guard.prices["Kimi K3.1 Pro"],
+            ModelPrice {
+                input: 2.5,
+                cached_input: 0.29,
+                output: 14.0
+            }
+        );
+        assert_eq!(guard.poll_interval, Duration::from_secs(600));
+        assert!(RuntimeConfig::parse(&budget_guard_config(""))
+            .unwrap()
+            .budget_guards
+            .is_empty());
+    }
+
+    #[test]
+    fn budget_guard_rejects_unsafe_or_unknown_inputs() {
+        for (from, to) in [
+            (
+                "credential = \"morph\"\ndeployments",
+                "credential = \"oauth\"\ndeployments",
+            ),
+            (
+                "credential = \"morph\"\ndeployments",
+                "credential = \"missing\"\ndeployments",
+            ),
+            ("[\"relay-leg\"]", "[\"no-such-leg\"]"),
+            ("[\"relay-leg\"]", "[\"relay-leg\", \"relay-leg\"]"),
+            ("internal_budget_usd = 10.0", "internal_budget_usd = 0.0"),
+            ("internal_budget_usd = 10.0", "internal_budget_usd = nan"),
+            ("internal_budget_usd = 10.0", "internal_budget_usd = inf"),
+            ("output = 14.0", "output = -1.0"),
+            ("\"Kimi K3.1 Pro\" =", "\"\" ="),
+            ("[\"DeepSeek V4.1 Flash\"]", "[\"\"]"),
+            (
+                "external_models",
+                "poll_interval_secs = 59\nexternal_models",
+            ),
+            (
+                "external_models",
+                "poll_interval_secs = 86401\nexternal_models",
+            ),
+            ("https://api.example.com", "http://api.example.com"),
+            ("account/usage\"", "account/usage?start=x\""),
+            ("id = \"morph-internal\"", "id = \"\""),
+            (
+                "external_models",
+                "usage_format = \"other\"\nexternal_models",
+            ),
+            ("external_models", "unknown_field = 1\nexternal_models"),
+        ] {
+            let input = budget_guard_config(&GUARD.replace(from, to));
+            assert_ne!(
+                input,
+                budget_guard_config(GUARD),
+                "fixture did not change: {from}"
+            );
+            assert!(RuntimeConfig::parse(&input).is_err(), "accepted {to}");
+        }
+        let duplicate = budget_guard_config(&format!("{GUARD}\n{GUARD}"));
+        assert!(RuntimeConfig::parse(&duplicate).is_err());
+        let loopback = GUARD.replace("https://api.example.com", "http://127.0.0.1:9");
+        assert!(RuntimeConfig::parse(&budget_guard_config(&loopback)).is_ok());
     }
 }

@@ -1,0 +1,602 @@
+//! Conservative model identity comparison between a canonical model name and a
+//! deployment's `upstream_model`.
+//!
+//! Both names are normalized (ASCII case, `/` namespace, `:` tag, and
+//! `-`/`_`/`.` separators), then split into three kinds of evidence:
+//!
+//! - the numeric version run (every component, trailing `.0` ignored),
+//! - identity tokens (family, SKU, vendor, and packaging words), and
+//! - snapshot tokens (valid compact or split release dates), and
+//! - ignored tokens: the serving-variant allowlist [`SERVING_VARIANTS`],
+//!   other all-digit release metadata, `v<N>` revision tags after the version
+//!   run, and the `free` pricing tag.
+//!
+//! The names conflict when any version component or release-date snapshot
+//! differs or appears on only one side, when each side has
+//! an identity token the other lacks (`scout` vs `maverick`, `deepseek` vs
+//! `qwen`), or when a token from [`SKU_TOKENS`] appears on only one side
+//! (`flash` vs `flash-vision`, `codex` vs `codex-max`). An unknown token on
+//! only one side, such as a vendor prefix (`runcrate-`, `deepseek-ai`) or a
+//! packaging word (`preview`, `instruct`, `fp8`), is not explicit evidence of
+//! another model and is accepted.
+//!
+//! A name without a version token yields no comparable evidence (opaque or
+//! incomplete) and is not judged, except that differing Claude tier tokens
+//! always conflict.
+
+use std::collections::BTreeSet;
+
+/// Trailing serving variants that may differ between canonical and upstream
+/// names of the same model. Nothing else is ignored.
+pub const SERVING_VARIANTS: [&str; 5] = ["low", "high", "thinking", "fast", "ultrafast"];
+
+/// Words that name a distinct model tier, size, modality, or line. One of
+/// these on only one side is an explicit SKU mismatch.
+pub const SKU_TOKENS: [&str; 32] = [
+    "haiku",
+    "sonnet",
+    "opus",
+    "fable",
+    "scout",
+    "maverick",
+    "behemoth",
+    "pro",
+    "flash",
+    "lite",
+    "mini",
+    "nano",
+    "max",
+    "plus",
+    "ultra",
+    "medium",
+    "small",
+    "large",
+    "tiny",
+    "micro",
+    "air",
+    "vision",
+    "vl",
+    "omni",
+    "audio",
+    "image",
+    "coder",
+    "codex",
+    "embed",
+    "embedding",
+    "reasoner",
+    "nemotron",
+];
+
+const CLAUDE_TIERS: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
+
+/// Packaging words that change what a name offers without changing its model
+/// line. An explicit upgrade pair never carries one on either side.
+const PACKAGING_TOKENS: [&str; 10] = [
+    "preview",
+    "instruct",
+    "fp8",
+    "turbo",
+    "versatile",
+    "beta",
+    "alpha",
+    "rc",
+    "latest",
+    "experimental",
+];
+
+/// Why two names cannot be the same model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityConflict {
+    Version,
+    Family,
+}
+
+impl IdentityConflict {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Version => "different numeric model versions",
+            Self::Family => "different model families or SKUs",
+        }
+    }
+}
+
+/// Returns the explicit conflict between `canonical` and `upstream`, or `None`
+/// when they agree or either name is too opaque to compare.
+pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<IdentityConflict> {
+    let canonical = normalized_tokens(canonical);
+    let upstream = normalized_tokens(upstream);
+    if claude_tier_conflict(&canonical, &upstream) {
+        return Some(IdentityConflict::Family);
+    }
+    let canonical = parse(&canonical)?;
+    let upstream = parse(&upstream)?;
+    if canonical.version != upstream.version || canonical.snapshots != upstream.snapshots {
+        return Some(IdentityConflict::Version);
+    }
+    family_conflict(&canonical, &upstream).then_some(IdentityConflict::Family)
+}
+
+/// Family evidence lives before the version run and is compared per position:
+/// a vendor prefix on one side (`nvidia-`) does not conflict with post-version
+/// packaging tokens (`-1t-a52b`) on the other.
+fn family_conflict(canonical: &Identity, upstream: &Identity) -> bool {
+    let family_both_differ = has_excess(&canonical.family, &upstream.family)
+        && has_excess(&upstream.family, &canonical.family);
+    let post_both_differ =
+        has_excess(&canonical.post, &upstream.post) && has_excess(&upstream.post, &canonical.post);
+    let canonical_tokens: BTreeSet<&String> = canonical.family.union(&canonical.post).collect();
+    let upstream_tokens: BTreeSet<&String> = upstream.family.union(&upstream.post).collect();
+    let one_sided_sku = canonical_tokens
+        .difference(&upstream_tokens)
+        .chain(upstream_tokens.difference(&canonical_tokens))
+        .any(|token| SKU_TOKENS.contains(&token.as_str()));
+    family_both_differ || post_both_differ || one_sided_sku
+}
+
+/// Why an explicit lower→higher version substitution cannot be configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeSubstitutionConflict {
+    NotStrictUpgrade,
+    Family,
+    Snapshot,
+    ClaudeTier,
+    ServingVariant,
+    Packaging,
+    AmbiguousShape,
+}
+
+impl UpgradeSubstitutionConflict {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotStrictUpgrade => "supply is not a strictly higher version of the request",
+            Self::Family => "different model families or SKUs",
+            Self::Snapshot => "date snapshot selectors are never substituted",
+            Self::ClaudeTier => "Claude tier substitutions are not approved",
+            Self::ServingVariant => "serving variants are not upgrade substitutions",
+            Self::Packaging => "packaging tokens are not upgrade substitutions",
+            Self::AmbiguousShape => "model shape is not an exact same-line version upgrade",
+        }
+    }
+}
+
+/// Returns why `supply` may not explicitly serve requests for `request`, or
+/// `None` for one narrow shape: the same model line, same two-part version
+/// shape, no snapshot or serving variant, and a strictly higher version. This
+/// deliberately does not infer quality or compatibility from ordering; it only
+/// validates an operator-approved pair.
+pub fn upgrade_substitution_conflict(
+    request: &str,
+    supply: &str,
+) -> Option<UpgradeSubstitutionConflict> {
+    if request == supply
+        || request.contains('/')
+        || request.contains(':')
+        || supply.contains('/')
+        || supply.contains(':')
+    {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    let request_tokens = normalized_tokens(request);
+    let supply_tokens = normalized_tokens(supply);
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| SERVING_VARIANTS.contains(&token.as_str()))
+    {
+        return Some(UpgradeSubstitutionConflict::ServingVariant);
+    }
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| CLAUDE_TIERS.contains(&token.as_str()))
+    {
+        return Some(UpgradeSubstitutionConflict::ClaudeTier);
+    }
+    if request_tokens
+        .iter()
+        .chain(&supply_tokens)
+        .any(|token| is_packaging_token(token))
+    {
+        return Some(UpgradeSubstitutionConflict::Packaging);
+    }
+    let (Some(request_identity), Some(supply_identity)) =
+        (parse(&request_tokens), parse(&supply_tokens))
+    else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    if !request_identity.snapshots.is_empty() || !supply_identity.snapshots.is_empty() {
+        return Some(UpgradeSubstitutionConflict::Snapshot);
+    }
+    if request_identity.family != supply_identity.family
+        || request_identity.post != supply_identity.post
+    {
+        return Some(UpgradeSubstitutionConflict::Family);
+    }
+    if request_tokens.len() != supply_tokens.len() {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    let Some((version_start, request_version)) = two_part_version(&request_tokens) else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    let Some((supply_start, supply_version)) = two_part_version(&supply_tokens) else {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    };
+    if version_start != supply_start {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    if version_prefix(&request_tokens[version_start])
+        != version_prefix(&supply_tokens[version_start])
+    {
+        return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+    }
+    // Exact same token shape outside the two version components, and no extra
+    // all-digit token at any length: `-128` or `-12345` is ambiguity, not
+    // release metadata, in this strict lane.
+    for (index, token) in request_tokens.iter().enumerate() {
+        if index == version_start || index == version_start + 1 {
+            continue;
+        }
+        if *token != supply_tokens[index]
+            || token.bytes().all(|byte| byte.is_ascii_digit())
+            || supply_tokens[index]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+        {
+            return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+        }
+    }
+    if supply_version <= request_version {
+        return Some(UpgradeSubstitutionConflict::NotStrictUpgrade);
+    }
+    None
+}
+
+/// Packaging word, including one attached to the version (`beta1`, `rc2`),
+/// which marks a different offering even inside one model line.
+fn is_packaging_token(token: &str) -> bool {
+    PACKAGING_TOKENS.iter().any(|packaging| {
+        token == *packaging
+            || (token.starts_with(packaging)
+                && token[packaging.len()..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// The alphabetic marker of a version token (`v4` -> `v`); empty for a bare
+/// number. Two paired names must carry the same marker, so `v1.2` never pairs
+/// with `k1.3`.
+fn version_prefix(token: &str) -> &str {
+    version_start(token)
+        .map(|(prefix, _)| prefix)
+        .unwrap_or_default()
+}
+
+/// The raw two-part numeric version run of an upgrade pair, read from the
+/// tokens rather than the identity-normalized version: `1.0` keeps its zero
+/// minor, and `v4.1` keeps its prefixed major. Exactly two components are
+/// accepted, and the component after them must not be numeric.
+fn two_part_version(tokens: &[String]) -> Option<(usize, (u64, u64))> {
+    let start = tokens
+        .iter()
+        .position(|token| version_start(token).is_some())?;
+    let (_, major) = version_start(&tokens[start])?;
+    let minor = tokens.get(start + 1)?;
+    if minor.is_empty() || minor.len() > 2 || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if tokens
+        .get(start + 2)
+        .is_some_and(|next| next.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((start, (major, minor.parse().ok()?)))
+}
+
+/// Returns the canonical spelling a deployment leg belongs to when the only
+/// identity difference is the release-date snapshot. An undated canonical
+/// (`deepseek-v4.1-flash`) retargets a dated upstream to its dated canonical
+/// (`deepseek-v4.1-flash-1017`), and a dated canonical retargets an undated
+/// upstream to the undated one. A trailing serving variant stays last
+/// (`deepseek-v4.1-flash-1017-fast` / `deepseek-v4.1-flash-fast`).
+///
+/// A different version, family, or SKU, two different snapshots, or a snapshot
+/// this name cannot express is not retargeted: that leg stays where it is so
+/// configuration validation reports the real mismatch instead of the importer
+/// inventing a model or mixing `1017` with `0731`.
+pub fn snapshot_retarget(canonical: &str, upstream: &str) -> Option<String> {
+    let canonical_tokens = normalized_tokens(canonical);
+    let upstream_tokens = normalized_tokens(upstream);
+    if claude_tier_conflict(&canonical_tokens, &upstream_tokens) {
+        return None;
+    }
+    let canonical_identity = parse(&canonical_tokens)?;
+    let upstream_identity = parse(&upstream_tokens)?;
+    if canonical_identity.version != upstream_identity.version
+        || family_conflict(&canonical_identity, &upstream_identity)
+    {
+        return None;
+    }
+    match (
+        canonical_identity.snapshots.len(),
+        upstream_identity.snapshots.len(),
+    ) {
+        // Undated canonical, dated upstream: name the dated canonical.
+        (0, 1) => {
+            let snapshot = upstream_identity.snapshots.iter().next()?;
+            Some(with_snapshot(canonical, snapshot))
+        }
+        // Dated canonical, undated upstream: the undated supply keeps its own
+        // canonical rather than claiming a snapshot it does not serve.
+        (1, 0) => {
+            let snapshot = canonical_identity.snapshots.iter().next()?;
+            without_snapshot(canonical, snapshot)
+        }
+        _ => None,
+    }
+}
+
+/// Split a `:tag` off the final name component. Identity parsing ignores the
+/// tag, so a snapshot must be inserted into the untagged name and the tag
+/// reattached: `deepseek-v4.1-flash:free` → `deepseek-v4.1-flash-1017:free`.
+fn split_tag(canonical: &str) -> (&str, &str) {
+    match canonical.rsplit_once(':') {
+        Some((base, tag)) => (base, tag),
+        None => (canonical, ""),
+    }
+}
+
+fn join_tag(base: String, tag: &str) -> String {
+    if tag.is_empty() {
+        base
+    } else {
+        format!("{base}:{tag}")
+    }
+}
+
+/// Append the snapshot before a trailing serving variant so the speed grade
+/// survives. `deepseek-v4.1-flash-fast` → `deepseek-v4.1-flash-1017-fast`.
+fn with_snapshot(canonical: &str, snapshot: &str) -> String {
+    let (name, tag) = split_tag(canonical);
+    for variant in SERVING_VARIANTS {
+        if let Some(base) = name.strip_suffix(&format!("-{variant}")) {
+            return join_tag(format!("{base}-{snapshot}-{variant}"), tag);
+        }
+    }
+    join_tag(format!("{name}-{snapshot}"), tag)
+}
+
+/// Drop a trailing `-<snapshot>` selector, keeping a serving variant last:
+/// `deepseek-v4.1-flash-1017-fast` → `deepseek-v4.1-flash-fast`. A selector
+/// this name cannot drop whole (no token boundary) yields `None`.
+fn without_snapshot(canonical: &str, snapshot: &str) -> Option<String> {
+    let (name, tag) = split_tag(canonical);
+    let (base, tail) = name.rsplit_once(&format!("-{snapshot}"))?;
+    let keep_tail = tail.is_empty()
+        || tail
+            .strip_prefix('-')
+            .is_some_and(|variant| SERVING_VARIANTS.contains(&variant));
+    keep_tail.then(|| join_tag(format!("{base}{tail}"), tag))
+}
+
+fn has_excess(own: &BTreeSet<String>, other: &BTreeSet<String>) -> bool {
+    own.iter().any(|token| !other.contains(token))
+}
+
+struct Identity {
+    version: Vec<u64>,
+    snapshots: BTreeSet<String>,
+    family: BTreeSet<String>,
+    post: BTreeSet<String>,
+}
+
+fn normalized_tokens(raw: &str) -> Vec<String> {
+    let leaf = raw.trim().rsplit('/').next().unwrap_or_default();
+    let leaf = leaf.split(':').next().unwrap_or_default();
+    leaf.split(['-', '_', '.'])
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn parse(tokens: &[String]) -> Option<Identity> {
+    let start = tokens
+        .iter()
+        .position(|token| version_start(token).is_some())?;
+    let (prefix, major) = version_start(&tokens[start])?;
+    let mut version = vec![major];
+    let mut end = start + 1;
+    while end < tokens.len() && version_component(&tokens[end]) && !split_date_at(tokens, end) {
+        version.push(tokens[end].parse().ok()?);
+        end += 1;
+    }
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
+    let mut family: BTreeSet<String> = tokens[..start]
+        .iter()
+        .filter(|token| !is_ignored(token))
+        .cloned()
+        .collect();
+    if !matches!(prefix, "" | "v" | "m" | "k") {
+        family.insert(prefix.to_owned());
+    }
+    let post: BTreeSet<String> = tokens[end..]
+        .iter()
+        .filter(|token| !is_ignored(token) && !is_revision_tag(token))
+        .cloned()
+        .collect();
+    let snapshots = snapshot_tokens(&tokens[end..]);
+    Some(Identity {
+        version,
+        snapshots,
+        family,
+        post,
+    })
+}
+
+/// A token that opens a version run: a bare 1–2 digit number (`4`) or an
+/// alphabetic prefix followed by exactly one digit (`v4`, `r1`, `qwen3`).
+fn version_start(token: &str) -> Option<(&str, u64)> {
+    if version_component(token) {
+        return token.parse().ok().map(|value| ("", value));
+    }
+    let digits = token.bytes().rev().take_while(u8::is_ascii_digit).count();
+    if digits != 1 || digits == token.len() {
+        return None;
+    }
+    let (prefix, digit) = token.split_at(token.len() - 1);
+    if !prefix.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    digit.parse().ok().map(|value| (prefix, value))
+}
+
+fn version_component(token: &str) -> bool {
+    (1..=2).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `MM-DD` release date at `index` that ends the numeric run, e.g. the
+/// `05-28` in `deepseek-r1-05-28`. Trailing `0` components after the day do
+/// not change the answer, matching the version's trailing-zero rule.
+fn split_date_at(tokens: &[String], index: usize) -> bool {
+    let (Some(month), Some(day)) = (tokens.get(index), tokens.get(index + 1)) else {
+        return false;
+    };
+    let terminates = tokens[(index + 2).min(tokens.len())..]
+        .iter()
+        .take_while(|next| version_component(next))
+        .all(|next| next.bytes().all(|byte| byte == b'0'));
+    terminates
+        && month.len() == 2
+        && day.len() == 2
+        && month.parse::<u64>().is_ok_and(|m| (1..=12).contains(&m))
+        && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+/// Exact release-date snapshot selectors after the version run. Compact MMDD
+/// spellings (`1017`, `0528`) and split `MM-DD` spellings carry the same
+/// evidence, so `r1-05-28` and `r1-0528` compare equal. Eight-digit revision
+/// pins (`20251001`) and other numeric tokens remain release metadata: an
+/// undated canonical alias may map to its dated upstream revision, while the
+/// MMDD selectors distinguish buyer-facing SKUs (`1017` vs `1028`/`0731`).
+fn snapshot_tokens(tokens: &[String]) -> BTreeSet<String> {
+    let mut snapshots = BTreeSet::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        // A full split date (`2025-04-14`) is a revision pin, not an `MM-DD`
+        // selector: consume the whole group so its month/day are not read as a
+        // standalone selector against a compact `YYYYMMDD` spelling.
+        if full_date_year(token)
+            && index + 2 < tokens.len()
+            && valid_month_day(&tokens[index + 1], &tokens[index + 2])
+        {
+            index += 3;
+            continue;
+        }
+        if compact_snapshot(token) {
+            snapshots.insert(token.clone());
+            index += 1;
+            continue;
+        }
+        if index + 1 < tokens.len() && valid_month_day(token, &tokens[index + 1]) {
+            snapshots.insert(format!("{}{}", token, tokens[index + 1]));
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    snapshots
+}
+
+/// A four-digit `YYYY` year token that opens a full split date.
+fn full_date_year(token: &str) -> bool {
+    token.len() == 4
+        && token.bytes().all(|byte| byte.is_ascii_digit())
+        && (token.starts_with("19") || token.starts_with("20"))
+}
+
+fn compact_snapshot(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if !bytes.iter().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    bytes.len() == 4 && valid_month_day_bytes(bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+fn valid_month_day_bytes(month_tens: u8, month_ones: u8, day_tens: u8, day_ones: u8) -> bool {
+    let month = (month_tens - b'0') * 10 + (month_ones - b'0');
+    let day = (day_tens - b'0') * 10 + (day_ones - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn valid_month_day(month: &str, day: &str) -> bool {
+    month.len() == 2
+        && day.len() == 2
+        && month.bytes().all(|byte| byte.is_ascii_digit())
+        && day.bytes().all(|byte| byte.is_ascii_digit())
+        && month.parse::<u64>().is_ok_and(|m| (1..=12).contains(&m))
+        && day.parse::<u64>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+/// Serving variants, the `free` pricing tag, and all-digit release metadata
+/// outside the version run.
+fn is_ignored(token: &str) -> bool {
+    SERVING_VARIANTS.contains(&token)
+        || token == "free"
+        || token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `v<N>` revision tag; ignored only after the version run. Before the
+/// version it stays identity evidence (`acme-v10-4.1` vs `acme-v11-4.1`).
+fn is_revision_tag(token: &str) -> bool {
+    token
+        .strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn claude_tier(tokens: &[String]) -> Option<&str> {
+    if !tokens.iter().any(|token| token == "claude") {
+        return None;
+    }
+    tokens
+        .iter()
+        .map(String::as_str)
+        .find(|token| CLAUDE_TIERS.contains(token))
+}
+
+fn claude_tier_conflict(canonical: &[String], upstream: &[String]) -> bool {
+    matches!(
+        (claude_tier(canonical), claude_tier(upstream)),
+        (Some(a), Some(b)) if a != b
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_reasons_are_distinct() {
+        assert_ne!(
+            IdentityConflict::Version.reason(),
+            IdentityConflict::Family.reason()
+        );
+    }
+
+    #[test]
+    fn pure_function_matches_config_boundary_cases() {
+        assert_eq!(model_identity_conflict("4-1-flash", "4.1-flash"), None);
+        assert_eq!(
+            model_identity_conflict("4-5", "4.6"),
+            Some(IdentityConflict::Version)
+        );
+        assert_eq!(
+            model_identity_conflict("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+            Some(IdentityConflict::Family)
+        );
+        assert_eq!(model_identity_conflict("big-pickle", "big-pickle"), None);
+    }
+}

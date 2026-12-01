@@ -210,7 +210,7 @@ fn dropped_billed_leg_never_consumes_a_context_override() {
 #[test]
 fn free_xplabs_leg_in_a_billed_combo_survives() {
     let (actual, warnings) = routes(&fixture(
-        "claude-haiku-5.5",
+        "xplabs-mixed",
         json!([
             "experlabs/deepseek-v4.1-flash",
             "experlabs/claude-haiku-5.5"

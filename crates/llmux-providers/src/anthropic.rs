@@ -587,7 +587,12 @@ impl ProviderAdapter for Anthropic {
             }
             StatusCode::REQUEST_TIMEOUT => return Err(UpstreamError::Timeout),
             s if s.is_client_error() => return Err(client_error(s, collect(body).await?, convert)),
-            s if s.is_server_error() => return Err(UpstreamError::Server { status: s }),
+            s if s.is_server_error() => {
+                return Err(UpstreamError::Server {
+                    status: s,
+                    body: Bytes::new(),
+                })
+            }
             s if !s.is_success() => return Err(bad_gateway()),
             _ => {}
         }
@@ -1186,6 +1191,7 @@ mod tests {
             client_key: None,
             image_count: 0,
             free_only: false,
+            owned_subscription: false,
         };
         dep.headers
             .insert("x-deployment", HeaderValue::from_static("static-value"));
@@ -1320,6 +1326,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             let request = a
                 .build_request(&req, &dep, &AuthMaterial::None)
@@ -1410,6 +1417,7 @@ mod tests {
                 client_key: None,
                 image_count: 0,
                 free_only: false,
+                owned_subscription: false,
             };
             let request = a
                 .build_request(&req, &dep, &AuthMaterial::None)

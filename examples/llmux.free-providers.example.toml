@@ -5,14 +5,21 @@
 # offer's evidence, limits and data-retention caveats.
 #
 # They live here rather than in llmux.example.toml because the loader resolves
-# every credential at startup, so the main sample would demand all four keys
-# below before llama-70b could serve.
+# every credential at startup, so the main sample would demand all five keys
+# below before llama-70b could serve. OpenCode's free pool uses its documented
+# keyless OpenCode-client lane instead of an operator key.
 #
-# Required environment: LLMUX_CLIENT_KEY, PACKET_API_KEY, NVIDIA_API_KEY,
-# OPENCODE_ZEN_API_KEY, FREEMODEL_API_KEY.
+# Required environment: LLMUX_CLIENT_KEY, EXPLABS_API_KEY, PACKET_API_KEY,
+# NVIDIA_API_KEY, FREEMODEL_API_KEY, OPENROUTER_API_KEY.
 
 [server]
 client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "explabs-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:EXPLABS_API_KEY"
 
 [[credentials]]
 id = "packet-key"
@@ -26,47 +33,109 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:NVIDIA_API_KEY"
 
-[[credentials]]
-id = "zen-key"
-kind = "api_key"
-provider = "openai_compat"
-key = "env:OPENCODE_ZEN_API_KEY"
-
+# The Free plan allows 3 concurrent requests per account: `quota.concurrent`
+# on the credential shares one in-flight cap across every freemodel leg.
 [[credentials]]
 id = "freemodel-key"
 kind = "api_key"
 provider = "openai_compat"
 key = "env:FREEMODEL_API_KEY"
+quota = { concurrent = 3 }
 
-# Temporary free offers and free tiers. These are for testing and failover, not
-# capacity you can budget: see docs/free-providers.md. Each upstream limit below
-# is set lower than the documented limit on purpose.
+[[credentials]]
+id = "openrouter-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OPENROUTER_API_KEY"
+
+# Account-wide guards. The exact documented account ceilings are used where
+# published; otherwise the rpm is a conservative guard, not a verified quota.
+# freemodel.in's fixed anchor is account-specific: replace it with the cycle
+# start shown in its dashboard before relying on exact reset timing.
+
+[[shared_quotas]]
+name = "experiential-free-core"
+rpm = 10
+tpm = 250000
+tpd = 900000
+
+[[shared_quotas]]
+name = "packet-token-factory"
+rpm = 20
+
+[[shared_quotas]]
+name = "opencode-free"
+rpm = 5
+
+[[shared_quotas]]
+name = "nvidia-free"
+rpm = 20
+
+[[shared_quotas]]
+name = "freemodel-free"
+rpm = 30
+tpm = 400000
+fixed = [ { unit = "tokens", max = 1000000, span_secs = 2592000, anchor = "2026-11-30T00:00:00Z" } ]
+
+[[shared_quotas]]
+name = "openrouter-free"
+rpm = 20
+rpd = 50
+
+[[models]]
+name = "explabs-gpt-6-luna"
+capabilities = { stream = true, max_context = 1050000 }
+
+[[models.deployments]]
+id = "explabs-gpt-6-luna"
+credential = "explabs-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "gpt-6-luna:free"
+billing = "free"
+shared_quota = "experiential-free-core"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "explabs-deepseek-v4.1-flash"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "explabs-deepseek-v4.1-flash"
+credential = "explabs-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash:free"
+billing = "free"
+shared_quota = "experiential-free-core"
+priority = 0
+timeout_ms = 60000
 
 [[models]]
 name = "deepseek-v4.1-flash"
-capabilities = { stream = true, max_context = 131072 }
+capabilities = { stream = true, max_context = 200000 }
 
-# packet.ai Token Factory: every token is $0 until 2026-12-16, then paid. The
-# provider's model table gives 131K context for both models, so max_context below
-# matches it; a larger window is unverified without a key to probe.
 [[models.deployments]]
 id = "packet-deepseek-v4.1-flash"
 credential = "packet-key"
 base_url = "https://api.packet.ai/v1"
 upstream_model = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+billing = "free"
+shared_quota = "packet-token-factory"
 priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-16T23:59:59Z
+expires_at = 2026-12-16T00:00:00Z
+max_context = 131072
 
-# OpenCode Zen free pool. Free-tier model access is documented for the OpenCode
-# client; an outside caller may be refused with FreeUsageLimitError.
 [[models.deployments]]
-id = "zen-deepseek-v4.1-flash"
-credential = "zen-key"
-base_url = "https://opencode.ai/inference/openai/v1"
+id = "opencode-deepseek-v4.1-flash-free"
+auth = "none"
+provider = "opencode"
 upstream_model = "deepseek-v4.1-flash-free"
+billing = "free"
+shared_quota = "opencode-free"
 priority = 10
 timeout_ms = 60000
+max_context = 200000
 
 [[models]]
 name = "minimax-m3.1-flash"
@@ -77,65 +146,575 @@ id = "packet-minimax-m3.1-flash"
 credential = "packet-key"
 base_url = "https://api.packet.ai/v1"
 upstream_model = "MiniMaxAI/MiniMax-M3.1-Flash"
+billing = "free"
+shared_quota = "packet-token-factory"
+priority = 0
 timeout_ms = 60000
-expires_at = 2026-12-16T23:59:59Z
+expires_at = 2026-12-16T00:00:00Z
 
 [[models]]
-name = "gemma-4-31b"
-capabilities = { stream = true }
-
-# NVIDIA NIM: no announced end date, so no expires_at. The model page advertises
-# a free endpoint but prints no numerical limit; ~40 RPM is third-party reported,
-# so 20 leaves headroom.
-[[models.deployments]]
-id = "nvidia-gemma-4-31b"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "google/gemma-4-31b-it"
-timeout_ms = 60000
-quota = { rpm = 20 }
-
-[[models]]
-name = "hy4-flash"
-capabilities = { stream = true, max_context = 1048576 }
+name = "packet-qwen2.5-1.5b-instruct"
+capabilities = { stream = true, max_context = 32768 }
 
 [[models.deployments]]
-id = "zen-hy4-flash"
-credential = "zen-key"
-base_url = "https://opencode.ai/inference/openai/v1"
-upstream_model = "hy4-flash-free"
+id = "packet-qwen2.5-1.5b-instruct"
+credential = "packet-key"
+base_url = "https://api.packet.ai/v1"
+upstream_model = "Qwen/Qwen2.5-1.5B-Instruct"
+billing = "free"
+shared_quota = "packet-token-factory"
+priority = 0
 timeout_ms = 60000
-expires_at = 2026-11-30T23:59:59Z
+expires_at = 2026-12-16T00:00:00Z
 
 [[models]]
 name = "big-pickle"
-capabilities = { stream = true }
+capabilities = { stream = true, max_context = 200000 }
 
-# Free "for a limited time" with no stated end date, so no expires_at. The
-# provider may train on conversations sent to it; see docs/free-providers.md.
-# The native opencode adapter supplies its pinned public client shape and the
-# default endpoint; auth = "none" means no operator credential is configured.
 [[models.deployments]]
 id = "opencode-big-pickle"
 auth = "none"
 provider = "opencode"
 upstream_model = "big-pickle"
 billing = "free"
+shared_quota = "opencode-free"
+priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "claude-fable-5"
-capabilities = { stream = true, max_context = 1000000 }
+name = "opencode-seaglass-alpha-free"
+capabilities = { stream = true, max_context = 1048576 }
 
-# freemodel.in is a third-party aggregator with a recurring free allowance (1M
-# tokens a month, prompt and reply counted together), not an expiring promo, so
-# no expires_at. QuotaSpec cannot express a monthly token total; the rpm cap
-# below only limits burst. The monthly cap is enforced upstream and fails with
-# HTTP 402, which llmux2 treats as quota_exhausted.
 [[models.deployments]]
-id = "freemodel-claude-fable-5"
+id = "opencode-seaglass-alpha-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "seaglass-alpha-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-iceman-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "opencode-iceman-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "iceman-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-beam-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-beam-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "beam-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-flint-40b-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "opencode-flint-40b-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "flint-40b-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "hy4-flash"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-hy4-flash-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "hy4-flash-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-mimo-v2.6-flash-free"
+capabilities = { stream = true, max_context = 200000 }
+
+[[models.deployments]]
+id = "opencode-mimo-v2.6-flash-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "mimo-v2.6-flash-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-nemotron-3.5-lightning-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "opencode-nemotron-3.5-lightning-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "nemotron-3.5-lightning-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-nemotron-3.5-super-vl-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-nemotron-3.5-super-vl-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "nemotron-3.5-super-vl-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-kimi-k3.1-pro"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-kimi-k3.1-pro"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "moonshotai/kimi-k3.1-pro"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
+# removed, so the evidence row stays readable.
+expires_at = 2026-12-01T00:00:00Z
+
+[[models]]
+name = "nvidia-mistral-large-4"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "nvidia-mistral-large-4"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "mistralai/mistral-large-4-1t-a52b"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-nemotron-3.5-bolt-e4b"
+capabilities = { stream = true, max_context = 65536 }
+
+[[models.deployments]]
+id = "nvidia-nemotron-3.5-bolt-e4b"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "nvidia/nemotron-3.5-bolt-e4b"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-minimax-m3.1-flash"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "nvidia-minimax-m3.1-flash"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "minimaxai/minimax-m3.1-flash"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-nemotron-3.5-super-vl"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "nvidia-nemotron-3.5-super-vl"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-step-5-preview"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-step-5-preview"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "stepfun-ai/step-5-preview"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-glm-5.3-flash"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-glm-5.3-flash"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "z-ai/glm-5.3-flash"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
+# removed, so the evidence row stays readable.
+expires_at = 2026-12-01T00:00:00Z
+
+[[models]]
+name = "nvidia-nemotron-3.5-lightning"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-nemotron-3.5-lightning"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-laguna-xs-2.1"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "nvidia-laguna-xs-2.1"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "poolside/laguna-xs-2.1"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-nemotron-3-ultra"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-nemotron-3-ultra"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "nvidia/nemotron-3-ultra-550b-a55b"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-nemotron-3-nano-omni"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "nvidia-nemotron-3-nano-omni"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-gpt-6.2-astra"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "freemodel-gpt-6.2-astra"
 credential = "freemodel-key"
 base_url = "https://freemodel.in/v1"
-upstream_model = "claude-fable-5"
+upstream_model = "gpt-6.2-astra"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
 timeout_ms = 60000
-quota = { rpm = 10 }
+
+[[models]]
+name = "freemodel-gpt-6-luna"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-gpt-6-luna"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "gpt-6-luna"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-grok-4.6"
+capabilities = { stream = true, max_context = 500000 }
+
+[[models.deployments]]
+id = "freemodel-grok-4.6"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "grok-4.6"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-grok-4.7"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "freemodel-grok-4.7"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "grok-4.7"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-claude-haiku-5.5"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-claude-haiku-5.5"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "claude-haiku-5.5"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-glm-5.3-flash"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-glm-5.3-flash"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "glm-5.3-flash"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-qwen3.8-omni-flash"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "freemodel-qwen3.8-omni-flash"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "qwen3.8-omni-flash"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-deepseek-v4.1-flash-1017"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-deepseek-v4.1-flash-1017"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-ernie-5.5-flash-preview"
+capabilities = { stream = true, max_context = 1024000 }
+
+[[models.deployments]]
+id = "openrouter-ernie-5.5-flash-preview"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "baidu/ernie-5.5-flash-preview:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-lfm-3-1.7b"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "openrouter-lfm-3-1.7b"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "liquid/lfm-3-1.7b:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-particle-1"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "openrouter-particle-1"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "particle-ai/particle-1:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-flint-v1.0"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "openrouter-flint-v1.0"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "recursive/flint-v1.0:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-nemotron-3.5-super-vl"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "openrouter-nemotron-3.5-super-vl"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "nvidia/nemotron-3.5-super-vl:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-nemotron-3.5-lightning"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "openrouter-nemotron-3.5-lightning"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "nvidia/nemotron-3.5-lightning:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-nemotron-3-ultra"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "openrouter-nemotron-3-ultra"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-nemotron-3-nano-omni"
+capabilities = { stream = true, max_context = 256000 }
+
+[[models.deployments]]
+id = "openrouter-nemotron-3-nano-omni"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-gemma-4-26b-a4b-it"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "openrouter-gemma-4-26b-a4b-it"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "google/gemma-4-26b-a4b-it:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-gemma-4-31b-it"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "openrouter-gemma-4-31b-it"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "google/gemma-4-31b-it:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-free-router"
+capabilities = { stream = true, max_context = 200000 }
+
+[[models.deployments]]
+id = "openrouter-free-router"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "openrouter/free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000

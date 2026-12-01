@@ -14,8 +14,8 @@ use std::{
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 const MAX_BODY: u64 = 1_048_576;
-const PROMPT: &str = "Reply with the single word: ok";
-const TOKEN_LIMIT: u64 = 16;
+pub(crate) const PROMPT: &str = "Reply with the single word: ok";
+pub(crate) const TOKEN_LIMIT: u64 = 16;
 
 #[derive(Debug)]
 struct Options {
@@ -196,10 +196,10 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     Ok(Some(options))
 }
 
-struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
     peer: std::net::SocketAddr,
 }
 
@@ -386,8 +386,27 @@ fn request(
         return Err(format!("'{listen}' resolved to no addresses").into());
     }
     let stream = connect(addresses.into_iter(), deadline)?;
+    request_on(
+        stream, listen, method, path, key, body, free_only, false, deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_on(
+    stream: TcpStream,
+    listen: &str,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: Option<&str>,
+    free_only: bool,
+    keep_alive: bool,
+    deadline: Instant,
+) -> Result<Response> {
     let peer = stream.peer_addr()?;
-    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: {listen}\r\nConnection: close\r\n");
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let mut text =
+        format!("{method} {path} HTTP/1.1\r\nHost: {listen}\r\nConnection: {connection}\r\n");
     if let Some(key) = key {
         text += &format!("Authorization: Bearer {key}\r\n");
     }
@@ -667,7 +686,7 @@ fn retry_after(response: &Response) -> Option<u64> {
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
-fn scarce_claude(model: &str) -> bool {
+pub(crate) fn scarce_claude(model: &str) -> bool {
     model.to_ascii_lowercase().contains("claude")
 }
 
@@ -1189,7 +1208,58 @@ pub fn probe_entry() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// Reserves a loopback TCP port without calling `listen(2)` so peers get
+    /// immediate `ConnectionRefused` while no concurrent test can rebind it.
+    struct ClosedPort {
+        _fd: OwnedFd,
+        addr: SocketAddr,
+    }
+
+    impl ClosedPort {
+        fn bind() -> Self {
+            let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(raw >= 0, "socket: {}", std::io::Error::last_os_error());
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc, 0, "fcntl: {}", std::io::Error::last_os_error());
+
+            let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = 0;
+            addr.sin_addr = libc::in_addr {
+                s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            };
+            let rc = unsafe {
+                libc::bind(
+                    fd.as_raw_fd(),
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+
+            let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockname(
+                    fd.as_raw_fd(),
+                    (&raw mut bound).cast::<libc::sockaddr>(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockname: {}", std::io::Error::last_os_error());
+            let port = u16::from_be(bound.sin_port);
+            assert_ne!(port, 0);
+
+            Self {
+                _fd: fd,
+                addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+            }
+        }
+    }
 
     #[test]
     fn timeout_rejects_nonpositive_and_unrepresentable_values() {
@@ -1204,14 +1274,17 @@ mod tests {
 
     #[test]
     fn connect_walks_addresses_until_one_accepts() {
-        let dead = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
+        let dead = ClosedPort::bind();
+        assert_eq!(
+            TcpListener::bind(dead.addr).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse,
+            "dead address must stay reserved so parallel tests cannot rebind it",
+        );
         let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live = live_listener.local_addr().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let stream = connect([dead, live].into_iter(), deadline).unwrap();
+        let stream = connect([dead.addr, live].into_iter(), deadline).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live);
+        drop(dead);
     }
 }
