@@ -115,7 +115,7 @@ impl AcpAgent {
                 AcpSessionMode::PerRequest => {
                     let mut session = spawn_ready(spec).await?;
                     session.set_chunks(chunks);
-                    let out = session.chat_turn(&cwd, model, prompt).await;
+                    let out = session.chat_turn(&cwd, model, prompt, spec.model_selection).await;
                     session.kill();
                     out
                 }
@@ -143,7 +143,7 @@ impl AcpAgent {
                         None => spawn_ready(spec).await?,
                     };
                     session.set_chunks(chunks);
-                    match session.chat_turn(&cwd, model, prompt).await {
+                    match session.chat_turn(&cwd, model, prompt, spec.model_selection).await {
                         Ok(out) => {
                             // The stream sender must be dropped before caching:
                             // a session cached with a live sender holds the
@@ -494,6 +494,7 @@ mod tests {
                 turn_timeout: Duration::from_secs(10),
                 mode,
                 auth_method: None,
+                model_selection: llmux_types::acp::AcpModelSelection::TopLevel,
             }
         }
 
@@ -525,7 +526,24 @@ while read -r line; do
     *'"initialize"'*)
       printf '%s\n' "$$" >> "$XDG_DATA_HOME/pids.log"
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
-    *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id";;
+    *'"session/new"'*)
+      model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+      if [ -n "$model" ]; then
+        current="$model"
+        if [ -f "$XDG_DATA_HOME/kiro_wrong_initial" ]; then current="auto"; fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","configOptions":[{"configId":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$model"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id"
+      fi;;
+    *'"session/set_config_option"'*)
+      value=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      if [ -f "$XDG_DATA_HOME/kiro_reject_set_model" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown model"}}\n' "$id"
+        continue
+      fi
+      current="$value"
+      if [ -f "$XDG_DATA_HOME/kiro_wrong_set" ]; then current="auto"; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"configId":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$value";;
     *'"session/set_mode"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
     *'"authenticate"'*)
       if [ -f "$XDG_DATA_HOME/reject_auth" ]; then
@@ -629,6 +647,46 @@ done
             assert!(prompts.contains("user: hi"), "{prompts}");
             // The deployment's upstream_model rides on session/new.
             assert!(log.contains(r#""model":"agent-1""#), "{log}");
+        }
+
+        #[tokio::test]
+        async fn kiro_v3_explicitly_sets_and_verifies_the_exact_model() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["selected"]);
+            spec.model_selection = llmux_types::acp::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let out = complete(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body())
+                .await
+                .unwrap();
+            assert_eq!(out["choices"][0]["message"]["content"], "selected");
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
+            let new_line = log.lines().find(|line| line.contains("session/new")).unwrap();
+            assert!(new_line.contains(r#""modelId":"claude-sonnet-4.5""#), "{new_line}");
+            assert!(!new_line.contains(r#""model":"claude-sonnet-4.5""#), "{new_line}");
+            let order = |m: &str| log.find(m).unwrap_or_else(|| panic!("{m} in {log}"));
+            assert!(
+                order("session/new") < order("session/set_config_option")
+                    && order("session/set_config_option") < order("session/prompt"),
+                "{log}"
+            );
+        }
+
+        #[tokio::test]
+        async fn kiro_v3_an_unconfirmed_model_selection_fails_before_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["never"]);
+            spec.model_selection = llmux_types::acp::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_set"), "").unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
+            assert!(matches!(err, UpstreamError::ModelNotFound { .. }), "{err}");
+            assert!(
+                !dir.path().join(".local/share/prompts.log").exists(),
+                "the prompt must not run on the CLI's fallback model"
+            );
         }
 
         #[tokio::test]

@@ -642,6 +642,7 @@ enum RawCredential {
         /// that require authentication before `session/new` (Antigravity's
         /// `agy acp` uses `oauth-personal`).
         auth_method: Option<String>,
+        model_selection: Option<String>,
         /// Exact upstream model ids this credential's plan covers. When set,
         /// every deployment referencing the credential must name one of them.
         allowed_upstream_models: Option<Vec<String>>,
@@ -1098,6 +1099,7 @@ impl RawConfig {
                     turn_timeout_ms,
                     session_mode,
                     auth_method,
+                    model_selection,
                     ..
                 } => {
                     if provider.0.as_ref() != provider::ACP_AGENT {
@@ -1150,6 +1152,15 @@ impl RawConfig {
                             }
                         })
                         .transpose()?;
+                    let model_selection = match model_selection.as_deref().unwrap_or("top_level") {
+                        "top_level" => llmux_types::acp::AcpModelSelection::TopLevel,
+                        "kiro_v3" => llmux_types::acp::AcpModelSelection::KiroV3,
+                        _ => {
+                            return Err(invalid(
+                                "acp_agent model_selection must be \"top_level\" or \"kiro_v3\"",
+                            ))
+                        }
+                    };
                     acp_agents.insert(
                         id,
                         AcpAgentSpec {
@@ -1164,6 +1175,7 @@ impl RawConfig {
                                 RawAcpSessionMode::Persistent => AcpSessionMode::Persistent,
                             },
                             auth_method,
+                            model_selection,
                         },
                     );
                 }
@@ -3515,6 +3527,16 @@ upstream_model = "upstream"
             Some("oauth-personal")
         );
         assert!(RuntimeConfig::parse(&acp_config("auth_method = \"\"")).is_err());
+        assert_eq!(
+            loaded.acp_agents["agent"].model_selection,
+            llmux_types::acp::AcpModelSelection::TopLevel
+        );
+        let kiro = RuntimeConfig::parse(&acp_config("model_selection = \"kiro_v3\"")).unwrap();
+        assert_eq!(
+            kiro.acp_agents["agent"].model_selection,
+            llmux_types::acp::AcpModelSelection::KiroV3
+        );
+        assert!(RuntimeConfig::parse(&acp_config("model_selection = \"guess\"")).is_err());
         assert_eq!(
             loaded.deployments[0].provider.0.as_ref(),
             provider::ACP_AGENT

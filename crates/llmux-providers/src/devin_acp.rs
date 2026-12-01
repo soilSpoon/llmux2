@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
-use llmux_types::{
+use llmux_types::{acp::AcpModelSelection,
     header_request_id, parse_devin_models, provider, AuthMaterial, BuildError, Deployment,
     DevinModel, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter, ProviderKind,
     SseEvent, Support, UpstreamError,
@@ -346,7 +346,7 @@ impl Session {
     ) -> Result<(String, Option<Value>), UpstreamError> {
         let cwd = config.home.to_string_lossy().into_owned();
         self.inner.handshake(None).await?;
-        let result = self.inner.chat_turn(&cwd, model, prompt).await;
+        let result = self.inner.chat_turn(&cwd, model, prompt, AcpModelSelection::TopLevel).await;
         self.inner.kill();
         let (text, usage) = result?;
         Ok((strip_summary(&text).to_owned(), usage))

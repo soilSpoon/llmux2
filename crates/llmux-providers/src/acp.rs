@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use http::StatusCode;
-use llmux_types::UpstreamError;
+use llmux_types::{acp::AcpModelSelection, UpstreamError};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -367,6 +367,16 @@ pub(crate) fn labelled_turns(messages: &[Value]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Reads the current value of the standard `model` session config option
+/// from a `session/new` or `session/set_config_option` response.
+fn current_model_config(response: &Value) -> Option<&str> {
+    response["configOptions"].as_array()?.iter().find_map(|option| {
+        (option["configId"] == "model")
+            .then(|| option["currentValue"].as_str())
+            .flatten()
+    })
+}
+
 /// One JSON-RPC conversation with a spawned agent CLI. Speaks ACP: newline-
 /// delimited `{"jsonrpc":"2.0",…}` frames in both directions, agent text
 /// arriving as `session/update` notifications between our request and its
@@ -541,19 +551,47 @@ impl AcpSession {
         cwd: &str,
         model: &str,
         prompt: &[Value],
+        model_selection: AcpModelSelection,
     ) -> Result<(String, Option<Value>), UpstreamError> {
         self.reply.clear();
         self.announced = false;
-        let session = self
-            .call(
-                "session/new",
-                json!({"cwd":cwd,"mcpServers":[],"model":model}),
-            )
-            .await?;
-        let session_id = session["sessionId"].as_str().ok_or(UpstreamError::Server {
-            status: StatusCode::BAD_GATEWAY,
-            body: Bytes::new(),
-        })?;
+        let mut new_params = json!({"cwd":cwd,"mcpServers":[]});
+        match model_selection {
+            AcpModelSelection::TopLevel => {
+                new_params["model"] = json!(model);
+            }
+            AcpModelSelection::KiroV3 => {
+                new_params["_meta"] = json!({"kiro":{"modelId":model}});
+            }
+        }
+        let session = self.call("session/new", new_params).await?;
+        let session_id = session["sessionId"]
+            .as_str()
+            .ok_or(UpstreamError::Server {
+                status: StatusCode::BAD_GATEWAY,
+                body: Bytes::new(),
+            })?
+            .to_owned();
+        if model_selection == AcpModelSelection::KiroV3
+            && current_model_config(&session) != Some(model)
+        {
+            // Kiro V3 does not implement `session/set_model`. The advertised
+            // config option is the explicit selection path, and its response
+            // must report the requested id exactly — a missing report or a
+            // different current model is a failed selection, not a fallback.
+            let updated = self
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId":session_id,"configId":"model","value":model}),
+                )
+                .await?;
+            if current_model_config(&updated) != Some(model) {
+                return Err(UpstreamError::ModelNotFound {
+                    status: StatusCode::NOT_FOUND,
+                    body: Bytes::new(),
+                });
+            }
+        }
         // Sent without awaiting: CLIs that predate the method never reply, and
         // a reply that does arrive is ignored by the prompt call's id match.
         let _ = self

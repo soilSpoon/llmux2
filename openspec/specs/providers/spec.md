@@ -421,7 +421,8 @@ and speaking ACP JSON-RPC on its stdio (`initialize`, `session/new`,
 `session/set_mode` "ask", `session/prompt`). The credential SHALL declare the
 child's `command` as an absolute path, plus `args`, an `env` allowlist, a
 sandbox `home`, an optional `cwd` defaulting to `home`, an optional
-`turn_timeout_ms`, an optional `session_mode`, and an optional `auth_method`.
+`turn_timeout_ms`, an optional `session_mode`, an optional `auth_method`, and
+an optional `model_selection`.
 The child SHALL run under a
 scrubbed environment whose `HOME` and XDG directories point at `home` (so the
 CLI resolves its own config and sign-ins there), with only the declared `env`
@@ -445,6 +446,17 @@ handshake SHALL call `authenticate` with it after `initialize` and before any
 refresh, while an agent that is not signed in SHALL fail or stall the spawn
 (and thus the turn, bound by `turn_timeout`) rather than reach `session/new`
 unauthenticated.
+
+`model_selection` SHALL default to `top_level`, preserving the existing
+`session/new` `model` field. `model_selection = "kiro_v3"` SHALL instead seed
+the exact deployment upstream id as `_meta.kiro.modelId` on `session/new`; when
+the session response does not already report that exact id as the current
+`model` config option, the bridge SHALL call `session/set_config_option` with
+`configId = "model"` and the exact id. The turn SHALL fail before
+`session/prompt` as model-not-found when selection is rejected, unreported, or
+reports any other current model; the CLI's default or fallback model SHALL NOT
+be silently used.
+
 
 Reply chunks from `session/update` `agent_message_chunk` notifications SHALL
 stream as OpenAI deltas and aggregate into the non-streamed completion;
