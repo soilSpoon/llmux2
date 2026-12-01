@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use http::StatusCode;
-use llmux_types::{acp::AcpModelSelection, UpstreamError};
+use llmux_types::{AcpModelSelection, UpstreamError};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,

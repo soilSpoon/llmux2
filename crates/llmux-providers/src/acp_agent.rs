@@ -494,7 +494,7 @@ mod tests {
                 turn_timeout: Duration::from_secs(10),
                 mode,
                 auth_method: None,
-                model_selection: llmux_types::acp::AcpModelSelection::TopLevel,
+                model_selection: llmux_types::AcpModelSelection::TopLevel,
             }
         }
 
@@ -653,7 +653,7 @@ done
         async fn kiro_v3_explicitly_sets_and_verifies_the_exact_model() {
             let dir = tempfile::tempdir().unwrap();
             let mut spec = script(dir.path(), &["selected"]);
-            spec.model_selection = llmux_types::acp::AcpModelSelection::KiroV3;
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
             std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
             let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
             let out = complete(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body())
@@ -677,7 +677,7 @@ done
         async fn kiro_v3_an_unconfirmed_model_selection_fails_before_prompt() {
             let dir = tempfile::tempdir().unwrap();
             let mut spec = script(dir.path(), &["never"]);
-            spec.model_selection = llmux_types::acp::AcpModelSelection::KiroV3;
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
             std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
             std::fs::write(dir.path().join(".local/share/kiro_wrong_set"), "").unwrap();
             let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));

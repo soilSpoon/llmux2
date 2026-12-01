@@ -1153,8 +1153,8 @@ impl RawConfig {
                         })
                         .transpose()?;
                     let model_selection = match model_selection.as_deref().unwrap_or("top_level") {
-                        "top_level" => llmux_types::acp::AcpModelSelection::TopLevel,
-                        "kiro_v3" => llmux_types::acp::AcpModelSelection::KiroV3,
+                        "top_level" => llmux_types::AcpModelSelection::TopLevel,
+                        "kiro_v3" => llmux_types::AcpModelSelection::KiroV3,
                         _ => {
                             return Err(invalid(
                                 "acp_agent model_selection must be \"top_level\" or \"kiro_v3\"",
@@ -3529,12 +3529,12 @@ upstream_model = "upstream"
         assert!(RuntimeConfig::parse(&acp_config("auth_method = \"\"")).is_err());
         assert_eq!(
             loaded.acp_agents["agent"].model_selection,
-            llmux_types::acp::AcpModelSelection::TopLevel
+            llmux_types::AcpModelSelection::TopLevel
         );
         let kiro = RuntimeConfig::parse(&acp_config("model_selection = \"kiro_v3\"")).unwrap();
         assert_eq!(
             kiro.acp_agents["agent"].model_selection,
-            llmux_types::acp::AcpModelSelection::KiroV3
+            llmux_types::AcpModelSelection::KiroV3
         );
         assert!(RuntimeConfig::parse(&acp_config("model_selection = \"guess\"")).is_err());
         assert_eq!(

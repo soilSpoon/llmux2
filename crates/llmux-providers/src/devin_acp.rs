@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
-use llmux_types::{acp::AcpModelSelection,
+use llmux_types::{
+    AcpModelSelection,
     header_request_id, parse_devin_models, provider, AuthMaterial, BuildError, Deployment,
     DevinModel, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter, ProviderKind,
     SseEvent, Support, UpstreamError,
