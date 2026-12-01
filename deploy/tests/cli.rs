@@ -235,6 +235,7 @@ fn handoff_probe_fixture(
 
 #[test]
 fn handoff_probe_rejects_a_healthy_candidate_whose_chat_returns_502() {
+    // No second model is available, so a 502 must leave the old slot serving.
     let (output, calls, chats) = handoff_probe_case(false, vec![("probe", (502, "{}"))]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 502"));
