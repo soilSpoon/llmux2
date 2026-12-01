@@ -374,7 +374,7 @@ fn current_model_config(response: &Value) -> Option<&str> {
         .as_array()?
         .iter()
         .find_map(|option| {
-            (option["configId"] == "model")
+            (option["id"] == "model")
                 .then(|| option["currentValue"].as_str())
                 .flatten()
         })
@@ -456,6 +456,8 @@ impl AcpSession {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, UpstreamError> {
         let id = self.next_id;
         self.next_id += 1;
+        let model_config_selection =
+            method == "session/set_config_option" && params["configId"] == "model";
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         loop {
@@ -514,6 +516,17 @@ impl AcpSession {
                 self.write(reply).await?;
             } else if message["id"] == id {
                 if let Some(error) = message.get("error") {
+                    if model_config_selection
+                        && error["code"].as_i64() == Some(-32602)
+                        && error["message"].as_str().is_some_and(|message| {
+                            message.trim().eq_ignore_ascii_case("invalid params")
+                        })
+                    {
+                        return Err(UpstreamError::ModelNotFound {
+                            status: StatusCode::NOT_FOUND,
+                            body: Bytes::new(),
+                        });
+                    }
                     return Err(rpc_error(error));
                 }
                 return Ok(message["result"].clone());

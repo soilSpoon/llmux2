@@ -536,19 +536,23 @@ while read -r line; do
       if [ -n "$model" ]; then
         current="$model"
         if [ -f "$XDG_DATA_HOME/kiro_wrong_initial" ]; then current="auto"; fi
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","configOptions":[{"configId":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$model"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","configOptions":[{"id":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$model"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id"
       fi;;
     *'"session/set_config_option"'*)
       value=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
       if [ -f "$XDG_DATA_HOME/kiro_reject_set_model" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown model"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid params"}}\n' "$id"
+        continue
+      fi
+      if [ -f "$XDG_DATA_HOME/kiro_fail_set_model_server" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"backend unavailable"}}\n' "$id"
         continue
       fi
       current="$value"
       if [ -f "$XDG_DATA_HOME/kiro_wrong_set" ]; then current="auto"; fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"configId":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$value";;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"%s","options":[{"value":"%s"}]}]}}\n' "$id" "$current" "$value";;
     *'"session/set_mode"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
     *'"authenticate"'*)
       if [ -f "$XDG_DATA_HOME/reject_auth" ]; then
@@ -703,6 +707,51 @@ done
             );
         }
 
+        #[tokio::test]
+        async fn kiro_v3_an_exact_initial_model_does_not_need_the_setter() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["already"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            complete(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body())
+                .await
+                .unwrap();
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
+            assert!(!log.contains("session/set_config_option"), "{log}");
+            assert!(log.contains("session/prompt"), "{log}");
+        }
+        #[tokio::test]
+        async fn kiro_v3_invalid_params_model_rejection_fails_before_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["never"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
+            std::fs::write(dir.path().join(".local/share/kiro_reject_set_model"), "").unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
+            assert!(matches!(err, UpstreamError::ModelNotFound { .. }), "{err}");
+            let log =
+                std::fs::read_to_string(dir.path().join(".local/share/requests.log")).unwrap();
+            assert_eq!(log.matches("session/prompt").count(), 0, "{log}");
+            assert!(!dir.path().join(".local/share/prompts.log").exists());
+        }
+        #[tokio::test]
+        async fn kiro_v3_other_set_config_errors_keep_their_error_class() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut spec = script(dir.path(), &["never"]);
+            spec.model_selection = llmux_types::AcpModelSelection::KiroV3;
+            std::fs::write(dir.path().join(".local/share/kiro_wrong_initial"), "").unwrap();
+            std::fs::write(
+                dir.path().join(".local/share/kiro_fail_set_model_server"),
+                "",
+            )
+            .unwrap();
+            let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
+            let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
+            assert!(matches!(err, UpstreamError::Server { .. }), "{err}");
+            assert!(!dir.path().join(".local/share/prompts.log").exists());
+        }
         #[tokio::test]
         async fn per_request_spawns_a_fresh_child_and_kills_it() {
             let dir = tempfile::tempdir().unwrap();
