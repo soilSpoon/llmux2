@@ -190,7 +190,11 @@ model. Other pairs keep the previous default of using every supply deployment
 when `supply_deployments` is omitted. An explicit empty `supply_deployments`
 list SHALL be rejected for every pair rather than silently re-enabling every
 supply deployment. Multiple supplies for one request and an overlapping graph
-are allowed, but substitution remains one hop only.
+are allowed, but substitution remains one hop only. An upgrade pair counts as
+supply for a model without deployments only when it resolves to at least one
+supply deployment: with the one-hop rule a pair onto an upgrade-only supply
+yields zero candidates, and validation SHALL reject the configuration instead
+of accepting a model that can never serve.
 
 Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
@@ -248,6 +252,13 @@ WHEN an approved DeepSeek exception pair omits `supply_deployments`, names an
 empty list, duplicates a leg, or names a deployment outside the supply canonical
 THEN validation rejects the config as a model upgrade error.
 
+
+#### Scenario: Upgrade-only request with empty one-hop supply rejected
+
+WHEN a model has no deployments and its explicit upgrade pairs resolve to
+zero supply deployments (for example because the supply is itself
+upgrade-only and the next hop does not count)
+THEN validation rejects the config as unservable.
 
 #### Scenario: Standard pairs reject an explicit empty leg selection
 

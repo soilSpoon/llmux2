@@ -1670,7 +1670,14 @@ impl RawConfig {
                 .map(|(idx, deployments)| (idx, deployments.into_boxed_slice()))
                 .collect();
         for (index, model) in canonical_models.iter().enumerate() {
-            if model.deployments.is_empty() && !model_upgrade_deployments.contains_key(&index) {
+            // An upgrade pair only counts as supply when it resolves to at
+            // least one deployment. With the one-hop rule a pair onto an
+            // upgrade-only supply yields zero candidates, so the model would
+            // be accepted yet statically unservable.
+            let has_upgrade_supply = model_upgrade_deployments
+                .get(&index)
+                .is_some_and(|deployments| !deployments.is_empty());
+            if model.deployments.is_empty() && !has_upgrade_supply {
                 return Err(invalid(
                     "each model needs at least one deployment or an explicit model upgrade",
                 ));
