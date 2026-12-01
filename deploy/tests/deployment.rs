@@ -312,6 +312,21 @@ fn new_slot_must_answer_again_after_canary() {
     assert!(!f.called("stop", "a"));
 }
 #[test]
+fn new_slot_must_still_be_active_after_final_health_check() {
+    let mut f = Fixture::new();
+    f.ops.runtime.states = std::iter::repeat_with(stable)
+        .take(9)
+        .chain([json!({"ActiveState":"deactivating","NRestarts":"0","MainPID":"1234"})])
+        .collect();
+    assert!(f
+        .deploy_canary(1.0)
+        .unwrap_err()
+        .to_string()
+        .contains("new slot"));
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert!(!f.called("stop", "a"));
+}
+#[test]
 fn failed_start_keeps_old() {
     let mut f = Fixture::new();
     f.ops.runtime.fail_start = true;
@@ -396,7 +411,7 @@ fn canary_window_observes_new_slot_before_handoff() {
             .iter()
             .filter(|v| v == &&["show", "b"])
             .count(),
-        10
+        11
     );
     let waits: Vec<f64> = f.ops.runtime.waits.clone();
     assert_eq!(waits.len(), 6 + 3);
@@ -569,7 +584,7 @@ fn installed_check_runs_before_start_and_sampling_is_exact() {
         checks[1].1[1],
         f.temp.0.join("bin/llmux-server-b").display().to_string()
     );
-    assert_eq!(calls.iter().filter(|c| c == &&["show", "b"]).count(), 7);
+    assert_eq!(calls.iter().filter(|c| c == &&["show", "b"]).count(), 8);
     assert_eq!(f.ops.runtime.waits, vec![0.5; 6]);
     assert_eq!(f.ops.runtime.health_calls, 1);
     for (path, mode) in [

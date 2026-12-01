@@ -61,8 +61,8 @@ idle slot, validates the installed copies, waits for systemd READY, then observe
 the new unit's ActiveState, NRestarts and MainPID for three seconds. It must
 remain active with zero restarts and the same nonzero PID. The tool then
 requires an `ok` health response that confirms that PID. A reply from the old
-slot on the shared SO_REUSEPORT listener is not enough. Only after both checks
-does deployment stop/drain the old slot and record/enable the new one for boot.
+slot on the shared SO_REUSEPORT listener is not enough. Before stopping the old
+slot, the tool rechecks that the same new PID is still active without restarts.
 Install this deploy helper with a server build that supports the PID probe;
 older candidates cannot pass it.
 
@@ -98,7 +98,8 @@ watchdog handle crashes and wedged processes. Slot logs are
 On SIGTERM the old slot immediately sends STOPPING=1 but keeps accepting and
 serving for `server.drain_grace_ms` (default 2000 ms, range 0–10000; 0 disables
 the grace). Its health check stays healthy while it accepts connections, so
-a proxy monitoring the shared port does not mark it down on drain. The first
+a proxy monitoring the shared port does not mark it down on drain. A draining
+process does not confirm its PID for deployment. The first
 handoff from a server build without this change can still exhibit that gap;
 plan that upgrade accordingly. The draining slot's HTTP/1 responses carry
 `Connection: close`, giving keep-alive clients time to migrate before the old

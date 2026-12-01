@@ -23,6 +23,16 @@ pub trait Runtime {
     fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
     fn sleep(&mut self, seconds: f64);
 }
+
+fn stable_pid(state: &Value) -> Option<&str> {
+    let pid = state["MainPID"].as_str()?;
+    (state["ActiveState"] == "active"
+        && state["NRestarts"] == "0"
+        && pid.bytes().all(|c| c.is_ascii_digit())
+        && pid.bytes().any(|c| c != b'0'))
+    .then_some(pid)
+}
+
 pub fn atomic_write(
     path: &Path,
     writer: impl FnOnce(&mut File) -> io::Result<()>,
@@ -235,20 +245,17 @@ impl<R: Runtime> Deployment<R> {
                     self.runtime.sleep(0.5);
                 }
                 let state = self.runtime.systemctl("show", idle)?;
-                let current_pid = state["MainPID"].as_str().unwrap_or("");
-                if state["ActiveState"] != "active"
-                    || state["NRestarts"] != "0"
-                    || current_pid.is_empty()
-                    || !current_pid.bytes().all(|c| c.is_ascii_digit())
-                    || !current_pid.bytes().any(|c| c != b'0')
-                    || last_pid.as_deref().is_some_and(|pid| pid != current_pid)
-                {
-                    return Err(
-                        "new slot did not remain active without restarts during settle window"
-                            .into(),
-                    );
+                match stable_pid(&state) {
+                    Some(current) if last_pid.as_deref().is_none_or(|pid| pid == current) => {
+                        last_pid = Some(current.to_owned());
+                    }
+                    _ => {
+                        return Err(
+                            "new slot did not remain active without restarts during settle window"
+                                .into(),
+                        );
+                    }
                 }
-                last_pid = Some(current_pid.to_owned());
             }
             let pid = last_pid.unwrap_or_default();
             self.wait_for_slot_health(&listen, &pid)?;
@@ -258,20 +265,17 @@ impl<R: Runtime> Deployment<R> {
                 self.runtime.sleep(step);
                 canary_left -= step;
                 let state = self.runtime.systemctl("show", idle)?;
-                let current_pid = state["MainPID"].as_str().unwrap_or("");
-                if state["ActiveState"] != "active"
-                    || state["NRestarts"] != "0"
-                    || current_pid.is_empty()
-                    || !current_pid.bytes().all(|c| c.is_ascii_digit())
-                    || !current_pid.bytes().any(|c| c != b'0')
-                    || current_pid != pid
-                {
+                if stable_pid(&state) != Some(pid.as_str()) {
                     return Err("new slot did not remain stable during the canary window".into());
                 }
             }
             if let Some(old) = old {
                 if canary > 0.0 {
                     self.wait_for_slot_health(&listen, &pid)?;
+                }
+                let state = self.runtime.systemctl("show", idle)?;
+                if stable_pid(&state) != Some(pid.as_str()) {
+                    return Err("new slot did not remain active through the handoff check".into());
                 }
                 stopping_old = true;
                 self.runtime.systemctl("stop", old)?;

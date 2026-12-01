@@ -36,8 +36,10 @@ observe seven stable unit samples at half-second intervals, and try health up
 to sixty times per probe window. Deployment health SHALL send
 `X-LLMux-Health-Pid` with the observed MainPID and require the same response
 header; the server SHALL only return that header when the requested PID
-matches its own. A healthy response with no matching PID SHALL NOT authorize
-stopping the old slot. Deployment SHALL accept an
+matches its own and it is not draining. A healthy response with no matching
+PID SHALL NOT authorize stopping the old slot. After the last probe and before
+stopping the old slot, deployment SHALL verify that the new unit is still
+active, with the same MainPID and zero restarts. Deployment SHALL accept an
 optional `--canary SECONDS` window: after the new slot is stable and healthy,
 both slots SHALL keep running and share the SO_REUSEPORT listener while the
 tool verifies the new unit keeps the same PID with zero restarts for the whole
