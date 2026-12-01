@@ -55,6 +55,8 @@ fn serve_handoff_probe(
     legacy: bool,
     models: &[ModelReply],
     expected_key: &str,
+    billing: &str,
+    billed_probe: bool,
 ) -> Option<String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -92,12 +94,14 @@ fn serve_handoff_probe(
             assert!(key);
             let entries: Vec<_> = models
                 .iter()
-                .map(|(id, _)| serde_json::json!({"id": id, "billing": "free"}))
+                .filter(|_| !free_only || billing == "free")
+                .map(|(id, _)| serde_json::json!({"id": id, "billing": billing}))
                 .collect();
             (200, serde_json::json!({"data": entries}).to_string())
         }
         "/v1/chat/completions" => {
-            assert!(key && free_only);
+            assert!(key);
+            assert_eq!(free_only, !billed_probe);
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let model = body["model"].as_str().unwrap();
             let (_, (status, reply)) = models.iter().find(|(id, _)| *id == model).unwrap();
@@ -122,20 +126,22 @@ fn serve_handoff_probe(
 }
 
 fn handoff_probe_case(legacy: bool, models: Vec<ModelReply>) -> (Output, String, Vec<String>) {
-    handoff_probe_case_with_key(legacy, models, false)
+    handoff_probe_case_options(legacy, models, false, "free", &[])
 }
 
-fn handoff_probe_case_with_key(
+fn handoff_probe_case_options(
     legacy: bool,
     models: Vec<ModelReply>,
     use_candidate_key: bool,
+    billing: &'static str,
+    options: &[&str],
 ) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    let toml = "[server]\nclient_keys = ['file:other.key']\n[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = 'free'\n";
+    let toml = format!("[server]\nclient_keys = ['file:other.key']\n[[models]]\nname = 'probe'\n[[models.deployments]]\nid = 'probe-leg'\nbilling = '{billing}'\n");
     for name in ["llmux.toml", "llmux-a.toml"] {
-        fs::write(root.join(name), toml).unwrap();
+        fs::write(root.join(name), &toml).unwrap();
     }
     let (key_file, key) = if use_candidate_key {
         ("other.key", "synthetic-candidate-key")
@@ -153,6 +159,8 @@ fn handoff_probe_case_with_key(
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active;;\nis-active:*) echo inactive; exit 3;;\nshow:*) printf 'ActiveState=active\\nNRestarts=0\\nMainPID={}\\n';;\nesac\n",
         std::process::id()
     ));
+    fs::write(home.0.join("commands"), "").unwrap();
+    let billed_probe = options.contains(&"--probe-billed-model");
     let worker = thread::spawn(move || {
         let mut chats = Vec::new();
         // An empty connection wakes accept after the helper exits.
@@ -162,11 +170,20 @@ fn handoff_probe_case_with_key(
             if stream.peek(&mut marker).unwrap() == 0 {
                 break;
             }
-            chats.extend(serve_handoff_probe(&mut stream, legacy, &models, key));
+            chats.extend(serve_handoff_probe(
+                &mut stream,
+                legacy,
+                &models,
+                key,
+                billing,
+                billed_probe,
+            ));
         }
         chats
     });
-    let output = home.run(false, &["deploy"]);
+    let mut args = vec!["deploy"];
+    args.extend_from_slice(options);
+    let output = home.run(false, &args);
     drop(TcpStream::connect(address).unwrap());
     let chats = worker.join().unwrap();
     (
@@ -226,7 +243,8 @@ fn handoff_probe_skips_models_not_allowed_for_its_key() {
 
 #[test]
 fn handoff_probe_uses_configured_key_when_default_file_is_missing() {
-    let (output, calls, chats) = handoff_probe_case_with_key(false, vec![("probe", CHAT_OK)], true);
+    let (output, calls, chats) =
+        handoff_probe_case_options(false, vec![("probe", CHAT_OK)], true, "free", &[]);
     assert!(
         output.status.success(),
         "{}",
@@ -235,6 +253,34 @@ fn handoff_probe_uses_configured_key_when_default_file_is_missing() {
     assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@a.service"));
 }
+#[test]
+fn handoff_probe_accepts_a_billed_only_candidate_with_probe_opt_in() {
+    let models = vec![("not-selected", CHAT_OK), ("probe", CHAT_OK)];
+    let (output, calls, chats) =
+        handoff_probe_case_options(false, models.clone(), false, "billed", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        chats.is_empty(),
+        "default probe must never call a billed model"
+    );
+    assert!(!calls.contains("stop llmux2@a.service"));
+
+    let (output, calls, chats) = handoff_probe_case_options(
+        false,
+        models,
+        false,
+        "billed",
+        &["--probe-billed-model", "probe"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["probe"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
 #[test]
 fn cli_help_and_argument_errors_do_not_touch_the_host() {
     let home = Home::new();

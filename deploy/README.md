@@ -64,9 +64,17 @@ checks that this PID owns the accepted socket in procfs before sending each
 probe; the old slot's reply cannot pass. Health must return `200 ok` without
 closing the connection for drain. When replacing a live slot, the tool also
 uses `$HOME/llmux2/client.key` to list the new slot's models and complete a
-short, non-streaming chat on one canonical model marked free (excluding Claude).
-Both API requests are free-only. Missing credentials, no eligible model, or
-failed inference aborts the handoff; first install and recovery use health only.
+short, non-streaming chat. If that file is absent, it uses the first readable
+`file:` or `env:` entry in the candidate's `server.client_keys`. By default,
+both requests are free-only and chat uses a canonical free model (excluding
+Claude). The tool skips models that explicitly reject the key and requires
+nonempty chat content from the model it can use. First install and recovery
+use health only.
+
+For a billed-only configuration, pass `--probe-billed-model MODEL` to
+authorize one potentially billed chat to that exact canonical model per
+probe window. The probe key must have access. With a canary there are two
+probe windows. No eligible model or an unsuccessful probe aborts the handoff.
 The deploy user must be able to inspect the candidate's sockets in procfs.
 
 Before staging either file, the tool compares the candidate with the running

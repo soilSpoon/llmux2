@@ -38,19 +38,22 @@ tool SHALL verify through Linux procfs that the observed MainPID owns the
 server-side accepted socket. It SHALL NOT require a version-specific response
 header. A healthy response SHALL be HTTP 200 with body `ok` and SHALL NOT
 indicate HTTP/1 drain by closing the connection.
-When replacing a live slot, the tool SHALL also use the local probe key for
-authenticated free-only model discovery and a non-streaming chat on an
-eligible model marked free. It SHALL require HTTP 200 with nonempty chat
-message content. Only a 403 with `model_not_allowed` SHALL cause the tool to
-try another eligible model; other failures SHALL abort the handoff.
+When replacing a live slot, the tool SHALL authenticate model discovery and
+a non-streaming chat with the local probe key or, if its file is absent, the
+first usable candidate `server.client_keys` reference. The default probe
+SHALL only send free-only requests. Only a 403 with `model_not_allowed` SHALL
+allow it to try another eligible free model. An explicit
+`--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
+per window to the named canonical billed model. In either mode, the tool
+SHALL require HTTP 200 with nonempty chat message content.
 For an optional `--canary SECONDS` window, both slots SHALL keep running
 on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.
 After the last probe and before stopping the old slot, the new unit SHALL
 still be active, with the same MainPID and zero restarts. Health shall have
 two-second connect and HTTP deadlines. Model discovery and chat SHALL each
-have a 30-second deadline, shared across all attempts for chat. Systemctl and configuration
-checks SHALL have 130- and 120-second deadlines respectively.
+have a 30-second deadline, shared across all attempts for chat. Systemctl and
+configuration checks SHALL have 130- and 120-second deadlines respectively.
 
 #### Scenario: An existing deployment changes billing class
 
@@ -67,7 +70,7 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 #### Scenario: Failed handoff before old-slot stop
 
 WHEN the new slot fails to start, remain stable, return healthy, or serve
-the authenticated free-only chat probe
+the authenticated chat probe
 THEN deployment SHALL stop the new slot and leave the old slot unchanged,
 reporting cleanup failures separately.
 

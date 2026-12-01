@@ -202,7 +202,13 @@ fn probe_key(root: &Path, config: &[u8]) -> Result<String> {
         .ok_or_else(|| "no usable candidate client key for the deploy probe".into())
 }
 
-pub(super) fn inference(root: &Path, listen: &str, pid: &str, config: &[u8]) -> Result<()> {
+pub(super) fn inference(
+    root: &Path,
+    listen: &str,
+    pid: &str,
+    config: &[u8],
+    probe_billed_model: Option<&str>,
+) -> Result<()> {
     let key = probe_key(root, config)?;
     let candidate = Candidate::new(listen, pid)?;
     let addr = candidate.addr.to_string();
@@ -218,7 +224,7 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str, config: &[u8]) -> 
                 path,
                 Some(&key),
                 body,
-                true,
+                probe_billed_model.is_none(),
                 true,
                 deadline,
             )?;
@@ -241,10 +247,12 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str, config: &[u8]) -> 
         .flatten()
         .filter_map(|entry| {
             let model = entry["id"].as_str()?;
-            (entry["billing"] == "free"
-                && entry["root"].as_str().is_none_or(|root| root == model)
-                && !probe::scarce_claude(model))
-            .then_some(model)
+            let canonical = entry["root"].as_str().is_none_or(|root| root == model);
+            let eligible = match probe_billed_model {
+                Some(selected) => model == selected && entry["billing"] == "billed",
+                None => entry["billing"] == "free" && !probe::scarce_claude(model),
+            };
+            (canonical && eligible).then_some(model)
         });
     let deadline = Instant::now() + INFERENCE_TIMEOUT;
     for model in models {
@@ -253,7 +261,8 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str, config: &[u8]) -> 
         .to_string();
         let path = "/v1/chat/completions";
         let response = request("POST", path, Some(&body), deadline)?;
-        if response.status == 403
+        if probe_billed_model.is_none()
+            && response.status == 403
             && serde_json::from_slice::<Value>(&response.body)
                 .is_ok_and(|body| body["error"]["code"] == "model_not_allowed")
         {
@@ -272,7 +281,10 @@ pub(super) fn inference(root: &Path, listen: &str, pid: &str, config: &[u8]) -> 
         }
         return Err("new slot chat probe returned no completion".into());
     }
-    Err("new slot exposes no eligible free model usable by the deploy probe key".into())
+    Err(match probe_billed_model {
+        Some(_) => "new slot does not list the selected canonical billed model for the deploy probe key",
+        None => "new slot exposes no eligible free model for the deploy probe key; only use --probe-billed-model MODEL to authorize a potentially billed chat",
+    }.into())
 }
 
 #[cfg(test)]

@@ -110,7 +110,7 @@ impl Runtime for Fake {
         let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
         Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
     }
-    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8]) -> Result<()> {
+    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8], _: Option<&str>) -> Result<()> {
         self.inference_pids.push(pid.to_owned());
         match self.inference_errors.pop_front().flatten() {
             Some(error) => Err(error.into()),
@@ -155,7 +155,8 @@ impl Fixture {
         self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
-        self.ops.deploy(&self.binary, &self.config, seconds, &[])
+        self.ops
+            .deploy(&self.binary, &self.config, seconds, &[], None)
     }
     fn called(&self, action: &str, slot: &str) -> bool {
         self.ops

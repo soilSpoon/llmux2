@@ -22,7 +22,13 @@ pub trait Runtime {
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
     fn health(&mut self, listen: &str) -> Result<bool>;
     fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
-    fn slot_inference(&mut self, listen: &str, pid: &str, config: &[u8]) -> Result<()>;
+    fn slot_inference(
+        &mut self,
+        listen: &str,
+        pid: &str,
+        config: &[u8],
+        probe_billed_model: Option<&str>,
+    ) -> Result<()>;
     fn sleep(&mut self, seconds: f64);
 }
 
@@ -189,6 +195,7 @@ impl<R: Runtime> Deployment<R> {
         config: &Path,
         canary: f64,
         billing_acks: &[String],
+        probe_billed_model: Option<&str>,
     ) -> Result<String> {
         let resolve = |path: &Path| -> io::Result<PathBuf> {
             Ok(fs::canonicalize(path).unwrap_or(if path.is_absolute() {
@@ -262,7 +269,8 @@ impl<R: Runtime> Deployment<R> {
             let pid = last_pid.unwrap_or_default();
             self.wait_for_slot_health(&listen, &pid)?;
             if old.is_some() {
-                self.runtime.slot_inference(&listen, &pid, &candidate)?;
+                self.runtime
+                    .slot_inference(&listen, &pid, &candidate, probe_billed_model)?;
             }
             let mut canary_left = canary;
             while canary_left > 0.0 {
@@ -277,7 +285,8 @@ impl<R: Runtime> Deployment<R> {
             if let Some(old) = old {
                 if canary > 0.0 {
                     self.wait_for_slot_health(&listen, &pid)?;
-                    self.runtime.slot_inference(&listen, &pid, &candidate)?;
+                    self.runtime
+                        .slot_inference(&listen, &pid, &candidate, probe_billed_model)?;
                 }
                 let state = self.runtime.systemctl("show", idle)?;
                 if stable_pid(&state) != Some(pid.as_str()) {
