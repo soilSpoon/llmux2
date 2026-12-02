@@ -108,6 +108,8 @@ impl Fixture {
             let path = package.join(name);
             let text = if name == "llmux-server" {
                 format!("#!/bin/sh\necho 'llmux-server 0.1.0 ({})\n'\n", self.target)
+            } else if name == "llmux2-deploy" {
+                fs::read_to_string(self.root.join("bin/llmux2-deploy")).unwrap()
             } else {
                 "#!/bin/sh\nexit 0\n".to_owned()
             };
@@ -245,6 +247,10 @@ fn write_fake_deploy(root: &Path, target: &str, old: &str) {
     let script = format!(
         r#"#!/bin/sh
 printf '%s\n' "$*" >> '{root}/deploy-calls'
+if [ "$LLMUX2_OPS_ROOT" != '{root}' ]; then
+  echo "fixture root mismatch: $LLMUX2_OPS_ROOT" >&2
+  exit 42
+fi
 binary=
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--binary" ]; then
@@ -348,6 +354,8 @@ printf '\n__LLMUX2_HTTP_STATUS__:200'
 #[test]
 fn deploys_exact_candidate_and_records_success() {
     let fixture = Fixture::new();
+    let active_config_sha = sha256(&fixture.root.join("llmux-a.toml"));
+    let active_binary_sha = sha256(&fixture.root.join("bin/llmux-server-a"));
     let output = fixture.run();
     assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
     let state = fixture.state();
@@ -357,6 +365,13 @@ fn deploys_exact_candidate_and_records_success() {
     );
     assert!(fixture.deploy_calls().contains("--canary 0"));
     assert!(fixture.deploy_calls().contains("llmux-a.toml"));
+    assert!(fixture.deploy_calls().contains("--expected-active-slot a"));
+    assert!(fixture.deploy_calls().contains(&format!(
+        "--expected-active-binary-sha256 {active_binary_sha}"
+    )));
+    assert!(fixture.deploy_calls().contains(&format!(
+        "--expected-active-config-sha256 {active_config_sha}"
+    )));
     assert!(fixture.root.join("rollback/llmux-server").is_file());
     assert!(fixture.root.join("rollback/llmux.toml").is_file());
     assert!(fixture.root.join("bin/llmux2-autodeploy").is_file());
@@ -400,6 +415,68 @@ fn verification_failure_rolls_back_and_backs_off_retry() {
     assert_eq!(second.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&second.stdout).contains("backoff still active"));
     assert_eq!(fixture.deploy_calls().lines().count(), calls);
+}
+
+#[test]
+fn extract_dirs_are_removed_and_release_retention_is_bounded() {
+    let fixture = Fixture::new();
+    for sha in ["2".repeat(40), "3".repeat(40), "4".repeat(40)] {
+        fs::create_dir_all(fixture.root.join("releases").join(sha)).unwrap();
+    }
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    assert!(!fixture
+        .root
+        .join("autodeploy-work")
+        .join(format!("extract-{}", fixture.target))
+        .exists());
+    let release_count = fs::read_dir(fixture.root.join("releases"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.len() == 40)
+        .count();
+    assert!(release_count <= 2, "release dirs were not bounded");
+    assert!(fixture.root.join("releases").join(&fixture.target).is_dir());
+}
+
+#[test]
+fn release_workflow_checks_out_exact_head_before_running_repo_scripts() {
+    let workflow = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/deploy-release.yml"),
+    )
+    .unwrap();
+    let scripts = [
+        ".github/scripts/wait-main-checks.sh",
+        ".github/scripts/package-arm64-release.py",
+        ".github/scripts/publish-autodeploy-release.sh",
+    ];
+    let mut seen_scripts = Vec::new();
+    let mut checked_out = false;
+    let mut exact_ref = false;
+    for line in workflow.lines() {
+        if line.starts_with("  ")
+            && !line.starts_with("    ")
+            && line.trim_end().ends_with(':')
+            && !line.starts_with("  permissions")
+            && !line.starts_with("  concurrency")
+            && !line.starts_with("  group")
+        {
+            checked_out = false;
+            exact_ref = false;
+        }
+        if line.trim_start().starts_with("- uses: actions/checkout@v7") {
+            checked_out = true;
+        }
+        if checked_out && line.trim() == "ref: ${{ github.sha }}" {
+            exact_ref = true;
+        }
+        if let Some(script) = scripts.iter().find(|script| line.contains(**script)) {
+            assert!(checked_out, "{script} runs before checkout");
+            assert!(exact_ref, "{script} checkout is not pinned to github.sha");
+            seen_scripts.push(*script);
+        }
+    }
+    assert_eq!(seen_scripts.len(), scripts.len());
 }
 
 #[test]

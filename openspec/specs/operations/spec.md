@@ -154,14 +154,23 @@ diverged commit.
 The agent SHALL reuse the active slot's exact current TOML rather than
 regenerating configuration, preserve the active binary/config pair before a
 transition, and invoke the existing `llmux2-deploy` path for the slot change.
-Manual deployment, guard recovery, prune deployment and autodeploy SHALL NOT
-overlap the actual transition. After the transition, the agent SHALL require
-HTTP 200 health with `x-llmux-build` exactly equal to the candidate commit
-before recording success or installing the new ops tools. It SHALL record
-success, failure, retry backoff and rollback outcome in private host state,
-and SHALL emit an alerting nonzero systemd unit failure on deployment failure.
-If a failure leaves the previous build unhealthy or ambiguous, the agent SHALL
-attempt to redeploy the preserved binary/config pair and verify its health.
+It SHALL propagate its selected root to that deploy path and pass the active
+slot plus SHA-256 of the active binary/config as an expected generation. The
+deploy path SHALL revalidate that generation after acquiring `deploy.lock`
+and before any file or slot mutation. Manual deployment, guard recovery,
+prune deployment and autodeploy SHALL NOT overlap the actual transition, and
+an intervening transition SHALL cause the stale automated deployment to stop
+before mutation rather than overwrite it. After the transition, the agent
+SHALL require HTTP 200 health with `x-llmux-build` exactly equal to the
+candidate commit before recording success or installing the new ops tools. It
+SHALL record success, failure, retry backoff and rollback outcome in private
+host state, and SHALL emit an alerting nonzero systemd unit failure on
+deployment failure. If a failure leaves the previous build unhealthy or
+ambiguous, the agent SHALL attempt to redeploy the preserved binary/config
+pair and verify its health; that rollback SHALL use the same in-lock expected
+generation validation. Extraction directories SHALL be removed after staging,
+and SHA-scoped verified release directories SHALL be bounded instead of
+accumulating without limit.
 
 #### Scenario: A newer merge is built while an older candidate waits
 
@@ -169,6 +178,13 @@ WHEN several commits reach `main` before the host polls
 THEN each push has its own trusted build workflow, the host considers only a
 manifest for current `main`, and an older candidate is not deployed over the
 newer serving build.
+
+#### Scenario: A manual transition wins while autodeploy is downloading
+
+WHEN manual or prune deployment changes the active slot, binary, or config
+after autodeploy captured its candidate inputs
+THEN the automated deploy command revalidates the expected generation inside
+`deploy.lock` and stops before overwriting the newer operator transition.
 
 #### Scenario: Configuration is operationally deferred
 

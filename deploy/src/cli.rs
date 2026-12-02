@@ -2,15 +2,17 @@ use crate::{
     alert::{self, Thresholds},
     Deployment, Host, ProbeModels, Result,
 };
+use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
+    io::Read,
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 /// Which ops binary invoked main_entry.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,10 +35,18 @@ enum Action {
         billing_acks: Vec<String>,
         probe_free_models: Vec<String>,
         probe_billed_model: Option<String>,
+        expected_active: Option<ExpectedActive>,
     },
     Help(String),
 }
-const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL]";
+const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX]";
+
+#[derive(Debug, Clone, PartialEq)]
+struct ExpectedActive {
+    slot: String,
+    binary_sha256: String,
+    config_sha256: String,
+}
 
 fn usage(tool: Tool) -> &'static str {
     match tool {
@@ -140,6 +150,9 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let mut billing_acks = Vec::new();
     let mut probe_free_models = Vec::new();
     let mut probe_billed_model = None;
+    let mut expected_slot = None;
+    let mut expected_binary_sha256 = None;
+    let mut expected_config_sha256 = None;
     let mut index = 1;
     while index < args.len() {
         if args[index] == "-h" || args[index] == "--help" {
@@ -153,7 +166,13 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
             Some("--binary") => Some(&mut binary),
             Some("--config") => Some(&mut config),
             Some(
-                "--canary" | "--ack-billing-change" | "--probe-free-model" | "--probe-billed-model",
+                "--canary"
+                | "--ack-billing-change"
+                | "--probe-free-model"
+                | "--probe-billed-model"
+                | "--expected-active-slot"
+                | "--expected-active-binary-sha256"
+                | "--expected-active-config-sha256",
             ) => None,
             _ => {
                 return Err(format!(
@@ -212,6 +231,27 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                 }
                 probe_free_models.push(model.to_owned());
             }
+            None if flag == "--expected-active-slot" => {
+                let slot = value
+                    .to_str()
+                    .filter(|value| matches!(*value, "a" | "b"))
+                    .ok_or("argument --expected-active-slot: expected a or b")?;
+                expected_slot = Some(slot.to_owned());
+            }
+            None if flag == "--expected-active-binary-sha256" => {
+                let sha = value
+                    .to_str()
+                    .filter(|value| is_lower_sha256(value))
+                    .ok_or("argument --expected-active-binary-sha256: expected lowercase sha256")?;
+                expected_binary_sha256 = Some(sha.to_owned());
+            }
+            None if flag == "--expected-active-config-sha256" => {
+                let sha = value
+                    .to_str()
+                    .filter(|value| is_lower_sha256(value))
+                    .ok_or("argument --expected-active-config-sha256: expected lowercase sha256")?;
+                expected_config_sha256 = Some(sha.to_owned());
+            }
             None => {
                 canary = value
                     .to_str()
@@ -230,6 +270,23 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     if probe_billed_model.is_some() && !probe_free_models.is_empty() {
         return Err("--probe-free-model and --probe-billed-model cannot be combined".into());
     }
+    let expected_count = expected_slot.is_some() as usize
+        + expected_binary_sha256.is_some() as usize
+        + expected_config_sha256.is_some() as usize;
+    let expected_active = match expected_count {
+        0 => None,
+        3 => Some(ExpectedActive {
+            slot: expected_slot.unwrap(),
+            binary_sha256: expected_binary_sha256.unwrap(),
+            config_sha256: expected_config_sha256.unwrap(),
+        }),
+        _ => {
+            return Err(
+                "--expected-active-slot, --expected-active-binary-sha256 and --expected-active-config-sha256 must be used together"
+                    .into(),
+            );
+        }
+    };
     Ok(Action::Deploy {
         binary,
         config,
@@ -237,6 +294,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         billing_acks,
         probe_free_models,
         probe_billed_model,
+        expected_active,
     })
 }
 fn flag_value<'a>(bytes: &'a [u8], arg: &'a OsString) -> (&'a OsStr, Option<&'a OsStr>) {
@@ -254,8 +312,18 @@ fn flag_value<'a>(bytes: &'a [u8], arg: &'a OsString) -> (&'a OsStr, Option<&'a 
 fn home() -> Result<PathBuf> {
     env::home_dir().ok_or_else(|| "Could not determine home directory".into())
 }
+fn root() -> Result<PathBuf> {
+    if let Some(root) = env::var_os("LLMUX2_OPS_ROOT") {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err("LLMUX2_OPS_ROOT must be an absolute path".into());
+        }
+        return Ok(root);
+    }
+    Ok(home()?.join("llmux2"))
+}
 fn execute(action: Action) -> Result<()> {
-    let root = home()?.join("llmux2");
+    let root = root()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -281,7 +349,11 @@ fn execute(action: Action) -> Result<()> {
             billing_acks,
             probe_free_models,
             probe_billed_model,
+            expected_active,
         } => {
+            if let Some(expected) = &expected_active {
+                verify_expected_active(&root, expected)?;
+            }
             let slot = deployment.deploy(
                 &binary.unwrap_or_else(|| root.join("bin/llmux-server")),
                 &config.unwrap_or_else(|| root.join("llmux.toml")),
@@ -298,6 +370,69 @@ fn execute(action: Action) -> Result<()> {
     drop(lock);
     Ok(())
 }
+
+fn is_lower_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut input = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut block = [0_u8; 65536];
+    loop {
+        let count = input.read(&mut block)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&block[..count]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+fn verify_expected_active(root: &Path, expected: &ExpectedActive) -> Result<()> {
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(root.join("active.json"))?)?;
+    let slot = record["slot"]
+        .as_str()
+        .filter(|slot| matches!(*slot, "a" | "b"))
+        .ok_or("active.json does not record slot a or b")?;
+    if slot != expected.slot {
+        return Err(format!(
+            "active slot changed before deployment: expected {}, found {slot}",
+            expected.slot
+        )
+        .into());
+    }
+    for (path, actual_name, expected_sha) in [
+        (
+            root.join(format!("bin/llmux-server-{slot}")),
+            "binary",
+            &expected.binary_sha256,
+        ),
+        (
+            root.join(format!("llmux-{slot}.toml")),
+            "config",
+            &expected.config_sha256,
+        ),
+    ] {
+        let actual = file_sha256(&path)?;
+        if &actual != expected_sha {
+            return Err(format!(
+                "active {actual_name} changed before deployment: expected sha256 {expected_sha}, found {actual}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// One alert pass; exits 2 on a bad config file, 1 on any breach.
 fn alert(root: &std::path::Path, config: Option<PathBuf>) -> Result<()> {
     let path = config.unwrap_or_else(|| root.join("alerts.toml"));
@@ -343,5 +478,85 @@ pub fn main_entry(tool: Tool) -> i32 {
             eprintln!("llmux2: {error}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_complete_expected_active_generation() {
+        let args = os_args(&[
+            "deploy",
+            "--binary",
+            "server",
+            "--config",
+            "llmux.toml",
+            "--expected-active-slot",
+            "a",
+            "--expected-active-binary-sha256",
+            &"1".repeat(64),
+            "--expected-active-config-sha256",
+            &"2".repeat(64),
+        ]);
+        let Action::Deploy {
+            expected_active, ..
+        } = parse(&args, Tool::Deploy).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            expected_active,
+            Some(ExpectedActive {
+                slot: "a".into(),
+                binary_sha256: "1".repeat(64),
+                config_sha256: "2".repeat(64),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_partial_expected_active_generation() {
+        let args = os_args(&["deploy", "--expected-active-slot", "a"]);
+        let error = parse(&args, Tool::Deploy).unwrap_err();
+        assert!(error.contains("must be used together"));
+    }
+
+    #[test]
+    fn expected_active_verification_detects_config_or_binary_mismatch() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join("active.json"),
+            r#"{"slot":"a","listen":"127.0.0.1:8090"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("bin/llmux-server-a"), b"binary").unwrap();
+        fs::write(root.join("llmux-a.toml"), b"config").unwrap();
+        let expected = ExpectedActive {
+            slot: "a".into(),
+            binary_sha256: file_sha256(&root.join("bin/llmux-server-a")).unwrap(),
+            config_sha256: file_sha256(&root.join("llmux-a.toml")).unwrap(),
+        };
+        verify_expected_active(&root, &expected).unwrap();
+        fs::write(root.join("llmux-a.toml"), b"changed").unwrap();
+        let error = verify_expected_active(&root, &expected).unwrap_err();
+        assert!(error.to_string().contains("active config changed"));
+        fs::write(root.join("llmux-a.toml"), b"config").unwrap();
+        fs::write(root.join("bin/llmux-server-a"), b"changed").unwrap();
+        let error = verify_expected_active(&root, &expected).unwrap_err();
+        assert!(error.to_string().contains("active binary changed"));
+        let _ = fs::remove_dir_all(root);
     }
 }

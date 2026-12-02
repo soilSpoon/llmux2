@@ -5,7 +5,7 @@
 //! workflow on `main`, validates the exact artifact bits, then delegates the slot
 //! transition to the existing `llmux2-deploy` serial path.
 
-use crate::{address_parts, atomic_write, Result};
+use crate::{address_parts, atomic_write, host::socket_address, scoped_address_parts, Result};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -160,9 +160,13 @@ fn execute(options: &Options) -> Result<()> {
         .open(options.root.join("autodeploy.lock"))?;
     lock.lock()?;
 
+    prune_release_dirs(&options.root, 2, None)?;
+    clean_extract_dirs(&options.root.join("autodeploy-work"))?;
+
     let state_path = options.root.join("autodeploy-state.json");
     let mut state = read_state(&state_path);
     let active = active_pair(&options.root)?;
+    let generation = active_generation(&active)?;
     let before = health_build(&active.listen);
 
     if let Some(build) = before.build.as_deref() {
@@ -307,19 +311,22 @@ fn execute(options: &Options) -> Result<()> {
     )?;
     let package = extract.join(format!("llmux2-{sha}-aarch64-linux-gnu"));
     let release_dir = options.root.join("releases").join(&sha);
-    stage_release(&package, &release_dir, &manifest)?;
+    let stage_result = stage_release(&package, &release_dir, &manifest);
+    let extract_cleanup = fs::remove_dir_all(&extract);
+    stage_result?;
+    extract_cleanup?;
+    prune_release_dirs(&options.root, 2, Some(&sha))?;
 
     let rollback = preserve_rollback_pair(&active, &before)?;
-    let deploy_log = run_capture(
-        Command::new(options.root.join("bin/llmux2-deploy"))
-            .arg("deploy")
-            .arg("--binary")
-            .arg(release_dir.join("llmux-server"))
-            .arg("--config")
-            .arg(&active.config)
-            .arg("--canary")
-            .arg(options.canary.to_string()),
-    );
+    let deploy_tool = release_dir.join("llmux2-deploy");
+    let deploy_log = run_capture(deployment_command(
+        options,
+        &deploy_tool,
+        &release_dir.join("llmux-server"),
+        &active.config,
+        options.canary,
+        &generation,
+    ));
     let after = health_build(&active.listen);
     match deploy_log {
         Ok(output) => {
@@ -344,16 +351,32 @@ fn execute(options: &Options) -> Result<()> {
                 "deployment command succeeded but serving verification failed: health={} build={:?}, expected {sha}",
                 after.ok, after.build
             );
-            let recovered = attempt_rollback(options, &rollback, &before, &mut state);
+            let recovered = attempt_rollback(options, &deploy_tool, &rollback, &before, &mut state);
             record_failure(&mut state, &sha, &error, recovered);
             save_state(&state_path, &state)?;
             Err(error.into())
         }
         Err(error) => {
+            if after.ok && after.build.as_deref() == Some(sha.as_str()) {
+                install_release_tools(&options.root, &release_dir)?;
+                state["last_deployed_sha"] = json!(sha);
+                state["last_deployed_at"] = json!(now_epoch());
+                state["failure"] = Value::Null;
+                write_event(
+                    &mut state,
+                    "already_current",
+                    "candidate was deployed by a serialized concurrent transition",
+                );
+                save_state(&state_path, &state)?;
+                println!(
+                    "autodeploy: candidate {sha} is already serving after a serialized transition"
+                );
+                return Ok(());
+            }
             let recovery = if after.ok && before.build.is_some() && after.build == before.build {
                 Recovery::NotNeeded
             } else {
-                attempt_rollback(options, &rollback, &before, &mut state)
+                attempt_rollback(options, &deploy_tool, &rollback, &before, &mut state)
             };
             let message = format!(
                 "deployment failed: {}; recovery: {}",
@@ -379,6 +402,48 @@ fn check_dependencies() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct ActiveGeneration {
+    slot: String,
+    binary_sha256: String,
+    config_sha256: String,
+}
+
+fn active_generation(active: &ActivePair) -> Result<ActiveGeneration> {
+    Ok(ActiveGeneration {
+        slot: active.slot.clone(),
+        binary_sha256: sha256sum(&active.binary)?,
+        config_sha256: sha256sum(&active.config)?,
+    })
+}
+
+fn deployment_command(
+    options: &Options,
+    deploy_tool: &Path,
+    binary: &Path,
+    config: &Path,
+    canary: f64,
+    expected: &ActiveGeneration,
+) -> Command {
+    let mut command = Command::new(deploy_tool);
+    command
+        .arg("deploy")
+        .arg("--binary")
+        .arg(binary)
+        .arg("--config")
+        .arg(config)
+        .arg("--canary")
+        .arg(canary.to_string())
+        .arg("--expected-active-slot")
+        .arg(&expected.slot)
+        .arg("--expected-active-binary-sha256")
+        .arg(&expected.binary_sha256)
+        .arg("--expected-active-config-sha256")
+        .arg(&expected.config_sha256)
+        .env("LLMUX2_OPS_ROOT", &options.root);
+    command
 }
 
 #[derive(Debug)]
@@ -430,10 +495,14 @@ fn health_build(listen: &str) -> HealthBuild {
     })
 }
 
-fn health_build_result(listen: &str) -> Result<HealthBuild> {
-    let (host, port) = address_parts(listen)?;
+fn listen_socket_address(listen: &str) -> Result<SocketAddr> {
+    let (host, scope, port) = scoped_address_parts(listen)?;
     let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
-    let addr = SocketAddr::new(host, port);
+    Ok(socket_address(host, port, scope)?)
+}
+
+fn health_build_result(listen: &str) -> Result<HealthBuild> {
+    let addr = listen_socket_address(listen)?;
     let timeout = Duration::from_secs(3);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
@@ -575,6 +644,63 @@ fn download_file(url: &str, path: &Path) -> Result<()> {
         },
         0o600,
     )?;
+    Ok(())
+}
+
+fn clean_extract_dirs(work: &Path) -> Result<()> {
+    let entries = match fs::read_dir(work) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir()
+            && name.starts_with("extract-")
+            && is_sha(&name["extract-".len()..])
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_release_dirs(root: &Path, keep: usize, protect: Option<&str>) -> Result<()> {
+    let releases = root.join("releases");
+    let entries = match fs::read_dir(&releases) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() && is_sha(&name) {
+            let modified = entry.metadata()?.modified().unwrap_or(UNIX_EPOCH);
+            dirs.push((entry.path(), name, modified));
+        }
+    }
+    dirs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    let has_protected =
+        protect.is_some_and(|protected| dirs.iter().any(|(_, name, _)| name.as_str() == protected));
+    let ordinary_keep = if has_protected {
+        keep.saturating_sub(1)
+    } else {
+        keep
+    };
+    let mut ordinary_kept = 0_usize;
+    for (path, name, _) in dirs {
+        if Some(name.as_str()) == protect {
+            continue;
+        }
+        if ordinary_kept >= ordinary_keep {
+            fs::remove_dir_all(path)?;
+        } else {
+            ordinary_kept += 1;
+        }
+    }
     Ok(())
 }
 
@@ -736,20 +862,31 @@ impl Recovery {
 
 fn attempt_rollback(
     options: &Options,
+    deploy_tool: &Path,
     rollback: &Path,
     before: &HealthBuild,
     state: &mut Value,
 ) -> Recovery {
-    let result = run_capture(
-        Command::new(options.root.join("bin/llmux2-deploy"))
-            .arg("deploy")
-            .arg("--binary")
-            .arg(rollback.join("llmux-server"))
-            .arg("--config")
-            .arg(rollback.join("llmux.toml"))
-            .arg("--canary")
-            .arg("0"),
-    );
+    let generation = match active_pair(&options.root).and_then(|active| active_generation(&active))
+    {
+        Ok(generation) => generation,
+        Err(_) => {
+            write_event(
+                state,
+                "rollback_failed",
+                "active generation unreadable before rollback",
+            );
+            return Recovery::Failed;
+        }
+    };
+    let result = run_capture(deployment_command(
+        options,
+        deploy_tool,
+        &rollback.join("llmux-server"),
+        &rollback.join("llmux.toml"),
+        0.0,
+        &generation,
+    ));
     let Ok(_) = result else {
         write_event(state, "rollback_failed", "rollback command failed");
         return Recovery::Failed;
@@ -1000,7 +1137,10 @@ fn run_capture(command: &mut Command) -> Result<Output> {
 }
 
 fn tail(text: &str, max: usize) -> String {
-    let start = text.len().saturating_sub(max);
+    let mut start = text.len().saturating_sub(max);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
     text[start..].replace('\n', " ")
 }
 
@@ -1100,5 +1240,58 @@ mod tests {
         assert!(!is_sha("01234567"));
         assert!(is_hex_sha256(&"a".repeat(64)));
         assert!(!is_hex_sha256(&"A".repeat(64)));
+    }
+
+    #[test]
+    fn tail_truncates_on_utf8_boundaries_without_panicking() {
+        let text = format!("{}한국어", "x".repeat(600));
+        let shortened = tail(&text, 20);
+        assert!(shortened.len() <= 20);
+        assert!(shortened.chars().any(|ch| ch == '어' || ch == 'x'));
+    }
+
+    #[test]
+    fn scoped_ipv6_listen_preserves_scope_id_in_probe_address() {
+        let address = listen_socket_address("[fe80::1%2]:8090").unwrap();
+        let SocketAddr::V6(address) = address else {
+            panic!()
+        };
+        assert_eq!(address.scope_id(), 2);
+    }
+
+    #[test]
+    fn release_pruning_is_bounded_and_extract_cleanup_only_removes_sha_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let releases = root.join("releases");
+        fs::create_dir_all(&releases).unwrap();
+        for sha in [
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "4".repeat(40),
+        ] {
+            fs::create_dir(releases.join(sha)).unwrap();
+        }
+        fs::create_dir(releases.join("keep-me")).unwrap();
+        prune_release_dirs(&root, 2, None).unwrap();
+        let remaining = fs::read_dir(&releases)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining.iter().filter(|name| is_sha(name)).count(), 2);
+        assert!(remaining.iter().any(|name| name == "keep-me"));
+
+        let work = root.join("autodeploy-work");
+        fs::create_dir_all(work.join(format!("extract-{}", "5".repeat(40)))).unwrap();
+        fs::create_dir_all(work.join("extract-manual")).unwrap();
+        clean_extract_dirs(&work).unwrap();
+        assert!(!work.join(format!("extract-{}", "5".repeat(40))).exists());
+        assert!(work.join("extract-manual").exists());
+        let _ = fs::remove_dir_all(root);
     }
 }

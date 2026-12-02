@@ -172,9 +172,13 @@ agent:
   every extracted binary hash, and the embedded server commit;
 - hard-links or copies the active binary/config pair into `rollback/` before
   touching a slot;
-- runs `llmux2-deploy deploy --canary 30` with the staged binary and unchanged
-  active config (the deploy tool's normal free-only probes still apply; no
-  billed probe is enabled);
+- runs the staged `llmux2-deploy deploy --canary 30` with the staged binary
+  and unchanged active config (the deploy tool's normal free-only probes still
+  apply; no billed probe is enabled). The agent passes the active slot plus
+  SHA-256 of the active binary/config as expected-generation arguments and
+  propagates its root through `LLMUX2_OPS_ROOT`; `llmux2-deploy` revalidates
+  that generation after acquiring `deploy.lock` and before any file or slot
+  mutation, so an intervening manual or prune deployment is not overwritten;
 - after handoff requires `/healthz` to be HTTP 200 with `x-llmux-build`
   exactly equal to the candidate commit before installing the release tools
   or recording success;
@@ -187,8 +191,14 @@ agent:
 
 If deployment fails while the previous build is still healthy, no rollback is
 needed. Otherwise the agent redeploys the preserved binary/config pair and
-verifies health and the previous build header when that build was known. A
-rollback failure is recorded and reported as an alert rather than hidden.
+verifies health and the previous build header when that build was known. The
+rollback deployment also revalidates the current active generation inside the
+deployment lock before mutation. A rollback failure is recorded and reported
+as an alert rather than hidden.
+
+Extraction directories are deleted after staging, `releases/` keeps at most
+two SHA-scoped verified releases, and the fixed `rollback/` pair is replaced
+rather than accumulated. The rolling tarball download uses one bounded name.
 
 Every push queues its own trusted workflow run. GitHub serializes the release
 workflow in the `deploy-release-main` concurrency group, while the host only
@@ -210,8 +220,10 @@ journalctl --user -u llmux2-autodeploy.service
 
 The host needs only the existing user-systemd deployment plus `curl`, `tar`
 and `sha256sum`; it does not need Python, Cargo, a GitHub token, a self-hosted
-runner, or an opened SSH path. Disabling the timer returns the host to manual
-deployment without changing slot state.
+runner, or an opened SSH path. `--root` is propagated to the ops deploy tool
+through `LLMUX2_OPS_ROOT` so test and nonstandard roots cannot silently target
+`$HOME/llmux2`; production uses the default root and no override. Disabling
+the timer returns the host to manual deployment without changing slot state.
 
 ## Alert thresholds
 
