@@ -973,7 +973,11 @@ fn attempt_rollback(
     };
     let original_slot = original_generation.slot.as_str();
     let own_candidate = ActiveGeneration {
-        slot: if original_slot == "a" { "b".into() } else { "a".into() },
+        slot: if original_slot == "a" {
+            "b".into()
+        } else {
+            "a".into()
+        },
         binary_sha256: candidate_sha256,
         config_sha256: original_generation.config_sha256.clone(),
     };
@@ -1677,7 +1681,10 @@ mod tests {
             &options,
             &deploy_tool,
             &rollback,
-            &HealthBuild { ok: false, build: None },
+            &HealthBuild {
+                ok: false,
+                build: None,
+            },
             &mut state,
             &original,
             &candidate,
@@ -1686,10 +1693,22 @@ mod tests {
         let args = fs::read_to_string(calls).unwrap();
         assert!(args.contains("--expected-active-slot a"));
         assert!(args.contains("--expected-active-alt-slot b"));
-        assert!(args.contains(&format!("--expected-active-binary-sha256 {}", original.binary_sha256)));
-        assert!(args.contains(&format!("--expected-active-alt-binary-sha256 {}", sha256sum(&candidate).unwrap())));
-        assert!(args.contains(&format!("--expected-active-alt-config-sha256 {}", original.config_sha256)));
-        assert!(!root.join("active.json").exists(), "no active re-read/rebaseline is needed");
+        assert!(args.contains(&format!(
+            "--expected-active-binary-sha256 {}",
+            original.binary_sha256
+        )));
+        assert!(args.contains(&format!(
+            "--expected-active-alt-binary-sha256 {}",
+            sha256sum(&candidate).unwrap()
+        )));
+        assert!(args.contains(&format!(
+            "--expected-active-alt-config-sha256 {}",
+            original.config_sha256
+        )));
+        assert!(
+            !root.join("active.json").exists(),
+            "no active re-read/rebaseline is needed"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

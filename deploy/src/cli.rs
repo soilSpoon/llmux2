@@ -231,15 +231,21 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                 expected_alt_slot = Some(slot.to_owned());
             }
             None if flag == "--expected-active-alt-binary-sha256" => {
-                let sha = value.to_str().filter(|value| is_lower_sha256(value)).ok_or(
-                    "argument --expected-active-alt-binary-sha256: expected lowercase sha256",
-                )?;
+                let sha = value
+                    .to_str()
+                    .filter(|value| is_lower_sha256(value))
+                    .ok_or(
+                        "argument --expected-active-alt-binary-sha256: expected lowercase sha256",
+                    )?;
                 expected_alt_binary_sha256 = Some(sha.to_owned());
             }
             None if flag == "--expected-active-alt-config-sha256" => {
-                let sha = value.to_str().filter(|value| is_lower_sha256(value)).ok_or(
-                    "argument --expected-active-alt-config-sha256: expected lowercase sha256",
-                )?;
+                let sha = value
+                    .to_str()
+                    .filter(|value| is_lower_sha256(value))
+                    .ok_or(
+                        "argument --expected-active-alt-config-sha256: expected lowercase sha256",
+                    )?;
                 expected_alt_config_sha256 = Some(sha.to_owned());
             }
             None if flag == "--probe-free-model" => {
@@ -320,7 +326,9 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let expected_active = match expected_count {
         0 => {
             if expected_alternate.is_some() {
-                return Err("expected-active alt values require the complete base generation".into());
+                return Err(
+                    "expected-active alt values require the complete base generation".into(),
+                );
             }
             None
         }
@@ -634,11 +642,23 @@ mod tests {
             Some(value) => env::set_var("LLMUX2_OPS_ROOT", value),
             None => env::remove_var("LLMUX2_OPS_ROOT"),
         }
-        assert!(result.is_err(), "intervening generation must block rollback");
+        assert!(
+            result.is_err(),
+            "intervening generation must block rollback"
+        );
         assert_eq!(fs::read(root.join("active.json")).unwrap(), active);
-        assert_eq!(fs::read(root.join("bin/llmux-server-b")).unwrap(), b"intervening");
-        assert_eq!(fs::read(root.join("llmux-b.toml")).unwrap(), b"intervening-config");
-        assert_eq!(fs::read(root.join("rollback/llmux-server")).unwrap(), b"known-good");
+        assert_eq!(
+            fs::read(root.join("bin/llmux-server-b")).unwrap(),
+            b"intervening"
+        );
+        assert_eq!(
+            fs::read(root.join("llmux-b.toml")).unwrap(),
+            b"intervening-config"
+        );
+        assert_eq!(
+            fs::read(root.join("rollback/llmux-server")).unwrap(),
+            b"known-good"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
