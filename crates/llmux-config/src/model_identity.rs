@@ -148,15 +148,48 @@ pub enum UpgradeSubstitutionConflict {
 /// Operator-approved exceptions to the strict same-line shape. Listing a pair
 /// here never enables it by itself; the operator still has to configure the
 /// exact `[[model_upgrades]]` pair and select its supply deployments.
-pub const APPROVED_UPGRADE_SHAPE_EXCEPTIONS: [(&str, &str); 4] = [
-    ("deepseek-v4-flash", "deepseek-v4-flash-0731"),
-    ("deepseek-v4-flash", "deepseek-v4.1-flash"),
-    ("deepseek-v4-flash", "deepseek-v4.1-flash-1017"),
-    ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+pub struct ApprovedUpgradeShapeException {
+    pub request: &'static str,
+    pub supply: &'static str,
+    /// Whether this operator-approved pair keeps every eligible same-version
+    /// deployment ahead of upgrade supply instead of using legacy free-first
+    /// class ordering.
+    pub exact_first: bool,
+}
+
+pub const APPROVED_UPGRADE_SHAPE_EXCEPTIONS: [ApprovedUpgradeShapeException; 4] = [
+    ApprovedUpgradeShapeException {
+        request: "deepseek-v4-flash",
+        supply: "deepseek-v4-flash-0731",
+        exact_first: true,
+    },
+    ApprovedUpgradeShapeException {
+        request: "deepseek-v4-flash",
+        supply: "deepseek-v4.1-flash",
+        exact_first: true,
+    },
+    ApprovedUpgradeShapeException {
+        request: "deepseek-v4-flash",
+        supply: "deepseek-v4.1-flash-1017",
+        exact_first: true,
+    },
+    ApprovedUpgradeShapeException {
+        request: "deepseek-v4.1-flash",
+        supply: "deepseek-v4.1-flash-1017",
+        exact_first: true,
+    },
 ];
 
 pub fn approved_upgrade_shape_exception(request: &str, supply: &str) -> bool {
-    APPROVED_UPGRADE_SHAPE_EXCEPTIONS.contains(&(request, supply))
+    APPROVED_UPGRADE_SHAPE_EXCEPTIONS
+        .iter()
+        .any(|exception| exception.request == request && exception.supply == supply)
+}
+
+pub fn exact_first_upgrade_shape_exception(request: &str, supply: &str) -> bool {
+    APPROVED_UPGRADE_SHAPE_EXCEPTIONS.iter().any(|exception| {
+        exception.exact_first && exception.request == request && exception.supply == supply
+    })
 }
 
 impl UpgradeSubstitutionConflict {

@@ -3,9 +3,9 @@
 mod model_identity;
 
 pub use model_identity::{
-    approved_upgrade_shape_exception, model_identity_conflict, snapshot_retarget,
-    upgrade_substitution_conflict, IdentityConflict, UpgradeSubstitutionConflict, SERVING_VARIANTS,
-    SKU_TOKENS,
+    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
+    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
 };
 
 use http::{HeaderName, Uri};
@@ -199,6 +199,10 @@ pub struct RuntimeConfig {
     /// Exact-model candidates first, then these explicitly approved upgrade
     /// supply deployments, keyed by the requested canonical model index.
     pub model_upgrade_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
+    /// Requested canonical models whose explicitly configured approved-shape
+    /// exception keeps every eligible same-version candidate ahead of upgrade
+    /// supply.
+    pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
 }
@@ -1553,6 +1557,7 @@ impl RawConfig {
         }
 
         let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
+        let mut exact_first_upgrade_requests = HashSet::new();
         let mut upgrade_pairs = HashSet::new();
         for upgrade in raw_model_upgrades {
             if upgrade.request.is_empty() || upgrade.supply.is_empty() {
@@ -1584,7 +1589,9 @@ impl RawConfig {
                     conflict.reason()
                 )));
             }
-            if approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+            let approved_shape_exception =
+                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply);
+            if approved_shape_exception
                 && upgrade
                     .supply_deployments
                     .as_ref()
@@ -1659,6 +1666,9 @@ impl RawConfig {
                     selected
                 }
             };
+            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply) {
+                exact_first_upgrade_requests.insert(request_idx);
+            }
             model_upgrade_deployments
                 .entry(request_idx)
                 .or_default()
@@ -1737,6 +1747,7 @@ impl RawConfig {
             models: canonical_models.into_boxed_slice(),
             deployments: deployments.into_boxed_slice(),
             model_upgrade_deployments,
+            exact_first_upgrade_requests,
         })
     }
 }
