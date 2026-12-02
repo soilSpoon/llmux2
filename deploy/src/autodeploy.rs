@@ -207,12 +207,7 @@ fn execute(options: &Options) -> Result<()> {
             }
             Err(error) => {
                 let message = format!("release tool installation failed: {error}");
-                record_failure(
-                    &mut state,
-                    &sha,
-                    &message,
-                    Recovery::InstallationIncomplete,
-                );
+                record_failure(&mut state, &sha, &message, Recovery::InstallationIncomplete);
                 save_state(&state_path, &state)?;
                 return Err(message.into());
             }
@@ -377,12 +372,7 @@ fn execute(options: &Options) -> Result<()> {
             if after.ok && after.build.as_deref() == Some(sha.as_str()) {
                 if let Err(error) = install_release_tools(&options.root, &release_dir) {
                     let message = format!("release tool installation failed: {error}");
-                    record_failure(
-                        &mut state,
-                        &sha,
-                        &message,
-                        Recovery::InstallationIncomplete,
-                    );
+                    record_failure(&mut state, &sha, &message, Recovery::InstallationIncomplete);
                     save_state(&state_path, &state)?;
                     return Err(message.into());
                 }
