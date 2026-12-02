@@ -1659,6 +1659,235 @@ async fn chat_reports_omniroute_errors_for_invalid_temperature_and_unknown_model
     assert_eq!(fixture.counts(), [0, 0]);
 }
 
+struct DashScopeLogFixture {
+    dir: tempfile::TempDir,
+    gateway: TestServer,
+    primary_calls: Arc<AtomicUsize>,
+    secondary_calls: Arc<AtomicUsize>,
+    log_path: std::path::PathBuf,
+    _upstreams: [TestServer; 2],
+}
+
+async fn start_dashscope_log_fixture(error_payload: Value) -> DashScopeLogFixture {
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let secondary_calls = Arc::new(AtomicUsize::new(0));
+    async fn dashscope_reject(
+        State((calls, payload)): State<(Arc<AtomicUsize>, Value)>,
+    ) -> Response {
+        calls.fetch_add(1, Ordering::Relaxed);
+        let mut response = (StatusCode::BAD_REQUEST, Json(payload)).into_response();
+        response
+            .headers_mut()
+            .insert("x-request-id", "req-dashscope-1".parse().unwrap());
+        response
+    }
+    async fn secondary_ok(calls: Arc<AtomicUsize>) -> Response {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Json(json!({"id":"secondary","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})).into_response()
+    }
+    let primary = TestServer::start(
+        Router::new()
+            .route(
+                "/compatible-mode/v1/chat/completions",
+                post(dashscope_reject),
+            )
+            .with_state((primary_calls.clone(), error_payload)),
+    )
+    .await
+    .unwrap();
+    let secondary_counter = secondary_calls.clone();
+    let secondary = TestServer::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = secondary_counter.clone();
+            async move { secondary_ok(calls).await }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["client", "primary", "secondary"] {
+        fs::write(dir.path().join(key), format!("{key}\n")).unwrap();
+    }
+    let base = dir.path().display();
+    let log_path = dir.path().join("requests.jsonl");
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{base}/client"]
+request_log = "{}"
+
+[routing]
+max_attempts = 4
+fallback_on = ["rate_limited", "quota_exhausted"]
+
+[[credentials]]
+id = "primary"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/primary"
+
+[[credentials]]
+id = "secondary"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/secondary"
+
+[[models]]
+name = "shared"
+
+[[models.deployments]]
+id = "dashscope-primary"
+credential = "primary"
+base_url = "{}/compatible-mode/v1"
+upstream_model = "kimi-k2.7-code"
+priority = 0
+
+[[models.deployments]]
+id = "free-fallback"
+credential = "secondary"
+base_url = "{}/v1"
+upstream_model = "vendor-secondary"
+priority = 1
+"#,
+        log_path.display(),
+        primary.url(),
+        secondary.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    DashScopeLogFixture {
+        dir,
+        gateway,
+        primary_calls,
+        secondary_calls,
+        log_path,
+        _upstreams: [primary, secondary],
+    }
+}
+
+impl DashScopeLogFixture {
+    async fn request(&self) -> Response {
+        let payload = json!({"model":"shared","messages":[{"role":"user","content":"Hello"}]});
+        let request = Request::post(format!("{}/v1/chat/completions", self.gateway.url()))
+            .header(header::AUTHORIZATION, "Bearer client")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(payload.to_string())))
+            .unwrap();
+        Client::builder(TokioExecutor::new())
+            .build_http()
+            .request(request)
+            .await
+            .unwrap()
+            .map(Body::new)
+    }
+
+    async fn log_text(mut self) -> String {
+        drop(self.gateway);
+        for _ in 0..50 {
+            if let Ok(text) = fs::read_to_string(&self.log_path) {
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        String::new()
+    }
+}
+
+#[tokio::test]
+async fn dashscope_400_logs_documented_error_code_without_changing_fatal_routing() {
+    let fixture = start_dashscope_log_fixture(json!({
+        "request_id":"req-body-not-header",
+        "error":{"code":"InvalidParameter","message":"RAW-SECRET-MARKER","param":"temperature"}
+    }))
+    .await;
+    let response = fixture.request().await;
+    let status = response.status();
+    let output = body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{output}");
+    assert_eq!(fixture.primary_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.secondary_calls.load(Ordering::Relaxed), 0);
+    let text = fixture.log_text().await;
+    assert!(!text.is_empty(), "request log was not written");
+    assert!(!text.contains("RAW-SECRET-MARKER"));
+    assert!(!text.contains("primary\n"));
+    let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(record["outcome"], "error");
+    assert_eq!(record["upstream_request_id"], "req-dashscope-1");
+    assert_eq!(record["legs"].as_array().unwrap().len(), 1);
+    let leg = &record["legs"][0];
+    assert_eq!(leg["deployment"], "dashscope-primary");
+    assert_eq!(leg["provider"], "openai_compat");
+    assert_eq!(leg["status"], 400);
+    assert_eq!(leg["outcome"], "bad_request");
+    assert_eq!(leg["provider_error_code"], "InvalidParameter");
+    assert_eq!(leg["upstream_request_id"], "req-dashscope-1");
+}
+
+#[tokio::test]
+async fn dashscope_400_unknown_or_abnormal_error_code_is_bounded_and_does_not_leak() {
+    let huge = format!("InvalidParameter{}", "X".repeat(2048));
+    for (payload, forbidden) in [
+        (
+            json!({"error":{"message":"missing code RAW-MISSING"}}),
+            "RAW-MISSING",
+        ),
+        (
+            json!({"error":{"code":"UnregisteredSecretCode","message":"bad"}}),
+            "UnregisteredSecretCode",
+        ),
+        (
+            json!({"error":{"code":{"nested":"InvalidParameter"},"message":"bad"}}),
+            "nested",
+        ),
+        (json!({"error":{"code":huge,"message":"bad"}}), "XXXX"),
+    ] {
+        let fixture = start_dashscope_log_fixture(payload).await;
+        let response = fixture.request().await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fixture.primary_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.secondary_calls.load(Ordering::Relaxed), 0);
+        let text = fixture.log_text().await;
+        assert!(!text.is_empty(), "request log was not written");
+        assert!(
+            !text.contains(forbidden),
+            "log leaked unbounded input: {text}"
+        );
+        let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(record["legs"][0]["provider_error_code"], "unknown");
+    }
+}
+
+#[tokio::test]
+async fn dashscope_request_log_accepts_pre_change_lines_and_appends_new_schema() {
+    let fixture = start_dashscope_log_fixture(json!({
+        "error":{"code":"InvalidParameter","message":"bad"}
+    }))
+    .await;
+    let old = r#"{"ts_ms":1,"request_id":"old","model":"shared","image_count":0,"attempts":1,"legs":[{"deployment":"dashscope-primary","provider":"openai_compat","upstream_model":"kimi-k2.7-code","outcome":"bad_request","status":400}],"latency_ms":1,"outcome":"error","error_kind":"bad_request"}"#;
+    fs::write(&fixture.log_path, format!("{old}\n")).unwrap();
+    let response = fixture.request().await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let text = fixture.log_text().await;
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["legs"][0].get("provider_error_code").is_none());
+    assert_eq!(
+        rows[1]["legs"][0]["provider_error_code"],
+        "InvalidParameter"
+    );
+}
+
 #[tokio::test]
 async fn invalid_client_key_unknown_model_and_upstream_400_do_not_fail_over() {
     let fixture = Fixture::start(

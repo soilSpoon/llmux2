@@ -91,6 +91,17 @@ pub trait ProviderAdapter: Send + Sync + 'static {
         header_request_id(headers).or_else(|| body.and_then(body_request_id))
     }
 
+    /// Bounded provider-native error evidence safe to attach to one attempt's
+    /// request log. Implementations must return fixed allowlisted values or a
+    /// bounded unknown marker, never arbitrary upstream text.
+    fn provider_error_code(
+        &self,
+        _dep: &Deployment,
+        _error: &UpstreamError,
+    ) -> Option<&'static str> {
+        None
+    }
+
     /// Provider-native model id this adapter puts on one upstream attempt.
     /// Adapters that transform the configured id override this; the default is
     /// the deployment id, resolving the catch-all wildcard to the request model.

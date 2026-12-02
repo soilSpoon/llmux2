@@ -260,6 +260,15 @@ pub struct AttemptLeg {
     /// broad for backward compatibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<&'static str>,
+    /// Provider-side request id observed on this exact attempt. The top-level
+    /// record keeps the last attempt's id, so failover cannot use it to attribute
+    /// an earlier leg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_request_id: Option<Box<str>>,
+    /// A fixed provider error code admitted by the endpoint-specific allowlist,
+    /// or `unknown`. Never an arbitrary upstream string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<&'static str>,
 }
 
 #[derive(Default, Serialize)]
@@ -520,6 +529,8 @@ mod tests {
                         outcome: "rate_limited",
                         status: None,
                         error_detail: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                     AttemptLeg {
                         deployment: "dep".into(),
@@ -528,6 +539,8 @@ mod tests {
                         outcome: "routed",
                         status: None,
                         error_detail: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                 ],
                 latency_ms: 42,

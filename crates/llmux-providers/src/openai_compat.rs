@@ -559,6 +559,88 @@ pub(crate) const LIMIT_RESET_TOKENS: &str = "x-ratelimit-reset-tokens";
 const GENERIC_REMAINING: &str = "x-ratelimit-remaining";
 const GENERIC_RESET: &str = "x-ratelimit-reset";
 
+/// Fixed codes the Alibaba Model Studio error-code reference documents for
+/// HTTP 400 responses. Input spelling must match exactly; unknown, missing,
+/// malformed, or oversized values collapse to `unknown` rather than entering
+/// the log.
+fn documented_dashscope_400_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_format" => "invalid_format",
+        "invalid_sampling_config" => "invalid_sampling_config",
+        "invalid_request" => "invalid_request",
+        "context_length_exceeded" => "context_length_exceeded",
+        "InvalidParameter" => "InvalidParameter",
+        "InternalError.Algo.InvalidParameter" => "InternalError.Algo.InvalidParameter",
+        "invalid_request_error" => "invalid_request_error",
+        "InvalidParameter.NotSupportEnableThinking" => "InvalidParameter.NotSupportEnableThinking",
+        "invalid_value" => "invalid_value",
+        "BadRequest.EmptyInput" => "BadRequest.EmptyInput",
+        "BadRequest.EmptyParameters" => "BadRequest.EmptyParameters",
+        "BadRequest.EmptyModel" => "BadRequest.EmptyModel",
+        "BadRequest.IllegalInput" => "BadRequest.IllegalInput",
+        _ => return None,
+    })
+}
+
+fn dashscope_openai_compatible_path(dep: &Deployment) -> bool {
+    let path = dep.base_url.path().trim_end_matches('/');
+    if !(path == "/compatible-mode/v1" || path.ends_with("/compatible-mode/v1")) {
+        return false;
+    }
+    let Some(host) = dep.base_url.host() else {
+        return false;
+    };
+    matches!(
+        host,
+        "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
+    ) || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+}
+
+/// Extracts only the allowlisted structured code for a DashScope-compatible
+/// HTTP 400. The return value is always present for that endpoint/status pair:
+/// absence of evidence is itself recorded as the bounded `unknown` marker.
+fn dashscope_400_provider_error_code(
+    dep: &Deployment,
+    error: &UpstreamError,
+) -> Option<&'static str> {
+    if !dashscope_openai_compatible_path(dep) {
+        return None;
+    }
+    let (status, body) = match error {
+        UpstreamError::BadRequest { status, body }
+        | UpstreamError::ModelNotFound { status, body } => (status, body),
+        _ => return None,
+    };
+    if *status != StatusCode::BAD_REQUEST {
+        return None;
+    }
+    const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+    const MAX_CODE_BYTES: usize = 128;
+    let code = (body.len() <= MAX_ERROR_BODY_BYTES)
+        .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .flatten()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|code| {
+            code.len() <= MAX_CODE_BYTES
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        });
+    Some(
+        code.as_deref()
+            .and_then(documented_dashscope_400_code)
+            .unwrap_or("unknown"),
+    )
+}
+
 #[async_trait]
 impl ProviderAdapter for OpenAiCompat {
     fn kind(&self) -> &ProviderKind {
@@ -681,6 +763,10 @@ impl ProviderAdapter for OpenAiCompat {
                 body,
             })
         }
+    }
+
+    fn provider_error_code(&self, dep: &Deployment, error: &UpstreamError) -> Option<&'static str> {
+        dashscope_400_provider_error_code(dep, error)
     }
 
     fn observe_limits(&self, headers: &HeaderMap) -> Option<LimitObservation> {
