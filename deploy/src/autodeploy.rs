@@ -177,7 +177,12 @@ fn execute(options: &Options) -> Result<()> {
 
     let main = github_api(options, "/commits/main")?;
     let sha = string_field(&main, "sha", "main commit")?.to_owned();
-    if before.ok && before.build.as_deref() == Some(sha.as_str()) {
+    // A preserved incomplete failure for this sha (candidate healthy but the serial
+    // transition did not verify complete) must not be overwritten by the shortcut.
+    if before.ok
+        && before.build.as_deref() == Some(sha.as_str())
+        && state["failure"]["sha"].as_str() != Some(sha.as_str())
+    {
         state["last_deployed_sha"] = json!(sha);
         state["last_deployed_at"] = json!(now_epoch());
         state["failure"] = Value::Null;
@@ -357,23 +362,17 @@ fn execute(options: &Options) -> Result<()> {
             Err(error.into())
         }
         Err(error) => {
-            if after.ok && after.build.as_deref() == Some(sha.as_str()) {
-                install_release_tools(&options.root, &release_dir)?;
-                state["last_deployed_sha"] = json!(sha);
-                state["last_deployed_at"] = json!(now_epoch());
-                state["failure"] = Value::Null;
-                write_event(
-                    &mut state,
-                    "already_current",
-                    "candidate was deployed by a serialized concurrent transition",
-                );
-                save_state(&state_path, &state)?;
-                println!(
-                    "autodeploy: candidate {sha} is already serving after a serialized transition"
-                );
-                return Ok(());
-            }
-            let recovery = if after.ok && before.build.is_some() && after.build == before.build {
+            // A non-zero deploy exit is the serial path's "not verified complete"
+            // signal: `Deployment::deploy` returns success only after active.json plus
+            // enable/disable all succeed (deploy/src/lib.rs). Never turn candidate
+            // health alone into success, or a post-active config failure is masked.
+            let recovery = if after.ok && after.build.as_deref() == Some(sha.as_str()) {
+                // Candidate is serving, but the transition reported an error after
+                // writing active.json (e.g. enable/disable failed). Do not roll back a
+                // healthy candidate and do not clear the failure; surface the
+                // incomplete deployment so the next poll keeps the failure.
+                Recovery::Incomplete
+            } else if after.ok && before.build.is_some() && after.build == before.build {
                 Recovery::NotNeeded
             } else {
                 attempt_rollback(options, &deploy_tool, &rollback, &before, &mut state)
@@ -840,6 +839,7 @@ enum Recovery {
     NotNeeded,
     Recovered,
     Failed,
+    Incomplete,
 }
 
 impl Recovery {
@@ -848,6 +848,7 @@ impl Recovery {
             Recovery::NotNeeded => "not_needed",
             Recovery::Recovered => "recovered",
             Recovery::Failed => "failed",
+            Recovery::Incomplete => "incomplete",
         }
     }
 
@@ -856,6 +857,9 @@ impl Recovery {
             Recovery::NotNeeded => "not needed; previous build is still serving",
             Recovery::Recovered => "previous binary/config restored and health verified",
             Recovery::Failed => "rollback attempted but verification failed",
+            Recovery::Incomplete => {
+                "candidate is serving but the transition did not verify complete (enable/disable or post-active bookkeeping failed); operator inspection required"
+            }
         }
     }
 }

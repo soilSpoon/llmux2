@@ -288,6 +288,16 @@ case "$mode" in
     printf DOWN > '{root}/build'
     exit 1
     ;;
+  postactive)
+    printf '%s' '{target}' > '{root}/build'
+    echo 'fixture post-active config failure' >&2
+    exit 1
+    ;;
+  race)
+    printf '%s' '{target}' > '{root}/build'
+    echo 'fixture serialized transition reported failure' >&2
+    exit 1
+    ;;
 esac
 exit 0
 "#,
@@ -558,6 +568,68 @@ fn help_and_argument_errors_use_distinct_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn healthy_candidate_with_postactive_error_is_not_recorded_as_success() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "postactive").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1), "{}", lossy(&output.stderr));
+    let state = fixture.state();
+    // Candidate is healthy and serving the target, but the deploy command failed
+    // after writing active.json: this is an incomplete, not successful, transition.
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("build")).unwrap(),
+        fixture.target
+    );
+    assert_eq!(
+        state["failure"]["sha"].as_str(),
+        Some(fixture.target.as_str())
+    );
+    assert_eq!(state["failure"]["recovery"], "incomplete");
+    assert!(state["last_deployed_sha"].as_str() != Some(fixture.target.as_str()));
+    // Only the deploy attempt ran; a healthy candidate is not rolled back.
+    assert_eq!(fixture.deploy_calls().lines().count(), 1);
+}
+
+#[test]
+fn next_poll_does_not_overwrite_incomplete_failure() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "postactive").unwrap();
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1));
+    let calls_after_first = fixture.deploy_calls().lines().count();
+
+    // The candidate is now healthy and serving main, but the preserved incomplete
+    // failure must survive the next poll and not be reported as already_current.
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&second.stdout).contains("backoff still active"));
+    let state = fixture.state();
+    assert_eq!(
+        state["failure"]["sha"].as_str(),
+        Some(fixture.target.as_str())
+    );
+    assert_eq!(state["failure"]["recovery"], "incomplete");
+    assert_eq!(fixture.deploy_calls().lines().count(), calls_after_first);
+}
+
+#[test]
+fn genuine_serial_race_is_flagged_incomplete_not_silently_cleared() {
+    let fixture = Fixture::new();
+    // A serialized concurrent transition completed the bits, but this agent's child
+    // still reported failure; health alone must not clear the failure.
+    fs::write(fixture.root.join("mode"), "race").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    let state = fixture.state();
+    assert_eq!(
+        state["failure"]["sha"].as_str(),
+        Some(fixture.target.as_str())
+    );
+    assert_eq!(state["failure"]["recovery"], "incomplete");
+    assert!(state["last_deployed_sha"].as_str() != Some(fixture.target.as_str()));
 }
 
 fn lossy(bytes: &[u8]) -> String {
