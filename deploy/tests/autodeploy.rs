@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -418,14 +418,12 @@ fn deploys_exact_candidate_and_records_success() {
     assert!(fixture.root.join("rollback/llmux-server").is_file());
     assert!(fixture.root.join("rollback/llmux.toml").is_file());
     assert!(fixture.root.join("bin/llmux2-autodeploy").is_file());
-    assert!(
-        fixture
-            .root
-            .join("releases")
-            .join(&fixture.target)
-            .join("llmux-server")
-            .is_file()
-    );
+    assert!(fixture
+        .root
+        .join("releases")
+        .join(&fixture.target)
+        .join("llmux-server")
+        .is_file());
 }
 
 #[test]
@@ -470,13 +468,11 @@ fn extract_dirs_are_removed_and_release_retention_is_bounded() {
     }
     let output = fixture.run();
     assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
-    assert!(
-        !fixture
-            .root
-            .join("autodeploy-work")
-            .join(format!("extract-{}", fixture.target))
-            .exists()
-    );
+    assert!(!fixture
+        .root
+        .join("autodeploy-work")
+        .join(format!("extract-{}", fixture.target))
+        .exists());
     let release_count = fs::read_dir(fixture.root.join("releases"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -736,11 +732,9 @@ fn rollback_refuses_to_overwrite_an_intervening_manual_transition() {
     let active: Value =
         serde_json::from_slice(&fs::read(fixture.root.join("active.json")).unwrap()).unwrap();
     assert_eq!(active["slot"], "b", "operator transition was overwritten");
-    assert!(
-        fs::read_to_string(fixture.root.join("bin/llmux-server-b"))
-            .unwrap()
-            .contains("operator")
-    );
+    assert!(fs::read_to_string(fixture.root.join("bin/llmux-server-b"))
+        .unwrap()
+        .contains("operator"));
     let state = fixture.state();
     assert_eq!(state["failure"]["recovery"], "failed");
     let calls = fixture.deploy_calls();
