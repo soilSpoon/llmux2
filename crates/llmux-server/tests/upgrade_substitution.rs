@@ -727,3 +727,171 @@ supply = "muse-spark-1.3"
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await.unwrap();
 }
+
+fn deepseek_order_config(
+    root: &std::path::Path,
+    url: &str,
+    request: &str,
+    supply: &str,
+    free_only: bool,
+) -> String {
+    fs::write(root.join("client"), "synthetic-client").unwrap();
+    let policy = if free_only {
+        format!(
+            "[[server.key_policies]]\nkey = \"file:{}/client\"\nfree_only = true\n",
+            root.display()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+{policy}
+[[models]]
+name = "{request}"
+[[models.deployments]]
+id = "exact-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/exact-free"
+upstream_model = "{request}"
+billing = "free"
+priority = 1
+[[models.deployments]]
+id = "exact-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/exact-billed"
+upstream_model = "{request}"
+billing = "billed"
+priority = 0
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "upgrade-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/upgrade"
+upstream_model = "{supply}"
+billing = "free"
+priority = 0
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+supply_deployments = ["upgrade-free"]
+"#,
+        dir = root.display(),
+        policy = policy,
+        request = request,
+        supply = supply,
+        url = url
+    )
+}
+
+async fn deepseek_order_gateway(config: &str) -> (TestServer, Arc<Mutex<Vec<String>>>, TestServer) {
+    use axum::extract::OriginalUri;
+    async fn exact_limited_or_upgrade_ok(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        OriginalUri(uri): OriginalUri,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        if uri.path().starts_with("/exact") {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{"message":"synthetic exact capacity"}})),
+            )
+                .into_response();
+        }
+        Json(
+            json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+        )
+        .into_response()
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = TestServer::start(
+        Router::new()
+            .fallback(post(exact_limited_or_upgrade_ok))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let config = config.replace("{UPSTREAM}", &upstream.url());
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    (gateway, seen, upstream)
+}
+
+async fn post_chat(gateway: &TestServer, model: &str) -> StatusCode {
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    response.into_body().collect().await.unwrap();
+    status
+}
+
+#[tokio::test]
+async fn approved_deepseek_same_version_precedes_free_upgrade_for_every_direction() {
+    for (request, supply) in [
+        ("deepseek-v4-flash", "deepseek-v4-flash-0731"),
+        ("deepseek-v4-flash", "deepseek-v4.1-flash"),
+        ("deepseek-v4-flash", "deepseek-v4.1-flash-1017"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deepseek_order_config(dir.path(), "{UPSTREAM}", request, supply, false);
+        let (gateway, seen, _upstream) = deepseek_order_gateway(&config).await;
+        assert_eq!(post_chat(&gateway, request).await, StatusCode::OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/exact-free/chat/completions".to_owned(),
+                "/exact-billed/chat/completions".to_owned(),
+                "/upgrade/chat/completions".to_owned(),
+            ],
+            "{request} <- {supply} must try exact before free upgrade"
+        );
+    }
+}
+
+#[tokio::test]
+async fn approved_deepseek_free_only_skips_billed_exact_and_uses_free_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = deepseek_order_config(
+        dir.path(),
+        "{UPSTREAM}",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1017",
+        true,
+    );
+    let (gateway, seen, _upstream) = deepseek_order_gateway(&config).await;
+    assert_eq!(
+        post_chat(&gateway, "deepseek-v4.1-flash").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "/exact-free/chat/completions".to_owned(),
+            "/upgrade/chat/completions".to_owned(),
+        ]
+    );
+}
