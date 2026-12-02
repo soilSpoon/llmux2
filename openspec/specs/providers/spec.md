@@ -784,8 +784,10 @@ without a User-Agent with HTTP 403.
 WHEN an `openai_compat` upstream answers 403 with an HTML body
 THEN it is classified as a transient server error and the credential stays
 enabled; a JSON 403 whose code or type is `rate_limit_exceeded` is a transient
-rate limit with any retry hint, other 403 JSON or plain bodies remain
-non-refreshable auth failures, and a 401 remains refreshable.
+rate limit with any retry hint, a JSON 403 whose code or type is
+`model_not_allowed` is a model/deployment failure rather than an auth failure,
+other 403 JSON or plain bodies remain non-refreshable auth failures, and a 401
+remains refreshable.
 
 #### Scenario: Nous login keeps polling through transient portal responses
 

@@ -1139,6 +1139,13 @@ fn classify_error_details(
         403 if matches!(code, "rate_limit_exceeded") || matches!(kind, "rate_limit_exceeded") => {
             UpstreamError::RateLimited { retry_after: wait }
         }
+        // Raon uses 403 `model_not_allowed` both for an unknown model id and
+        // for a key whose plan does not provision that model. Either way the
+        // credential itself is authenticated; treating it as an auth failure
+        // would hide a deployment/model mismatch and disable the key.
+        403 if matches!(code, "model_not_allowed") || matches!(kind, "model_not_allowed") => {
+            UpstreamError::ModelNotFound { status, body }
+        }
         403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
             status,
             body: Bytes::new(),
@@ -2343,6 +2350,49 @@ mod tests {
             matches!(err, UpstreamError::RateLimited { retry_after: Some(wait), .. } if wait > Duration::from_secs(50) && wait <= Duration::from_secs(61)),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn raon_error_envelopes_keep_auth_quota_rate_limit_and_model_access_distinct() {
+        let now = SystemTime::UNIX_EPOCH;
+        let classify = |status, body: &str| {
+            classify_error(status, &HeaderMap::new(), Bytes::from(body.to_owned()), now)
+        };
+        assert!(matches!(
+            classify(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#
+            ),
+            UpstreamError::Auth { refreshable: true }
+        ));
+        assert!(matches!(
+            classify(
+                StatusCode::PAYMENT_REQUIRED,
+                r#"{"error":{"code":"spend_limit_exceeded","message":"monthly spend limit reached"}}"#
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        assert!(matches!(
+            classify(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#
+            ),
+            UpstreamError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            classify(
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"code":"model_not_allowed","message":"model is not allowed"}}"#
+            ),
+            UpstreamError::ModelNotFound { .. }
+        ));
+        assert!(matches!(
+            classify(
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"code":"organization_inactive","message":"organization inactive"}}"#
+            ),
+            UpstreamError::Auth { refreshable: false }
+        ));
     }
 
     #[test]

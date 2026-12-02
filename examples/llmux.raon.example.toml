@@ -1,0 +1,37 @@
+# Krafton Raon `raon-1-mini` through the existing OpenAI-compatible Chat
+# Completions provider. This file is intentionally keyless: put the real key
+# only in RAON_API_KEY on the host that runs llmux. Do not point base_url at a
+# doubled `/v1/v1`; Raon answers that shape with 404.
+#
+# The credential starts disabled so copying this file does not create an
+# always-on free lane. Raon's docs say the model is free for a limited time,
+# but they do not publish an end time as of 2026-12-01. Before you set
+# `disabled = false`, replace the parked `expires_at` sentinel below with the
+# provider-published end time when one exists. Otherwise choose a short
+# internal re-verification time.
+[server]
+client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "raon"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:RAON_API_KEY"
+disabled = true
+
+[[models]]
+name = "raon-mini"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "raon-raon-1-mini"
+credential = "raon"
+base_url = "https://raon-api.krafton.ai/v1"
+upstream_model = "raon-1-mini"
+billing = "free"
+# Parked sentinel, not a provider-published end time. Replace it before
+# enabling the credential.
+expires_at = 1970-01-01T00:00:00Z
+priority = 100
+timeout_ms = 300000
+max_context = 262144
