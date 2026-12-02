@@ -24,5 +24,8 @@ uuid.workspace = true
 [dev-dependencies]
 hyper-util.workspace = true
 llmux-testkit.workspace = true
+# Test-only: lets the server integration fixtures exercise the DashScope
+# request-log wiring on a loopback upstream. Off in production builds.
+llmux-providers = { workspace = true, features = ["test-dashscope-loopback"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["sync", "test-util"] }

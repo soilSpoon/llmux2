@@ -590,12 +590,25 @@ fn dashscope_openai_compatible_path(dep: &Deployment) -> bool {
     let Some(host) = dep.base_url.host() else {
         return false;
     };
-    matches!(
+    if matches!(
         host,
         "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
-    ) || host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
+    ) {
+        return true;
+    }
+    // Loopback acceptance is a test-only affordance: it lets the full request-log
+    // wiring be exercised against a local fixture. It is compiled out of
+    // production builds (the `test-dashscope-loopback` feature is enabled only by
+    // test/dev builds), so a real non-DashScope local provider never gets a
+    // DashScope error code attached to its attempts.
+    #[cfg(feature = "test-dashscope-loopback")]
+    {
+        matches!(host, "localhost" | "127.0.0.1" | "::1")
+    }
+    #[cfg(not(feature = "test-dashscope-loopback"))]
+    {
+        false
+    }
 }
 
 /// Extracts only the allowlisted structured code for a DashScope-compatible
@@ -1752,6 +1765,81 @@ mod tests {
                     UpstreamError::QuotaExhausted { reset_at: None }
                 ),
                 "{body}"
+            );
+        }
+    }
+
+    fn dashscope_log_deployment(base_url: &str) -> Deployment {
+        use llmux_types::{DeploymentIdx, QuotaSpec};
+        let adapter = OpenAiCompat::new("openai_compat");
+        Deployment {
+            headers: Default::default(),
+            idx: DeploymentIdx(0),
+            id: "dashscope".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: base_url.parse().unwrap(),
+            upstream_model: "qwen3-coder-flash".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            billing: Billing::Free,
+            fallback: false,
+        }
+    }
+
+    /// A real DashScope-compatible endpoint that returns HTTP 400 with a
+    /// documented `error.code` keeps that fixed code on the attempt; a missing or
+    /// abnormal code collapses to the bounded `unknown` marker. No raw body text
+    /// ever reaches the log.
+    #[test]
+    fn dashscope_400_on_the_real_host_records_the_allowlisted_code() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        let dep = dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"code":"InvalidParameter","message":"RAW-SECRET-MARKER"}}"#,
+            ),
+        };
+        assert_eq!(adapter.provider_error_code(&dep, &error), Some("InvalidParameter"));
+
+        let unknown = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(br#"{"error":{"message":"missing code RAW-MISSING"}}"#),
+        };
+        assert_eq!(adapter.provider_error_code(&dep, &unknown), Some("unknown"));
+    }
+
+    /// The same HTTP 400 body on a non-DashScope host (an unrelated provider that
+    /// merely reuses the path) must not receive any DashScope error code: the
+    /// attempt simply has no `provider_error_code`. Loopback is a test-only
+    /// positive affordance and is covered by the server integration fixtures.
+    #[test]
+    fn dashscope_400_on_a_non_dashscope_host_gets_no_code() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"code":"InvalidParameter","message":"same 400"}}"#,
+            ),
+        };
+        for base_url in [
+            "https://api.example.com/compatible-mode/v1",
+            "https://openai.compat.example.org/compatible-mode/v1",
+        ] {
+            let dep = dashscope_log_deployment(base_url);
+            assert_eq!(
+                adapter.provider_error_code(&dep, &error),
+                None,
+                "non-DashScope host {base_url} must not get a DashScope code"
             );
         }
     }
