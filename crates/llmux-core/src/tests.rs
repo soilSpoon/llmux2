@@ -74,6 +74,10 @@ impl ProviderAdapter for Adapter {
         }
     }
 
+    fn deployment_quota_parks_supply_unit(&self, _dep: &Deployment) -> bool {
+        true
+    }
+
     fn upstream_model_for_attempt(&self, _req: &GatewayRequest, dep: &Deployment) -> Arc<str> {
         self.wire_model
             .lock()
@@ -2699,6 +2703,63 @@ async fn committed_stream_quota_cools_shared_credential_without_replay() {
         assert_eq!(next.deployment.as_ref(), expected, "{kind:?}");
         assert_eq!(adapter.calls.lock().unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn deployment_supply_quota_parks_the_exact_unit_until_it_expires() {
+    let reset = SystemTime::now() + Duration::from_millis(20);
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(reset),
+        }],
+        false,
+        [None; 3],
+        &[("a", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+
+    let first = executor.execute(request()).await.unwrap();
+    assert_eq!(first.deployment.as_ref(), "dep2");
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(
+        served,
+        ["dep0", "dep2"],
+        "the duplicate dep1 exact supply route is skipped with the refusing dep0"
+    );
+
+    executor.execute(request()).await.unwrap();
+    let during: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(
+        during,
+        ["dep0", "dep2", "dep2"],
+        "neither exact-unit duplicate is retried while the supply park is active"
+    );
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let recovered = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        recovered.deployment.as_ref(),
+        "dep0",
+        "the exact unit becomes eligible again after its reset/cooldown expires"
+    );
 }
 
 #[tokio::test]

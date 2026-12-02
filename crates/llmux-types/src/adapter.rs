@@ -46,6 +46,15 @@ pub trait ProviderAdapter: Send + Sync + 'static {
         true
     }
 
+    /// Whether a deployment-scoped quota refusal from this deployment belongs
+    /// to the exact upstream supply unit (endpoint, upstream model and
+    /// credential) rather than only to this configured deployment row. The
+    /// default preserves the route-local cooldown contract; adapters opt in
+    /// only for a provider signal documented to be scoped that way.
+    fn deployment_quota_parks_supply_unit(&self, _dep: &Deployment) -> bool {
+        false
+    }
+
     async fn build_request(
         &self,
         req: &GatewayRequest,

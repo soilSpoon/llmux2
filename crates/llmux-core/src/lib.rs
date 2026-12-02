@@ -1600,7 +1600,8 @@ impl Executor {
                                     cool_deployment(
                                         &binding.limits,
                                         &binding.observed,
-                                        dep.upstream_model.as_ref() != "*",
+                                        binding.adapter.deployment_quota_parks_supply_unit(dep)
+                                            && dep.upstream_model.as_ref() != "*",
                                         reset_at,
                                         self.cfg.cooldown.default,
                                         self.cfg.cooldown.max,
@@ -1844,7 +1845,8 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
-                let supply_scoped_model = dep.upstream_model.as_ref() != "*";
+                let supply_scoped_model = binding.adapter.deployment_quota_parks_supply_unit(dep)
+                    && dep.upstream_model.as_ref() != "*";
                 let events = stream::unfold(
                     Some((
                         events,

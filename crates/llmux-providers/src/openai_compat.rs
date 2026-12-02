@@ -684,6 +684,10 @@ impl ProviderAdapter for OpenAiCompat {
         }
     }
 
+    fn deployment_quota_parks_supply_unit(&self, dep: &Deployment) -> bool {
+        dashscope_intl_compatible_endpoint(&dep.base_url)
+    }
+
     fn observe_limits(&self, headers: &HeaderMap) -> Option<LimitObservation> {
         let count = |name| {
             headers
@@ -851,9 +855,8 @@ fn classify_endpoint_error(
 }
 
 /// DashScope International's OpenAI-compatible API is mounted at
-/// `/compatible-mode/v1`. Loopback hosts are accepted for the repo's synthetic
-/// integration fixtures; a non-DashScope Internet host with the same body still
-/// takes the generic auth path.
+/// `/compatible-mode/v1`. A non-DashScope host, including a loopback fixture
+/// that merely reuses the path, keeps the generic auth path.
 fn dashscope_intl_compatible_endpoint(endpoint: &Uri) -> bool {
     if endpoint.path().trim_end_matches('/') != "/compatible-mode/v1" {
         return false;
@@ -862,10 +865,6 @@ fn dashscope_intl_compatible_endpoint(endpoint: &Uri) -> bool {
         return false;
     };
     host.eq_ignore_ascii_case("dashscope-intl.aliyuncs.com")
-        || host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Classify an error frame that arrived after the response headers.
@@ -1705,13 +1704,16 @@ mod tests {
         .await
         .unwrap();
         let adapter = OpenAiCompat::new("openai_compat");
-        let dep = Deployment {
+        let mut dep = Deployment {
             headers: Default::default(),
             idx: DeploymentIdx(0),
             id: "dashscope".into(),
             provider: adapter.kind().clone(),
             credential: "key".into(),
-            base_url: format!("{}/compatible-mode/v1", server.url())
+            // The response itself comes from the loopback fixture; the production
+            // classifier must nevertheless trust only the documented DashScope
+            // endpoint carried by this deployment boundary.
+            base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
                 .parse()
                 .unwrap(),
             upstream_model: "qwen3-coder-flash".into(),
@@ -1746,16 +1748,20 @@ mod tests {
             free_only: true,
             owned_subscription: false,
         };
-        let upstream = adapter
-            .build_request(&req, &dep, &AuthMaterial::None)
-            .await
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let fetch_error_body = || async {
+            let upstream = Request::post(format!(
+                "{}/compatible-mode/v1/chat/completions",
+                server.url()
+            ))
+            .body(Full::new(Bytes::new()))
             .unwrap();
-        let response = Client::builder(TokioExecutor::new())
-            .build_http()
-            .request(upstream.map(Full::new))
+            client.request(upstream).await.unwrap()
+        };
+        let error = match adapter
+            .parse_response(&req, &dep, fetch_error_body().await)
             .await
-            .unwrap();
-        let error = match adapter.parse_response(&req, &dep, response).await {
+        {
             Err(error) => error,
             Ok(_) => panic!("the fake DashScope leg rejects the request"),
         };
@@ -1763,6 +1769,27 @@ mod tests {
             matches!(error, UpstreamError::DeploymentQuotaExhausted { reset_at: None }),
             "the exact structured DashScope free-tier refusal must park only this supply unit, got {error:?}"
         );
+
+        for negative_base in [
+            format!("{}/compatible-mode/v1", server.url()),
+            "https://api.example.com/compatible-mode/v1".to_owned(),
+        ] {
+            dep.base_url = negative_base.parse().unwrap();
+            let negative = match adapter
+                .parse_response(&req, &dep, fetch_error_body().await)
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("a non-DashScope host with the same body must not become quota"),
+            };
+            assert!(
+                matches!(negative, UpstreamError::Auth { refreshable: false }),
+                "host boundary mismatch keeps the generic auth fatal path, got {negative:?}"
+            );
+        }
+        dep.base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+            .parse()
+            .unwrap();
 
         let wrong_code = classify(
             403,
@@ -1773,23 +1800,6 @@ mod tests {
             "similar quota prose without the exact structured code stays an auth fatal countercase"
         );
 
-        let exact_body = Bytes::from_static(
-            br#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"free quota exhausted"}}"#,
-        );
-        let other_endpoint = "https://api.example.com/compatible-mode/v1"
-            .parse()
-            .unwrap();
-        let other_provider = classify_endpoint_error(
-            StatusCode::FORBIDDEN,
-            &HeaderMap::new(),
-            exact_body.clone(),
-            SystemTime::UNIX_EPOCH,
-            &other_endpoint,
-        );
-        assert!(
-            matches!(other_provider, UpstreamError::Auth { refreshable: false }),
-            "the same string on a non-DashScope host stays an auth fatal countercase"
-        );
         assert!(
             matches!(
                 classify(
