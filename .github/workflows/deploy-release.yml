@@ -31,7 +31,7 @@ jobs:
   build-arm64:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'soilSpoon/llmux2'
     needs: gate
-    runs-on: ubuntu-22.04-arm
+    runs-on: ubuntu-24.04-arm
     env:
       LLMUX_BUILD_SHA: ${{ github.sha }}
       CARGO_TERM_COLOR: never

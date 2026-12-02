@@ -669,23 +669,11 @@ fn stage_release(package: &Path, release_dir: &Path, manifest: &Value) -> Result
 
 fn preserve_rollback_pair(active: &ActivePair, before: &HealthBuild) -> Result<PathBuf> {
     let stamp = now_epoch();
-    let build = before.build.as_deref().unwrap_or("unknown");
-    let safe_build: String = build
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
     let dir = active
         .config
         .parent()
         .unwrap_or(Path::new("."))
-        .join("rollback")
-        .join(format!("{stamp}-{safe_build}"));
+        .join("rollback");
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     hardlink_or_copy(&active.binary, &dir.join("llmux-server"), 0o700)?;
@@ -729,6 +717,14 @@ enum Recovery {
 }
 
 impl Recovery {
+    fn key(self) -> &'static str {
+        match self {
+            Recovery::NotNeeded => "not_needed",
+            Recovery::Recovered => "recovered",
+            Recovery::Failed => "failed",
+        }
+    }
+
     fn describe(self) -> &'static str {
         match self {
             Recovery::NotNeeded => "not needed; previous build is still serving",
@@ -937,7 +933,7 @@ fn record_failure(state: &mut Value, sha: &str, error: &str, recovery: Recovery)
         "sha": sha,
         "count": count,
         "last_error": error,
-        "recovery": recovery.describe(),
+        "recovery": recovery.key(),
         "next_attempt_epoch": now_epoch() + delay,
     });
     write_event(state, "deploy_failed", error);
@@ -1094,7 +1090,7 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
         assert_eq!(state["failure"]["count"], 1);
-        assert_eq!(state["failure"]["recovery"], Recovery::Recovered.describe());
+        assert_eq!(state["failure"]["recovery"], "recovered");
     }
 
     #[test]
