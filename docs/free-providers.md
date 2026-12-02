@@ -178,7 +178,7 @@ or live catalog, not a guarantee that they remain free or available.
 | Hold: LLM7 | `https://api.llm7.io/v1`; dashboard API token; `default`, `fast`, `pro` selectors [L1] | No current free allowance or limits verified. Homepage advertises lower prices, not free access | First-party docs establish keyed OpenAI client support, not underlying provider authorization. Training/resale/multi-account terms and provenance **unverified**. Technically Chat yes; do not recommend until those are established. |
 | Temporary: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key after email plus SMS verification [P1] | Input and output tokens `$0` for every account until 2026-12-16, then paid [P1]. DeepSeek V4.1 Flash, MiniMax M3.1 Flash and Qwen2.5 1.5B are live in the promo. Rate limit **unverified** | Promo, not recurring. Config expires at the start of 2026-12-16 UTC. Retention policy unstated. Chat with streaming, JSON mode and tool calling per the page. |
 | Conditional: OpenCode free pool | keyless native `opencode` adapter [Z1] | Nine free-priced chat IDs in the 2026-12-02 catalog, all “for a limited time”, no dates [Z1] | “Free-tier chat models require OpenCode”; use in llmux2 reproduces the documented client shape but does not prove outside entitlement. Zero retention is stated for DeepSeek V4.1 Flash Free and Hy4 Flash Free only; Big Pickle may be trained on. |
-| Conditional: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | 1M tokens per 30-day cycle, prompt and reply combined, 30 RPM, 400K TPM, 3 parallel requests; `402` when spent [F2]. Eight chat models are free-plan-enabled in the live catalog | Third-party aggregator reselling other providers' models; upstream training/resale terms are **unverified**. Not an expiry: the allowance recurs. The account-specific cycle anchor must be edited in the example's fixed quota window. |
+| Conditional: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | 1M tokens per 30-day cycle, prompt and reply combined, 30 RPM, 400K TPM, 3 parallel requests; `402` when spent [F2]. Seven chat models are free-plan-enabled in the live catalog | Third-party aggregator reselling other providers' models; upstream training/resale terms are **unverified**. Not an expiry: the allowance recurs. The account-specific cycle anchor must be edited in the example's fixed quota window. |
 
 Do not treat “unverified” ToS fields as permission. Before serving other users,
 check the exact API service agreement, upstream model license, geographic/age
@@ -762,7 +762,7 @@ The compatibility request names `deepseek-v4.1-flash`, `minimax-m3.1-flash` and
 canonical model with per-deployment context caps; the other source-specific lanes
 keep provider-prefixed request names.
 
-The complete 45-deployment config is maintained in
+The complete 42-deployment config is maintained in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml)
 rather than duplicated here. It contains the exact `shared_quotas`, expiry
 timestamps, upstream IDs and `billing = "free"` markers for Experiential,
@@ -821,7 +821,7 @@ PASS free-cohere-eval: 1 model, 1 deployment(s), openai_compat
 Validated 8 documentation snippets with RuntimeConfig::load (placeholder env secrets; no upstream calls).
 ```
 
-The current 45-deployment temporary-offer example is additionally covered by the
+The current 42-deployment temporary-offer example is additionally covered by the
 `shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test: it
 loads the shipped TOML with placeholder env secrets and asserts the exact
 inventory, `billing = "free"`, shared quota bindings, OpenCode keyless adapter
