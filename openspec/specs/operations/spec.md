@@ -133,7 +133,8 @@ and merge-gate Rust tests SHALL also run there rather than in the check job.
 The repository SHALL publish a deployment candidate only from a trusted
 `main` push workflow after the exact commit's required `check`, `coverage`,
 `advisories` and `tlc` check-runs succeed. The workflow SHALL build the server,
-importer and ops binaries on a GitHub-hosted ARM64 Linux runner, verify ELF64
+importer and ops binaries on a GitHub-hosted ARM64 Linux runner through a
+pinned zigbuild/glibc-2.34 link path, verify ELF64
 AArch64 output, reject any glibc symbol requirement newer than 2.34, verify
 that `llmux-server --version` embeds the full commit, and publish a rolling
 tarball plus a machine-readable `latest.json` manifest. The mutable

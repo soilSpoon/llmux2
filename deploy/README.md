@@ -149,8 +149,8 @@ using the asset.
 For each main push, `.github/workflows/deploy-release.yml` waits for the
 required `check`, `coverage`, `advisories` and `tlc` runs on that exact commit,
 builds `llmux-server`, `llmux-import` and all `llmux2-ops` binaries on a
-GitHub ARM64 runner, requires ELF64 AArch64 output whose maximum referenced
-glibc version is no newer than 2.34, and requires `llmux-server --version` to
+GitHub ARM64 runner through the pinned zigbuild/glibc-2.34 link path, requires
+ELF64 AArch64 output whose maximum referenced glibc version is no newer than 2.34, and requires `llmux-server --version` to
 embed the full commit. The workflow publishes one rolling tarball plus a small
 `latest.json` pointer in the rolling `main-autodeploy` prerelease. The
 pointer is uploaded only after that commit's assets exist and only while the
@@ -198,7 +198,8 @@ a newer serving build.
 
 Bootstrap is deliberately manual and outside this repository automation: an
 OCI operator installs `llmux2-autodeploy` with the other binaries and enables
-the timer once, after inspecting the first trusted artifact:
+the timer once, after inspecting the first trusted artifact. The tarball also
+carries the two unit files under `systemd/` for that bootstrap:
 
 ```sh
 install -m 700 target/release/llmux2-autodeploy "$HOME/llmux2/bin/"

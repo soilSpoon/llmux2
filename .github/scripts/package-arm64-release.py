@@ -50,7 +50,7 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise SystemExit("SHA must be a full lowercase commit id")
 
-    target = Path("target/release")
+    target = Path("target/aarch64-unknown-linux-gnu/release")
     package = Path("dist") / f"llmux2-{sha}-aarch64-linux-gnu"
     package.mkdir(parents=True, exist_ok=True)
 
@@ -77,6 +77,11 @@ def main():
                 "sha256": sha256(dest),
             }
         )
+
+    systemd = package / "systemd"
+    systemd.mkdir()
+    for unit in ("llmux2-autodeploy.service", "llmux2-autodeploy.timer"):
+        shutil.copy2(Path("deploy/systemd") / unit, systemd / unit)
 
     version = run([str(package / "llmux-server"), "--version"]).stdout.strip()
     if sha not in version:

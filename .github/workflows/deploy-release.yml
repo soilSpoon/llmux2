@@ -43,8 +43,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends binutils
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install pinned zigbuild toolchain
+        run: |
+          curl -fsSL https://ziglang.org/download/0.14.1/zig-aarch64-linux-0.14.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo 'f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b  '"$RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig/zig-aarch64-linux-0.14.1" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --version 0.24.1 --locked
+        env:
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
       - name: Build exact ARM64 release binaries
-        run: cargo build --locked --release -p llmux-server -p llmux-import -p llmux2-ops
+        run: cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.34 -p llmux-server -p llmux-import -p llmux2-ops
+        env:
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
       - name: Validate and package release
         env:
           SHA: ${{ github.sha }}
