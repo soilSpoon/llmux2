@@ -25,6 +25,9 @@ pub(crate) enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Built {
     Unsupported,
+    /// The build failed because the credential has no usable material; one
+    /// refresh may recover it before the candidate is given up.
+    Auth,
     Other,
 }
 
@@ -83,6 +86,10 @@ pub(crate) struct State {
     pub attempts: u32,
     pub max_attempts: u32,
     pub refreshed: bool,
+    /// The refresh came from a build-time auth failure: a successful refresh
+    /// rebuilds before re-admission so a credential that stays dead is never
+    /// charged a second admission.
+    pub refresh_for_build: bool,
 }
 
 impl State {
@@ -92,6 +99,7 @@ impl State {
             attempts: 0,
             max_attempts,
             refreshed: false,
+            refresh_for_build: false,
         }
     }
 
@@ -99,6 +107,7 @@ impl State {
     pub fn select(&mut self) {
         self.phase = Phase::Select;
         self.refreshed = false;
+        self.refresh_for_build = false;
     }
 
     fn exhausted(&self) -> bool {
@@ -124,6 +133,19 @@ impl State {
                 Effect::Build
             }
             (P::Build, E::Built(Built::Unsupported)) => Effect::Incompatible,
+            (P::Build, E::Built(Built::Auth)) => {
+                if self.refreshed {
+                    Effect::Apply {
+                        outcome: Outcome::AuthFatal,
+                        stop_groups: false,
+                    }
+                } else {
+                    self.refreshed = true;
+                    self.refresh_for_build = true;
+                    self.phase = P::Refresh;
+                    Effect::Refresh
+                }
+            }
             (P::Build, E::Built(Built::Other)) => {
                 self.phase = P::Gate;
                 Effect::Admit
@@ -141,6 +163,7 @@ impl State {
             (P::Send, E::Result(Outcome::Refreshable { can_refresh })) => {
                 if can_refresh && !self.refreshed {
                     self.refreshed = true;
+                    self.refresh_for_build = false;
                     self.phase = P::Refresh;
                     return Effect::Refresh;
                 }
@@ -165,8 +188,16 @@ impl State {
                 stop_groups: false,
             },
             (P::Refresh, E::Refreshed(true)) => {
-                self.phase = P::Admit;
-                Effect::Admit
+                // A build-time refresh rebuilds first: the gate re-admits the
+                // deployment against the current quota report only once the
+                // refreshed credential can actually build a request.
+                if self.refresh_for_build {
+                    self.phase = P::Build;
+                    Effect::Build
+                } else {
+                    self.phase = P::Admit;
+                    Effect::Admit
+                }
             }
             (P::Refresh, E::Refreshed(false)) => Effect::Apply {
                 outcome: Outcome::AuthFatal,
@@ -190,6 +221,7 @@ mod tests {
             attempts,
             max_attempts: 3,
             refreshed,
+            refresh_for_build: false,
         }
     }
 
@@ -251,6 +283,23 @@ mod tests {
                 at(P::Build, 0, false),
                 E::Built(Built::Unsupported),
                 F::Incompatible,
+                P::Build,
+                0,
+            ),
+            (
+                at(P::Build, 0, false),
+                E::Built(Built::Auth),
+                F::Refresh,
+                P::Refresh,
+                0,
+            ),
+            (
+                at(P::Build, 0, true),
+                E::Built(Built::Auth),
+                F::Apply {
+                    outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
                 P::Build,
                 0,
             ),
@@ -381,6 +430,16 @@ mod tests {
                 E::Refreshed(true),
                 F::Admit,
                 P::Admit,
+                1,
+            ),
+            (
+                State {
+                    refresh_for_build: true,
+                    ..at(P::Refresh, 1, true)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
                 1,
             ),
             (

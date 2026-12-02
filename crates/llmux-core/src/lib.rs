@@ -1233,8 +1233,23 @@ impl Executor {
                             }
                             trace
                                 .record_candidate_skip(skip_log_key.unwrap_or("admission_limited"));
-                            if cooling {
+                            // An ineligible candidate that is closed, parked
+                            // or expired is unavailable, not evidence that the
+                            // request itself is invalid.
+                            if cooling
+                                || matches!(
+                                    skip_reason,
+                                    Some(
+                                        SkipReason::Disabled
+                                            | SkipReason::BudgetParked
+                                            | SkipReason::NotProvisioned
+                                            | SkipReason::Expired
+                                    )
+                                )
+                            {
                                 unavailable = true;
+                            }
+                            if cooling {
                                 last_transient = None;
                             }
                             break;
@@ -1292,13 +1307,15 @@ impl Executor {
                                 Self::build_request(request, dep, binding),
                             )
                             .await;
-                            event = Event::Built(
-                                if matches!(built, Ok(Err(BuildError::UnsupportedConversion))) {
-                                    Built::Unsupported
-                                } else {
-                                    Built::Other
-                                },
-                            );
+                            event = Event::Built(match &built {
+                                Ok(Err(BuildError::UnsupportedConversion)) => Built::Unsupported,
+                                // No usable credential material: a request
+                                // built on it can never reach upstream, so
+                                // try one refresh instead of aborting the
+                                // whole request as `internal`.
+                                Ok(Err(BuildError::InvalidAuth)) => Built::Auth,
+                                _ => Built::Other,
+                            });
                             upstream = Some(built);
                         }
                         Effect::Incompatible => {
@@ -1491,7 +1508,14 @@ impl Executor {
                             return result.map(|_| unreachable!("abort follows an error"));
                         }
                         Effect::Refresh => {
-                            drop(permit.take());
+                            // A send-phase refresh retries a request upstream
+                            // already saw, so its retry needs a fresh admission.
+                            // A build-time refresh happens before anything is
+                            // sent: keep the original unsent admission so the
+                            // same send is not charged twice.
+                            if !machine.refresh_for_build {
+                                drop(permit.take());
+                            }
                             let refreshed = match binding.auth.as_ref() {
                                 Some(source) => {
                                     match timeout_at(deadline, source.refresh()).await {
@@ -1526,6 +1550,10 @@ impl Executor {
                                     if dep.expires_at.is_none_or(|end| SystemTime::now() < end) {
                                         binding.disabled.store(true, Ordering::Relaxed);
                                     }
+                                    // A credential that cannot be built or
+                                    // refreshed makes the candidate
+                                    // unavailable, not the request invalid.
+                                    unavailable = true;
                                 }
                                 (
                                     _,
