@@ -1260,6 +1260,70 @@ mod tests {
     }
 
     #[test]
+    fn active_generation_hashes_the_recorded_binary_and_config() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-generation-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let binary = root.join("bin/llmux-server-a");
+        let config = root.join("llmux-a.toml");
+        fs::write(&binary, b"binary").unwrap();
+        fs::write(&config, b"config").unwrap();
+        let active = ActivePair {
+            slot: "a".into(),
+            listen: "127.0.0.1:8090".into(),
+            config,
+            binary,
+        };
+        let generation = active_generation(&active).unwrap();
+        assert_eq!(generation.slot, "a");
+        assert_eq!(generation.binary_sha256, sha256sum(&active.binary).unwrap());
+        assert_eq!(generation.config_sha256, sha256sum(&active.config).unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deployment_command_carries_expected_generation_and_root() {
+        let options = Options {
+            root: PathBuf::from("/tmp/llmux2-test-root"),
+            repo: DEFAULT_REPO.into(),
+            tag: DEFAULT_TAG.into(),
+            canary: 30.0,
+        };
+        let generation = ActiveGeneration {
+            slot: "a".into(),
+            binary_sha256: "b".repeat(64),
+            config_sha256: "c".repeat(64),
+        };
+        let command = deployment_command(
+            &options,
+            Path::new("/tmp/deploy"),
+            Path::new("/tmp/new-server"),
+            Path::new("/tmp/current.toml"),
+            30.0,
+            &generation,
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(args.contains("--expected-active-slot a"));
+        assert!(args.contains(&format!(
+            "--expected-active-binary-sha256 {}",
+            "b".repeat(64)
+        )));
+        assert!(args.contains(&format!(
+            "--expected-active-config-sha256 {}",
+            "c".repeat(64)
+        )));
+        assert!(args.contains("--binary /tmp/new-server"));
+        assert!(args.contains("--config /tmp/current.toml"));
+    }
+
+    #[test]
     fn release_pruning_is_bounded_and_extract_cleanup_only_removes_sha_dirs() {
         let root = std::env::temp_dir().join(format!(
             "llmux2-autodeploy-prune-test-{}",
