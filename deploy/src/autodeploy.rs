@@ -319,7 +319,7 @@ fn execute(options: &Options) -> Result<()> {
 
     let rollback = preserve_rollback_pair(&active, &before)?;
     let deploy_tool = release_dir.join("llmux2-deploy");
-    let deploy_log = run_capture(deployment_command(
+    let deploy_log = run_capture(&mut deployment_command(
         options,
         &deploy_tool,
         &release_dir.join("llmux-server"),
@@ -879,7 +879,7 @@ fn attempt_rollback(
             return Recovery::Failed;
         }
     };
-    let result = run_capture(deployment_command(
+    let result = run_capture(&mut deployment_command(
         options,
         deploy_tool,
         &rollback.join("llmux-server"),
