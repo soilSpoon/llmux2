@@ -1802,14 +1802,18 @@ mod tests {
     #[test]
     fn dashscope_400_on_the_real_host_records_the_allowlisted_code() {
         let adapter = OpenAiCompat::new("openai_compat");
-        let dep = dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let dep =
+            dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
         let error = UpstreamError::BadRequest {
             status: StatusCode::BAD_REQUEST,
             body: Bytes::from_static(
                 br#"{"error":{"code":"InvalidParameter","message":"RAW-SECRET-MARKER"}}"#,
             ),
         };
-        assert_eq!(adapter.provider_error_code(&dep, &error), Some("InvalidParameter"));
+        assert_eq!(
+            adapter.provider_error_code(&dep, &error),
+            Some("InvalidParameter")
+        );
 
         let unknown = UpstreamError::BadRequest {
             status: StatusCode::BAD_REQUEST,
