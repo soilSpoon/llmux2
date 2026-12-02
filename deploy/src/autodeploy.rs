@@ -160,11 +160,15 @@ fn execute(options: &Options) -> Result<()> {
         .open(options.root.join("autodeploy.lock"))?;
     lock.lock()?;
 
-    prune_release_dirs(&options.root, 2, None)?;
-    clean_extract_dirs(&options.root.join("autodeploy-work"))?;
-
     let state_path = options.root.join("autodeploy-state.json");
     let mut state = read_state(&state_path);
+    let protected_release = (state["failure"]["recovery"].as_str()
+        == Some("installation_incomplete"))
+    .then(|| state["failure"]["sha"].as_str())
+    .flatten();
+    prune_release_dirs(&options.root, 2, protected_release)?;
+    clean_extract_dirs(&options.root.join("autodeploy-work"))?;
+
     let active = active_pair(&options.root)?;
     let generation = active_generation(&active)?;
     let before = health_build(&active.listen);
@@ -177,12 +181,46 @@ fn execute(options: &Options) -> Result<()> {
 
     let main = github_api(options, "/commits/main")?;
     let sha = string_field(&main, "sha", "main commit")?.to_owned();
+    let current_main = before.ok && before.build.as_deref() == Some(sha.as_str());
+    let failure_for_sha = state["failure"]["sha"].as_str() == Some(sha.as_str());
+    // A serving build is not success while its release tools are incompletely installed.
+    // Retry only that installation; do not repeat the slot transition.
+    if current_main
+        && failure_for_sha
+        && state["failure"]["recovery"].as_str() == Some("installation_incomplete")
+        && !backoff_active(&state, &sha)
+    {
+        let release_dir = options.root.join("releases").join(&sha);
+        match install_release_tools(&options.root, &release_dir) {
+            Ok(()) => {
+                state["last_deployed_sha"] = json!(sha);
+                state["last_deployed_at"] = json!(now_epoch());
+                state["failure"] = Value::Null;
+                write_event(
+                    &mut state,
+                    "release_tools_installed",
+                    "release tool installation completed; serving build reverified",
+                );
+                save_state(&state_path, &state)?;
+                println!("autodeploy: completed release tool installation for {sha}");
+                return Ok(());
+            }
+            Err(error) => {
+                let message = format!("release tool installation failed: {error}");
+                record_failure(
+                    &mut state,
+                    &sha,
+                    &message,
+                    Recovery::InstallationIncomplete,
+                );
+                save_state(&state_path, &state)?;
+                return Err(message.into());
+            }
+        }
+    }
     // A preserved incomplete failure for this sha (candidate healthy but the serial
     // transition did not verify complete) must not be overwritten by the shortcut.
-    if before.ok
-        && before.build.as_deref() == Some(sha.as_str())
-        && state["failure"]["sha"].as_str() != Some(sha.as_str())
-    {
+    if current_main && !failure_for_sha {
         state["last_deployed_sha"] = json!(sha);
         state["last_deployed_at"] = json!(now_epoch());
         state["failure"] = Value::Null;
@@ -322,7 +360,8 @@ fn execute(options: &Options) -> Result<()> {
     extract_cleanup?;
     prune_release_dirs(&options.root, 2, Some(&sha))?;
 
-    let rollback = preserve_rollback_pair(&active, &before)?;
+    let retrying_failed_deployment = state["failure"]["sha"].as_str() == Some(sha.as_str());
+    let rollback = preserve_rollback_pair(&active, &before, retrying_failed_deployment)?;
     let deploy_tool = release_dir.join("llmux2-deploy");
     let deploy_log = run_capture(&mut deployment_command(
         options,
@@ -336,7 +375,17 @@ fn execute(options: &Options) -> Result<()> {
     match deploy_log {
         Ok(output) => {
             if after.ok && after.build.as_deref() == Some(sha.as_str()) {
-                install_release_tools(&options.root, &release_dir)?;
+                if let Err(error) = install_release_tools(&options.root, &release_dir) {
+                    let message = format!("release tool installation failed: {error}");
+                    record_failure(
+                        &mut state,
+                        &sha,
+                        &message,
+                        Recovery::InstallationIncomplete,
+                    );
+                    save_state(&state_path, &state)?;
+                    return Err(message.into());
+                }
                 state["last_deployed_sha"] = json!(sha);
                 state["last_deployed_at"] = json!(now_epoch());
                 state["failure"] = Value::Null;
@@ -792,13 +841,27 @@ fn stage_release(package: &Path, release_dir: &Path, manifest: &Value) -> Result
     Ok(())
 }
 
-fn preserve_rollback_pair(active: &ActivePair, before: &HealthBuild) -> Result<PathBuf> {
+fn preserve_rollback_pair(
+    active: &ActivePair,
+    before: &HealthBuild,
+    retain_existing: bool,
+) -> Result<PathBuf> {
     let stamp = now_epoch();
     let dir = active
         .config
         .parent()
         .unwrap_or(Path::new("."))
         .join("rollback");
+    let existing_record = fs::read(dir.join("rollback.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if retain_existing
+        && existing_record.is_some()
+        && dir.join("llmux-server").is_file()
+        && dir.join("llmux.toml").is_file()
+    {
+        return Ok(dir);
+    }
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     hardlink_or_copy(&active.binary, &dir.join("llmux-server"), 0o700)?;
@@ -840,6 +903,7 @@ enum Recovery {
     Recovered,
     Failed,
     Incomplete,
+    InstallationIncomplete,
 }
 
 impl Recovery {
@@ -849,6 +913,7 @@ impl Recovery {
             Recovery::Recovered => "recovered",
             Recovery::Failed => "failed",
             Recovery::Incomplete => "incomplete",
+            Recovery::InstallationIncomplete => "installation_incomplete",
         }
     }
 
@@ -859,6 +924,9 @@ impl Recovery {
             Recovery::Failed => "rollback attempted but verification failed",
             Recovery::Incomplete => {
                 "candidate is serving but the transition did not verify complete (enable/disable or post-active bookkeeping failed); operator inspection required"
+            }
+            Recovery::InstallationIncomplete => {
+                "candidate is serving but release-tool installation is incomplete; retry installation before marking current"
             }
         }
     }
@@ -907,9 +975,13 @@ fn attempt_rollback(
         }
     };
     let health = health_build(&active.listen);
+    let saved_build = fs::read(rollback.join("rollback.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|record| record["build"].as_str().map(str::to_owned));
+    let previous_build = saved_build.or_else(|| before.build.clone());
     let verified = health.ok
-        && before
-            .build
+        && previous_build
             .as_deref()
             .is_none_or(|old| health.build.as_deref() == Some(old));
     if verified {

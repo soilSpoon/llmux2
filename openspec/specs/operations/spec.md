@@ -163,12 +163,19 @@ an intervening transition SHALL cause the stale automated deployment to stop
 before mutation rather than overwrite it. After the transition, the agent
 SHALL require HTTP 200 health with `x-llmux-build` exactly equal to the
 candidate commit before recording success or installing the new ops tools. It
-SHALL record success, failure, retry backoff and rollback outcome in private
+SHALL NOT record success until new ops tool installation completes. An
+incomplete-installation failure SHALL be recorded as `installation_incomplete`
+with retry backoff, preserve the staged release, and on a later poll retry
+installation before allowing the already-current shortcut without repeating the
+slot transition. It SHALL record success, failure, retry backoff and rollback
+outcome in private
 host state, and SHALL emit an alerting nonzero systemd unit failure on
 deployment failure. If a failure leaves the previous build unhealthy or
 ambiguous, the agent SHALL attempt to redeploy the preserved binary/config
 pair and verify its health; that rollback SHALL use the same in-lock expected
-generation validation. Extraction directories SHALL be removed after staging,
+generation validation. A retry after failed recovery SHALL retain the original
+known-good rollback pair rather than recapturing it from an unverified active
+slot. Extraction directories SHALL be removed after staging,
 and SHA-scoped verified release directories SHALL be bounded instead of
 accumulating without limit.
 

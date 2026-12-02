@@ -181,7 +181,9 @@ agent:
   mutation, so an intervening manual or prune deployment is not overwritten;
 - after handoff requires `/healthz` to be HTTP 200 with `x-llmux-build`
   exactly equal to the candidate commit before installing the release tools
-  or recording success;
+  or recording success; incomplete release-tool installation is recorded as
+  `installation_incomplete` and retried with backoff without repeating the slot
+  transition, and success is not recorded before every release tool is installed;
 - writes `autodeploy-state.json` with the last success, last failure, rollback
   result, and a sha-scoped retry backoff;
 - emits an `ALERT` line and exits nonzero on deployment failure so the unit's
@@ -194,11 +196,12 @@ needed. Otherwise the agent redeploys the preserved binary/config pair and
 verifies health and the previous build header when that build was known. The
 rollback deployment also revalidates the current active generation inside the
 deployment lock before mutation. A rollback failure is recorded and reported
-as an alert rather than hidden.
+as an alert rather than hidden. Retrying failed recovery retains the original
+known-good rollback pair; it is not recaptured from an unverified active slot.
 
 Extraction directories are deleted after staging, `releases/` keeps at most
-two SHA-scoped verified releases, and the fixed `rollback/` pair is replaced
-rather than accumulated. The rolling tarball download uses one bounded name.
+two SHA-scoped verified releases, and the fixed `rollback/` pair is not
+accumulated. The rolling tarball download uses one bounded name.
 
 Every push queues its own trusted workflow run. GitHub serializes the release
 workflow in the `deploy-release-main` concurrency group, while the host only

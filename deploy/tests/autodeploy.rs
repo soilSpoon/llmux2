@@ -632,6 +632,60 @@ fn genuine_serial_race_is_flagged_incomplete_not_silently_cleared() {
     assert!(state["last_deployed_sha"].as_str() != Some(fixture.target.as_str()));
 }
 
+#[test]
+fn incomplete_release_tool_installation_is_recorded_and_retried_without_redeploying() {
+    let fixture = Fixture::new();
+    let blocked_destination = fixture.root.join("bin/llmux2-alert");
+    fs::create_dir(&blocked_destination).unwrap();
+
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1), "{}", lossy(&first.stderr));
+    let state = fixture.state();
+    assert_eq!(state["failure"]["sha"], fixture.target);
+    assert_eq!(state["failure"]["recovery"], "installation_incomplete");
+    assert!(state["last_deployed_sha"].as_str() != Some(fixture.target.as_str()));
+    assert!(fixture.root.join("bin/llmux-server").is_file());
+    let calls_after_deploy = fixture.deploy_calls();
+
+    fs::remove_dir(&blocked_destination).unwrap();
+    let state_path = fixture.root.join("autodeploy-state.json");
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0), "{}", lossy(&second.stderr));
+    let state = fixture.state();
+    assert_eq!(state["failure"], Value::Null);
+    assert_eq!(state["last_deployed_sha"], fixture.target);
+    assert_eq!(fixture.deploy_calls(), calls_after_deploy);
+    for name in RELEASE_FILES {
+        assert!(fixture.root.join("bin").join(name).is_file(), "{name}");
+    }
+}
+
+#[test]
+fn failed_recovery_retry_retains_the_original_known_good_rollback_pair() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "rollbackfail").unwrap();
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1));
+
+    let rollback_binary = fixture.root.join("rollback/llmux-server");
+    let original = fs::read(&rollback_binary).unwrap();
+    let active_binary = fixture.root.join("bin/llmux-server-a");
+    fs::remove_file(&active_binary).unwrap();
+    fs::write(&active_binary, b"unverified contamination").unwrap();
+
+    let state_path = fixture.root.join("autodeploy-state.json");
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(fs::read(&rollback_binary).unwrap(), original);
+}
+
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
