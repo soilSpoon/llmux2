@@ -210,20 +210,6 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "opencode-beam-free"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-beam-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "beam-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
 name = "opencode-flint-40b-free"
 capabilities = { stream = true, max_context = 262144 }
 
@@ -538,20 +524,6 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "freemodel-qwen3.8-omni-flash"
-capabilities = { stream = true }
-
-[[models.deployments]]
-id = "freemodel-qwen3.8-omni-flash"
-credential = "freemodel-key"
-base_url = "https://freemodel.in/v1"
-upstream_model = "qwen3.8-omni-flash"
-billing = "free"
-shared_quota = "freemodel-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
 name = "freemodel-deepseek-v4.1-flash-1017"
 capabilities = { stream = true, max_context = 1000000 }
 
@@ -594,14 +566,14 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "openrouter-particle-1"
-capabilities = { stream = true, max_context = 1048576 }
+name = "openrouter-scaledown-toolcall"
+capabilities = { stream = true, max_context = 1000000 }
 
 [[models.deployments]]
-id = "openrouter-particle-1"
+id = "openrouter-scaledown-toolcall"
 credential = "openrouter-key"
 base_url = "https://openrouter.ai/api/v1"
-upstream_model = "particle-ai/particle-1:free"
+upstream_model = "scaledown/toolcall:free"
 billing = "free"
 shared_quota = "openrouter-free"
 priority = 0
