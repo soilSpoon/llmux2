@@ -160,9 +160,8 @@ pub(super) struct DeploymentLimits {
     baseline: Instant,
     deployment_cooldown_until_ns: AtomicU64,
     credential_cooldown_until_ns: AtomicU64,
-    /// Serializes admission with cooldown registration: a request either
-    /// charges before the cooldown lands or is refused by it, never after it.
-    admission: Mutex<()>,
+    /// Serializes admission with cooldown registration and protects the strike count.
+    admission: Mutex<u32>,
     /// The provider does not provision this deployment at all: it stays
     /// parked until a config reload replaces this `DeploymentLimits`.
     not_provisioned: AtomicBool,
@@ -172,8 +171,8 @@ pub(super) struct DeploymentLimits {
     /// subscription's credential.
     gate: Option<Arc<Gate>>,
     windows: Box<[Arc<Window>]>,
-    limit_strikes: AtomicU32,
-    /// After a limit, one request at a time probes the deployment until one succeeds.
+    strike_expires_ns: AtomicU64,
+    /// While strikes are fresh, one request at a time probes the deployment.
     probe: AtomicBool,
 }
 
@@ -222,7 +221,7 @@ impl DeploymentLimits {
             baseline: Instant::now(),
             deployment_cooldown_until_ns: AtomicU64::new(0),
             credential_cooldown_until_ns: AtomicU64::new(0),
-            admission: Mutex::new(()),
+            admission: Mutex::new(0),
             not_provisioned: AtomicBool::new(false),
             concurrent: spec.concurrent,
             inflight: AtomicU32::new(0),
@@ -231,7 +230,7 @@ impl DeploymentLimits {
                 .into_iter()
                 .chain(shared.iter().cloned())
                 .collect(),
-            limit_strikes: AtomicU32::new(0),
+            strike_expires_ns: AtomicU64::new(0),
             probe: AtomicBool::new(false),
         }
     }
@@ -239,8 +238,7 @@ impl DeploymentLimits {
     /// Cools down after a 429. Without a provider hint, each consecutive limit doubles the wait;
     /// a limit that lands while the deployment is already cooling does not count as another one.
     pub fn limited(&self, hint: Option<Duration>, default: Duration, max: Duration) -> Instant {
-        let backoff = self.strike_backoff(default);
-        self.cool_down_with_scope(hint.unwrap_or(backoff).min(max), false)
+        self.cool_down_after_limit(hint, default, max, max, false)
     }
 
     /// Cools down after a credential-quota exhaustion. An explicit reset is
@@ -254,12 +252,7 @@ impl DeploymentLimits {
         max: Duration,
         quota_max: Duration,
     ) -> Instant {
-        let backoff = self.strike_backoff(default);
-        let wait = match hint {
-            Some(reset) => reset.min(quota_max),
-            None => backoff.min(max),
-        };
-        self.cool_down_with_scope(wait, true)
+        self.cool_down_after_limit(hint, default, max, quota_max, true)
     }
 
     /// Cools down after a quota refusal that belongs only to this deployment.
@@ -272,24 +265,39 @@ impl DeploymentLimits {
         max: Duration,
         quota_max: Duration,
     ) -> Instant {
-        let backoff = self.strike_backoff(default);
-        let wait = match hint {
-            Some(reset) => reset.min(quota_max),
-            None => backoff.min(max),
-        };
-        self.cool_down_with_scope(wait, false)
+        self.cool_down_after_limit(hint, default, max, quota_max, false)
     }
 
-    fn strike_backoff(&self, default: Duration) -> Duration {
-        let counted = self.limit_strikes.load(Ordering::Relaxed);
-        let strikes = if counted > 0 && self.cooldown_until(Instant::now()).is_some() {
-            counted
-        } else {
-            self.limit_strikes
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1)
+    fn cool_down_after_limit(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+        hint_max: Duration,
+        credential: bool,
+    ) -> Instant {
+        let mut strikes = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
+        if !self.strikes_fresh(now) {
+            *strikes = 1;
+        } else if self.cooldown_until(now).is_none() {
+            *strikes = strikes.saturating_add(1);
+        }
+        let wait = match hint {
+            Some(reset) => reset.min(hint_max),
+            None => default
+                .saturating_mul(1u32.checked_shl(*strikes - 1).unwrap_or(u32::MAX))
+                .min(max),
         };
-        default.saturating_mul(1u32.checked_shl(strikes - 1).unwrap_or(u32::MAX))
+        let until = self.register_cooldown(now + wait, credential);
+        let reset = self.cooldown_until(now).unwrap_or(now);
+        self.strike_expires_ns
+            .store(self.offset_ns(reset + max), Ordering::Relaxed);
+        until
+    }
+
+    fn strikes_fresh(&self, now: Instant) -> bool {
+        self.strike_expires_ns.load(Ordering::Relaxed) > self.offset_ns(now)
     }
 
     /// Skips the deployment until reset when the provider reports no requests or tokens left.
@@ -306,8 +314,9 @@ impl DeploymentLimits {
     }
 
     pub fn succeeded(&self) {
-        if self.limit_strikes.load(Ordering::Relaxed) != 0 {
-            self.limit_strikes.store(0, Ordering::Relaxed);
+        if self.strike_expires_ns.load(Ordering::Relaxed) != 0 {
+            let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+            self.strike_expires_ns.store(0, Ordering::Relaxed);
         }
     }
 
@@ -336,8 +345,17 @@ impl DeploymentLimits {
 
     fn cool_down_with_scope(&self, wait: Duration, credential: bool) -> Instant {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
-        let offset = self.baseline.elapsed() + wait;
-        let offset_ns = offset.as_nanos().min(u64::MAX as u128) as u64;
+        self.register_cooldown(Instant::now() + wait, credential)
+    }
+
+    fn offset_ns(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.baseline)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
+    }
+
+    fn register_cooldown(&self, until: Instant, credential: bool) -> Instant {
+        let offset_ns = self.offset_ns(until);
         let counter = if credential {
             &self.credential_cooldown_until_ns
         } else {
@@ -381,8 +399,7 @@ impl DeploymentLimits {
             .concurrent
             .is_some_and(|max| self.inflight.load(Ordering::Relaxed) >= max)
             || self.gate.as_ref().is_some_and(|gate| gate.remaining() == 0)
-            || (self.limit_strikes.load(Ordering::Relaxed) > 0
-                && self.probe.load(Ordering::Relaxed))
+            || (self.probe.load(Ordering::Relaxed) && self.strikes_fresh(now))
         {
             ready = ready.max(now + CONCURRENCY_RETRY);
         }
@@ -396,11 +413,12 @@ impl DeploymentLimits {
 
     pub fn admit_with_reason(self: &Arc<Self>, tokens: u64) -> Result<Permit, AdmissionDenial> {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
-        if self.cooldown_until(Instant::now()).is_some() {
+        let now = Instant::now();
+        if self.cooldown_until(now).is_some() {
             return Err(AdmissionDenial::Cooldown);
         }
         let mut probe = Permit(None, None, None);
-        if self.limit_strikes.load(Ordering::Relaxed) > 0 {
+        if self.strikes_fresh(now) {
             if self
                 .probe
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
@@ -1254,6 +1272,49 @@ mod tests {
             a.is_some() && b.is_some(),
             "a success restores full traffic"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_limit_strikes_stop_gating_admission() {
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let (default, max) = (Duration::from_secs(1), Duration::from_secs(5));
+        limits.limited(None, default, max);
+        tokio::time::advance(default).await;
+        let _probe = limits.admit(0).expect("one probe after the cooldown");
+        assert_eq!(
+            limits.admit_with_reason(0).err(),
+            Some(AdmissionDenial::Probe)
+        );
+
+        tokio::time::advance(max).await;
+        let now = Instant::now();
+        assert_eq!(limits.available_at(now, 0), now);
+        let _admitted = limits
+            .admit_with_reason(0)
+            .expect("stale strikes no longer gate admission");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_limit_strikes_do_not_extend_backoff() {
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let (default, max) = (Duration::from_secs(1), Duration::from_secs(5));
+        let reset = Duration::from_secs(10);
+        let until = limits.quota_limited(Some(reset), default, max, reset);
+        tokio::time::advance(max).await;
+        assert_eq!(
+            limits.admit_with_reason(0).err(),
+            Some(AdmissionDenial::Cooldown)
+        );
+        tokio::time::advance(reset - max).await;
+        let probe = limits.admit(0).expect("one probe after the quota reset");
+        assert_eq!(
+            limits.admit_with_reason(0).err(),
+            Some(AdmissionDenial::Probe)
+        );
+        drop(probe);
+
+        tokio::time::advance(max).await;
+        assert_eq!(limits.limited(None, default, max), until + max + default);
     }
 
     /// Credential windows are hard ceilings: an oversized request is rejected

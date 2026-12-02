@@ -309,10 +309,24 @@ applying priority ordering. An expired or not-provisioned deployment SHALL
 NOT consume an attempt or quota and SHALL NOT mark a transient upstream
 failure; it stays ineligible until the config changes.
 
+After a rate-limit strike's cooldown, the gateway SHALL admit at most one
+request at a time to test recovery until a request succeeds or
+`cooldown.max_ms` elapses from the cooldown deadline recorded for that
+strike. Expired strikes SHALL neither gate admission nor increase the next
+backoff. Strike expiry SHALL NOT shorten a cooldown or bypass any quota or
+concurrency limit.
+
 #### Scenario: Cooling-down deployment skipped
 
 WHEN the top-priority deployment is in cooldown
 THEN the request goes to the next eligible deployment regardless of priority.
+
+#### Scenario: Stale rate-limit strike does not gate recovery
+
+WHEN a deployment has no further rate-limit response or success by
+`cooldown.max_ms` after its strike's cooldown deadline
+THEN the stale strike does not restrict concurrent admission, and the next
+unhinted rate limit starts at the default backoff.
 
 #### Scenario: Expired promo deployment skipped
 
