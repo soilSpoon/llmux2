@@ -129,7 +129,10 @@ pub fn main_entry() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
         Ok(Action::Help) => {
-            println!("{usage}\n\nPoll trusted main release candidates and deploy them through llmux2-deploy.");
+            println!(
+                "{}\n\nPoll trusted main release candidates and deploy them through llmux2-deploy.",
+                usage()
+            );
             0
         }
         Ok(Action::Run(options)) => match execute(&options) {
@@ -140,7 +143,7 @@ pub fn main_entry() -> i32 {
             }
         },
         Err(error) => {
-            eprintln!("{usage}\nllmux2-autodeploy: error: {error}");
+            eprintln!("{}\nllmux2-autodeploy: error: {error}", usage());
             2
         }
     }

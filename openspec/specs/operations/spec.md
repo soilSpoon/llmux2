@@ -135,8 +135,8 @@ The repository SHALL publish a deployment candidate only from a trusted
 `advisories` and `tlc` check-runs succeed. The workflow SHALL build the server,
 importer and ops binaries on a GitHub-hosted ARM64 Linux runner, verify ELF64
 AArch64 output, reject any glibc symbol requirement newer than 2.34, verify
-that `llmux-server --version` embeds the full commit, and publish a uniquely
-named tarball plus a machine-readable `latest.json` manifest. The mutable
+that `llmux-server --version` embeds the full commit, and publish a rolling
+tarball plus a machine-readable `latest.json` manifest. The mutable
 manifest pointer SHALL be uploaded only after the commit's assets exist and
 only while that commit remains current `main`. Pull-request and fork runs
 SHALL NOT publish trusted candidates.

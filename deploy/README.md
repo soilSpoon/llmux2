@@ -151,8 +151,8 @@ required `check`, `coverage`, `advisories` and `tlc` runs on that exact commit,
 builds `llmux-server`, `llmux-import` and all `llmux2-ops` binaries on a
 GitHub ARM64 runner, requires ELF64 AArch64 output whose maximum referenced
 glibc version is no newer than 2.34, and requires `llmux-server --version` to
-embed the full commit. The workflow publishes a uniquely named tarball plus a
-small `latest.json` pointer in the rolling `main-autodeploy` prerelease. The
+embed the full commit. The workflow publishes one rolling tarball plus a small
+`latest.json` pointer in the rolling `main-autodeploy` prerelease. The
 pointer is uploaded only after that commit's assets exist and only while the
 commit is still current main.
 

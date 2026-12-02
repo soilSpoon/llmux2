@@ -23,18 +23,21 @@ if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     --prerelease --latest=false
 fi
 
-asset_manifest="$dist/llmux2-$sha.manifest.json"
-cp "$inner_manifest" "$asset_manifest"
-gh release upload "$tag" "$tarball" "$asset_manifest" --repo "$repo" --clobber
+rolling_tarball="$dist/llmux2-main-aarch64-linux-gnu.tar.gz"
+cp "$tarball" "$rolling_tarball"
+# Keep the release small and bounded: the audit artifact remains the immutable
+# workflow artifact, while the host consumes this one rolling tarball whose
+# hash is pinned by latest.json.
+gh release upload "$tag" "$rolling_tarball" --repo "$repo" --clobber
 
-tar_sha=$(sha256sum "$tarball" | awk '{print $1}')
-tar_size=$(stat -c %s "$tarball")
+tar_sha=$(sha256sum "$rolling_tarball" | awk '{print $1}')
+tar_size=$(stat -c %s "$rolling_tarball")
 latest="$dist/latest.json"
 jq -n \
   --arg schema "1" \
   --arg sha "$sha" \
   --arg run_id "$run_id" \
-  --arg tar_name "$(basename "$tarball")" \
+  --arg tar_name "$(basename "$rolling_tarball")" \
   --arg tar_sha "$tar_sha" \
   --argjson tar_size "$tar_size" \
   --slurpfile inner "$inner_manifest" '
@@ -48,7 +51,7 @@ jq -n \
     files: $inner[0].files
   }' > "$latest"
 
-# Publish the mutable pointer only after every immutable-name asset for this
-# commit is present. Consumers validate both the commit and workflow run.
+# Publish the mutable pointer only after the rolling tarball for this commit
+# is present. Consumers validate both the commit and workflow run.
 gh release upload "$tag" "$latest" --repo "$repo" --clobber
 echo "published autodeploy manifest for $sha"
