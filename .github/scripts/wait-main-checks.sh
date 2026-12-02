@@ -2,11 +2,14 @@
 set -euo pipefail
 
 sha=${1:?usage: wait-main-checks.sh SHA}
+# Explicit repository; no implicit inference from the checkout/remote.
+repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required (owner/repo)}
+[[ $repo == */* ]] || { echo "GITHUB_REPOSITORY must be owner/repo, got '$repo'" >&2; exit 1; }
 required=(check coverage advisories tlc)
 deadline=$((SECONDS + 2700))
 
 while :; do
-  json=$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?per_page=100")
+  json=$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100")
   pending=()
   failed=()
   for name in "${required[@]}"; do
