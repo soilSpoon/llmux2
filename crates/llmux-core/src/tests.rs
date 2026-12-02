@@ -2724,7 +2724,13 @@ async fn deployment_supply_quota_parks_the_exact_unit_until_it_expires() {
     )
     .await;
 
-    let first = executor.execute(request()).await.unwrap();
+    let first = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
     assert_eq!(first.deployment.as_ref(), "dep2");
     let served: Vec<_> = adapter
         .calls
@@ -2739,7 +2745,13 @@ async fn deployment_supply_quota_parks_the_exact_unit_until_it_expires() {
         "the duplicate dep1 exact supply route is skipped with the refusing dep0"
     );
 
-    executor.execute(request()).await.unwrap();
+    executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
     let during: Vec<_> = adapter
         .calls
         .lock()
@@ -2754,7 +2766,13 @@ async fn deployment_supply_quota_parks_the_exact_unit_until_it_expires() {
     );
 
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let recovered = executor.execute(request()).await.unwrap();
+    let recovered = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
     assert_eq!(
         recovered.deployment.as_ref(),
         "dep0",

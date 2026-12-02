@@ -52,31 +52,6 @@ enum Reply {
     Sse(Arc<str>),
 }
 
-async fn gateway_chat(gateway: &str, model: &str, free_only: bool) -> Response<Body> {
-    let payload = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "Hello"}],
-    });
-    let mut request = Request::post(format!("{gateway}/v1/chat/completions"))
-        .header(header::AUTHORIZATION, "Bearer test-client")
-        .header(header::CONTENT_TYPE, "application/json");
-    if free_only {
-        request = request.header("x-llmux-free-only", "true");
-    }
-    timeout(
-        Duration::from_secs(5),
-        Client::builder(TokioExecutor::new()).build_http().request(
-            request
-                .body(Full::new(Bytes::from(payload.to_string())))
-                .unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .map(Body::new)
-}
-
 struct Mock {
     calls: AtomicUsize,
     key: &'static str,
