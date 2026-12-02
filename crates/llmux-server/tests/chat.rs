@@ -52,6 +52,62 @@ enum Reply {
     Sse(Arc<str>),
 }
 
+#[derive(Default)]
+struct DashscopeCounts {
+    free: AtomicUsize,
+    next: AtomicUsize,
+    sibling: AtomicUsize,
+    paid: AtomicUsize,
+}
+
+async fn dashscope_chat(State(counts): State<Arc<DashscopeCounts>>, body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let model = request["model"].as_str().unwrap();
+    let call = match model {
+        "qwen-free" => counts.free.fetch_add(1, Ordering::Relaxed),
+        "qwen-next" => counts.next.fetch_add(1, Ordering::Relaxed),
+        "qwen-sibling" => counts.sibling.fetch_add(1, Ordering::Relaxed),
+        "qwen-paid" => counts.paid.fetch_add(1, Ordering::Relaxed),
+        other => panic!("unexpected upstream model {other}"),
+    };
+    if model == "qwen-free" && call == 0 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":{"code":"AllocationQuota.FreeTierOnly","message":"free quota exhausted"}})),
+        ).into_response();
+    }
+    Json(json!({
+        "id": model,
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+    })).into_response()
+}
+
+async fn gateway_chat(gateway: &str, model: &str, free_only: bool) -> Response<Body> {
+    let payload = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello"}],
+    });
+    let mut request = Request::post(format!("{gateway}/v1/chat/completions"))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json");
+    if free_only {
+        request = request.header("x-llmux-free-only", "true");
+    }
+    timeout(
+        Duration::from_secs(5),
+        Client::builder(TokioExecutor::new()).build_http().request(
+            request
+                .body(Full::new(Bytes::from(payload.to_string())))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .map(Body::new)
+}
+
 struct Mock {
     calls: AtomicUsize,
     key: &'static str,
@@ -1375,6 +1431,144 @@ async fn verify_failover(streaming: bool) {
     drop(body(after_cooldown).await);
     assert_eq!(fixture.counts(), [2, 2]);
     println!("stream={streaming}: d1 429 -> d2 200; d1 skipped during Retry-After: 5; d1 200 after cooldown");
+}
+
+#[tokio::test]
+async fn dashscope_free_tier_only_parks_only_the_exhausted_supply_unit() {
+    let counts = Arc::new(DashscopeCounts::default());
+    let upstream = TestServer::start(
+        Router::new()
+            .route("/compatible-mode/v1/chat/completions", post(dashscope_chat))
+            .with_state(counts.clone()),
+    )
+    .await
+    .unwrap();
+    let secrets = tempfile::tempdir().unwrap();
+    for key in ["dashscope-a", "dashscope-b", "test-client"] {
+        fs::write(secrets.path().join(key), format!("{key}\n")).unwrap();
+    }
+    let base = secrets.path().display();
+    let endpoint = format!("{}/compatible-mode/v1", upstream.url());
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{base}/test-client"]
+request_timeout_ms = 4000
+expose_routing_headers = true
+
+[routing]
+max_attempts = 5
+fallback_on = ["quota_exhausted"]
+
+[cooldown]
+default_ms = 100
+max_ms = 200
+quota_max_ms = 1000
+
+[[credentials]]
+id = "dashscope-a"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/dashscope-a"
+
+[[credentials]]
+id = "dashscope-b"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/dashscope-b"
+
+[[models]]
+name = "qwen"
+aliases = ["qwen-alias"]
+capabilities = {{ stream = true, max_context = 100000 }}
+
+[[models.deployments]]
+id = "free-a"
+credential = "dashscope-a"
+base_url = "{endpoint}"
+upstream_model = "qwen-free"
+priority = 0
+billing = "free"
+
+[[models.deployments]]
+id = "free-a-copy"
+credential = "dashscope-a"
+base_url = "{endpoint}"
+upstream_model = "qwen-free"
+priority = 1
+billing = "free"
+quota = {{ concurrent = 2 }}
+
+[[models.deployments]]
+id = "free-next"
+credential = "dashscope-b"
+base_url = "{endpoint}"
+upstream_model = "qwen-next"
+priority = 2
+billing = "free"
+
+[[models.deployments]]
+id = "paid"
+credential = "dashscope-b"
+base_url = "{endpoint}"
+upstream_model = "qwen-paid"
+priority = 3
+billing = "billed"
+
+[[models]]
+name = "qwen-sibling"
+capabilities = {{ stream = true, max_context = 100000 }}
+
+[[models.deployments]]
+id = "sibling"
+credential = "dashscope-a"
+base_url = "{endpoint}"
+upstream_model = "qwen-sibling"
+priority = 0
+billing = "free"
+"#
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let first = gateway_chat(&gateway.url(), "qwen", false).await;
+    check_route(&first, "free-next", "2");
+    drop(body(first).await);
+    assert_eq!(counts.free.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.next.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.paid.load(Ordering::Relaxed), 0);
+
+    let during = gateway_chat(&gateway.url(), "qwen-alias", false).await;
+    check_route(&during, "free-next", "1");
+    drop(body(during).await);
+    assert_eq!(counts.free.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.next.load(Ordering::Relaxed), 2);
+
+    let free_only = gateway_chat(&gateway.url(), "qwen-alias", true).await;
+    check_route(&free_only, "free-next", "1");
+    drop(body(free_only).await);
+    assert_eq!(counts.next.load(Ordering::Relaxed), 3);
+    assert_eq!(counts.paid.load(Ordering::Relaxed), 0);
+
+    let sibling = gateway_chat(&gateway.url(), "qwen-sibling", false).await;
+    check_route(&sibling, "sibling", "1");
+    drop(body(sibling).await);
+    assert_eq!(counts.sibling.load(Ordering::Relaxed), 1);
+
+    pause();
+    advance(Duration::from_millis(150)).await;
+    resume();
+    let after = gateway_chat(&gateway.url(), "qwen", false).await;
+    check_route(&after, "free-a", "1");
+    drop(body(after).await);
+    assert_eq!(counts.free.load(Ordering::Relaxed), 2);
+    assert_eq!(counts.next.load(Ordering::Relaxed), 3);
+    assert_eq!(counts.paid.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

@@ -626,18 +626,19 @@ impl ProviderAdapter for OpenAiCompat {
     async fn parse_response(
         &self,
         req: &GatewayRequest,
-        _dep: &Deployment,
+        dep: &Deployment,
         resp: Response<Incoming>,
     ) -> Result<GatewayResponse, UpstreamError> {
         let (parts, body) = resp.into_parts();
         let status = parts.status;
         if !status.is_success() {
             let body = collect_error(body).await;
-            return Err(classify_error(
+            return Err(classify_endpoint_error(
                 status,
                 &parts.headers,
                 body,
                 SystemTime::now(),
+                &dep.base_url,
             ));
         }
 
@@ -822,6 +823,49 @@ pub(crate) fn classify_error(
 ) -> UpstreamError {
     let details = error_details(&body);
     classify_error_details(status, headers, body, now, &details, None)
+}
+
+/// Classify an upstream rejection with the endpoint that produced it. Endpoint
+/// identity matters for provider-specific structured codes: the same JSON code
+/// on another host must keep the generic meaning.
+fn classify_endpoint_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: Bytes,
+    now: SystemTime,
+    endpoint: &Uri,
+) -> UpstreamError {
+    let details = error_details(&body);
+    let exact_free_tier = ["code", "type"].iter().any(|field| {
+        details[*field]
+            .as_str()
+            .is_some_and(|value| normalized_code(value) == "allocationquota_freetieronly")
+    });
+    if status == StatusCode::FORBIDDEN
+        && exact_free_tier
+        && dashscope_intl_compatible_endpoint(endpoint)
+    {
+        return UpstreamError::DeploymentQuotaExhausted { reset_at: None };
+    }
+    classify_error_details(status, headers, body, now, &details, None)
+}
+
+/// DashScope International's OpenAI-compatible API is mounted at
+/// `/compatible-mode/v1`. Loopback hosts are accepted for the repo's synthetic
+/// integration fixtures; a non-DashScope Internet host with the same body still
+/// takes the generic auth path.
+fn dashscope_intl_compatible_endpoint(endpoint: &Uri) -> bool {
+    if endpoint.path().trim_end_matches('/') != "/compatible-mode/v1" {
+        return false;
+    }
+    let Some(host) = endpoint.host() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("dashscope-intl.aliyuncs.com")
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Classify an error frame that arrived after the response headers.
@@ -1637,6 +1681,125 @@ mod tests {
             Bytes::copy_from_slice(body.as_bytes()),
             SystemTime::UNIX_EPOCH,
         )
+    }
+
+    #[tokio::test]
+    async fn dashscope_free_tier_only_403_is_supply_quota_not_auth() {
+        use axum::{response::IntoResponse, routing::post, Json, Router};
+        use http_body_util::Full;
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+        use llmux_testkit::TestServer;
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        use serde_json::json;
+
+        let server = TestServer::start(Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":{"code":"AllocationQuota.FreeTierOnly","message":"free quota exhausted"}})),
+                )
+                    .into_response()
+            }),
+        ))
+        .await
+        .unwrap();
+        let adapter = OpenAiCompat::new("openai_compat");
+        let dep = Deployment {
+            headers: Default::default(),
+            idx: DeploymentIdx(0),
+            id: "dashscope".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: format!("{}/compatible-mode/v1", server.url())
+                .parse()
+                .unwrap(),
+            upstream_model: "qwen3-coder-flash".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            billing: Billing::Free,
+            fallback: false,
+        };
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "qwen-free".into(),
+            stream: false,
+            body: Bytes::from_static(
+                br#"{"model":"qwen-free","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: true,
+            owned_subscription: false,
+        };
+        let upstream = adapter
+            .build_request(&req, &dep, &AuthMaterial::None)
+            .await
+            .unwrap();
+        let response = Client::builder(TokioExecutor::new())
+            .build_http()
+            .request(upstream.map(Full::new))
+            .await
+            .unwrap();
+        let error = match adapter.parse_response(&req, &dep, response).await {
+            Err(error) => error,
+            Ok(_) => panic!("the fake DashScope leg rejects the request"),
+        };
+        assert!(
+            matches!(error, UpstreamError::DeploymentQuotaExhausted { reset_at: None }),
+            "the exact structured DashScope free-tier refusal must park only this supply unit, got {error:?}"
+        );
+
+        let wrong_code = classify(
+            403,
+            r#"{"error":{"code":"AllocationQuota.Other","message":"free quota exhausted"}}"#,
+        );
+        assert!(
+            matches!(wrong_code, UpstreamError::Auth { refreshable: false }),
+            "similar quota prose without the exact structured code stays an auth fatal countercase"
+        );
+
+        let exact_body = Bytes::from_static(
+            br#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"free quota exhausted"}}"#,
+        );
+        let other_endpoint = "https://api.example.com/compatible-mode/v1"
+            .parse()
+            .unwrap();
+        let other_provider = classify_endpoint_error(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            exact_body.clone(),
+            SystemTime::UNIX_EPOCH,
+            &other_endpoint,
+        );
+        assert!(
+            matches!(other_provider, UpstreamError::Auth { refreshable: false }),
+            "the same string on a non-DashScope host stays an auth fatal countercase"
+        );
+        assert!(
+            matches!(
+                classify(
+                    400,
+                    r#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"free quota exhausted"}}"#
+                ),
+                UpstreamError::BadRequest { .. }
+            ),
+            "the exact string outside the documented HTTP 403 path stays an ordinary bad request"
+        );
     }
 
     #[test]

@@ -89,13 +89,37 @@ impl ObservedWindow {
 /// It is kept apart from [`DeploymentLimits`] because the two are keyed
 /// differently: limits are shared across header-only variants of a route,
 /// while a header such as `OpenAI-Organization` can select another budget.
-/// Lock order is slot, then the limits' admission lock, then windows.
+/// Lock order is the supply-unit park, then the slot, then the limits'
+/// admission lock, then windows.
 #[derive(Clone, Default)]
-pub(super) struct ObservedSlot(Arc<Mutex<Option<ObservedWindow>>>);
+pub(super) struct ObservedSlot {
+    window: Arc<Mutex<Option<ObservedWindow>>>,
+    deployment_quota_until: Arc<Mutex<Option<Instant>>>,
+}
 
 impl ObservedSlot {
     fn lock(&self) -> MutexGuard<'_, Option<ObservedWindow>> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.window.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn deployment_quota_lock(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.deployment_quota_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Park every binding that resolves to this exact upstream supply unit
+    /// (provider, credential, static headers, base URL, upstream model) when
+    /// one of them reports deployment-scoped quota exhaustion.
+    pub fn park_deployment_quota(&self, until: Instant) {
+        let mut parked = self.deployment_quota_lock();
+        if parked.is_none_or(|current| current < until) {
+            *parked = Some(until);
+        }
+    }
+
+    pub fn deployment_quota_until(&self, now: Instant) -> Option<Instant> {
+        (*self.deployment_quota_lock()).filter(|until| *until > now)
     }
 
     /// A reported request budget with a reset becomes the window admissions
@@ -143,6 +167,12 @@ impl ObservedSlot {
         admit: impl FnOnce() -> Result<T, AdmissionDenial>,
     ) -> Result<T, AdmissionDenial> {
         let now = Instant::now();
+        // Keep the supply-unit park locked across admission so a quota answer
+        // landing concurrently cannot slip a duplicate route past the check.
+        let parked = self.deployment_quota_lock();
+        if parked.is_some_and(|until| until > now) {
+            return Err(AdmissionDenial::Cooldown);
+        }
         let mut slot = self.lock();
         let live = slot.as_mut().filter(|window| now < window.reset_at);
         if live.as_ref().is_some_and(|window| window.spent(now)) {
@@ -152,6 +182,8 @@ impl ObservedSlot {
         if let Some(window) = live {
             window.admitted_since = window.admitted_since.saturating_add(1);
         }
+        drop(slot);
+        drop(parked);
         Ok(admitted)
     }
 }

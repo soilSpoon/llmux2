@@ -193,6 +193,18 @@ When the error carries the lane's RFC3339 `refresh_at`, that timestamp SHALL be
 the reset hint. `social_login_required` and `machine_required` SHALL remain
 credential refusals.
 
+#### Scenario: DashScope International free-tier quota is supply-scoped
+
+WHEN DashScope International's OpenAI-compatible endpoint
+(`dashscope-intl.aliyuncs.com/compatible-mode/v1`) answers HTTP 403 with
+structured error code or type `AllocationQuota.FreeTierOnly`
+THEN the gateway classifies it as deployment-scoped quota exhaustion, not as
+credential authentication failure, and parks only the exact upstream supply
+unit (endpoint, upstream model and credential, with static headers kept apart
+as account selectors). The same structured string on another host, similar
+quota prose without that exact code, and ordinary malformed HTTP 400 responses
+SHALL keep their generic classifications.
+
 #### Scenario: DeepAI text response
 
 WHEN a configured `deepai` deployment receives a text chat request
