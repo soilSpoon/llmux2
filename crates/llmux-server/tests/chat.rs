@@ -1660,7 +1660,7 @@ async fn chat_reports_omniroute_errors_for_invalid_temperature_and_unknown_model
 }
 
 struct DashScopeLogFixture {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     gateway: TestServer,
     primary_calls: Arc<AtomicUsize>,
     secondary_calls: Arc<AtomicUsize>,
@@ -1762,7 +1762,7 @@ priority = 1
     .await
     .unwrap();
     DashScopeLogFixture {
-        dir,
+        _dir: dir,
         gateway,
         primary_calls,
         secondary_calls,
@@ -1787,7 +1787,7 @@ impl DashScopeLogFixture {
             .map(Body::new)
     }
 
-    async fn log_text(mut self) -> String {
+    async fn log_text(self) -> String {
         drop(self.gateway);
         for _ in 0..50 {
             if let Ok(text) = fs::read_to_string(&self.log_path) {
