@@ -2511,7 +2511,6 @@ billing = "billed"
             "freemodel-deepseek-v4.1-flash-1017",
             "openrouter-ernie-5.5-flash-preview",
             "openrouter-lfm-3-1.7b",
-            "openrouter-scaledown-toolcall",
             "openrouter-flint-v1.0",
             "openrouter-nemotron-3.5-super-vl",
             "openrouter-nemotron-3.5-lightning",
