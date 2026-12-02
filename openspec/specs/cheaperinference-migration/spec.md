@@ -601,10 +601,14 @@ neurons per day.
 WHEN a Workers AI deployment is emitted
 THEN it has `rpm = 30` (configurable with `--workers-ai-rpm`, which requires
 the Cloudflare opt-in), and the shared Workers AI credential has
-`tpd = 6500`, a hard daily cap on estimated input tokens bound across every
+a hard daily cap of 6,500 estimated input tokens bound across every
 deployment on the account, sized so a day of admitted input with output up to
 5x larger stays under the documented 10,000-neuron free daily allowance even
-at the most expensive allowed model's rates. Credential quota windows are
+at the most expensive allowed model's rates. The cap is a fixed window
+(`fixed = [{ unit = "tokens", max = 6500, span_secs = 86400, anchor =
+"1970-01-01T00:00:00Z" }]`) that resets at 00:00 UTC with Cloudflare's free
+allowance, not a sliding 24-hour `tpd`, so usage late in one UTC day does not
+hold the legs at `tpd_limited` after Cloudflare has reset. Credential quota windows are
 hard ceilings: a request whose estimate exceeds the remaining window is
 rejected even when the window is empty, while a deployment quota still admits
 one oversized request to an idle deployment.
