@@ -559,10 +559,42 @@ Deployment selection SHALL follow the `Select` → `Admit` → `Build` → `Gate
 `Send` phases of `machine::State`; a cooldown that appears during `Build` SHALL
 send the request back to `Select` without consuming an attempt.
 
+When `Build` fails because credential material is unavailable, no request has
+reached upstream. The gateway SHALL try at most one credential refresh, then
+rebuild before `Gate`. An admission already held for that unsent build SHALL
+be preserved across the refresh, so the same first upstream send is not
+charged a second quota admission; a conversion deployment that has not yet
+admitted still admits once after a successful build. A refresh after an
+upstream send remains a new upstream send and SHALL re-enter admission. If the
+refresh fails, or the credential still has no usable material after it, the
+credential SHALL be treated as fatally unavailable for routing: it is disabled,
+the candidate counts as unavailable rather than invalid input, and the request
+considers the next candidate instead of returning an internal error.
+
 #### Scenario: Cooldown set during build
 
 WHEN a deployment enters cooldown while its request is being built
 THEN `Gate` skips it without an attempt and the next candidate is considered.
+
+#### Scenario: Build-time auth refresh recovers with one-request quota
+
+WHEN building fails because credential material is unavailable, the credential
+refreshes successfully, and the deployment has only one request of quota left
+THEN the original unsent admission covers the first upstream send
+AND the recovered deployment can serve without being rejected by a second
+admission for the same send.
+
+#### Scenario: Build-time auth failure falls back as unavailable
+
+WHEN the refresh fails or credential material remains unavailable after it
+THEN the credential is disabled, the candidate is unavailable, and the request
+tries the next candidate rather than returning an internal error.
+
+#### Scenario: Auth outage plus unsupported conversion is exhaustion
+
+WHEN one candidate is unavailable after build-time auth failure and every
+remaining candidate rejects the request as an unsupported conversion
+THEN the gateway reports candidate exhaustion rather than invalid input.
 
 ### Requirement: Live Devin catalog
 

@@ -674,23 +674,25 @@ async fn stale_auth_failed_refresh_disables_credential_and_falls_back() {
 }
 
 #[tokio::test]
-async fn stale_auth_refresh_readmits_before_sending() {
-    // A build-time refresh retries through admission like a send-phase
-    // retry: the rpm window decides, and a denied retry falls back.
+async fn stale_auth_refresh_reuses_unsent_one_request_quota() {
+    // A build-time refresh happens before anything reaches upstream. The
+    // original admission is the one send's admission, not a spent retry:
+    // even a one-request quota must still recover on the same deployment.
     let (mut executor, adapter, credential, _server) = fixture(vec![], false).await;
     executor.bindings[0].limits = Arc::new(DeploymentLimits::new(llmux_types::QuotaSpec {
-        rpm: Some(1),
+        rpd: Some(1),
         ..Default::default()
     }));
     credential.stale.store(true, Ordering::Relaxed);
     let response = executor.execute(request()).await.unwrap();
-    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(response.deployment.as_ref(), "dep0");
     assert_eq!(response.attempts, 1);
     assert_eq!(credential.refreshes.load(Ordering::Relaxed), 1);
     assert_eq!(
         *adapter.calls.lock().unwrap(),
-        vec![("dep0".into(), "1".into()), ("dep1".into(), "1".into())]
+        vec![("dep0".into(), "1".into())]
     );
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
