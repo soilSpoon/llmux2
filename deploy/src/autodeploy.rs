@@ -872,12 +872,14 @@ fn preserve_rollback_pair(
     let existing_record = fs::read(dir.join("rollback.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    if retain_existing
-        && existing_record.is_some()
-        && dir.join("llmux-server").is_file()
-        && dir.join("llmux.toml").is_file()
-    {
-        return Ok(dir);
+    if retain_existing {
+        if existing_record.is_some()
+            && dir.join("llmux-server").is_file()
+            && dir.join("llmux.toml").is_file()
+        {
+            return Ok(dir);
+        }
+        return Err("cannot retain known-good rollback pair on failed recovery retry".into());
     }
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
