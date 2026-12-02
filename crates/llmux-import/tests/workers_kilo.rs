@@ -1,6 +1,7 @@
 use llmux_config::RuntimeConfig;
+use llmux_types::{FixedUnit, FixedWindowSpec, QuotaSpec};
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, time::SystemTime};
 
 fn fixture() -> Value {
     json!({
@@ -8,6 +9,22 @@ fn fixture() -> Value {
         "combos":[{"name":"baseline","models":["openai/test"]}],
         "apiKeys":[{"key":"synthetic-client-key"}]
     })
+}
+
+/// Cloudflare's free Workers AI allowance resets at 00:00 UTC, so the shared
+/// credential cap is a fixed UTC-midnight window rather than a sliding 24h
+/// one that would keep a burst blocking past the provider's reset.
+fn assert_workers_daily_cap(quota: &QuotaSpec) {
+    assert_eq!(quota.tpd, None);
+    assert_eq!(
+        quota.fixed,
+        vec![FixedWindowSpec {
+            unit: FixedUnit::Tokens,
+            max: 6_500,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+        }]
+    );
 }
 
 fn run(root: &Value, dir: &Path, flags: &[(&str, &Path)]) -> std::process::Output {
@@ -360,10 +377,7 @@ fn workers_options_compose_with_explicit_omniroute_fallback() {
     assert_eq!(first.upstream_model.as_ref(), "@cf/openai/gpt-oss-20b");
     assert_eq!(first.quota.rpm, Some(30));
     assert_eq!(first.quota.tpd, None);
-    assert_eq!(
-        config.credential_quotas[first.credential.as_ref()].tpd,
-        Some(6_500)
-    );
+    assert_workers_daily_cap(&config.credential_quotas[first.credential.as_ref()]);
     assert_eq!(last.upstream_model.as_ref(), "workers");
     assert_eq!(last.base_url.to_string(), "http://127.0.0.1:20128/v1");
     assert!(last.priority > first.priority);
@@ -715,7 +729,7 @@ fn workers_opt_in_maps_bridges_and_fails_closed_for_unknown_deprecated_and_paid_
     let mut workers = config.credential_quotas.iter().collect::<Vec<_>>();
     assert_eq!(workers.len(), 1);
     let (id, quota) = workers.pop().unwrap();
-    assert_eq!(quota.tpd, Some(6_500));
+    assert_workers_daily_cap(quota);
     for i in 0..5 {
         let model = &config.models[config.model_names[format!("cf-{i}").as_str()]];
         let dep = &config.deployments[model.deployments[0].0 as usize];
@@ -1061,10 +1075,7 @@ fn workers_quota_rpm_is_configurable_and_needs_the_cloudflare_opt_in() {
     let dep = &config.deployments[model.deployments[0].0 as usize];
     assert_eq!(dep.quota.rpm, Some(12));
     assert_eq!(dep.quota.tpd, None);
-    assert_eq!(
-        config.credential_quotas[dep.credential.as_ref()].tpd,
-        Some(6_500)
-    );
+    assert_workers_daily_cap(&config.credential_quotas[dep.credential.as_ref()]);
 
     let result = run(&root, dir.path(), &[("--workers-ai-rpm", Path::new("12"))]);
     assert!(!result.status.success());

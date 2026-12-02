@@ -170,6 +170,9 @@ pub(super) const WORKERS_DEFAULT_RPM: u32 = 30;
 /// 5x the admitted input: the most expensive allowed model
 /// (`@cf/qwen/qwen3.8-27b`) bills 290,909 neurons/M output tokens, and
 /// 6,500 * (0.040909 + 5 * 0.290909) is about 9,720 neurons.
+/// Emitted as a fixed UTC-midnight window, matching Cloudflare's daily
+/// reset, so a burst late in one UTC day does not block the next day's
+/// fresh allowance the way a sliding 24h window would.
 pub(super) const WORKERS_TPD: u32 = 6_500;
 
 pub(super) struct Policy {
