@@ -347,7 +347,7 @@ fn execute(options: &Options) -> Result<()> {
             let recovered = attempt_rollback(options, &rollback, &before, &mut state);
             record_failure(&mut state, &sha, &error, recovered);
             save_state(&state_path, &state)?;
-            return Err(error.into());
+            Err(error.into())
         }
         Err(error) => {
             let recovery = if after.ok && before.build.is_some() && after.build == before.build {
@@ -362,7 +362,7 @@ fn execute(options: &Options) -> Result<()> {
             );
             record_failure(&mut state, &sha, &message, recovery);
             save_state(&state_path, &state)?;
-            return Err(message.into());
+            Err(message.into())
         }
     }
 }
@@ -726,7 +726,6 @@ enum Recovery {
     NotNeeded,
     Recovered,
     Failed,
-    NotAttempted,
 }
 
 impl Recovery {
@@ -735,7 +734,6 @@ impl Recovery {
             Recovery::NotNeeded => "not needed; previous build is still serving",
             Recovery::Recovered => "previous binary/config restored and health verified",
             Recovery::Failed => "rollback attempted but verification failed",
-            Recovery::NotAttempted => "not attempted",
         }
     }
 }
