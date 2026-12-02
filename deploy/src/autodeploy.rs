@@ -365,6 +365,7 @@ fn execute(options: &Options) -> Result<()> {
         &active.config,
         options.canary,
         &generation,
+        None,
     ));
     let after = health_build(&active.listen);
     match deploy_log {
@@ -395,7 +396,15 @@ fn execute(options: &Options) -> Result<()> {
                 "deployment command succeeded but serving verification failed: health={} build={:?}, expected {sha}",
                 after.ok, after.build
             );
-            let recovered = attempt_rollback(options, &deploy_tool, &rollback, &before, &mut state);
+            let recovered = attempt_rollback(
+                options,
+                &deploy_tool,
+                &rollback,
+                &before,
+                &mut state,
+                &generation,
+                &release_dir.join("llmux-server"),
+            );
             record_failure(&mut state, &sha, &error, recovered);
             save_state(&state_path, &state)?;
             Err(error.into())
@@ -414,7 +423,15 @@ fn execute(options: &Options) -> Result<()> {
             } else if after.ok && before.build.is_some() && after.build == before.build {
                 Recovery::NotNeeded
             } else {
-                attempt_rollback(options, &deploy_tool, &rollback, &before, &mut state)
+                attempt_rollback(
+                    options,
+                    &deploy_tool,
+                    &rollback,
+                    &before,
+                    &mut state,
+                    &generation,
+                    &release_dir.join("llmux-server"),
+                )
             };
             let message = format!(
                 "deployment failed: {}; recovery: {}",
@@ -464,6 +481,7 @@ fn deployment_command(
     config: &Path,
     canary: f64,
     expected: &ActiveGeneration,
+    expected_alternate: Option<&ActiveGeneration>,
 ) -> Command {
     let mut command = Command::new(deploy_tool);
     command
@@ -479,8 +497,17 @@ fn deployment_command(
         .arg("--expected-active-binary-sha256")
         .arg(&expected.binary_sha256)
         .arg("--expected-active-config-sha256")
-        .arg(&expected.config_sha256)
-        .env("LLMUX2_OPS_ROOT", &options.root);
+        .arg(&expected.config_sha256);
+    if let Some(alternate) = expected_alternate {
+        command
+            .arg("--expected-active-alt-slot")
+            .arg(&alternate.slot)
+            .arg("--expected-active-alt-binary-sha256")
+            .arg(&alternate.binary_sha256)
+            .arg("--expected-active-alt-config-sha256")
+            .arg(&alternate.config_sha256);
+    }
+    command.env("LLMUX2_OPS_ROOT", &options.root);
     command
 }
 
@@ -928,18 +955,27 @@ fn attempt_rollback(
     rollback: &Path,
     before: &HealthBuild,
     state: &mut Value,
+    original_generation: &ActiveGeneration,
+    candidate_binary: &Path,
 ) -> Recovery {
-    let generation = match active_pair(&options.root).and_then(|active| active_generation(&active))
-    {
-        Ok(generation) => generation,
+    // Never re-baseline on an active generation read after our own transition.
+    // The serial deploy re-checks both known-safe states while holding deploy.lock.
+    let candidate_sha256 = match sha256sum(candidate_binary) {
+        Ok(sha) => sha,
         Err(_) => {
             write_event(
                 state,
                 "rollback_failed",
-                "active generation unreadable before rollback",
+                "candidate generation unreadable before rollback",
             );
             return Recovery::Failed;
         }
+    };
+    let original_slot = original_generation.slot.as_str();
+    let own_candidate = ActiveGeneration {
+        slot: if original_slot == "a" { "b".into() } else { "a".into() },
+        binary_sha256: candidate_sha256,
+        config_sha256: original_generation.config_sha256.clone(),
     };
     let result = run_capture(&mut deployment_command(
         options,
@@ -947,7 +983,8 @@ fn attempt_rollback(
         &rollback.join("llmux-server"),
         &rollback.join("llmux.toml"),
         0.0,
-        &generation,
+        original_generation,
+        Some(&own_candidate),
     ));
     let Ok(_) = result else {
         write_event(state, "rollback_failed", "rollback command failed");
@@ -1370,6 +1407,7 @@ mod tests {
             Path::new("/tmp/current.toml"),
             30.0,
             &generation,
+            None,
         );
         let args = command
             .get_args()
@@ -1596,6 +1634,62 @@ mod tests {
         let manifest = json!({"commit_sha":sha,"files":files});
         assert!(stage_release(&package, &release_dir, &manifest).is_err());
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_uses_known_original_and_own_generations_not_a_rebaseline() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-rollback-generation-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let rollback = root.join("rollback");
+        fs::create_dir_all(&rollback).unwrap();
+        let candidate = root.join("candidate-server");
+        fs::write(&candidate, b"candidate").unwrap();
+        let deploy_tool = root.join("fake-deploy");
+        let calls = root.join("calls");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 1\n",
+            calls.display()
+        );
+        fs::write(&deploy_tool, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&deploy_tool, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let original = ActiveGeneration {
+            slot: "a".into(),
+            binary_sha256: "a".repeat(64),
+            config_sha256: "1".repeat(64),
+        };
+        let options = Options {
+            root: root.clone(),
+            repo: DEFAULT_REPO.into(),
+            tag: DEFAULT_TAG.into(),
+            canary: 30.0,
+        };
+        let mut state = json!({});
+        let recovery = attempt_rollback(
+            &options,
+            &deploy_tool,
+            &rollback,
+            &HealthBuild { ok: false, build: None },
+            &mut state,
+            &original,
+            &candidate,
+        );
+        assert_eq!(recovery, Recovery::Failed);
+        let args = fs::read_to_string(calls).unwrap();
+        assert!(args.contains("--expected-active-slot a"));
+        assert!(args.contains("--expected-active-alt-slot b"));
+        assert!(args.contains(&format!("--expected-active-binary-sha256 {}", original.binary_sha256)));
+        assert!(args.contains(&format!("--expected-active-alt-binary-sha256 {}", sha256sum(&candidate).unwrap())));
+        assert!(args.contains(&format!("--expected-active-alt-config-sha256 {}", original.config_sha256)));
+        assert!(!root.join("active.json").exists(), "no active re-read/rebaseline is needed");
         let _ = fs::remove_dir_all(root);
     }
 }

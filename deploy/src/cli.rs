@@ -39,13 +39,14 @@ enum Action {
     },
     Help(String),
 }
-const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX]";
+const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]]";
 
 #[derive(Debug, Clone, PartialEq)]
 struct ExpectedActive {
     slot: String,
     binary_sha256: String,
     config_sha256: String,
+    alternate: Option<Box<ExpectedActive>>,
 }
 
 fn usage(tool: Tool) -> &'static str {
@@ -153,6 +154,9 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let mut expected_slot = None;
     let mut expected_binary_sha256 = None;
     let mut expected_config_sha256 = None;
+    let mut expected_alt_slot = None;
+    let mut expected_alt_binary_sha256 = None;
+    let mut expected_alt_config_sha256 = None;
     let mut index = 1;
     while index < args.len() {
         if args[index] == "-h" || args[index] == "--help" {
@@ -172,7 +176,10 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                 | "--probe-billed-model"
                 | "--expected-active-slot"
                 | "--expected-active-binary-sha256"
-                | "--expected-active-config-sha256",
+                | "--expected-active-config-sha256"
+                | "--expected-active-alt-slot"
+                | "--expected-active-alt-binary-sha256"
+                | "--expected-active-alt-config-sha256",
             ) => None,
             _ => {
                 return Err(format!(
@@ -215,6 +222,25 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                         .ok_or("argument --probe-billed-model: expected a model name")?
                         .to_owned(),
                 );
+            }
+            None if flag == "--expected-active-alt-slot" => {
+                let slot = value
+                    .to_str()
+                    .filter(|value| matches!(*value, "a" | "b"))
+                    .ok_or("argument --expected-active-alt-slot: expected a or b")?;
+                expected_alt_slot = Some(slot.to_owned());
+            }
+            None if flag == "--expected-active-alt-binary-sha256" => {
+                let sha = value.to_str().filter(|value| is_lower_sha256(value)).ok_or(
+                    "argument --expected-active-alt-binary-sha256: expected lowercase sha256",
+                )?;
+                expected_alt_binary_sha256 = Some(sha.to_owned());
+            }
+            None if flag == "--expected-active-alt-config-sha256" => {
+                let sha = value.to_str().filter(|value| is_lower_sha256(value)).ok_or(
+                    "argument --expected-active-alt-config-sha256: expected lowercase sha256",
+                )?;
+                expected_alt_config_sha256 = Some(sha.to_owned());
             }
             None if flag == "--probe-free-model" => {
                 let model = value
@@ -273,12 +299,36 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let expected_count = expected_slot.is_some() as usize
         + expected_binary_sha256.is_some() as usize
         + expected_config_sha256.is_some() as usize;
-    let expected_active = match expected_count {
+    let expected_alt_count = expected_alt_slot.is_some() as usize
+        + expected_alt_binary_sha256.is_some() as usize
+        + expected_alt_config_sha256.is_some() as usize;
+    let expected_alternate = match expected_alt_count {
         0 => None,
+        3 => Some(Box::new(ExpectedActive {
+            slot: expected_alt_slot.unwrap(),
+            binary_sha256: expected_alt_binary_sha256.unwrap(),
+            config_sha256: expected_alt_config_sha256.unwrap(),
+            alternate: None,
+        })),
+        _ => {
+            return Err(
+                "--expected-active-alt-slot, --expected-active-alt-binary-sha256 and --expected-active-alt-config-sha256 must be used together"
+                    .into(),
+            );
+        }
+    };
+    let expected_active = match expected_count {
+        0 => {
+            if expected_alternate.is_some() {
+                return Err("expected-active alt values require the complete base generation".into());
+            }
+            None
+        }
         3 => Some(ExpectedActive {
             slot: expected_slot.unwrap(),
             binary_sha256: expected_binary_sha256.unwrap(),
             config_sha256: expected_config_sha256.unwrap(),
+            alternate: expected_alternate,
         }),
         _ => {
             return Err(
@@ -398,6 +448,19 @@ fn file_sha256(path: &Path) -> Result<String> {
 }
 
 fn verify_expected_active(root: &Path, expected: &ExpectedActive) -> Result<()> {
+    match verify_expected_generation(root, expected) {
+        Ok(()) => Ok(()),
+        Err(base_error) => {
+            if let Some(alternate) = &expected.alternate {
+                verify_expected_generation(root, alternate)
+            } else {
+                Err(base_error)
+            }
+        }
+    }
+}
+
+fn verify_expected_generation(root: &Path, expected: &ExpectedActive) -> Result<()> {
     let record: serde_json::Value = serde_json::from_slice(&fs::read(root.join("active.json"))?)?;
     let slot = record["slot"]
         .as_str()
@@ -517,6 +580,7 @@ mod tests {
                 slot: "a".into(),
                 binary_sha256: "1".repeat(64),
                 config_sha256: "2".repeat(64),
+                alternate: None,
             })
         );
     }
@@ -526,6 +590,56 @@ mod tests {
         let args = os_args(&["deploy", "--expected-active-slot", "a"]);
         let error = parse(&args, Tool::Deploy).unwrap_err();
         assert!(error.contains("must be used together"));
+    }
+
+    #[test]
+    fn serial_deploy_rejects_intervening_transition_before_rollback() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-cli-rollback-race-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("rollback")).unwrap();
+        fs::write(root.join("rollback/llmux-server"), b"known-good").unwrap();
+        fs::write(root.join("rollback/llmux.toml"), b"known-good-config").unwrap();
+        // An intervening manual/prune transition owns this generation now.
+        let active = br#"{"slot":"b","listen":"127.0.0.1:8090"}"#;
+        fs::write(root.join("active.json"), active).unwrap();
+        fs::write(root.join("bin/llmux-server-b"), b"intervening").unwrap();
+        fs::write(root.join("llmux-b.toml"), b"intervening-config").unwrap();
+        let action = Action::Deploy {
+            binary: Some(root.join("rollback/llmux-server")),
+            config: Some(root.join("rollback/llmux.toml")),
+            canary: 0.0,
+            billing_acks: Vec::new(),
+            probe_free_models: Vec::new(),
+            probe_billed_model: None,
+            expected_active: Some(ExpectedActive {
+                slot: "a".into(),
+                binary_sha256: "a".repeat(64),
+                config_sha256: "1".repeat(64),
+                alternate: Some(Box::new(ExpectedActive {
+                    slot: "b".into(),
+                    binary_sha256: "b".repeat(64),
+                    config_sha256: "2".repeat(64),
+                    alternate: None,
+                })),
+            }),
+        };
+        let previous_root = env::var_os("LLMUX2_OPS_ROOT");
+        env::set_var("LLMUX2_OPS_ROOT", &root);
+        let result = execute(action);
+        match previous_root {
+            Some(value) => env::set_var("LLMUX2_OPS_ROOT", value),
+            None => env::remove_var("LLMUX2_OPS_ROOT"),
+        }
+        assert!(result.is_err(), "intervening generation must block rollback");
+        assert_eq!(fs::read(root.join("active.json")).unwrap(), active);
+        assert_eq!(fs::read(root.join("bin/llmux-server-b")).unwrap(), b"intervening");
+        assert_eq!(fs::read(root.join("llmux-b.toml")).unwrap(), b"intervening-config");
+        assert_eq!(fs::read(root.join("rollback/llmux-server")).unwrap(), b"known-good");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -548,6 +662,7 @@ mod tests {
             slot: "a".into(),
             binary_sha256: file_sha256(&root.join("bin/llmux-server-a")).unwrap(),
             config_sha256: file_sha256(&root.join("llmux-a.toml")).unwrap(),
+            alternate: None,
         };
         verify_expected_active(&root, &expected).unwrap();
         fs::write(root.join("llmux-a.toml"), b"changed").unwrap();

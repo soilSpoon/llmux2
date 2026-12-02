@@ -194,8 +194,11 @@ agent:
 If deployment fails while the previous build is still healthy, no rollback is
 needed. Otherwise the agent redeploys the preserved binary/config pair and
 verifies health and the previous build header when that build was known. The
-rollback deployment also revalidates the current active generation inside the
-deployment lock before mutation. A rollback failure is recorded and reported
+rollback deployment also revalidates the expected active generation inside the
+deployment lock before mutation. It accepts only the original pre-transition
+generation or autodeploy's exact own-candidate generation, never a re-baseline
+on current state read after recovery began; an intervening manual/prune
+transition blocks rollback. A rollback failure is recorded and reported
 as an alert rather than hidden. Retrying failed recovery retains the original
 known-good rollback pair; it is not recaptured from an unverified active slot.
 

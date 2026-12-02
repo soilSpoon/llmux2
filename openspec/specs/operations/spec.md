@@ -173,7 +173,11 @@ host state, and SHALL emit an alerting nonzero systemd unit failure on
 deployment failure. If a failure leaves the previous build unhealthy or
 ambiguous, the agent SHALL attempt to redeploy the preserved binary/config
 pair and verify its health; that rollback SHALL use the same in-lock expected
-generation validation. A retry after failed recovery SHALL retain the original
+generation validation. Rollback SHALL supply the original pre-transition
+generation and, distinguishing autodeploy's own slot mutation, the exact
+own-candidate generation; it SHALL NOT re-baseline on an active generation read
+after rollback has begun, and any other intervening transition SHALL block
+mutation. A retry after failed recovery SHALL retain the original
 known-good rollback pair rather than recapturing it from an unverified active
 slot. Extraction directories SHALL be removed after staging,
 and SHA-scoped verified release directories SHALL be bounded instead of
