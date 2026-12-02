@@ -301,6 +301,10 @@ fn write_fake_curl(fixture: &Fixture) {
 printf '%s\n' "$*" >> '{root}/curl-calls'
 url=
 for arg in "$@"; do url="$arg"; done
+if [ "$url" = "--version" ]; then
+  echo 'curl fixture'
+  exit 0
+fi
 case "$url" in
   *download.test/latest.json)
     cat '{root}/latest.json'
