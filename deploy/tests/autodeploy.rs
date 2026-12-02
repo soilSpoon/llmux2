@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -251,19 +251,52 @@ if [ "$LLMUX2_OPS_ROOT" != '{root}' ]; then
   echo "fixture root mismatch: $LLMUX2_OPS_ROOT" >&2
   exit 42
 fi
+mode=$(cat '{root}/mode' 2>/dev/null || printf success)
+# An operator transition lands between the agent's generation capture and the
+# serial check, i.e. before this deploy process verifies the expected generation.
+if [ "$mode" = intervene ]; then
+  printf '#!/bin/sh\necho operator\n' > '{root}/bin/llmux-server-b'
+  chmod 700 '{root}/bin/llmux-server-b'
+  printf '# operator config\n' > '{root}/llmux-b.toml'
+  printf '{"slot":"b","listen":"%s"}' "$(cat '{root}/listen')" > '{root}/active.json'
+fi
+# Mirror the serial deploy: the expected active generation is verified under
+# deploy.lock before any mutation. A mismatch is the serial path's refusal.
+expected_slot=
+expected_binary=
+expected_config=
+alt_slot=
+alt_binary=
+alt_config=
 binary=
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--binary" ]; then
-    shift
-    binary="$1"
-  fi
-  shift 2>/dev/null || break
+  case "$1" in
+    --binary) binary="$2" ;;
+    --expected-active-slot) expected_slot="$2" ;;
+    --expected-active-binary-sha256) expected_binary="$2" ;;
+    --expected-active-config-sha256) expected_config="$2" ;;
+    --expected-active-alt-slot) alt_slot="$2" ;;
+    --expected-active-alt-binary-sha256) alt_binary="$2" ;;
+    --expected-active-alt-config-sha256) alt_config="$2" ;;
+  esac
+  shift
 done
-mode=$(cat '{root}/mode' 2>/dev/null || printf success)
+slot=$(sed -n 's/.*"slot" *: *"\([ab]\)".*/\1/p' '{root}/active.json')
+actual_binary=$(sha256sum '{root}/bin/llmux-server-'"$slot" | cut -d' ' -f1)
+actual_config=$(sha256sum '{root}/llmux-'"$slot"'.toml' | cut -d' ' -f1)
+matches() {{
+  [ "$slot" = "$1" ] && [ "$actual_binary" = "$2" ] && [ "$actual_config" = "$3" ]
+}}
+if ! matches "$expected_slot" "$expected_binary" "$expected_config"; then
+  if [ -z "$alt_slot" ] || ! matches "$alt_slot" "$alt_binary" "$alt_config"; then
+    echo "fixture: active generation changed before deployment: expected $expected_slot, found $slot" >&2
+    exit 3
+  fi
+fi
 case "$binary" in
   *rollback*)
-    printf '%s' '{old}' > '{root}/build'
     if [ "$mode" = rollbackfail ]; then exit 1; fi
+    printf '%s' '{old}' > '{root}/build'
     exit 0
     ;;
 esac
@@ -385,12 +418,14 @@ fn deploys_exact_candidate_and_records_success() {
     assert!(fixture.root.join("rollback/llmux-server").is_file());
     assert!(fixture.root.join("rollback/llmux.toml").is_file());
     assert!(fixture.root.join("bin/llmux2-autodeploy").is_file());
-    assert!(fixture
-        .root
-        .join("releases")
-        .join(&fixture.target)
-        .join("llmux-server")
-        .is_file());
+    assert!(
+        fixture
+            .root
+            .join("releases")
+            .join(&fixture.target)
+            .join("llmux-server")
+            .is_file()
+    );
 }
 
 #[test]
@@ -435,11 +470,13 @@ fn extract_dirs_are_removed_and_release_retention_is_bounded() {
     }
     let output = fixture.run();
     assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
-    assert!(!fixture
-        .root
-        .join("autodeploy-work")
-        .join(format!("extract-{}", fixture.target))
-        .exists());
+    assert!(
+        !fixture
+            .root
+            .join("autodeploy-work")
+            .join(format!("extract-{}", fixture.target))
+            .exists()
+    );
     let release_count = fs::read_dir(fixture.root.join("releases"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -684,6 +721,78 @@ fn failed_recovery_retry_retains_the_original_known_good_rollback_pair() {
     let second = fixture.run();
     assert_eq!(second.status.code(), Some(1));
     assert_eq!(fs::read(&rollback_binary).unwrap(), original);
+}
+
+#[test]
+fn rollback_refuses_to_overwrite_an_intervening_manual_transition() {
+    // An operator moves production to slot b between the agent's generation capture
+    // and the serial check. The candidate deploy is refused; the rollback must be
+    // refused too, so the operator's transition survives instead of being replaced.
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("listen"), active_listen(&fixture.root)).unwrap();
+    fs::write(fixture.root.join("mode"), "intervene").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1), "{}", lossy(&output.stdout));
+    let active: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("active.json")).unwrap()).unwrap();
+    assert_eq!(active["slot"], "b", "operator transition was overwritten");
+    assert!(
+        fs::read_to_string(fixture.root.join("bin/llmux-server-b"))
+            .unwrap()
+            .contains("operator")
+    );
+    let state = fixture.state();
+    assert_eq!(state["failure"]["recovery"], "failed");
+    let calls = fixture.deploy_calls();
+    let rollback_calls = calls
+        .lines()
+        .filter(|line| line.contains("rollback"))
+        .count();
+    assert_eq!(rollback_calls, 1, "rollback must be attempted exactly once");
+    assert!(
+        calls.contains("--expected-active-slot a"),
+        "rollback must present the original generation"
+    );
+    assert!(
+        calls.contains("--expected-active-alt-slot b"),
+        "rollback must also accept the agent's own candidate generation"
+    );
+}
+
+#[test]
+fn retry_after_a_healthy_operator_config_change_recaptures_the_rollback_pair() {
+    // An attempt fails while the previous build stays healthy (not_needed). The
+    // operator then deploys a new config to the same slot. The retry must recapture
+    // the rollback pair from the operator's generation, not the pre-operator one.
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "fail").unwrap();
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(fixture.state()["failure"]["recovery"], "not_needed");
+    fs::write(fixture.root.join("llmux-a.toml"), "# operator config v2\n").unwrap();
+    let state_path = fixture.root.join("autodeploy-state.json");
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    fs::write(fixture.root.join("mode"), "break").unwrap();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(1));
+    let rollback_config = fs::read_to_string(fixture.root.join("rollback/llmux.toml")).unwrap();
+    assert_eq!(
+        rollback_config, "# operator config v2\n",
+        "rollback pair is stale"
+    );
+    assert_eq!(fixture.state()["failure"]["recovery"], "recovered");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("build")).unwrap(),
+        fixture.old
+    );
+}
+
+fn active_listen(root: &Path) -> String {
+    let active: Value =
+        serde_json::from_slice(&fs::read(root.join("active.json")).unwrap()).unwrap();
+    active["listen"].as_str().unwrap().to_owned()
 }
 
 fn lossy(bytes: &[u8]) -> String {
