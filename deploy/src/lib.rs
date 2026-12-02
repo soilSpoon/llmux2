@@ -1,4 +1,5 @@
 pub mod alert;
+pub mod autodeploy;
 mod billing;
 mod cli;
 mod handoff;

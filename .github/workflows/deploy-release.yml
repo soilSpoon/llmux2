@@ -1,0 +1,75 @@
+name: Deploy release candidates
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+
+concurrency:
+  group: deploy-release-main
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'soilSpoon/llmux2'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - id: sha
+        run: echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Wait for required main checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: .github/scripts/wait-main-checks.sh "$SHA"
+
+  build-arm64:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'soilSpoon/llmux2'
+    needs: gate
+    runs-on: ubuntu-22.04-arm
+    env:
+      LLMUX_BUILD_SHA: ${{ github.sha }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ELF inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build exact ARM64 release binaries
+        run: cargo build --locked --release -p llmux-server -p llmux-import -p llmux2-ops
+      - name: Validate and package release
+        env:
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: .github/scripts/package-arm64-release.py "$SHA" "$RUN_ID" "$RUN_ATTEMPT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llmux2-arm64-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'soilSpoon/llmux2'
+    needs: build-arm64
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmux2-arm64-${{ github.sha }}
+          path: dist
+      - name: Publish pull-based deployment manifest
+        run: .github/scripts/publish-autodeploy-release.sh "$SHA" "$RUN_ID" dist

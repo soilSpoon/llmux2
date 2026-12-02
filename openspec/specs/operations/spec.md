@@ -28,7 +28,7 @@ fails before any deployment is attempted does not receive routing headers.
 ### Requirement: Standalone slot deployment tools
 
 The non-default `llmux2-ops` workspace package SHALL build standalone
-`llmux2-deploy` and `llmux2-guard` binaries installed under `$HOME/llmux2/bin`.
+`llmux2-deploy`, `llmux2-guard` and `llmux2-autodeploy` binaries installed under `$HOME/llmux2/bin`.
 Production hosts SHALL NOT require Python or Cargo for deployment or recovery.
 The tools SHALL serialize through the same deployment lock, use private atomic
 file replacement, preserve the source and installed configuration checks,
@@ -127,6 +127,62 @@ THEN it SHALL leave the new slot running and report that handoff stage.
 WHEN CI runs deployment tests
 THEN it SHALL run the Rust tests once in the coverage job, using fake waits,
 and merge-gate Rust tests SHALL also run there rather than in the check job.
+
+### Requirement: Trusted-main autodeploy
+
+The repository SHALL publish a deployment candidate only from a trusted
+`main` push workflow after the exact commit's required `check`, `coverage`,
+`advisories` and `tlc` check-runs succeed. The workflow SHALL build the server,
+importer and ops binaries on a GitHub-hosted ARM64 Linux runner, verify ELF64
+AArch64 output, reject any glibc symbol requirement newer than 2.34, verify
+that `llmux-server --version` embeds the full commit, and publish a uniquely
+named tarball plus a machine-readable `latest.json` manifest. The mutable
+manifest pointer SHALL be uploaded only after the commit's assets exist and
+only while that commit remains current `main`. Pull-request and fork runs
+SHALL NOT publish trusted candidates.
+
+Production autodeployment SHALL be pull-based: `llmux2-autodeploy` polls public
+GitHub metadata outward from the host without a GitHub credential, inbound
+network path, SSH key, Python, or Cargo. It SHALL independently verify current
+`main`, the required check-runs, workflow-run event/branch/path/success and
+exact head SHA, manifest schema, tarball size and SHA-256, extracted file
+hashes, and the embedded server commit before deployment. It SHALL compare
+the candidate with the serving or recorded baseline and refuse a behind or
+diverged commit.
+
+The agent SHALL reuse the active slot's exact current TOML rather than
+regenerating configuration, preserve the active binary/config pair before a
+transition, and invoke the existing `llmux2-deploy` path for the slot change.
+Manual deployment, guard recovery, prune deployment and autodeploy SHALL NOT
+overlap the actual transition. After the transition, the agent SHALL require
+HTTP 200 health with `x-llmux-build` exactly equal to the candidate commit
+before recording success or installing the new ops tools. It SHALL record
+success, failure, retry backoff and rollback outcome in private host state,
+and SHALL emit an alerting nonzero systemd unit failure on deployment failure.
+If a failure leaves the previous build unhealthy or ambiguous, the agent SHALL
+attempt to redeploy the preserved binary/config pair and verify its health.
+
+#### Scenario: A newer merge is built while an older candidate waits
+
+WHEN several commits reach `main` before the host polls
+THEN each push has its own trusted build workflow, the host considers only a
+manifest for current `main`, and an older candidate is not deployed over the
+newer serving build.
+
+#### Scenario: Configuration is operationally deferred
+
+WHEN a code-only main commit is deployed automatically
+THEN the agent uses the active slot's existing TOML unchanged and does not
+activate deferred provider, pricing, key, OAuth, advertising, payment or
+routing configuration.
+
+#### Scenario: Serving verification fails after a transition
+
+WHEN the deploy command returns but `/healthz` is unhealthy or its
+`x-llmux-build` does not equal the candidate
+THEN the agent records the failure, restores the preserved binary/config pair
+when the previous build is not healthy, reports the rollback result, and exits
+nonzero for the journal/notification path.
 
 ### Requirement: Alert thresholds over gateway stats
 

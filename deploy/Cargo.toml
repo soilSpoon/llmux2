@@ -28,3 +28,7 @@ path = "src/bin/probe.rs"
 [[bin]]
 name = "llmux2-alert"
 path = "src/bin/alert.rs"
+
+[[bin]]
+name = "llmux2-autodeploy"
+path = "src/bin/autodeploy.rs"
