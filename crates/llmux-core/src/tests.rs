@@ -355,6 +355,7 @@ async fn fixture_full(
             .collect(),
         deployments,
         model_upgrade_deployments: HashMap::new(),
+        exact_first_upgrade_requests: Default::default(),
         budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
@@ -1690,6 +1691,7 @@ async fn fixture_shared_group(
             .collect(),
         deployments,
         model_upgrade_deployments: HashMap::new(),
+        exact_first_upgrade_requests: Default::default(),
         budget_guards: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();

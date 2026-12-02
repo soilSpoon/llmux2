@@ -199,11 +199,16 @@ of accepting a model that can never serve.
 Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
 priority ordering applies and only legs eligible under `billing`, owner and
-`free_only` rules take part. A configuration without `[[model_upgrades]]` SHALL
-keep its previous ordering exactly, including the free-only `billed_allow`
-exception. A same-version leg that is unavailable is skipped by the normal
-eligibility rules, after which upgrade supply may serve. Upgrade supply SHALL
-count as an offered leg for model discovery and free-only admission, while the
+`free_only` rules take part. For a request model with an explicitly configured
+approved DeepSeek exception pair, every eligible same-version candidate SHALL
+instead rank before every upgrade-supply candidate, while the existing
+free/owned/billed ordering remains inside each exactness class. This narrower
+ordering SHALL apply only to request models with such an approved configured
+pair and SHALL NOT change standard same-line upgrades. A configuration without
+`[[model_upgrades]]` SHALL keep its previous ordering exactly, including the
+free-only `billed_allow` exception. A same-version leg that is unavailable is
+skipped by the normal eligibility rules, after which upgrade supply may serve.
+Upgrade supply SHALL count as an offered leg for model discovery and free-only admission, while the
 request log SHALL keep the client-requested canonical `model` separate from the
 provider-native `upstream_model` of the serving leg. The substitution is one
 hop only and SHALL NOT be transitive, even when the supply model has its own
@@ -224,6 +229,18 @@ THEN the request tries free same-version, then free upgrade supply, then
 billed same-version, then billed upgrade supply
 AND a same-version leg that is unavailable is skipped by the normal
 eligibility rules.
+
+#### Scenario: Approved DeepSeek same versions precede upgrade supply
+
+WHEN an approved DeepSeek exception pair is explicitly configured and the
+request has eligible same-version deployments in more than one billing class
+plus a free upgrade supply deployment
+THEN the request tries every eligible same-version deployment first, keeping
+the existing free/owned/billed order inside that exactness class
+AND only after those exact candidates are unavailable or fail does it try the
+free upgrade supply
+AND this ordering applies to each approved DeepSeek request direction without
+changing standard same-line upgrade ordering.
 
 #### Scenario: Restricted supply keeps its key boundary
 

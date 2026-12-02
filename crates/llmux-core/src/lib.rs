@@ -1115,23 +1115,30 @@ impl Executor {
                 let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
-                    // An upgrade pair ranks the four candidate classes as
-                    // free exact, free upgrade, billed exact, billed upgrade.
+                    // An ordinary upgrade pair ranks the four candidate classes
+                    // as free exact, free upgrade, billed exact, billed upgrade.
+                    // An explicitly configured approved-shape exception instead
+                    // keeps every exact candidate ahead of upgrade supply, with
+                    // the same free/owned/billed order inside each exactness.
                     // Without an upgrade pair the previous ordering is kept
                     // exactly: billed is the free-only `billed_allow`
                     // exception and the exact flag is constant.
-                    // Free capacity first; among the rest, a same-version leg
-                    // precedes an upgrade leg, and within one exactness an
-                    // owned subscription precedes metered spend. So neither an
-                    // owned nor a billed upgrade displaces an exact leg, and a
-                    // metered exact leg never runs ahead of unused plan quota.
                     if has_upgrades {
-                        (
-                            dep.billing != Billing::Free,
-                            !exact.contains(&idx),
-                            dep.billing == Billing::Billed,
-                            effective_priority(dep, now),
-                        )
+                        if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
+                            (
+                                !exact.contains(&idx),
+                                dep.billing != Billing::Free,
+                                dep.billing == Billing::Billed,
+                                effective_priority(dep, now),
+                            )
+                        } else {
+                            (
+                                dep.billing != Billing::Free,
+                                !exact.contains(&idx),
+                                dep.billing == Billing::Billed,
+                                effective_priority(dep, now),
+                            )
+                        }
                     } else {
                         let billed = billed_allowed && dep.billing == Billing::Billed;
                         (billed, false, billed, effective_priority(dep, now))
