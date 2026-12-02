@@ -1358,4 +1358,181 @@ mod tests {
         assert!(work.join("extract-manual").exists());
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn parse_accepts_inline_and_separate_values_and_validates_each_flag() {
+        assert!(matches!(
+            parse(&["--help".to_string()]),
+            Ok(Action::Help)
+        ));
+
+        let action = parse(&[
+            "--root".to_string(),
+            "/srv/llmux2".to_string(),
+            "--repo".to_string(),
+            "owner/repo".to_string(),
+            "--release-tag".to_string(),
+            "main-autodeploy".to_string(),
+            "--canary".to_string(),
+            "45".to_string(),
+        ])
+        .unwrap();
+        let Action::Run(options) = action else {
+            panic!("expected run action")
+        };
+        assert_eq!(options.root, PathBuf::from("/srv/llmux2"));
+        assert_eq!(options.repo, "owner/repo");
+        assert_eq!(options.tag, "main-autodeploy");
+        assert_eq!(options.canary, 45.0);
+
+        let action = parse(&["--root=/x".to_string(), "--canary=0".to_string()]).unwrap();
+        let Action::Run(options) = action else {
+            panic!("expected run action")
+        };
+        assert_eq!(options.root, PathBuf::from("/x"));
+        assert_eq!(options.canary, 0.0);
+    }
+
+    #[test]
+    fn parse_fails_closed_on_bad_repo_tag_canary_and_unknown_flags() {
+        assert!(parse(&["--repo".to_string(), "noslash".to_string()]).is_err());
+        assert!(parse(&["--repo".to_string(), "own er/repo".to_string()]).is_err());
+        assert!(parse(&["--release-tag".to_string(), String::new()]).is_err());
+        assert!(parse(&["--release-tag".to_string(), "bad tag".to_string()]).is_err());
+        assert!(parse(&["--canary".to_string(), "nan".to_string()]).is_err());
+        assert!(parse(&["--canary".to_string(), "5000".to_string()]).is_err());
+        assert!(parse(&["--canary".to_string(), "-1".to_string()]).is_err());
+        assert!(parse(&["--bogus".to_string()]).is_err());
+        assert!(parse(&["--root".to_string()]).is_err());
+    }
+
+    #[test]
+    fn manifest_validation_rejects_schema_path_checks_and_file_gaps() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let files = RELEASE_FILES
+            .iter()
+            .map(|name| json!({"name":name,"sha256":"a".repeat(64),"size":1}))
+            .collect::<Vec<_>>();
+        let manifest = json!({
+            "schema_version":1,
+            "commit_sha":sha,
+            "workflow_run_id":123,
+            "workflow_path":EXPECTED_WORKFLOW,
+            "required_checks":REQUIRED_CHECKS,
+            "tarball":{"name":"x.tar.gz","sha256":"b".repeat(64),"size":1},
+            "files":files,
+        });
+        validate_manifest(&manifest, sha).unwrap();
+
+        let mut bad = manifest.clone();
+        bad["schema_version"] = json!(2);
+        assert!(validate_manifest(&bad, sha).is_err());
+
+        let mut bad = manifest.clone();
+        bad["workflow_path"] = json!(".github/workflows/other.yml");
+        assert!(validate_manifest(&bad, sha).is_err());
+
+        let mut bad = manifest.clone();
+        bad["required_checks"] = json!(["check"]);
+        assert!(validate_manifest(&bad, sha).is_err());
+
+        let mut bad = manifest.clone();
+        bad["files"] = json!([{"name":"llmux-server","sha256":"a".repeat(64)}]);
+        assert!(validate_manifest(&bad, sha).is_err());
+    }
+
+    #[test]
+    fn tarball_validation_rejects_size_and_hash_mismatch() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-tarball-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("x.tar.gz");
+        fs::write(&path, b"payload").unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+
+        let mut tarball = serde_json::Map::new();
+        tarball.insert("size".into(), json!(size));
+        tarball.insert("sha256".into(), json!(sha256sum(&path).unwrap()));
+        validate_tarball(&path, &tarball).unwrap();
+
+        let mut bad = tarball.clone();
+        bad.insert("size".into(), json!(size + 1));
+        assert!(validate_tarball(&path, &bad).is_err());
+
+        let mut bad = tarball.clone();
+        bad.insert("sha256".into(), json!("0".repeat(64)));
+        assert!(validate_tarball(&path, &bad).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_pair_rejects_bad_slot_and_missing_files() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-activepair-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        fs::write(
+            root.join("active.json"),
+            serde_json::to_vec(&json!({"slot":"c","listen":"127.0.0.1:8090"})).unwrap(),
+        )
+        .unwrap();
+        assert!(active_pair(&root).is_err());
+
+        fs::write(
+            root.join("active.json"),
+            serde_json::to_vec(&json!({"slot":"a"})).unwrap(),
+        )
+        .unwrap();
+        assert!(active_pair(&root).is_err());
+
+        fs::write(
+            root.join("active.json"),
+            serde_json::to_vec(&json!({"slot":"a","listen":"127.0.0.1:8090"})).unwrap(),
+        )
+        .unwrap();
+        assert!(active_pair(&root).is_err());
+
+        fs::write(root.join("llmux-a.toml"), "# fixture config\n").unwrap();
+        assert!(active_pair(&root).is_err());
+
+        fs::write(root.join("bin/llmux-server-a"), "#!/bin/sh\n").unwrap();
+        assert_eq!(active_pair(&root).unwrap().slot, "a");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stage_release_rejects_missing_package_files_and_required_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-stage-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let release_dir = root.join("releases").join(sha);
+
+        assert!(stage_release(&root.join("nope"), &release_dir, &json!({})).is_err());
+
+        let package = root.join("pkg");
+        fs::create_dir_all(&package).unwrap();
+        assert!(stage_release(&package, &release_dir, &json!({})).is_err());
+
+        let files = RELEASE_FILES
+            .iter()
+            .skip(1)
+            .map(|name| json!({"name":name,"sha256":"a".repeat(64)}))
+            .collect::<Vec<_>>();
+        let manifest = json!({"commit_sha":sha,"files":files});
+        assert!(stage_release(&package, &release_dir, &manifest).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
 }
