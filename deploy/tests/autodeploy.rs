@@ -1,0 +1,484 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+const RELEASE_FILES: [&str; 7] = [
+    "llmux-server",
+    "llmux-import",
+    "llmux2-deploy",
+    "llmux2-guard",
+    "llmux2-probe",
+    "llmux2-alert",
+    "llmux2-autodeploy",
+];
+
+struct Fixture {
+    root: PathBuf,
+    fakebin: PathBuf,
+    target: String,
+    old: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-autodeploy-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = "1".repeat(40);
+        let old = "0".repeat(40);
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::write(root.join("build"), &old).unwrap();
+        fs::write(root.join("mode"), "success").unwrap();
+        fs::write(root.join("llmux-a.toml"), "# fixture config\n").unwrap();
+        fs::write(root.join("bin/llmux-server-a"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(
+            root.join("bin/llmux-server-a"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let listen = health_server(root.join("build"));
+        fs::write(
+            root.join("active.json"),
+            serde_json::to_vec(&json!({"slot":"a","listen":listen})).unwrap(),
+        )
+        .unwrap();
+        write_fake_deploy(&root, &target, &old);
+        let fakebin = root.join("fakebin");
+        fs::create_dir(&fakebin).unwrap();
+        let fixture = Self {
+            root,
+            fakebin,
+            target,
+            old,
+        };
+        fixture.write_api_files();
+        fixture.write_release_fixture();
+        write_fake_curl(&fixture);
+        fixture
+    }
+
+    fn write_api_files(&self) {
+        self.write_api("api-main.json", json!({"sha": self.target}));
+        self.write_api(
+            "api-checks.json",
+            json!({
+                "total_count": 4,
+                "check_runs": [
+                    {"name":"check","status":"completed","conclusion":"success"},
+                    {"name":"coverage","status":"completed","conclusion":"success"},
+                    {"name":"advisories","status":"completed","conclusion":"success"},
+                    {"name":"tlc","status":"completed","conclusion":"success"}
+                ]
+            }),
+        );
+        self.write_api(
+            "api-run.json",
+            json!({
+                "id": 42,
+                "event": "push",
+                "head_branch": "main",
+                "head_sha": self.target,
+                "status": "completed",
+                "conclusion": "success",
+                "path": ".github/workflows/deploy-release.yml"
+            }),
+        );
+        self.write_api("api-compare.json", json!({"status":"ahead"}));
+    }
+
+    fn write_release_fixture(&self) {
+        let package_parent = self.root.join("package-src");
+        let package = package_parent.join(format!("llmux2-{}-aarch64-linux-gnu", self.target));
+        fs::create_dir_all(&package).unwrap();
+        let mut files = Vec::new();
+        for name in RELEASE_FILES {
+            let path = package.join(name);
+            let text = if name == "llmux-server" {
+                format!("#!/bin/sh\necho 'llmux-server 0.1.0 ({})\n'\n", self.target)
+            } else {
+                "#!/bin/sh\nexit 0\n".to_owned()
+            };
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            files.push(json!({"name":name,"sha256":sha256(&path)}));
+        }
+        let tarball = self.root.join("release.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&package_parent)
+            .arg(format!("llmux2-{}-aarch64-linux-gnu", self.target))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let manifest = json!({
+            "schema_version": 1,
+            "commit_sha": self.target,
+            "workflow_run_id": 42,
+            "workflow_path": ".github/workflows/deploy-release.yml",
+            "required_checks": ["check", "coverage", "advisories", "tlc"],
+            "tarball": {
+                "name": "llmux2-main-aarch64-linux-gnu.tar.gz",
+                "sha256": sha256(&tarball),
+                "size": fs::metadata(&tarball).unwrap().len()
+            },
+            "files": files
+        });
+        fs::write(
+            self.root.join("latest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        self.write_api(
+            "api-release.json",
+            json!({
+                "assets": [
+                    {"name":"latest.json","browser_download_url":"https://download.test/latest.json"},
+                    {"name":"llmux2-main-aarch64-linux-gnu.tar.gz","browser_download_url":"https://download.test/release.tar.gz"}
+                ]
+            }),
+        );
+    }
+
+    fn write_api(&self, name: &str, value: Value) {
+        fs::write(self.root.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    fn run(&self) -> Output {
+        let original_path = std::env::var("PATH").unwrap();
+        Command::new(env!("CARGO_BIN_EXE_llmux2-autodeploy"))
+            .arg("--root")
+            .arg(&self.root)
+            .arg("--canary")
+            .arg("0")
+            .env(
+                "PATH",
+                format!("{}:{original_path}", self.fakebin.display()),
+            )
+            .output()
+            .unwrap()
+    }
+
+    fn deploy_calls(&self) -> String {
+        fs::read_to_string(self.root.join("deploy-calls")).unwrap_or_default()
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.root.join("autodeploy-state.json")).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn sha256(path: &Path) -> String {
+    let output = Command::new("sha256sum").arg(path).output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+fn health_server(build_file: PathBuf) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(copy) => copy,
+                Err(_) => continue,
+            });
+            let mut first = String::new();
+            if reader.read_line(&mut first).is_err() {
+                continue;
+            }
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) if line == "\r\n" || line == "\n" => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let build = fs::read_to_string(&build_file).unwrap_or_else(|_| "DOWN".into());
+            let (status, header) = if build == "DOWN" {
+                (500, String::new())
+            } else {
+                (200, format!("X-LLMux-Build: {build}\r\n"))
+            };
+            let body = "ok";
+            let _ = write!(
+                stream,
+                "HTTP/1.0 {status} fixture\r\nContent-Length: {}\r\n{header}\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    listen
+}
+
+fn write_fake_deploy(root: &Path, target: &str, old: &str) {
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{root}/deploy-calls'
+binary=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--binary" ]; then
+    shift
+    binary="$1"
+  fi
+  shift 2>/dev/null || break
+done
+mode=$(cat '{root}/mode' 2>/dev/null || printf success)
+case "$binary" in
+  *rollback*)
+    printf '%s' '{old}' > '{root}/build'
+    if [ "$mode" = rollbackfail ]; then exit 1; fi
+    exit 0
+    ;;
+esac
+case "$mode" in
+  success)
+    printf '%s' '{target}' > '{root}/build'
+    exit 0
+    ;;
+  fail)
+    echo 'fixture deployment failed' >&2
+    exit 1
+    ;;
+  break)
+    printf DOWN > '{root}/build'
+    echo 'fixture transition broke health' >&2
+    exit 1
+    ;;
+  badverify)
+    exit 0
+    ;;
+  rollbackfail)
+    printf DOWN > '{root}/build'
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+        root = root.display(),
+        old = old,
+        target = target
+    );
+    let path = root.join("bin/llmux2-deploy");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn write_fake_curl(fixture: &Fixture) {
+    let root = fixture.root.display();
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{root}/curl-calls'
+url=
+for arg in "$@"; do url="$arg"; done
+case "$url" in
+  *download.test/latest.json)
+    cat '{root}/latest.json'
+    exit 0
+    ;;
+  *download.test/release.tar.gz)
+    cat '{root}/release.tar.gz'
+    exit 0
+    ;;
+esac
+case "$url" in
+  *'/commits/main')
+    cat '{root}/api-main.json'
+    ;;
+  *'/check-runs'*)
+    cat '{root}/api-checks.json'
+    ;;
+  *'/releases/tags/'*)
+    cat '{root}/api-release.json'
+    ;;
+  *'/actions/runs/'*)
+    cat '{root}/api-run.json'
+    ;;
+  *'/compare/'*)
+    cat '{root}/api-compare.json'
+    ;;
+  *)
+    echo "unexpected fixture url: $url" >&2
+    exit 22
+    ;;
+esac
+printf '\n__LLMUX2_HTTP_STATUS__:200'
+"#,
+        root = root
+    );
+    let path = fixture.fakebin.join("curl");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn deploys_exact_candidate_and_records_success() {
+    let fixture = Fixture::new();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    let state = fixture.state();
+    assert_eq!(
+        state["last_deployed_sha"].as_str(),
+        Some(fixture.target.as_str())
+    );
+    assert!(fixture.deploy_calls().contains("--canary 0"));
+    assert!(fixture.deploy_calls().contains("llmux-a.toml"));
+    assert!(fixture.root.join("rollback/llmux-server").is_file());
+    assert!(fixture.root.join("rollback/llmux.toml").is_file());
+    assert!(fixture.root.join("bin/llmux2-autodeploy").is_file());
+    assert!(fixture
+        .root
+        .join("releases")
+        .join(&fixture.target)
+        .join("llmux-server")
+        .is_file());
+}
+
+#[test]
+fn failed_transition_restores_preserved_pair() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "break").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    let state = fixture.state();
+    assert_eq!(
+        state["failure"]["sha"].as_str(),
+        Some(fixture.target.as_str())
+    );
+    assert_eq!(state["failure"]["recovery"], "recovered");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("build")).unwrap(),
+        fixture.old
+    );
+    assert!(fixture.deploy_calls().lines().count() >= 2);
+}
+
+#[test]
+fn verification_failure_rolls_back_and_backs_off_retry() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "badverify").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1), "{}", lossy(&output.stdout));
+    let state = fixture.state();
+    assert_eq!(state["failure"]["recovery"], "recovered");
+    let calls = fixture.deploy_calls().lines().count();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&second.stdout).contains("backoff still active"));
+    assert_eq!(fixture.deploy_calls().lines().count(), calls);
+}
+
+#[test]
+fn pending_checks_are_a_quiet_noop() {
+    let fixture = Fixture::new();
+    fixture.write_api(
+        "api-checks.json",
+        json!({
+            "total_count": 1,
+            "check_runs": [{"name":"check","status":"in_progress","conclusion":null}]
+        }),
+    );
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("waiting for checks"));
+    assert!(!fixture.root.join("autodeploy-state.json").exists());
+}
+
+#[test]
+fn diverged_candidate_is_refused_before_deploy() {
+    let fixture = Fixture::new();
+    fixture.write_api("api-compare.json", json!({"status":"diverged"}));
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("diverged"));
+    assert_eq!(fixture.deploy_calls(), "");
+}
+
+#[test]
+fn tarball_hash_mismatch_is_refused_before_deploy() {
+    let fixture = Fixture::new();
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("latest.json")).unwrap()).unwrap();
+    manifest["tarball"]["sha256"] = json!("2".repeat(64));
+    fs::write(
+        fixture.root.join("latest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sha256 mismatch"));
+    assert_eq!(fixture.deploy_calls(), "");
+}
+
+#[test]
+fn plain_failed_transition_does_not_rollback_healthy_previous_build() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "fail").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    let state = fixture.state();
+    assert_eq!(state["failure"]["recovery"], "not_needed");
+    assert_eq!(fixture.deploy_calls().lines().count(), 1);
+}
+
+#[test]
+fn rollback_failure_is_recorded_and_reported() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "rollbackfail").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    let state = fixture.state();
+    assert_eq!(state["failure"]["recovery"], "failed");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rollback attempted"));
+}
+
+#[test]
+fn help_and_argument_errors_use_distinct_exit_codes() {
+    let help = Command::new(env!("CARGO_BIN_EXE_llmux2-autodeploy"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--release-tag"));
+    let bad = Command::new(env!("CARGO_BIN_EXE_llmux2-autodeploy"))
+        .arg("--canary")
+        .arg("nan")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
