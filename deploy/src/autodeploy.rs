@@ -1361,10 +1361,7 @@ mod tests {
 
     #[test]
     fn parse_accepts_inline_and_separate_values_and_validates_each_flag() {
-        assert!(matches!(
-            parse(&["--help".to_string()]),
-            Ok(Action::Help)
-        ));
+        assert!(matches!(parse(&["--help".to_string()]), Ok(Action::Help)));
 
         let action = parse(&[
             "--root".to_string(),
