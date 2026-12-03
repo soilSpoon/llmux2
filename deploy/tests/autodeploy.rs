@@ -778,6 +778,35 @@ fn incomplete_recovery_retry_retains_the_original_known_good_rollback_pair() {
 }
 
 #[test]
+fn new_candidate_after_failed_recovery_retains_the_original_known_good_rollback_pair() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "rollbackfail").unwrap();
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(fixture.state()["failure"]["recovery"], "failed");
+
+    let rollback_binary = fixture.root.join("rollback/llmux-server");
+    let rollback_config = fixture.root.join("rollback/llmux.toml");
+    let original_binary = fs::read(&rollback_binary).unwrap();
+    let original_config = fs::read(&rollback_config).unwrap();
+    replace_file_atomically(
+        &fixture.root.join("llmux-a.toml"),
+        "# unverified active candidate\n",
+    );
+
+    let state_path = fixture.root.join("autodeploy-state.json");
+    let mut state = fixture.state();
+    state["failure"]["sha"] = json!("f".repeat(40));
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    fs::write(fixture.root.join("mode"), "break").unwrap();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(fs::read(&rollback_binary).unwrap(), original_binary);
+    assert_eq!(fs::read(&rollback_config).unwrap(), original_config);
+}
+
+#[test]
 fn candidate_refuses_an_intervening_manual_transition_before_mutation() {
     // An operator moves production to slot b between the agent's generation capture
     // and the serial check. The candidate deploy is refused before mutation, so no

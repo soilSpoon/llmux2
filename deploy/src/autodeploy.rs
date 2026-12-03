@@ -359,11 +359,14 @@ fn execute(options: &Options) -> Result<()> {
     // failure still had a verified healthy service (`not_needed`) or whose rollback
     // was verified (`recovered`) must capture the current active pair again, so an
     // operator's atomic config replacement is not undone by a stale rollback.
-    let retain_known_good_rollback_pair = failure_for_sha
+    let has_uncertain_recovery = state
+        .get("failure")
+        .is_some_and(|failure| !failure.is_null())
         && !matches!(
             state["failure"]["recovery"].as_str(),
             Some("not_needed" | "recovered")
         );
+    let retain_known_good_rollback_pair = has_uncertain_recovery;
     let rollback = preserve_rollback_pair(&active, &before, retain_known_good_rollback_pair)?;
     let deploy_tool = release_dir.join("llmux2-deploy");
     let deploy_log = run_capture(&mut deployment_command(
