@@ -256,7 +256,7 @@ key_file = "/home/opc/llmux2/dashboard.key"  # bearer for /admin stats
 failure_ratio = 0.2                # new failures / new attempts per deployment
 min_attempts = 10                  # window floor for failure_ratio (default 10; 0 disables it)
 max_cooldowns = 2                  # more than this many cooling deployments
-max_disabled = 0                   # any disabled deployment alerts
+max_disabled = 0                   # any unexpected disabled deployment alerts
 ```
 
 `max_disabled` counts unexpected disabled deployments and every
