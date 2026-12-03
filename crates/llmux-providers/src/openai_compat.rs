@@ -601,23 +601,10 @@ enum DocumentedErrorTable {
 }
 
 fn documented_error_table(dep: &Deployment) -> Option<DocumentedErrorTable> {
-    let host = dep.base_url.host()?;
-    if matches!(
-        host,
-        "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
-    ) && dashscope_openai_compatible_path(dep)
-    {
-        return Some(DocumentedErrorTable::DashScope);
-    }
-    // Loopback acceptance is a test-only affordance: it lets the full request-log
-    // wiring be exercised against a local fixture. It is compiled out of
-    // production builds (the `test-dashscope-loopback` feature is enabled only by
-    // test/dev builds), so a real non-DashScope local provider never gets a
-    // DashScope error code attached to its attempts.
-    #[cfg(feature = "test-dashscope-loopback")]
     if dashscope_openai_compatible_path(dep) {
         return Some(DocumentedErrorTable::DashScope);
     }
+    let host = dep.base_url.host()?;
     Some(match host {
         "api.groq.com" => DocumentedErrorTable::Groq,
         "inference.dahl.global" => DocumentedErrorTable::Dahl,
@@ -680,10 +667,25 @@ fn dashscope_openai_compatible_path(dep: &Deployment) -> bool {
     let Some(host) = dep.base_url.host() else {
         return false;
     };
-    matches!(
+    if matches!(
         host,
         "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
-    )
+    ) {
+        return true;
+    }
+    // Loopback acceptance is a test-only affordance: it lets the full request-log
+    // wiring be exercised against a local fixture. It is compiled out of
+    // production builds (the `test-dashscope-loopback` feature is enabled only by
+    // test/dev builds), so a real non-DashScope local provider never gets a
+    // DashScope error code attached to its attempts.
+    #[cfg(feature = "test-dashscope-loopback")]
+    {
+        matches!(host, "localhost" | "127.0.0.1" | "::1")
+    }
+    #[cfg(not(feature = "test-dashscope-loopback"))]
+    {
+        false
+    }
 }
 
 /// Extracts only the allowlisted structured code for a documented provider's
