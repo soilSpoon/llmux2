@@ -269,9 +269,11 @@ alt_slot=
 alt_binary=
 alt_config=
 binary=
+config=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --binary) binary="$2" ;;
+    --config) config="$2" ;;
     --expected-active-slot) expected_slot="$2" ;;
     --expected-active-binary-sha256) expected_binary="$2" ;;
     --expected-active-config-sha256) expected_config="$2" ;;
@@ -313,6 +315,9 @@ fi
 case "$binary" in
   *rollback*)
     if [ "$mode" = rollbackfail ]; then exit 1; fi
+    rollback_tmp='{root}/.rollback-config.tmp'
+    cp "$config" "$rollback_tmp"
+    mv "$rollback_tmp" '{root}/llmux-'"$slot"'.toml'
     printf '%s' '{old}' > '{root}/build'
     exit 0
     ;;
@@ -745,6 +750,34 @@ fn failed_recovery_retry_retains_the_original_known_good_rollback_pair() {
 }
 
 #[test]
+fn incomplete_recovery_retry_retains_the_original_known_good_rollback_pair() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "postactive").unwrap();
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(fixture.state()["failure"]["recovery"], "incomplete");
+
+    let rollback_binary = fixture.root.join("rollback/llmux-server");
+    let rollback_config = fixture.root.join("rollback/llmux.toml");
+    let original_binary = fs::read(&rollback_binary).unwrap();
+    let original_config = fs::read(&rollback_config).unwrap();
+    replace_file_atomically(
+        &fixture.root.join("llmux-a.toml"),
+        "# unverified operator contamination\n",
+    );
+
+    let state_path = fixture.root.join("autodeploy-state.json");
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    fs::write(fixture.root.join("mode"), "break").unwrap();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(fs::read(&rollback_binary).unwrap(), original_binary);
+    assert_eq!(fs::read(&rollback_config).unwrap(), original_config);
+}
+
+#[test]
 fn candidate_refuses_an_intervening_manual_transition_before_mutation() {
     // An operator moves production to slot b between the agent's generation capture
     // and the serial check. The candidate deploy is refused before mutation, so no
@@ -840,6 +873,11 @@ fn retry_after_a_healthy_operator_config_change_recaptures_the_rollback_pair() {
     );
     assert_eq!(fixture.state()["failure"]["recovery"], "recovered");
     assert_eq!(
+        fs::read_to_string(fixture.root.join("llmux-a.toml")).unwrap(),
+        "# operator config v2\n",
+        "restored active config is stale"
+    );
+    assert_eq!(
         fs::read_to_string(fixture.root.join("build")).unwrap(),
         fixture.old
     );
@@ -871,6 +909,11 @@ fn retry_after_a_recovered_operator_config_change_recaptures_the_rollback_pair()
         "rollback pair is stale after recovered retry"
     );
     assert_eq!(fixture.state()["failure"]["recovery"], "recovered");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("llmux-a.toml")).unwrap(),
+        "# operator config after recovery\n",
+        "restored active config is stale after recovered retry"
+    );
 }
 
 fn replace_file_atomically(path: &Path, contents: &str) {
