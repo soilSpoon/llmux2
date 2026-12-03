@@ -132,6 +132,25 @@ fn deployments(entries: &[(&str, u64, u64, u64, bool, bool)]) -> String {
     serde_json::json!({"deployments": entries}).to_string()
 }
 
+fn config_parked_deployments(ids: &[&str]) -> String {
+    let entries: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "model": "m", "id": id, "provider": "p", "priority": 0,
+                "fallback": false, "disabled": true, "not_provisioned": false,
+                "cooldown_ms": serde_json::Value::Null,
+                "in_flight": 0, "routed": 0,
+                "failed_attempts": 0, "stream_errors": 0,
+                "credential": "credential",
+                "credential_disabled_in_config": true,
+                "credential_admin_enabled": false,
+            })
+        })
+        .collect();
+    serde_json::json!({"deployments": entries}).to_string()
+}
+
 #[test]
 fn cli_help_and_argument_errors_do_not_touch_the_host() {
     let home = Home::new();
@@ -273,6 +292,26 @@ fn cooldown_and_disabled_thresholds_alert() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cooldown"), "{stderr}");
     assert!(stderr.contains("disabled"), "{stderr}");
+}
+
+#[test]
+fn config_parked_deployments_do_not_cross_unexpected_disabled_threshold() {
+    let home = Home::new();
+    let gateway = Gateway::start(
+        None,
+        vec![config_parked_deployments(&[
+            "parked-0", "parked-1", "parked-2", "parked-3", "parked-4", "parked-5", "parked-6",
+        ])],
+    );
+    home.record(&gateway.listen);
+    let config = home.config("max_disabled = 5\n");
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

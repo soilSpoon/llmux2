@@ -147,6 +147,9 @@ async fn status_deployments_models_and_credentials() {
     assert_eq!(dep["model"], "shared");
     assert_eq!(dep["provider"], "openai_compat");
     assert_eq!(dep["disabled"], false);
+    assert_eq!(dep["credential"], "key");
+    assert_eq!(dep["credential_disabled_in_config"], false);
+    assert_eq!(dep["credential_admin_enabled"], false);
     assert_eq!(dep["expired"], false);
     assert!(dep["expires_at_unix"].is_null());
 
@@ -277,6 +280,21 @@ async fn config_disabled_credential() {
     assert_eq!(cred["disabled"], true);
     assert_eq!(cred["disabled_in_config"], true);
 
+    let (status, body) = call(
+        &client,
+        "GET",
+        &format!("{}/admin/deployments", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dep = &body["deployments"][0];
+    assert_eq!(dep["disabled"], true);
+    assert_eq!(dep["credential"], "key");
+    assert_eq!(dep["credential_disabled_in_config"], true);
+    assert_eq!(dep["credential_admin_enabled"], false);
+
     let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
         .header(header::AUTHORIZATION, "Bearer client-key")
         .header(header::CONTENT_TYPE, "application/json")
@@ -312,6 +330,20 @@ async fn config_disabled_credential() {
     let cred = &body["credentials"][0];
     assert_eq!(cred["disabled"], false);
     assert_eq!(cred["disabled_in_config"], true);
+
+    let (status, body) = call(
+        &client,
+        "GET",
+        &format!("{}/admin/deployments", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dep = &body["deployments"][0];
+    assert_eq!(dep["disabled"], false);
+    assert_eq!(dep["credential_disabled_in_config"], true);
+    assert_eq!(dep["credential_admin_enabled"], true);
 }
 
 #[tokio::test]
