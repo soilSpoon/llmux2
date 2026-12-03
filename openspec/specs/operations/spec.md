@@ -485,10 +485,12 @@ THEN `/admin` routes do not exist.
 
 The admin API SHALL expose gateway status (uptime, version, counters),
 deployment state (provider, priority, limits, disabled, cooldown and its
-scope, in-flight, counters, and whether the provider left it unprovisioned),
-credential state (id, kind, provider — never secrets), and the
-canonical model map. It SHALL allow enabling or disabling a credential's
-routing state, which affects every deployment drawing on it.
+scope, in-flight, counters, whether the provider left it unprovisioned, the
+credential id, whether that credential is disabled in config, and whether the
+admin API re-enabled it since load), credential state (id, kind, provider —
+never secrets), and the canonical model map. It SHALL allow enabling or
+disabling a credential's routing state, which affects every deployment drawing
+on it.
 
 #### Scenario: Disable a provider's key
 
