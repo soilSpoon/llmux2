@@ -1797,6 +1797,7 @@ impl Executor {
             }
         };
 
+        let response = restore_response_model(req, response);
         let response = match response {
             GatewayResponse::Complete { .. } if !req.stream => {
                 if let GatewayResponse::Complete { headers, body, .. } = &response {
@@ -2571,5 +2572,52 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
     match dep.priority_boost_until {
         Some(until) if now < until => dep.priority_boost.unwrap_or(0),
         _ => dep.priority,
+    }
+}
+
+/// Restores the response `model` to the requested SKU when the eco leg
+/// answered with its own name (see `llmux_config::restored_response_model`).
+/// Complete bodies and stream chunks are both rewritten; any other upstream
+/// answer is left untouched.
+fn restore_response_model(req: &GatewayRequest, response: GatewayResponse) -> GatewayResponse {
+    let request_model = req.model.to_string();
+    let restore = move |data: &str| -> Option<String> {
+        let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
+        let served = value.get("model")?.as_str()?.to_string();
+        let restored = llmux_config::restored_response_model(&request_model, &served)?;
+        value["model"] = serde_json::Value::String(restored.into());
+        Some(value.to_string())
+    };
+    match response {
+        GatewayResponse::Complete {
+            status,
+            headers,
+            body,
+        } => {
+            let rewritten = std::str::from_utf8(&body).ok().and_then(&restore);
+            match rewritten {
+                Some(body) => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body: Bytes::from(body),
+                },
+                None => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                },
+            }
+        }
+        GatewayResponse::Stream(events) => GatewayResponse::Stream(Box::pin(events.map(
+            move |event: Result<llmux_types::SseEvent, UpstreamError>| {
+                event.map(|event| match restore(&event.data) {
+                    Some(data) => llmux_types::SseEvent {
+                        event: event.event,
+                        data,
+                    },
+                    None => event,
+                })
+            },
+        ))),
     }
 }
