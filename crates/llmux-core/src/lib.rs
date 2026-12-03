@@ -1250,9 +1250,7 @@ impl Executor {
                 let now = Instant::now();
                 terminal_quota_until =
                     terminal_quota_until.max(terminal_quota_cooldown(binding, now));
-                if binding.credit.is_some()
-                    && credit_blocked.contains(&Self::credit_scope(dep))
-                {
+                if binding.credit.is_some() && credit_blocked.contains(&Self::credit_scope(dep)) {
                     trace.record_candidate_skip("credit_pool_isolated");
                     unavailable = true;
                     continue;
