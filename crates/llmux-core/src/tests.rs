@@ -330,6 +330,7 @@ async fn fixture_full(
         },
         api_keys: HashMap::new(),
         shared_quotas: HashMap::new(),
+        credit_pools: HashMap::new(),
         subscription_guards: HashMap::new(),
         credential_quotas: HashMap::from([("second".into(), second_quota)]),
         credential_meta: HashMap::new(),
@@ -1666,6 +1667,7 @@ async fn fixture_shared_group(
             .iter()
             .map(|(name, spec)| (Arc::from(*name), spec.clone()))
             .collect(),
+        credit_pools: HashMap::new(),
         subscription_guards: HashMap::new(),
         credential_quotas: HashMap::new(),
         credential_meta: HashMap::new(),

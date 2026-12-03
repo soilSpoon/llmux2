@@ -1,3 +1,4 @@
+use llmux_config::CreditPool;
 use llmux_types::{FixedUnit, LimitObservation, QuotaSpec, SubscriptionGuard};
 use std::{
     collections::VecDeque,
@@ -28,6 +29,12 @@ pub(super) enum AdmissionDenial {
     FixedTokens,
     /// The provider-reported request budget is spent until its reset.
     ObservedQuota,
+    /// Trusted credit input is absent or incomplete.
+    CreditMissing,
+    /// Trusted credit input is past its freshness or reset instant.
+    CreditStale,
+    /// The credit pool's upper bound is fully reserved.
+    CreditExhausted,
 }
 
 impl AdmissionDenial {
@@ -44,7 +51,17 @@ impl AdmissionDenial {
             Self::FixedRequests => "fixed_request_quota",
             Self::FixedTokens => "fixed_token_quota",
             Self::ObservedQuota => "observed_quota",
+            Self::CreditMissing => "credit_input_missing",
+            Self::CreditStale => "credit_input_stale",
+            Self::CreditExhausted => "credit_budget_exhausted",
         }
+    }
+
+    pub fn is_credit(self) -> bool {
+        matches!(
+            self,
+            Self::CreditMissing | Self::CreditStale | Self::CreditExhausted
+        )
     }
 }
 
@@ -152,6 +169,54 @@ impl ObservedSlot {
         if let Some(window) = live {
             window.admitted_since = window.admitted_since.saturating_add(1);
         }
+        Ok(admitted)
+    }
+}
+
+/// One scoped shared-credit pool. The input is operator-supplied trusted
+/// synthetic state, not a provider ledger inference: any missing budget,
+/// reset, or freshness boundary fails closed, and crossing either clock
+/// boundary makes the input stale instead of rolling into an invented window.
+/// The mutex is held across admission and reservation, so concurrent sends on
+/// different deployments cannot double-spend the same upper bound.
+pub(super) struct CreditLedger {
+    pool: CreditPool,
+    reserved_micros: Mutex<u64>,
+}
+
+impl CreditLedger {
+    pub fn new(pool: CreditPool) -> Self {
+        Self {
+            pool,
+            reserved_micros: Mutex::new(0),
+        }
+    }
+
+    pub fn admit<T>(
+        &self,
+        admit: impl FnOnce() -> Result<T, AdmissionDenial>,
+    ) -> Result<T, AdmissionDenial> {
+        let now = SystemTime::now();
+        let mut reserved = self
+            .reserved_micros
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (Some(budget), Some(reset_at), Some(valid_until)) = (
+            self.pool.budget_micros,
+            self.pool.reset_at,
+            self.pool.valid_until,
+        ) else {
+            return Err(AdmissionDenial::CreditMissing);
+        };
+        if now >= reset_at || now >= valid_until {
+            return Err(AdmissionDenial::CreditStale);
+        }
+        let reserve = self.pool.reserve_micros_per_request;
+        if reserve > budget.saturating_sub(*reserved) {
+            return Err(AdmissionDenial::CreditExhausted);
+        }
+        let admitted = admit()?;
+        *reserved = reserved.saturating_add(reserve);
         Ok(admitted)
     }
 }
