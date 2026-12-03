@@ -293,6 +293,23 @@ if ! matches "$expected_slot" "$expected_binary" "$expected_config"; then
     exit 3
   fi
 fi
+# A later operator transition can land after the candidate mutation but before
+# the rollback attempt. Model that race only after the candidate's generation
+# check has passed; the rollback invocation then sees the operator generation.
+if [ "$mode" = intervene-after-candidate ]; then
+  case "$binary" in
+    *rollback*) ;;
+    *)
+      printf '#!/bin/sh\necho operator\n' > '{root}/bin/llmux-server-b'
+      chmod 700 '{root}/bin/llmux-server-b'
+      printf '# operator config\n' > '{root}/llmux-b.toml'
+      printf '{{"slot":"b","listen":"%s"}}' "$(cat '{root}/listen')" > '{root}/active.json'
+      printf DOWN > '{root}/build'
+      echo 'fixture operator transition landed after candidate mutation' >&2
+      exit 1
+      ;;
+  esac
+fi
 case "$binary" in
   *rollback*)
     if [ "$mode" = rollbackfail ]; then exit 1; fi
@@ -720,13 +737,46 @@ fn failed_recovery_retry_retains_the_original_known_good_rollback_pair() {
 }
 
 #[test]
-fn rollback_refuses_to_overwrite_an_intervening_manual_transition() {
+fn candidate_refuses_an_intervening_manual_transition_before_mutation() {
     // An operator moves production to slot b between the agent's generation capture
-    // and the serial check. The candidate deploy is refused; the rollback must be
-    // refused too, so the operator's transition survives instead of being replaced.
+    // and the serial check. The candidate deploy is refused before mutation, so no
+    // rollback is needed and the operator's transition survives untouched.
     let fixture = Fixture::new();
     fs::write(fixture.root.join("listen"), active_listen(&fixture.root)).unwrap();
     fs::write(fixture.root.join("mode"), "intervene").unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1), "{}", lossy(&output.stdout));
+    let active: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("active.json")).unwrap()).unwrap();
+    assert_eq!(active["slot"], "b", "operator transition was overwritten");
+    assert!(fs::read_to_string(fixture.root.join("bin/llmux-server-b"))
+        .unwrap()
+        .contains("operator"));
+    assert_eq!(fixture.state()["failure"]["recovery"], "not_needed");
+    let calls = fixture.deploy_calls();
+    assert_eq!(calls.lines().count(), 1, "only the candidate deploy runs");
+    assert!(
+        calls.contains("--expected-active-slot a"),
+        "candidate must present the original generation"
+    );
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.contains("rollback"))
+            .count(),
+        0,
+        "a refused pre-mutation candidate must not trigger rollback"
+    );
+}
+
+#[test]
+fn rollback_refuses_to_overwrite_an_intervening_manual_transition() {
+    // The candidate mutates production, then an operator transition lands before
+    // rollback. The rollback must present only the original and own-candidate
+    // generations, so the serial check refuses the operator generation.
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("listen"), active_listen(&fixture.root)).unwrap();
+    fs::write(fixture.root.join("mode"), "intervene-after-candidate").unwrap();
     let output = fixture.run();
     assert_eq!(output.status.code(), Some(1), "{}", lossy(&output.stdout));
     let active: Value =
@@ -743,12 +793,16 @@ fn rollback_refuses_to_overwrite_an_intervening_manual_transition() {
         .filter(|line| line.contains("rollback"))
         .count();
     assert_eq!(rollback_calls, 1, "rollback must be attempted exactly once");
+    let rollback_call = calls
+        .lines()
+        .find(|line| line.contains("rollback"))
+        .unwrap();
     assert!(
-        calls.contains("--expected-active-slot a"),
+        rollback_call.contains("--expected-active-slot a"),
         "rollback must present the original generation"
     );
     assert!(
-        calls.contains("--expected-active-alt-slot b"),
+        rollback_call.contains("--expected-active-alt-slot b"),
         "rollback must also accept the agent's own candidate generation"
     );
 }
