@@ -1014,11 +1014,18 @@ impl RawConfig {
         let mut credit_pools = HashMap::new();
         for pool in raw_credit_pools {
             let name: Arc<str> = pool.name.as_str().into();
-            if name.is_empty() || credit_pools.contains_key(&name) || shared_quotas.contains_key(&name) {
-                return Err(invalid("credit pool names must be nonempty, unique, and distinct from shared quotas"));
+            if name.is_empty()
+                || credit_pools.contains_key(&name)
+                || shared_quotas.contains_key(&name)
+            {
+                return Err(invalid(
+                    "credit pool names must be nonempty, unique, and distinct from shared quotas",
+                ));
             }
             if pool.reserve_micros_per_request == 0 {
-                return Err(invalid("credit pool reserve_micros_per_request must be positive"));
+                return Err(invalid(
+                    "credit pool reserve_micros_per_request must be positive",
+                ));
             }
             let reset_at = pool
                 .reset_at
