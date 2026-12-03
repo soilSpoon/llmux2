@@ -291,6 +291,13 @@ pub struct Executor {
 /// An owned subscription's shared request windows and concurrency gate.
 type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
+/// The named shared constraint tables deployments can bind with `shared_quota`.
+#[derive(Clone, Copy)]
+struct SharedQuotaGroups<'a> {
+    quotas: &'a HashMap<Arc<str>, QuotaSpec>,
+    credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
+}
+
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
     dep.max_context
         .is_none_or(|limit| needed <= u64::from(limit))
@@ -327,7 +334,7 @@ impl Executor {
         shared: &mut Vec<(&'a Deployment, Arc<DeploymentLimits>)>,
         shared_caps: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
         local_windows: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
-        cfg: &RuntimeConfig,
+        groups: SharedQuotaGroups<'_>,
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
@@ -394,11 +401,11 @@ impl Executor {
                     // Family caps are account-wide ceilings, so they use the
                     // hard credential variant — soft windows would admit one
                     // oversized request to an idle scope and blow the cap.
-                    let windows = match cfg.shared_quotas.get(group) {
+                    let windows = match groups.quotas.get(group) {
                         Some(spec) => Window::for_credential(spec.clone()),
                         // A credit pool is the whole shared constraint for
                         // its name: it has no request/token window to charge.
-                        None if cfg.credit_pools.contains_key(group) => Vec::new(),
+                        None if groups.credits.contains_key(group) => Vec::new(),
                         None => {
                             debug_assert!(
                                 false,
@@ -606,7 +613,10 @@ impl Executor {
                         &mut shared_limits,
                         &mut shared_caps,
                         &mut local_windows,
-                        &cfg,
+                        SharedQuotaGroups {
+                            quotas: &cfg.shared_quotas,
+                            credits: &cfg.credit_pools,
+                        },
                         &key_windows,
                         &guards,
                         dep,
