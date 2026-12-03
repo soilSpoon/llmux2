@@ -2215,3 +2215,152 @@ headers = {{ x-llmux-project = "synthetic-project" }}
     assert_eq!(payload["choices"][0]["message"]["content"], "ok");
     assert_eq!(payload["usage"]["total_tokens"], 4);
 }
+
+// PR-B: the eco upstream answers with its own `model` string. A buyer who
+// requested an approved SKU must get that SKU back in the response `model`
+// (MODEL-IDENTITY-RULES §11: the response `model` is what ties a call to a
+// SKU). Any other upstream `model` is passed through untouched so a
+// mis-served response stays visible.
+async fn eco_response_model_server(
+    upstream_body: &'static str,
+    content_type: &'static str,
+) -> (TestServer, TestServer, tempfile::TempDir) {
+    let upstream = TestServer::start(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |State(body): State<&'static str>| async move {
+                    ([(header::CONTENT_TYPE, content_type)], body.to_string())
+                }),
+            )
+            .with_state(upstream_body),
+    )
+    .await
+    .unwrap();
+    let secrets = tempfile::tempdir().unwrap();
+    for key in ["test-eco", "test-client"] {
+        fs::write(secrets.path().join(key), format!("{key}\n")).unwrap();
+    }
+    let base = secrets.path().display();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{base}/test-client"]
+request_timeout_ms = 4000
+[[credentials]]
+id = "eco"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/test-eco"
+[[models]]
+name = "deepseek-v4.1-flash"
+aliases = ["deepseek-v4.1-flash-1017"]
+capabilities = {{ stream = true, max_context = 100000 }}
+[[models.deployments]]
+id = "eco"
+credential = "eco"
+base_url = "{}/v1"
+upstream_model = "deepseek-v4.1-flash-eco"
+priority = 0
+"#,
+        upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    (gateway, upstream, secrets)
+}
+
+#[tokio::test]
+async fn eco_response_model_is_restored_to_the_requested_sku() {
+    let (gateway, _upstream, _secrets) = eco_response_model_server(
+        r#"{"id":"c","object":"chat.completion","model":"deepseek-v4.1-flash-eco","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}"#,
+        "application/json",
+    )
+    .await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(payload["model"], "deepseek-v4.1-flash");
+    assert_eq!(payload["choices"][0]["message"]["content"], "Hi");
+}
+
+#[tokio::test]
+async fn eco_response_model_is_restored_in_every_stream_chunk() {
+    let chunk = |model: &str| {
+        format!(
+            "data: {{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hi\"}},\"finish_reason\":null}}]}}\n\n"
+        )
+    };
+    let tail = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash-eco\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let body: &'static str =
+        Box::leak(format!("{}{}", chunk("deepseek-v4.1-flash-eco"), tail).into_boxed_str());
+    let (gateway, _upstream, _secrets) = eco_response_model_server(body, "text/event-stream").await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"deepseek-v4.1-flash-1017","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let models: Vec<String> = text
+        .lines()
+        .filter(|line| line.starts_with("data: {"))
+        .map(|line| {
+            let value: Value = serde_json::from_str(&line["data: ".len()..]).unwrap();
+            value["model"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017"]
+    );
+}
+
+#[tokio::test]
+async fn non_eco_response_model_passes_through_unchanged() {
+    let (gateway, _upstream, _secrets) = eco_response_model_server(
+        r#"{"id":"c","object":"chat.completion","model":"someone-elses-model","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}"#,
+        "application/json",
+    )
+    .await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(payload["model"], "someone-elses-model");
+}

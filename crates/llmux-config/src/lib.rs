@@ -4,7 +4,7 @@ mod model_identity;
 
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
-    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    restored_response_model, snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
     UpgradeSubstitutionConflict, ECO_UPSTREAM_IDENTITY_EXCEPTIONS, ECO_UPSTREAM_MODEL,
     SERVING_VARIANTS, SKU_TOKENS,
 };
