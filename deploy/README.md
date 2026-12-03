@@ -14,7 +14,7 @@ Build `cargo build --locked --release -p llmux-server -p llmux2-ops`. From the r
 mkdir -p "$HOME/llmux2/bin" "$HOME/.config/systemd/user"
 chmod 700 "$HOME/llmux2" "$HOME/llmux2/bin"
 install -m 700 target/release/llmux2-deploy target/release/llmux2-guard \
-  target/release/llmux2-alert "$HOME/llmux2/bin/"
+  target/release/llmux2-alert target/release/llmux2-autodeploy "$HOME/llmux2/bin/"
 install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
@@ -135,6 +135,105 @@ listener closes. Only then does the bounded in-flight/SSE drain start.
 Keep `server.drain_grace_ms + server.shutdown_timeout_ms` below the service's
 90-second stop timeout. The grace mitigates the close/send race; it does not
 guarantee error-free handoffs for clients stalled beyond the grace interval.
+
+## Trusted-main autodeploy
+
+`llmux2-autodeploy` is an optional pull-based deployment agent. It needs no
+GitHub credential, no inbound network path, and no SSH key. The repository is
+public, so the host polls GitHub outward over HTTPS. Fork and pull-request
+code cannot publish a trusted candidate: the publisher workflow only runs for
+`push` events on the canonical repository's `main` branch, and the host again
+verifies the commit, workflow path, event, branch and successful run before
+using the asset.
+
+For each main push, `.github/workflows/deploy-release.yml` waits for the
+required `check`, `coverage`, `advisories` and `tlc` runs on that exact commit,
+builds `llmux-server`, `llmux-import` and all `llmux2-ops` binaries on a
+GitHub ARM64 runner through the pinned zigbuild/glibc-2.34 link path, requires
+ELF64 AArch64 output whose maximum referenced glibc version is no newer than 2.34, and requires `llmux-server --version` to
+embed the full commit. The workflow publishes one rolling tarball plus a small
+`latest.json` pointer in the rolling `main-autodeploy` prerelease. The
+pointer is uploaded only after that commit's assets exist and only while the
+commit is still current main.
+
+The timer runs the agent every five minutes. One service run never overlaps
+itself, and the actual transition is always performed by the existing
+`llmux2-deploy`, so manual deployment, guard recovery, prune deployment and
+autodeploy continue to serialize through the normal deployment lock. The
+agent:
+
+- reads the recorded active slot and reuses that slot's exact current TOML;
+  it never regenerates config or activates deferred routing, pricing, key,
+  OAuth, advertising or payment changes;
+- checks current `main`, compares it with the serving/state baseline through
+  GitHub's ordering API, and refuses a behind or diverged candidate;
+- independently requires the four main checks to be successful;
+- validates the manifest, workflow-run provenance, tarball size and SHA-256,
+  every extracted binary hash, and the embedded server commit;
+- hard-links or copies the active binary/config pair into `rollback/` before
+  touching a slot;
+- runs the staged `llmux2-deploy deploy --canary 30` with the staged binary
+  and unchanged active config (the deploy tool's normal free-only probes still
+  apply; no billed probe is enabled). The agent passes the active slot plus
+  SHA-256 of the active binary/config as expected-generation arguments and
+  propagates its root through `LLMUX2_OPS_ROOT`; `llmux2-deploy` revalidates
+  that generation after acquiring `deploy.lock` and before any file or slot
+  mutation, so an intervening manual or prune deployment is not overwritten;
+- after handoff requires `/healthz` to be HTTP 200 with `x-llmux-build`
+  exactly equal to the candidate commit before installing the release tools
+  or recording success; incomplete release-tool installation is recorded as
+  `installation_incomplete` and retried with backoff without repeating the slot
+  transition, and success is not recorded before every release tool is installed;
+- writes `autodeploy-state.json` with the last success, last failure, rollback
+  result, and a sha-scoped retry backoff;
+- emits an `ALERT` line and exits nonzero on deployment failure so the unit's
+  journal failure surface is the notification hook. Wire that unit into the
+  same journal watcher or `OnFailure` notification path used for other ops
+  units; no external notification credential is stored by this tool.
+
+If deployment fails while the previous build is still healthy, no rollback is
+needed. Otherwise the agent redeploys the preserved binary/config pair and
+verifies health and the previous build header when that build was known. The
+rollback deployment also revalidates the expected active generation inside the
+deployment lock before mutation. It accepts only the original pre-transition
+generation or autodeploy's exact own-candidate generation, never a re-baseline
+on current state read after recovery began; an intervening manual/prune
+transition blocks rollback. A rollback failure is recorded and reported
+as an alert rather than hidden. Retrying an uncertain recovery retains the
+original known-good rollback pair; it is not recaptured from an unverified
+active slot. A retry whose prior failure left a verified healthy service
+(`not_needed`) or whose rollback was verified (`recovered`) recaptures the
+current active pair, so an intervening atomic operator config replacement is
+preserved.
+
+Extraction directories are deleted after staging, `releases/` keeps at most
+two SHA-scoped verified releases, and the fixed `rollback/` pair is not
+accumulated. The rolling tarball download uses one bounded name.
+
+Every push queues its own trusted workflow run. GitHub serializes the release
+workflow in the `deploy-release-main` concurrency group, while the host only
+promotes a candidate equal to current main. This intentionally coalesces a
+burst to the newest green commit without allowing an older artifact to replace
+a newer serving build.
+
+Bootstrap is deliberately manual and outside this repository automation: an
+OCI operator installs `llmux2-autodeploy` with the other binaries and enables
+the timer once, after inspecting the first trusted artifact. The tarball also
+carries the two unit files under `systemd/` for that bootstrap:
+
+```sh
+install -m 700 target/release/llmux2-autodeploy "$HOME/llmux2/bin/"
+systemctl --user daemon-reload
+systemctl --user enable --now llmux2-autodeploy.timer
+journalctl --user -u llmux2-autodeploy.service
+```
+
+The host needs only the existing user-systemd deployment plus `curl`, `tar`
+and `sha256sum`; it does not need Python, Cargo, a GitHub token, a self-hosted
+runner, or an opened SSH path. `--root` is propagated to the ops deploy tool
+through `LLMUX2_OPS_ROOT` so test and nonstandard roots cannot silently target
+`$HOME/llmux2`; production uses the default root and no override. Disabling
+the timer returns the host to manual deployment without changing slot state.
 
 ## Alert thresholds
 
