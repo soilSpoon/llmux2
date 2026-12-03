@@ -68,6 +68,16 @@ fn counter(entry: &Value, name: &str) -> u64 {
     entry[name].as_u64().unwrap_or(0)
 }
 
+fn config_parked(entry: &Value) -> bool {
+    entry["disabled"] == true
+        && entry["not_provisioned"] != true
+        && entry["credential"]
+            .as_str()
+            .is_some_and(|credential| !credential.is_empty())
+        && entry["credential_disabled_in_config"] == true
+        && entry["credential_admin_enabled"] == false
+}
+
 fn snapshot(deployments: &[Value]) -> Value {
     let entries: Map<String, Value> = deployments
         .iter()
@@ -99,7 +109,10 @@ pub fn evaluate(
         // so it counts here: it is parked until the next config reload.
         let disabled: Vec<&str> = deployments
             .iter()
-            .filter(|entry| entry["disabled"] == true || entry["not_provisioned"] == true)
+            .filter(|entry| {
+                (entry["disabled"] == true && !config_parked(entry))
+                    || entry["not_provisioned"] == true
+            })
             .filter_map(|entry| entry["id"].as_str())
             .collect();
         if disabled.len() as u32 > max {

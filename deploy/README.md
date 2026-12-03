@@ -259,7 +259,13 @@ max_cooldowns = 2                  # more than this many cooling deployments
 max_disabled = 0                   # any disabled deployment alerts
 ```
 
-`failure_ratio` compares new `failed_attempts + stream_errors` against new
+`max_disabled` counts unexpected disabled deployments and every
+`not_provisioned` deployment. A deployment disabled only as an intentional
+config park is excluded when `/admin/deployments` explicitly reports its
+nonempty credential, `credential_disabled_in_config: true`, and
+`credential_admin_enabled: false`; missing or unclear lifecycle fields keep
+the existing conservative count. `failure_ratio` compares new
+`failed_attempts + stream_errors` against new
 attempts (`routed + failed_attempts` — `routed` already counts requests that
 later error mid-stream) since the previous run's counters, persisted atomically
 in `$HOME/llmux2/alert-state.json`. Values outside `0..=1` (including `nan`)
