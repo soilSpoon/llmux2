@@ -258,7 +258,7 @@ if [ "$mode" = intervene ]; then
   printf '#!/bin/sh\necho operator\n' > '{root}/bin/llmux-server-b'
   chmod 700 '{root}/bin/llmux-server-b'
   printf '# operator config\n' > '{root}/llmux-b.toml'
-  printf '{"slot":"b","listen":"%s"}' "$(cat '{root}/listen')" > '{root}/active.json'
+  printf '{{"slot":"b","listen":"%s"}}' "$(cat '{root}/listen')" > '{root}/active.json'
 fi
 # Mirror the serial deploy: the expected active generation is verified under
 # deploy.lock before any mutation. A mismatch is the serial path's refusal.
