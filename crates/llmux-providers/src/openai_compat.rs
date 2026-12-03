@@ -582,6 +582,96 @@ fn documented_dashscope_400_code(code: &str) -> Option<&'static str> {
     })
 }
 
+/// Which documented error-code table applies to a deployment's host. The table
+/// decides which structured field carries the code and which values are
+/// recognized; a host outside this list gets no code rather than a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocumentedErrorTable {
+    /// Alibaba Model Studio OpenAI-compatible endpoint (`error.code`).
+    DashScope,
+    /// Groq (`error.type`), which publishes `invalid_request_error` and no
+    /// request-level `code`.
+    Groq,
+    /// Dahl inference (`error.type`), same documented shape as Groq.
+    Dahl,
+    /// DeepSeek's official host (`error.type`).
+    DeepSeek,
+    /// Numes (`error.code`, `not_found` on 404 when no endpoint serves the model).
+    Numes,
+}
+
+fn documented_error_table(dep: &Deployment) -> Option<DocumentedErrorTable> {
+    let host = dep.base_url.host()?;
+    if matches!(
+        host,
+        "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
+    ) && dashscope_openai_compatible_path(dep)
+    {
+        return Some(DocumentedErrorTable::DashScope);
+    }
+    // Loopback acceptance is a test-only affordance: it lets the full request-log
+    // wiring be exercised against a local fixture. It is compiled out of
+    // production builds (the `test-dashscope-loopback` feature is enabled only by
+    // test/dev builds), so a real non-DashScope local provider never gets a
+    // DashScope error code attached to its attempts.
+    #[cfg(feature = "test-dashscope-loopback")]
+    if dashscope_openai_compatible_path(dep) {
+        return Some(DocumentedErrorTable::DashScope);
+    }
+    Some(match host {
+        "api.groq.com" => DocumentedErrorTable::Groq,
+        "inference.dahl.global" => DocumentedErrorTable::Dahl,
+        "api.deepseek.com" => DocumentedErrorTable::DeepSeek,
+        "api.numes.ai" => DocumentedErrorTable::Numes,
+        _ => return None,
+    })
+}
+
+/// The documented request-level codes for a table. These are the fixed values
+/// each provider's error reference publishes; everything else is `unknown`.
+fn documented_code_for(table: DocumentedErrorTable, code: &str) -> Option<&'static str> {
+    match table {
+        DocumentedErrorTable::DashScope => documented_dashscope_400_code(code),
+        DocumentedErrorTable::Groq | DocumentedErrorTable::Dahl => {
+            documented_openai_style_type_code(code)
+        }
+        DocumentedErrorTable::DeepSeek => documented_deepseek_code(code),
+        DocumentedErrorTable::Numes => documented_numes_code(code),
+    }
+}
+
+/// `error.type` values Groq's and Dahl's error references publish. Both send
+/// the machine-readable kind in `type`; a request-level `code` is not part of
+/// their documented 400 shape, so only `type` is read for them.
+fn documented_openai_style_type_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_request_error" => "invalid_request_error",
+        "validation_error" => "validation_error",
+        _ => return None,
+    })
+}
+
+/// DeepSeek error codes published on its official host.
+fn documented_deepseek_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_request_error" => "invalid_request_error",
+        "invalid_format" => "invalid_format",
+        "model_not_found" => "model_not_found",
+        "content_filter" => "content_filter",
+        _ => return None,
+    })
+}
+
+/// Numes documents `not_found` (404, no endpoint serves the model) and the
+/// OpenAI-style request kinds.
+fn documented_numes_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "not_found" => "not_found",
+        "invalid_request_error" => "invalid_request_error",
+        _ => return None,
+    })
+}
+
 fn dashscope_openai_compatible_path(dep: &Deployment) -> bool {
     let path = dep.base_url.path().trim_end_matches('/');
     if !(path == "/compatible-mode/v1" || path.ends_with("/compatible-mode/v1")) {
@@ -590,57 +680,44 @@ fn dashscope_openai_compatible_path(dep: &Deployment) -> bool {
     let Some(host) = dep.base_url.host() else {
         return false;
     };
-    if matches!(
+    matches!(
         host,
         "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
-    ) {
-        return true;
-    }
-    // Loopback acceptance is a test-only affordance: it lets the full request-log
-    // wiring be exercised against a local fixture. It is compiled out of
-    // production builds (the `test-dashscope-loopback` feature is enabled only by
-    // test/dev builds), so a real non-DashScope local provider never gets a
-    // DashScope error code attached to its attempts.
-    #[cfg(feature = "test-dashscope-loopback")]
-    {
-        matches!(host, "localhost" | "127.0.0.1" | "::1")
-    }
-    #[cfg(not(feature = "test-dashscope-loopback"))]
-    {
-        false
-    }
+    )
 }
 
-/// Extracts only the allowlisted structured code for a DashScope-compatible
-/// HTTP 400. The return value is always present for that endpoint/status pair:
+/// Extracts only the allowlisted structured code for a documented provider's
+/// HTTP 400/404. The return value is always present for that host/status pair:
 /// absence of evidence is itself recorded as the bounded `unknown` marker.
-fn dashscope_400_provider_error_code(
-    dep: &Deployment,
-    error: &UpstreamError,
-) -> Option<&'static str> {
-    if !dashscope_openai_compatible_path(dep) {
-        return None;
-    }
+fn documented_provider_error_code(dep: &Deployment, error: &UpstreamError) -> Option<&'static str> {
+    let table = documented_error_table(dep)?;
     let (status, body) = match error {
         UpstreamError::BadRequest { status, body }
         | UpstreamError::ModelNotFound { status, body } => (status, body),
         _ => return None,
     };
-    if *status != StatusCode::BAD_REQUEST {
+    if !matches!(*status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
         return None;
     }
     const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
     const MAX_CODE_BYTES: usize = 128;
+    let read_code = |value: &serde_json::Value| -> Option<String> {
+        let error = value.get("error")?;
+        let raw = match table {
+            DocumentedErrorTable::DashScope | DocumentedErrorTable::Numes => error.get("code"),
+            DocumentedErrorTable::Groq
+            | DocumentedErrorTable::Dahl
+            | DocumentedErrorTable::DeepSeek => error
+                .get("code")
+                .filter(|code| code.is_string())
+                .or_else(|| error.get("type")),
+        };
+        raw.and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
     let code = (body.len() <= MAX_ERROR_BODY_BYTES)
         .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
         .flatten()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|error| error.get("code"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
+        .and_then(|value| read_code(&value))
         .filter(|code| {
             code.len() <= MAX_CODE_BYTES
                 && code
@@ -649,7 +726,7 @@ fn dashscope_400_provider_error_code(
         });
     Some(
         code.as_deref()
-            .and_then(documented_dashscope_400_code)
+            .and_then(|code| documented_code_for(table, code))
             .unwrap_or("unknown"),
     )
 }
@@ -779,7 +856,7 @@ impl ProviderAdapter for OpenAiCompat {
     }
 
     fn provider_error_code(&self, dep: &Deployment, error: &UpstreamError) -> Option<&'static str> {
-        dashscope_400_provider_error_code(dep, error)
+        documented_provider_error_code(dep, error)
     }
 
     fn observe_limits(&self, headers: &HeaderMap) -> Option<LimitObservation> {
@@ -1846,6 +1923,91 @@ mod tests {
                 "non-DashScope host {base_url} must not get a DashScope code"
             );
         }
+    }
+
+    /// Non-DashScope providers that answer with a documented structured code get
+    /// the same bounded treatment: a documented code is kept verbatim, a missing
+    /// or unrecognized one collapses to `unknown`, and no raw text leaks.
+    #[test]
+    fn groq_dahl_numes_400_and_404_record_the_documented_code_or_unknown() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        // Groq documents `type` (not `code`) as the machine-readable field.
+        let groq = dashscope_log_deployment("https://api.groq.com/openai/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"messages[1].content must be a string","type":"invalid_request_error"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&groq, &error),
+            Some("invalid_request_error")
+        );
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(br#"{"error":{"message":"no type RAW-MARKER"}}"#),
+        };
+        assert_eq!(adapter.provider_error_code(&groq, &error), Some("unknown"));
+
+        // Dahl documents no machine code; its 400 carries only a message.
+        let dahl = dashscope_log_deployment("https://inference.dahl.global/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"messages[0].content[1].type has unsupported value \"image_url\"","type":"invalid_request_error"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&dahl, &error),
+            Some("invalid_request_error")
+        );
+
+        // Numes documents `404 not_found` for a model with no serving endpoint.
+        let numes = dashscope_log_deployment("https://api.numes.ai/api/v1");
+        let error = UpstreamError::ModelNotFound {
+            status: StatusCode::NOT_FOUND,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"No free endpoint","code":"not_found"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&numes, &error),
+            Some("not_found")
+        );
+
+        // DeepSeek's official host documents `invalid_request_error` and
+        // `invalid format` style codes.
+        let deepseek = dashscope_log_deployment("https://api.deepseek.com/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"Invalid request","type":"invalid_request_error","code":"invalid_request_error"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&deepseek, &error),
+            Some("invalid_request_error")
+        );
+
+        // A status outside 400/404 never gets a code from this hook.
+        let error = UpstreamError::Server {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: Bytes::from_static(br#"{"error":{"code":"InvalidParameter"}}"#),
+        };
+        assert_eq!(adapter.provider_error_code(&groq, &error), None);
+    }
+
+    /// A provider whose host is not in the documented table keeps the existing
+    /// behavior: no code is attached rather than guessing one.
+    #[test]
+    fn unknown_host_400_gets_no_code() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(br#"{"error":{"code":"invalid_request_error"}}"#),
+        };
+        let dep = dashscope_log_deployment("https://mlz37.example.net/v1");
+        assert_eq!(adapter.provider_error_code(&dep, &error), None);
     }
 
     /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
