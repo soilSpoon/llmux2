@@ -722,10 +722,16 @@ fn failed_recovery_retry_retains_the_original_known_good_rollback_pair() {
     assert_eq!(first.status.code(), Some(1));
 
     let rollback_binary = fixture.root.join("rollback/llmux-server");
-    let original = fs::read(&rollback_binary).unwrap();
+    let rollback_config = fixture.root.join("rollback/llmux.toml");
+    let original_binary = fs::read(&rollback_binary).unwrap();
+    let original_config = fs::read(&rollback_config).unwrap();
     let active_binary = fixture.root.join("bin/llmux-server-a");
     fs::remove_file(&active_binary).unwrap();
     fs::write(&active_binary, b"unverified contamination").unwrap();
+    replace_file_atomically(
+        &fixture.root.join("llmux-a.toml"),
+        "# unverified operator contamination\n",
+    );
 
     let state_path = fixture.root.join("autodeploy-state.json");
     let mut state = fixture.state();
@@ -733,7 +739,9 @@ fn failed_recovery_retry_retains_the_original_known_good_rollback_pair() {
     fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let second = fixture.run();
     assert_eq!(second.status.code(), Some(1));
-    assert_eq!(fs::read(&rollback_binary).unwrap(), original);
+    assert_eq!(fs::read(&rollback_binary).unwrap(), original_binary);
+    assert_eq!(fs::read(&rollback_config).unwrap(), original_config);
+    assert_eq!(fixture.state()["failure"]["recovery"], "failed");
 }
 
 #[test]
@@ -817,7 +825,7 @@ fn retry_after_a_healthy_operator_config_change_recaptures_the_rollback_pair() {
     let first = fixture.run();
     assert_eq!(first.status.code(), Some(1));
     assert_eq!(fixture.state()["failure"]["recovery"], "not_needed");
-    fs::write(fixture.root.join("llmux-a.toml"), "# operator config v2\n").unwrap();
+    replace_file_atomically(&fixture.root.join("llmux-a.toml"), "# operator config v2\n");
     let state_path = fixture.root.join("autodeploy-state.json");
     let mut state = fixture.state();
     state["failure"]["next_attempt_epoch"] = json!(0);
@@ -835,6 +843,40 @@ fn retry_after_a_healthy_operator_config_change_recaptures_the_rollback_pair() {
         fs::read_to_string(fixture.root.join("build")).unwrap(),
         fixture.old
     );
+}
+
+#[test]
+fn retry_after_a_recovered_operator_config_change_recaptures_the_rollback_pair() {
+    // A rollback can recover the old healthy build. If the operator then replaces
+    // the active config atomically, a later retry of the same candidate must still
+    // capture that newer operator state instead of retaining the pre-operator pair.
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("mode"), "break").unwrap();
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(fixture.state()["failure"]["recovery"], "recovered");
+    replace_file_atomically(
+        &fixture.root.join("llmux-a.toml"),
+        "# operator config after recovery\n",
+    );
+    let state_path = fixture.root.join("autodeploy-state.json");
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(1));
+    let rollback_config = fs::read_to_string(fixture.root.join("rollback/llmux.toml")).unwrap();
+    assert_eq!(
+        rollback_config, "# operator config after recovery\n",
+        "rollback pair is stale after recovered retry"
+    );
+    assert_eq!(fixture.state()["failure"]["recovery"], "recovered");
+}
+
+fn replace_file_atomically(path: &Path, contents: &str) {
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, contents).unwrap();
+    fs::rename(&temporary, path).unwrap();
 }
 
 fn active_listen(root: &Path) -> String {

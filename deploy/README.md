@@ -199,8 +199,12 @@ deployment lock before mutation. It accepts only the original pre-transition
 generation or autodeploy's exact own-candidate generation, never a re-baseline
 on current state read after recovery began; an intervening manual/prune
 transition blocks rollback. A rollback failure is recorded and reported
-as an alert rather than hidden. Retrying failed recovery retains the original
-known-good rollback pair; it is not recaptured from an unverified active slot.
+as an alert rather than hidden. Retrying an uncertain recovery retains the
+original known-good rollback pair; it is not recaptured from an unverified
+active slot. A retry whose prior failure left a verified healthy service
+(`not_needed`) or whose rollback was verified (`recovered`) recaptures the
+current active pair, so an intervening atomic operator config replacement is
+preserved.
 
 Extraction directories are deleted after staging, `releases/` keeps at most
 two SHA-scoped verified releases, and the fixed `rollback/` pair is not

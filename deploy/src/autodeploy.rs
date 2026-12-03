@@ -355,8 +355,16 @@ fn execute(options: &Options) -> Result<()> {
     extract_cleanup?;
     prune_release_dirs(&options.root, 2, Some(&sha))?;
 
-    let retrying_failed_deployment = state["failure"]["sha"].as_str() == Some(sha.as_str());
-    let rollback = preserve_rollback_pair(&active, &before, retrying_failed_deployment)?;
+    // Only an uncertain recovery may retain the prior pair. A retry whose last
+    // failure still had a verified healthy service (`not_needed`) or whose rollback
+    // was verified (`recovered`) must capture the current active pair again, so an
+    // operator's atomic config replacement is not undone by a stale rollback.
+    let retain_known_good_rollback_pair = failure_for_sha
+        && !matches!(
+            state["failure"]["recovery"].as_str(),
+            Some("not_needed" | "recovered")
+        );
+    let rollback = preserve_rollback_pair(&active, &before, retain_known_good_rollback_pair)?;
     let deploy_tool = release_dir.join("llmux2-deploy");
     let deploy_log = run_capture(&mut deployment_command(
         options,
@@ -879,7 +887,7 @@ fn preserve_rollback_pair(
         {
             return Ok(dir);
         }
-        return Err("cannot retain known-good rollback pair on failed recovery retry".into());
+        return Err("cannot retain known-good rollback pair for uncertain recovery retry".into());
     }
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
