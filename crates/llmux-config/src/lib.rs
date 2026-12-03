@@ -166,6 +166,19 @@ pub struct BudgetGuard {
     pub poll_interval: Duration,
 }
 
+/// Synthetic trusted budget input for one named shared-credit pool. The
+/// optional fields are intentionally not filled in by the gateway: when an
+/// operator leaves one absent the pool is incomplete and admission must fail
+/// closed rather than infer a provider ledger shape.
+#[derive(Clone, Debug)]
+pub struct CreditPool {
+    pub name: Arc<str>,
+    pub budget_micros: Option<u64>,
+    pub reserve_micros_per_request: u64,
+    pub reset_at: Option<SystemTime>,
+    pub valid_until: Option<SystemTime>,
+}
+
 pub struct RuntimeConfig {
     pub server: ServerConfig,
     pub routing: RoutingConfig,
@@ -183,6 +196,9 @@ pub struct RuntimeConfig {
     /// one set of windows shared within its scope (credential, or provider
     /// plus base URL for anonymous legs).
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// Named synthetic shared-credit pools, bound by the same `shared_quota`
+    /// deployment field and scoped like a shared quota family.
+    pub credit_pools: HashMap<Arc<str>, CreditPool>,
     /// Account-wide guards for owned subscriptions, keyed by credential id.
     /// Every `owned_subscription` deployment's credential has one.
     pub subscription_guards: HashMap<Arc<str>, SubscriptionGuard>,
@@ -378,6 +394,9 @@ struct RawConfig {
     /// bind to with `shared_quota`.
     #[serde(default)]
     shared_quotas: Vec<RawSharedQuota>,
+    /// `[[credit_pools]]` — synthetic trusted inputs for shared-credit pools.
+    #[serde(default)]
+    credit_pools: Vec<RawCreditPool>,
     /// `[[subscription_guards]]` — the conservative account ceiling every
     /// `owned_subscription` leg's credential must declare.
     #[serde(default)]
@@ -442,6 +461,16 @@ struct RawSharedQuota {
     name: String,
     #[serde(flatten)]
     quota: QuotaSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCreditPool {
+    name: String,
+    budget_micros: Option<u64>,
+    reserve_micros_per_request: u64,
+    reset_at: Option<toml::value::Datetime>,
+    valid_until: Option<toml::value::Datetime>,
 }
 
 #[derive(Deserialize)]
@@ -873,6 +902,7 @@ impl RawConfig {
             cooldown,
             credentials,
             shared_quotas: raw_shared_quotas,
+            credit_pools: raw_credit_pools,
             subscription_guards: raw_subscription_guards,
             models,
             model_upgrades: raw_model_upgrades,
@@ -980,6 +1010,34 @@ impl RawConfig {
             if name.is_empty() || shared_quotas.insert(name.clone(), group.quota).is_some() {
                 return Err(invalid("shared quota names must be nonempty and unique"));
             }
+        }
+        let mut credit_pools = HashMap::new();
+        for pool in raw_credit_pools {
+            let name: Arc<str> = pool.name.as_str().into();
+            if name.is_empty() || credit_pools.contains_key(&name) || shared_quotas.contains_key(&name) {
+                return Err(invalid("credit pool names must be nonempty, unique, and distinct from shared quotas"));
+            }
+            if pool.reserve_micros_per_request == 0 {
+                return Err(invalid("credit pool reserve_micros_per_request must be positive"));
+            }
+            let reset_at = pool
+                .reset_at
+                .map(|stamp| rfc3339(&name, "reset_at", stamp))
+                .transpose()?;
+            let valid_until = pool
+                .valid_until
+                .map(|stamp| rfc3339(&name, "valid_until", stamp))
+                .transpose()?;
+            credit_pools.insert(
+                name.clone(),
+                CreditPool {
+                    name,
+                    budget_micros: pool.budget_micros,
+                    reserve_micros_per_request: pool.reserve_micros_per_request,
+                    reset_at,
+                    valid_until,
+                },
+            );
         }
         let mut credential_quotas = HashMap::new();
         let mut credential_disabled = HashSet::new();
@@ -1499,8 +1557,7 @@ impl RawConfig {
                     .shared_quota
                     .map(|name| {
                         let name: Arc<str> = name.as_str().into();
-                        shared_quotas
-                            .contains_key(&name)
+                        (shared_quotas.contains_key(&name) || credit_pools.contains_key(&name))
                             .then_some(name)
                             .ok_or_else(|| invalid("deployment references an unknown shared_quota"))
                     })
@@ -1701,6 +1758,7 @@ impl RawConfig {
         Ok(RuntimeConfig {
             budget_guards,
             shared_quotas,
+            credit_pools,
             subscription_guards,
             credential_quotas,
             credential_disabled,
