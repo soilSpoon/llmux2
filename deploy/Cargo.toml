@@ -9,6 +9,7 @@ llmux-config.workspace = true
 llmux-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 url.workspace = true
 libc = "0.2"
@@ -28,3 +29,7 @@ path = "src/bin/probe.rs"
 [[bin]]
 name = "llmux2-alert"
 path = "src/bin/alert.rs"
+
+[[bin]]
+name = "llmux2-autodeploy"
+path = "src/bin/autodeploy.rs"
