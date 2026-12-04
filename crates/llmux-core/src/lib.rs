@@ -163,11 +163,23 @@ impl Binding {
             .observed
             .spent_until(now)
             .map_or(ready, |reset| ready.max(reset));
+        let ready = self
+            .observed
+            .deployment_quota_until(now)
+            .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
         match self.budget_parked_until(wall) {
             Some(until) => ready.max(now + until.duration_since(wall).unwrap_or_default()),
             None => ready,
         }
+    }
+
+    /// Whether either the route-local limits or the exact supply unit shared by
+    /// duplicate routes is cooling. The second check is what prevents a parked
+    /// quota unit from being retried under another deployment id.
+    fn cooling(&self, now: Instant) -> bool {
+        self.limits.cooldown_until(now).is_some()
+            || self.observed.deployment_quota_until(now).is_some()
     }
 
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
@@ -1333,9 +1345,7 @@ impl Executor {
                 let mut skip_log_key = skip_reason.map(skip_reason_log_key);
                 let mut event = if skip_reason.is_some() {
                     Event::Ineligible
-                } else if support != Support::Convert
-                    && binding.limits.cooldown_until(now).is_some()
-                {
+                } else if support != Support::Convert && binding.cooling(now) {
                     skip_reason = Some(SkipReason::Cooldown);
                     skip_log_key = Some("cooldown");
                     Event::Cooling
@@ -1467,7 +1477,7 @@ impl Executor {
                                 permit = None;
                                 skip_reason = Some(SkipReason::BudgetParked);
                                 skip_log_key = Some("budget_parked");
-                            } else if binding.limits.cooldown_until(Instant::now()).is_some() {
+                            } else if binding.cooling(Instant::now()) {
                                 // A cooldown that landed during the build
                                 // recalls even a permit granted before it, so
                                 // a cooling deployment is never sent traffic.
@@ -1730,6 +1740,9 @@ impl Executor {
                                 ) => {
                                     cool_deployment(
                                         &binding.limits,
+                                        &binding.observed,
+                                        binding.adapter.deployment_quota_parks_supply_unit(dep)
+                                            && dep.upstream_model.as_ref() != "*",
                                         reset_at,
                                         self.cfg.cooldown.default,
                                         self.cfg.cooldown.max,
@@ -2019,6 +2032,8 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let supply_scoped_model = binding.adapter.deployment_quota_parks_supply_unit(dep)
+                    && dep.upstream_model.as_ref() != "*";
                 let events = stream::unfold(
                     Some((
                         events,
@@ -2065,7 +2080,13 @@ impl Executor {
                             }
                             UpstreamError::DeploymentQuotaExhausted { reset_at } => {
                                 cool_deployment(
-                                    &limits, *reset_at, cooldown.0, cooldown.1, cooldown.2,
+                                    &limits,
+                                    &observed,
+                                    supply_scoped_model,
+                                    *reset_at,
+                                    cooldown.0,
+                                    cooldown.1,
+                                    cooldown.2,
                                 );
                             }
                             UpstreamError::QuotaExhausted { reset_at } => {
@@ -2167,13 +2188,25 @@ fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
 
 fn cool_deployment(
     limits: &DeploymentLimits,
+    observed: &ObservedSlot,
+    supply_scoped_model: bool,
     reset_at: Option<SystemTime>,
     default: Duration,
     max: Duration,
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    limits.deployment_quota_limited(hint, default, max, quota_max);
+    let until = limits.deployment_quota_limited(hint, default, max, quota_max);
+    // Deployment-scoped quota belongs to the exact upstream supply unit, not
+    // the deployment id: every duplicate route or alias resolving to the same
+    // endpoint/model/credential shares this park, while sibling models and
+    // other credentials keep serving.
+    // A catch-all wildcard forwards many provider models through one configured
+    // `*`; its observed key cannot name the exact model supply unit, so it keeps
+    // the narrower route-local cooldown rather than parking sibling models.
+    if supply_scoped_model {
+        observed.park_deployment_quota(until);
+    }
 }
 
 fn cool_credential(
