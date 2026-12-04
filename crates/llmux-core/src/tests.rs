@@ -1219,6 +1219,55 @@ async fn exhausted_transient_errors_return_last_error() {
     ));
 }
 
+/// AI Horde shape (WO-SUPPLY-REPAIR, 2026-12-04 reading): anonymous, prio 0,
+/// so every request first collects a run of 503s. A 503 is a transient
+/// server answer: it parks nothing and the same request moves on to the
+/// next leg instead of retrying the refusing one. The leg stays eligible
+/// for the next request (no park), so recovery is automatic.
+#[tokio::test]
+async fn a_503_from_the_first_leg_lets_the_same_request_finish_on_the_next_leg() {
+    let (executor, adapter, _, _server) = fixture(
+        vec![
+            UpstreamError::Server {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: Bytes::new(),
+            },
+            UpstreamError::Server {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: Bytes::new(),
+            },
+        ],
+        false,
+    )
+    .await;
+    let result = executor.execute(request()).await;
+    assert!(result.is_ok(), "{result:?}");
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(
+        calls,
+        ["dep0", "dep1"],
+        "the second 503 is the next leg's, not a retry of the first"
+    );
+    // Nothing is parked: the refusing leg is selected again next time.
+    let calls = adapter.calls.lock().unwrap().len();
+    executor.execute(request()).await.unwrap();
+    let after: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(calls)
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(after, ["dep0"], "a 503 leaves the leg eligible");
+}
+
 #[tokio::test]
 async fn exhaustion_after_transient_then_quota_returns_limits() {
     let (executor, _, _, _server) = fixture(
