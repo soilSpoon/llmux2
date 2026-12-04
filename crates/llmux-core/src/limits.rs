@@ -1749,9 +1749,9 @@ mod tests {
                 panic!(
                     "request {i} of 25 fits the one-cent allowance, got {denial:?}; \
                          window max {} park_at {} used {}",
-                    window.max,
-                    window.park_at,
-                    window.lock_for_admission(Instant::now()).total()
+                    window[0].max,
+                    window[0].park_at,
+                    window[0].lock_for_admission(Instant::now()).total()
                 )
             });
             drop(permit);
