@@ -170,7 +170,7 @@ pub struct BudgetGuard {
 /// optional fields are intentionally not filled in by the gateway: when an
 /// operator leaves one absent the pool is incomplete and admission must fail
 /// closed rather than infer a provider ledger shape.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreditPool {
     pub name: Arc<str>,
     pub budget_micros: Option<u64>,

@@ -35,7 +35,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -288,6 +288,41 @@ pub struct Executor {
     request_log: Option<Arc<RequestLog>>,
 }
 
+/// Shared, process-lived reservation state for credit pools. A config
+/// reload rebuilds the `Executor`, but a pool whose trusted input did not
+/// change must keep its reservations: otherwise an unchanged `/admin/reload`
+/// would hand back a budget the account has already spent.
+#[derive(Default)]
+pub struct CreditLedgers {
+    pools: Mutex<CreditLedgerTable>,
+}
+
+/// Reservations by account scope and pool name.
+type CreditLedgerTable = HashMap<(String, Arc<str>), Arc<CreditLedger>>;
+
+impl CreditLedgers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The ledger for `dep`'s pool, carried over from the previous executor
+    /// when the pool's trusted input is unchanged. Changed input starts a
+    /// fresh ledger: a raised budget or a later reset is a new operator
+    /// statement, not a reservation to keep.
+    fn ledger(&self, scope: &str, pool: &llmux_config::CreditPool) -> Arc<CreditLedger> {
+        let mut pools = self.pools.lock().unwrap_or_else(|err| err.into_inner());
+        let key = (scope.to_owned(), pool.name.clone());
+        if let Some(ledger) = pools.get(&key) {
+            if ledger.pool() == pool {
+                return ledger.clone();
+            }
+        }
+        let ledger = Arc::new(CreditLedger::new(pool.clone()));
+        pools.insert(key, ledger.clone());
+        ledger
+    }
+}
+
 /// An owned subscription's shared request windows and concurrency gate.
 type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
@@ -464,6 +499,7 @@ impl Executor {
 
     fn credit_ledger<'a>(
         ledgers: &mut Vec<(&'a Deployment, Arc<CreditLedger>)>,
+        shared: Option<&CreditLedgers>,
         dep: &'a Deployment,
         pool: llmux_config::CreditPool,
     ) -> Arc<CreditLedger> {
@@ -473,7 +509,10 @@ impl Executor {
         }) {
             return ledger.clone();
         }
-        let ledger = Arc::new(CreditLedger::new(pool));
+        let ledger = match shared {
+            Some(shared) => shared.ledger(&Self::credit_scope(dep), &pool),
+            None => Arc::new(CreditLedger::new(pool)),
+        };
         ledgers.push((dep, ledger.clone()));
         ledger
     }
@@ -511,6 +550,19 @@ impl Executor {
         registry: &ProviderRegistry,
         credentials: &HashMap<Arc<str>, Arc<dyn CredentialSource>>,
         request_log: Option<RequestLog>,
+    ) -> Result<Self, InitError> {
+        Self::with_credit_ledgers(cfg, registry, credentials, request_log, None)
+    }
+
+    /// Like [`Executor::new`], but credit reservations for pools whose input
+    /// did not change are carried over from `ledgers`. A server that rebuilds
+    /// the executor on reload passes the same `CreditLedgers` each time.
+    pub fn with_credit_ledgers(
+        cfg: Arc<RuntimeConfig>,
+        registry: &ProviderRegistry,
+        credentials: &HashMap<Arc<str>, Arc<dyn CredentialSource>>,
+        request_log: Option<RequestLog>,
+        ledgers: Option<&CreditLedgers>,
     ) -> Result<Self, InitError> {
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
@@ -623,10 +675,9 @@ impl Executor {
                     ),
                     observed: Self::observed_slot(&mut observed_slots, dep),
                     credit: dep.shared_quota.as_ref().and_then(|group| {
-                        cfg.credit_pools
-                            .get(group)
-                            .cloned()
-                            .map(|pool| Self::credit_ledger(&mut credit_ledgers, dep, pool))
+                        cfg.credit_pools.get(group).cloned().map(|pool| {
+                            Self::credit_ledger(&mut credit_ledgers, ledgers, dep, pool)
+                        })
                     }),
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
@@ -1231,6 +1282,9 @@ impl Executor {
         let mut machine = State::new(self.cfg.routing.max_attempts as u32);
         let mut terminal_quota_until = None;
         let mut credit_blocked = HashSet::<String>::new();
+        // Credit denials seen this request, by ledger. They decide the
+        // honest Retry-After when every candidate is refused for credit.
+        let mut credit_denied = Vec::<Arc<CreditLedger>>::new();
         let terminal_quota_cooldown = |binding: &Binding, now| {
             (!binding.adapter.fallback_on_quota_exhausted())
                 .then(|| binding.limits.quota_cooldown_until(now))
@@ -1356,6 +1410,7 @@ impl Executor {
                                     Err(denial) => {
                                         if denial.is_credit() {
                                             credit_blocked.insert(Self::credit_scope(dep));
+                                            credit_denied.extend(binding.credit.clone());
                                         }
                                         skip_reason = Some(deny_reason(denial));
                                         skip_log_key = Some(denial.log_key());
@@ -1419,6 +1474,7 @@ impl Executor {
                                     Err(denial) => {
                                         if denial.is_credit() {
                                             credit_blocked.insert(Self::credit_scope(dep));
+                                            credit_denied.extend(binding.credit.clone());
                                         }
                                         skip_reason = Some(deny_reason(denial));
                                         skip_log_key = Some(denial.log_key());
@@ -1752,7 +1808,19 @@ impl Executor {
                 }
             })
             .min();
-        let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
+        // A credit denial carries its own honest wait: the pool's reset
+        // instant. A pool with no reset in its input never admits again on
+        // its own, so the response must not promise a time; `Some(0)` here
+        // would tell the client to retry at once.
+        let retry_after = if machine.attempts == 0 && !credit_denied.is_empty() {
+            credit_denied
+                .iter()
+                .filter_map(|ledger| ledger.retry_at())
+                .min()
+                .map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default())
+        } else {
+            earliest.map(|ready| ready.saturating_duration_since(Instant::now()))
+        };
         trace.candidate_retry_after = retry_after;
         Err(GatewayError::AllCandidatesExhausted {
             attempts: machine.attempts as _,

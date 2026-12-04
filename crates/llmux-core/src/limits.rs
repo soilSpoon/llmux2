@@ -192,6 +192,19 @@ impl CreditLedger {
         }
     }
 
+    /// The trusted input this ledger was built from. Two ledgers share a
+    /// reservation history only when this matches.
+    pub fn pool(&self) -> &CreditPool {
+        &self.pool
+    }
+
+    /// When the pool's remaining budget can next admit a reservation, from
+    /// the input alone: at `reset_at`, or never when the input carries no
+    /// reset. A spent pool has no earlier honest instant.
+    pub fn retry_at(&self) -> Option<SystemTime> {
+        self.pool.reset_at
+    }
+
     pub fn admit<T>(
         &self,
         admit: impl FnOnce() -> Result<T, AdmissionDenial>,

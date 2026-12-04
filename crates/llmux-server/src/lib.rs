@@ -83,6 +83,9 @@ struct AppState {
     config_path: Option<std::path::PathBuf>,
     reload_lock: tokio::sync::Mutex<()>,
     catalog: Arc<catalog::Catalog>,
+    /// Credit reservations that outlive executor rebuilds, so a reload with
+    /// unchanged credit input cannot hand back a spent budget.
+    credit_ledgers: Arc<llmux_core::CreditLedgers>,
     /// Wakes the budget-guard poller after a reload so changed guards apply now.
     budget_wake: Arc<tokio::sync::Notify>,
 }
@@ -190,7 +193,9 @@ async fn app_with_state(
         &config.server.request_body_spool_dir,
         config.server.request_body_spool_budget_bytes,
     )?;
-    let (config, executor, guard_auth) = build(config, devin, catalog.live()).await?;
+    let credit_ledgers = Arc::new(llmux_core::CreditLedgers::new());
+    let (config, executor, guard_auth) =
+        build(config, devin, catalog.live(), &credit_ledgers).await?;
     let dashboard = config
         .server
         .dashboard_key
@@ -207,6 +212,7 @@ async fn app_with_state(
         config_path,
         reload_lock: tokio::sync::Mutex::new(()),
         catalog,
+        credit_ledgers,
         budget_wake: Arc::default(),
     });
     let mut router = Router::new()
@@ -231,6 +237,7 @@ async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
     live: Arc<LiveModels>,
+    credit_ledgers: &llmux_core::CreditLedgers,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
     let mut sources = static_sources(&mut config)?;
@@ -325,7 +332,13 @@ async fn build(
         })
         .collect();
     let config = Arc::new(config);
-    let mut executor = Executor::new(config.clone(), &registry, &sources, request_log)?;
+    let mut executor = Executor::with_credit_ledgers(
+        config.clone(),
+        &registry,
+        &sources,
+        request_log,
+        Some(credit_ledgers),
+    )?;
     executor.set_devin_catalog(live);
     Ok((config, executor, guard_auth))
 }

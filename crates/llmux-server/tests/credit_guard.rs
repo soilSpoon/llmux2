@@ -290,3 +290,173 @@ async fn upstream_502_and_503_use_existing_failover_not_endless_retry() {
         );
     }
 }
+
+/// Two legs on one credential bound to two different pools, plus a probe
+/// model bound only to the second pool. The config lives in a file so
+/// `/admin/reload` can rebuild the gateway from it.
+async fn start_file(
+    state: Arc<Upstream>,
+    budget_coding: u64,
+) -> (tempfile::TempDir, TestServer, TestServer) {
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(state),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let dir_path = dir.path().display();
+    std::fs::write(dir.path().join("owner"), "owner-key").unwrap();
+    std::fs::write(dir.path().join("admin"), "admin-key").unwrap();
+    std::fs::write(dir.path().join("opendesign"), "synthetic-opendesign-key").unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+client_keys = ["file:{dir_path}/owner"]
+dashboard_key = "file:{dir_path}/admin"
+
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{dir_path}/opendesign"
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+budget_micros = {budget_coding}
+reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[credit_pools]]
+name = "top"
+reserve_micros_per_request = 1000
+budget_micros = 10000
+reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "{MODEL}"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "{url}/v1"
+upstream_model = "{MODEL}"
+shared_quota = "coding"
+priority = 0
+
+[[models.deployments]]
+id = "sonnet-top"
+credential = "opendesign"
+base_url = "{url}/v1"
+upstream_model = "{MODEL}"
+shared_quota = "top"
+priority = 1
+
+[[models]]
+name = "top-probe"
+[[models.deployments]]
+id = "top-probe-leg"
+credential = "opendesign"
+base_url = "{url}/v1"
+upstream_model = "opendesign-top-probe"
+shared_quota = "top"
+priority = 0
+"#,
+            url = remote.url()
+        ),
+    )
+    .unwrap();
+    let router = llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path))
+        .await
+        .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    (dir, remote, gateway)
+}
+
+async fn admin_reload(gateway: &str) -> StatusCode {
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Full<axum::body::Bytes>>();
+    let response = client
+        .request(
+            http::Request::post(format!("{gateway}/admin/reload"))
+                .header(http::header::AUTHORIZATION, "Bearer admin-key")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(http_body_util::Full::new(axum::body::Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let _ = http_body_util::BodyExt::collect(response.into_body()).await;
+    status
+}
+
+async fn chat_with_retry_after(gateway: &str, model: &str) -> (StatusCode, Option<String>) {
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Full<axum::body::Bytes>>();
+    let response = client
+        .request(
+            http::Request::post(format!("{gateway}/v1/chat/completions"))
+                .header(http::header::AUTHORIZATION, "Bearer owner-key")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(http_body_util::Full::new(axum::body::Bytes::from(
+                    json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let _ = http_body_util::BodyExt::collect(response.into_body()).await;
+    (status, retry_after)
+}
+
+/// A reload with unchanged credit input must not hand back an exhausted
+/// budget: reservations outlive the executor that made them.
+#[tokio::test]
+async fn unchanged_reload_keeps_spent_credit_reservations() {
+    let state = Arc::new(Upstream::default());
+    let (_dir, _remote, gateway) = start_file(state.clone(), 2_000).await;
+    let gateway = gateway.url();
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::OK);
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::OK);
+    assert_eq!(
+        chat(&gateway, MODEL).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "coding is spent; the top pool must not be spent as a fallback"
+    );
+    assert_eq!(state.hits.load(Ordering::Relaxed), 2);
+    assert_eq!(admin_reload(&gateway).await, StatusCode::OK);
+    assert_eq!(
+        chat(&gateway, MODEL).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "an unchanged reload must not refill the spent coding budget"
+    );
+    assert_eq!(state.hits.load(Ordering::Relaxed), 2);
+}
+
+/// When only credit denial keeps every candidate out, the response must not
+/// tell the client to retry immediately.
+#[tokio::test]
+async fn credit_denied_response_omits_zero_retry_after() {
+    let state = Arc::new(Upstream::default());
+    let pools = [pool("coding", Some(1_000), None, Some(FUTURE))];
+    let (_dir, _remote, gateway) = start(state.clone(), &pools, &[(0, "coding")], false).await;
+    let (status, retry_after) = chat_with_retry_after(&gateway.url(), MODEL).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        retry_after.is_none(),
+        "a credit denial must not send Retry-After: {retry_after:?}"
+    );
+    assert_eq!(state.hits.load(Ordering::Relaxed), 0);
+}
