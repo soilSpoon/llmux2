@@ -1138,7 +1138,7 @@ impl Executor {
             // The ledger's reason record is only for legs it meters; other
             // legs carry the park without one.
             if let Some(meter) = self.ledger_index[idx] {
-                self.ledgers[meter].set_reason(dep.id.as_ref(), reason, now);
+                self.ledgers[meter].set_reason(dep.id.as_ref(), reason);
             }
             parked += 1;
         }

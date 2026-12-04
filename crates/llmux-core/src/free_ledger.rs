@@ -61,9 +61,10 @@ pub struct Ledger {
     /// The ledger park reason in force for each covered leg, by index into
     /// `covered`: the slot alone says "parked", this says why.
     reasons: Mutex<Vec<Option<ParkReason>>>,
-    /// When each covered leg's park was set, by index into `covered`. Only
-    /// this module reads it; the state file does not carry it.
-    parked_at: Mutex<Vec<Option<SystemTime>>>,
+    /// The start of the window in which each covered leg's park was set, as
+    /// epoch seconds, by index into `covered`. Only this module reads it;
+    /// the state file does not carry it.
+    parked_window: Mutex<Vec<Option<u64>>>,
 }
 
 /// A leg's park slot: epoch nanos of the park's end, 0 for none.
@@ -106,8 +107,16 @@ impl Ledger {
             window_start_known,
             covered: Mutex::new(Vec::new()),
             reasons: Mutex::new(Vec::new()),
-            parked_at: Mutex::new(Vec::new()),
+            parked_window: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The start of the current window, as epoch seconds.
+    fn window_started(&self) -> u64 {
+        *self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 
     /// Register `slot` as the park slot of leg `id`, metered by this ledger.
@@ -120,7 +129,7 @@ impl Ledger {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .push(None);
-        self.parked_at
+        self.parked_window
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .push(None);
@@ -151,44 +160,53 @@ impl Ledger {
     }
 
     /// Park every covered leg until `until` (or until a recovery signal when
-    /// `None`) with `reason`, as set at `now`. A park already set for longer
-    /// is kept, with its own reason and its own setting time: a shorter park
-    /// arriving later changes nothing.
+    /// `None`) with `reason`, for the window that starts at `window_started`
+    /// (epoch seconds). A park already set for longer is kept, with its own
+    /// reason and its own window: a shorter park arriving later changes
+    /// nothing. Callers that hold the window lock pass the value they read;
+    /// this method does not take it.
     pub fn park_all(
         &self,
         reason: ParkReason,
         until: Option<SystemTime>,
-        now: SystemTime,
+        window_started: u64,
     ) -> usize {
         let until = epoch_nanos(llmux_types::park_until(until));
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
-        let mut parked_at = self.parked_at.lock().unwrap_or_else(|err| err.into_inner());
-        for (((slot, _), stored), set_at) in covered
+        let mut parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for (((slot, _), stored), set_in) in covered
             .iter()
             .zip(reasons.iter_mut())
-            .zip(parked_at.iter_mut())
+            .zip(parked_window.iter_mut())
         {
             // `fetch_max` returns the previous value; equal means it was
             // already parked until then (or longer, which it keeps).
             if slot.fetch_max(until, Ordering::Relaxed) <= until {
                 *stored = Some(reason);
-                *set_at = Some(now);
+                *set_in = Some(window_started);
             }
         }
         covered.len()
     }
 
-    /// Record `reason` as the park in force on the metered leg `id`, set at
-    /// `now` through the leg's own slot (a 402 park). No-op for a leg this
-    /// ledger does not meter.
-    pub fn set_reason(&self, id: &str, reason: ParkReason, now: SystemTime) {
+    /// Record `reason` as the park in force on the metered leg `id`, set
+    /// through the leg's own slot (a 402 park) in the current window. No-op
+    /// for a leg this ledger does not meter.
+    pub fn set_reason(&self, id: &str, reason: ParkReason) {
+        let window_started = self.window_started();
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
-        let mut parked_at = self.parked_at.lock().unwrap_or_else(|err| err.into_inner());
+        let mut parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         if let Some(position) = covered.iter().position(|(_, other)| other == id) {
             reasons[position] = Some(reason);
-            parked_at[position] = Some(now);
+            parked_window[position] = Some(window_started);
         }
     }
 
@@ -199,14 +217,15 @@ impl Ledger {
     /// `Arc` to this ledger.
     pub fn charge_and_park(&self, amount: u64, now: SystemTime) -> bool {
         // Taken under the same lock as `tick`, so a reset's "usage starts
-        // over" and a charge that reaches the line are ordered: the park a
-        // charge sets is either before the reset's release, when it is the
-        // old window's and goes with its usage, or after it, when it is the
-        // new window's and stays.
-        let _window = self
+        // over" and a charge that reaches the line are ordered. The park a
+        // charge sets is recorded against the window that is current when
+        // it is set: the old one before the tick moves it, the new one after.
+        // Held for the whole call, through the park below.
+        let window = self
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        let window_started = *window;
         if !matches!(self.charge(self.unit, amount), Charge::Charged) {
             return false;
         }
@@ -221,7 +240,7 @@ impl Ledger {
             .reset
             .next_reset(now)
             .or_else(|| now.checked_add(self.recheck));
-        self.park_all(ParkReason::Quota90, until, now);
+        self.park_all(ParkReason::Quota90, until, window_started);
         true
     }
 
@@ -238,38 +257,41 @@ impl Ledger {
     ///   parks until the next reset; one without parks for one re-check
     ///   interval.
     pub fn reseed_park(&self, now: SystemTime) {
-        let window_started = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(
-                *self
-                    .window_start
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner()),
-            );
+        let window = self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let window_started = *window;
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(window_started);
         let Some(reset) = self.reset.next_reset(if self.window_start_known {
-            window_started
+            started
         } else {
             now
         }) else {
-            // No reset to wait for: one re-check interval, set now.
-            self.park_all(ParkReason::Quota90, now.checked_add(self.recheck), now);
+            // No reset to wait for: one re-check interval.
+            self.park_all(
+                ParkReason::Quota90,
+                now.checked_add(self.recheck),
+                window_started,
+            );
             return;
         };
-        // `(until, set_at)`. `set_at` is when the park was set, which the
-        // tick reads to tell a park of the window that is over from one of
-        // the new window.
-        let (until, set_at) = if !self.window_start_known {
+        // A park re-seeded at startup is set for the window the file's
+        // `used` belongs to, so it is recorded against that window's start
+        // (`window_started`, what the file says). When that window is over
+        // the park lasts one re-check interval and the first tick, finding
+        // the window's reset passed, releases it.
+        let until = if !self.window_start_known {
             // A window that may still be open: hold the cap until the reset.
-            (Some(reset), now)
+            Some(reset)
         } else if reset > now {
             // The reset that ends the window is still ahead.
-            (Some(reset), now)
+            Some(reset)
         } else {
-            // A window that is known to be over cannot be waited for. The
-            // park is for that window's usage, so it is recorded as set
-            // when that window started, and the first tick releases it.
-            (now.checked_add(self.recheck), window_started)
+            // A window that is known to be over cannot be waited for.
+            now.checked_add(self.recheck)
         };
-        self.park_all(ParkReason::Quota90, until, set_at);
+        self.park_all(ParkReason::Quota90, until, window_started);
     }
 
     pub fn used(&self) -> u64 {
@@ -298,8 +320,9 @@ impl Ledger {
         if reset > now {
             return false;
         }
-        // Parks set before this instant belong to the window that is over.
-        let was_started = started;
+        // Parks set for the window that starts at `started` are parks of
+        // the window that is over once this tick moves the start.
+        let was_started = *start;
         // The newest reset at or before `now` is the window's start.
         let mut begin = reset;
         while let Some(next) = self.reset.next_reset(begin) {
@@ -317,27 +340,45 @@ impl Ledger {
     }
 
     /// Clear the park of every covered leg that was set for a window
-    /// that is over. `window_started` is the start of the window the tick
-    /// ends. A park goes when its end is at or before `reset`, whatever its
-    /// reason, or when it is a `quota_90` park set no later than the start
-    /// of the new window: it existed for usage the tick has just zeroed.
-    /// A `quota_90` park set after that start, by a request that completed
-    /// after the reset and before this tick, is kept: it stands on that
-    /// request. A 402 park set for later is kept, with its reason.
-    fn release_parks_passed(&self, reset: SystemTime, window_started: SystemTime) {
+    /// that is over. `reset` is the instant the new window begins at and
+    /// `window_started` the start, as epoch seconds, of the window the tick
+    /// ends. For each park:
+    ///
+    /// 1. Its end is at or before `reset`: it is released, whatever its
+    ///    reason.
+    /// 2. Its end is after `reset` and its reason is `quota_90`: it is
+    ///    released when it was set for the window that is over (the
+    ///    restart re-seed for a window whose reset has passed, which parks
+    ///    for one re-check interval); a `quota_90` park set for the new
+    ///    window, by a request that completed after the reset and before
+    ///    this tick, is kept.
+    /// 3. Any other park that ends after `reset` is kept, with its reason.
+    ///
+    /// The window a park was set in is `parked_window`; it is compared
+    /// with the start of the window the tick ends, so a park set in that
+    /// window or earlier is a park of a window that is over.
+    fn release_parks_passed(&self, reset: SystemTime, window_started: u64) {
         let line = epoch_nanos(reset);
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
-        let parked_at = self.parked_at.lock().unwrap_or_else(|err| err.into_inner());
-        for (((slot, _), stored), set_at) in
-            covered.iter().zip(reasons.iter_mut()).zip(parked_at.iter())
+        let parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for (((slot, _), stored), set_in) in covered
+            .iter()
+            .zip(reasons.iter_mut())
+            .zip(parked_window.iter())
         {
             let until = slot.load(Ordering::Relaxed);
             if until == 0 {
                 continue;
             }
-            let old_window = set_at.is_none_or(|set| set <= window_started);
-            if until <= line || (*stored == Some(ParkReason::Quota90) && old_window) {
+            // 1. Ended at or before the reset. 2. A 90% park of a window
+            // that is over, even when its end is later. 3. Everything else
+            // is kept.
+            let past_window = set_in.is_none_or(|start| *start <= window_started);
+            if until <= line || (*stored == Some(ParkReason::Quota90) && past_window) {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
             }
@@ -653,6 +694,80 @@ mod tests {
     }
 
     #[test]
+    fn a_park_set_after_a_tick_survives_the_next_tick_in_the_same_window() {
+        // After the first tick the window is new and empty. A charge that
+        // reaches the line in it parks until tomorrow's reset; a later tick
+        // in the same window must leave that park, its reason and the usage
+        // it stands on alone.
+        let started = dec(0) - Duration::from_secs(3600);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            dec(1),
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(dec(1));
+        assert!(tokens.tick(dec(24) + Duration::from_secs(3600)));
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        // In the new window, a charge takes usage past the line.
+        assert!(tokens.charge_and_park(95, dec(25)));
+        let until = epoch_nanos(dec(48));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        // A tick in the same window changes nothing.
+        assert!(!tokens.tick(dec(30)));
+        assert!(!tokens.tick(dec(47)));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", dec(30)), Some(ParkReason::Quota90));
+        assert_eq!(tokens.used(), 95);
+    }
+
+    #[test]
+    fn a_reseeded_park_for_an_over_window_is_recorded_in_that_window() {
+        // The file's window is over: the re-seeded park lasts one re-check
+        // interval, and it is recorded against the window the file names,
+        // so the first tick (which moves the start to the reset that passed)
+        // releases it.
+        let started = dec(0) - Duration::from_secs(25 * 3600);
+        let now = dec(25);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        // Parked for a re-check interval, past the reset that has passed.
+        let recheck = epoch_nanos(now + RECHECK);
+        assert_eq!(slot.load(Ordering::Relaxed), recheck);
+        // Before any tick the legs read as parked: the instant is ahead.
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
+        assert!(tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            tokens.reason_on("dep0", now + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
     fn several_missed_resets_collapse_into_one_new_window() {
         let tokens = Ledger::at(
             "t",
@@ -694,12 +809,12 @@ mod tests {
         assert_eq!(tokens.reason_on("dep0", dec(25)), None);
         // A later 402 park that would end sooner never shortens the park
         // already set, and does not relabel it.
-        tokens.park_all(ParkReason::Balance402, Some(dec(20)), dec(10));
+        tokens.park_all(ParkReason::Balance402, Some(dec(20)), 0);
         assert_eq!(a.load(Ordering::Relaxed), until);
         assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
         // A park that ends later replaces it, with its reason.
         let far = dec(30);
-        tokens.park_all(ParkReason::Balance402, Some(far), dec(10));
+        tokens.park_all(ParkReason::Balance402, Some(far), 0);
         assert_eq!(a.load(Ordering::Relaxed), epoch_nanos(far));
         assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Balance402));
     }
