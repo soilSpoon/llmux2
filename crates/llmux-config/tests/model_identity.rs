@@ -1015,3 +1015,99 @@ supply_deployments = ["packet-1017-free"]
         ["packet-1017-free"]
     );
 }
+
+fn parse_variant_upgrade(
+    request: &str,
+    supply: &str,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "variant-supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://variant.example/v1"
+upstream_model = "{supply}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+// 2026-12-04 user decision ("속도+추론 변형 모두 허용"): speed and reasoning
+// variants of the same numeric version and date snapshot may serve each
+// other through an explicit `[[model_upgrades]]` pair.
+#[test]
+fn variant_substitution_within_one_version_and_snapshot_is_allowed() {
+    for (request, supply) in [
+        ("acme-4.1-fast", "acme-4.1"),
+        ("acme-4.1-ultrafast", "acme-4.1"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-v4.1-flash-1017",
+        ),
+        ("deepseek-v4.1-flash-fast", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash-ultrafast", "deepseek-v4.1-flash"),
+        ("acme-4.1-low", "acme-4.1-high"),
+        ("acme-4.1-high", "acme-4.1-low"),
+        ("acme-4.1-thinking", "acme-4.1"),
+        (
+            "deepseek-v4.1-flash-1017-thinking",
+            "deepseek-v4.1-flash-1017",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017-ultrafast",
+        ),
+        (
+            "deepseek-v4.1-flash-1017-ultrafast",
+            "deepseek-v4.1-flash-1017-fast",
+        ),
+    ] {
+        assert!(
+            parse_variant_upgrade(request, supply).is_ok(),
+            "{request} -> {supply} must be accepted: {:?}",
+            parse_variant_upgrade(request, supply).err()
+        );
+    }
+}
+
+#[test]
+fn variant_substitution_still_rejects_other_versions_snapshots_families_and_tiers() {
+    for (request, supply) in [
+        ("acme-4.1-fast", "acme-4.2"),
+        ("acme-4.1-fast", "acme-4.2-fast"),
+        ("acme-4.1-fast", "acme-4.1"),
+        ("acme-4.1-fast", "other-4.1-fast"),
+        ("acme-4.1-fast", "other-4.1"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1028"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1028-fast",
+        ),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-0731"),
+        ("deepseek-v4.1-flash-1017-fast", "qwen-v4.1-flash-1017"),
+        ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-pro-1017"),
+        ("claude-sonnet-4.5-fast", "claude-opus-4.5"),
+        ("claude-sonnet-4.5-fast", "claude-haiku-4-5"),
+        ("acme-4.1-low", "acme-4.2-high"),
+        ("acme-4.1-thinking", "other-4.1"),
+    ] {
+        let error = parse_variant_upgrade(request, supply)
+            .err()
+            .unwrap_or_else(|| panic!("{request} -> {supply} must be rejected"));
+        assert!(
+            error.to_string().contains("model upgrade"),
+            "{request} -> {supply}: {error}"
+        );
+    }
+}
