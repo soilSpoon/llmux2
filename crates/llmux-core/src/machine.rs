@@ -100,7 +100,13 @@ pub(crate) struct State {
     pub phase: Phase,
     pub attempts: u32,
     pub max_attempts: u32,
-    pub refreshed: bool,
+    /// One credential refresh per candidate: a dead key is re-read once.
+    pub credential_refreshed: bool,
+    /// One version-tracker refresh per candidate: a refused lane value is
+    /// re-read once. The two are budgeted separately so a credential refresh
+    /// already spent on the build cannot silence a later version refusal, nor
+    /// the reverse.
+    pub version_refreshed: bool,
     /// The refresh came from a build-time auth failure: a successful refresh
     /// rebuilds before re-admission so a credential that stays dead is never
     /// charged a second admission.
@@ -117,7 +123,8 @@ impl State {
             phase: Phase::Select,
             attempts: 0,
             max_attempts,
-            refreshed: false,
+            credential_refreshed: false,
+            version_refreshed: false,
             refresh_for_build: false,
             refresh_for_version: false,
         }
@@ -126,7 +133,8 @@ impl State {
     /// Starts a new deployment candidate.
     pub fn select(&mut self) {
         self.phase = Phase::Select;
-        self.refreshed = false;
+        self.credential_refreshed = false;
+        self.version_refreshed = false;
         self.refresh_for_build = false;
         self.refresh_for_version = false;
     }
@@ -170,8 +178,8 @@ impl State {
                 E::Built(Built::Unsupported) => Effect::Incompatible,
                 // No usable credential material: one refresh may recover it
                 // before the candidate is given up.
-                E::Built(Built::Auth) if !self.refreshed => {
-                    self.refreshed = true;
+                E::Built(Built::Auth) if !self.credential_refreshed => {
+                    self.credential_refreshed = true;
                     self.refresh_for_build = true;
                     self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
@@ -207,8 +215,8 @@ impl State {
             },
             P::Send => match event {
                 E::Result(Outcome::Success) => self.go(P::Done, Effect::Respond),
-                E::Result(Outcome::StaleClientVersion) if !self.refreshed => {
-                    self.refreshed = true;
+                E::Result(Outcome::StaleClientVersion) if !self.version_refreshed => {
+                    self.version_refreshed = true;
                     self.refresh_for_build = false;
                     self.refresh_for_version = true;
                     self.go(P::Refresh, Effect::Refresh)
@@ -217,8 +225,10 @@ impl State {
                     outcome: Outcome::NotProvisioned,
                     stop_groups: false,
                 },
-                E::Result(Outcome::Refreshable { can_refresh: true }) if !self.refreshed => {
-                    self.refreshed = true;
+                E::Result(Outcome::Refreshable { can_refresh: true })
+                    if !self.credential_refreshed =>
+                {
+                    self.credential_refreshed = true;
                     self.refresh_for_build = false;
                     self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
@@ -251,8 +261,13 @@ impl State {
             P::Refresh => match event {
                 // A build-time refresh rebuilds first: the gate re-admits the
                 // deployment against the current quota report only once the
-                // refreshed credential can actually build a request.
-                E::Refreshed(true) if self.refresh_for_build => self.go(P::Build, Effect::Build),
+                // refreshed credential can actually build a request. A
+                // version refresh rebuilds for the same reason and one more:
+                // the tracked value is stamped into the request at build, so
+                // a retry without a rebuild sends the refused header again.
+                E::Refreshed(true) if self.refresh_for_build || self.refresh_for_version => {
+                    self.go(P::Build, Effect::Build)
+                }
                 E::Refreshed(true) => self.go(P::Admit, Effect::Admit),
                 E::Refreshed(false) => Effect::Apply {
                     // A version tracker that cannot be re-read says nothing about
@@ -299,7 +314,8 @@ mod tests {
             phase,
             attempts,
             max_attempts: 3,
-            refreshed,
+            credential_refreshed: refreshed,
+            version_refreshed: refreshed,
             refresh_for_build: false,
             refresh_for_version: false,
         }
@@ -527,6 +543,55 @@ mod tests {
                 E::Refreshed(false),
                 F::Apply {
                     outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
+                P::Refresh,
+                1,
+            ),
+            // The two refresh budgets are separate: a credential refresh
+            // already spent does not silence a later version refusal ...
+            (
+                State {
+                    credential_refreshed: true,
+                    ..at(P::Send, 1, false)
+                },
+                E::Result(Outcome::StaleClientVersion),
+                F::Refresh,
+                P::Refresh,
+                1,
+            ),
+            // ... and a version refresh already spent does not silence a
+            // later refreshable credential error.
+            (
+                State {
+                    version_refreshed: true,
+                    ..at(P::Send, 1, false)
+                },
+                E::Result(Outcome::Refreshable { can_refresh: true }),
+                F::Refresh,
+                P::Refresh,
+                1,
+            ),
+            // A refreshed version value reaches upstream only through a
+            // rebuilt request.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
+                1,
+            ),
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(false),
+                F::Apply {
+                    outcome: Outcome::NotProvisioned,
                     stop_groups: false,
                 },
                 P::Refresh,
