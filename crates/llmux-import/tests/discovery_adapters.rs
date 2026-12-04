@@ -1144,3 +1144,98 @@ async fn scan_cli_with_a_missing_leg_state_file_warns_and_scans_on() {
     assert!(hy3.contains("verdict=free"), "{hy3}");
     assert!(hy3.contains("no-402-evidence"), "{hy3}");
 }
+
+fn leg_state_with_parked_until(parked_until: &str) -> String {
+    format!(
+        "[[leg]]\nid = \"tencent/hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\nparked_until = {parked_until}\nobserved_at = 2026-12-05T00:00:00Z\n"
+    )
+}
+
+#[test]
+fn a_balance_402_row_whose_park_has_expired_is_not_evidence() {
+    let past = "2020-01-01T00:00:00Z";
+    let answers = balance_answers(&leg_state_with_parked_until(past));
+    assert!(
+        answers.is_empty(),
+        "a park whose parked_until has passed is over: {answers:?}"
+    );
+    let applied = discovery::with_balance_402(rows("cantrust"), &answers);
+    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
+}
+
+#[test]
+fn a_balance_402_row_with_a_future_or_open_ended_park_is_evidence() {
+    let future = "2999-01-01T00:00:00Z";
+    let answers = balance_answers(&leg_state_with_parked_until(future));
+    assert_eq!(answers.len(), 1);
+    let open = "[[leg]]\nid = \"tencent/hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\nobserved_at = 2026-12-05T00:00:00Z\n";
+    assert_eq!(balance_answers(open).len(), 1);
+}
+
+#[test]
+fn a_free_row_demoted_by_balance_evidence_is_no_adoption_candidate() {
+    // `tencent/hy3` is free and not configured: an adoption candidate until
+    // its own 402 answer turns it billed. A billed row is never a candidate.
+    let before = discovery::with_adoption_state(rows("cantrust"), &[]);
+    assert!(row(&before, "tencent/hy3").adoption_candidate);
+    let applied = discovery::with_balance_402(before, &[cantrust_402("tencent/hy3")]);
+    let hy3 = row(&applied, "tencent/hy3");
+    assert_eq!(hy3.verdict, CatalogVerdict::Billed);
+    assert!(
+        !hy3.adoption_candidate,
+        "a billed row must not stay an adoption candidate"
+    );
+}
+
+#[test]
+fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
+    use llmux_testkit::TestServer;
+    let body = catalog("cantrust");
+    let router = axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // Park rows are keyed by deployment id; this one is not a catalog id.
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(
+        &leg_state,
+        "[[leg]]\nid = \"cantrust-hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\nobserved_at = 2026-12-05T00:00:00Z\n",
+    )
+    .unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .args(["--scan-free", "cantrust"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state);
+    let out = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("balance_402 row cantrust-hy3 matches no catalog model id"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("park rows are keyed by deployment id"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=free"), "{hy3}");
+}
