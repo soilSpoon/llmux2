@@ -298,6 +298,7 @@ fn scan_free_candidates(
     for row in &rows {
         let verdict = row
             .verdict
+            .as_ref()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
         // A 402 parks the leg; name which kind so the operator can tell a
