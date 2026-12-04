@@ -1788,6 +1788,14 @@ impl Executor {
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
+            // A leg kept out by another pool's credit denial on the same
+            // account scope cannot serve this request; its own unused credit
+            // is not a recovery instant.
+            .filter(|idx| {
+                let dep = &self.cfg.deployments[index(*idx)];
+                let binding = &self.bindings[index(*idx)];
+                !(binding.credit.is_some() && credit_blocked.contains(&Self::credit_scope(dep)))
+            })
             .map(|idx| {
                 (
                     &self.cfg.deployments[index(idx)],

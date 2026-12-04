@@ -759,6 +759,7 @@ impl RawConfig {
             server,
             credentials,
             shared_quotas: raw_shared_quotas,
+            credit_pools: raw_credit_pools,
             models,
             ..
         } = self;
@@ -820,6 +821,13 @@ impl RawConfig {
             .into_iter()
             .map(|group| (Arc::from(group.name.as_str()), group.quota))
             .collect();
+        // A credit pool binds through the same `shared_quota` field, so the
+        // inventory accepts its names too; its windows are not request-limit
+        // windows and are not exported.
+        let credit_pool_names: HashSet<Arc<str>> = raw_credit_pools
+            .into_iter()
+            .map(|pool| Arc::from(pool.name.as_str()))
+            .collect();
         let mut inventory_models = Vec::new();
         for model in models {
             let mut inventory_deployments = Vec::new();
@@ -849,11 +857,9 @@ impl RawConfig {
                     .ok_or_else(|| invalid("deployment requires base_url"))
                     .and_then(upstream_uri)?
                     .to_string();
-                if deployment
-                    .shared_quota
-                    .as_deref()
-                    .is_some_and(|name| !shared_quotas.contains_key(name))
-                {
+                if deployment.shared_quota.as_deref().is_some_and(|name| {
+                    !shared_quotas.contains_key(name) && !credit_pool_names.contains(name)
+                }) {
                     return Err(invalid("deployment references an unknown shared_quota"));
                 }
                 let expires_at = deployment
@@ -2280,6 +2286,65 @@ fn resolve_reference(reference: &str) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inventory_accepts_credit_pool_bindings_like_the_runtime_loader() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let input = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+budget_micros = 1000000
+reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "claude-sonnet-5.5"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "claude-sonnet-5.5"
+shared_quota = "coding"
+priority = 0
+"#;
+        RuntimeConfig::parse(input).expect("the runtime loader accepts credit pools");
+        ConfigInventory::parse(input)
+            .expect("the inventory must accept a config the runtime loader accepts");
+    }
+
+    #[test]
+    fn inventory_still_rejects_an_unknown_shared_quota_name() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let input = r#"
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "synthetic-opendesign-key"
+
+[[models]]
+name = "claude-sonnet-5.5"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "claude-sonnet-5.5"
+shared_quota = "nowhere"
+priority = 0
+"#;
+        assert!(ConfigInventory::parse(input).is_err());
+    }
     #[test]
     fn structural_free_leg_ignores_billed_fallback_disabled_and_expired_legs() {
         static INIT: std::sync::Once = std::sync::Once::new();

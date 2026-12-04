@@ -530,3 +530,27 @@ async fn credit_denial_keeps_the_soonest_sibling_recovery_in_retry_after() {
         "Retry-After must follow the sibling's recovery, got {retry_after:?}"
     );
 }
+
+/// A second pool on the same account is kept out by the first pool's denial
+/// (`credit_pool_isolated`). Its unused credit is not a recovery instant, so
+/// the hint names the spent pool's reset rather than promising `0`.
+#[tokio::test]
+async fn isolated_pool_credit_is_not_reported_as_immediate_recovery() {
+    let state = Arc::new(Upstream::default());
+    let pools = [valid("coding", 1_000), valid("top", 1_000)];
+    let (_dir, _remote, gateway) =
+        start(state.clone(), &pools, &[(0, "coding"), (1, "top")], false).await;
+    let gateway = gateway.url();
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::OK);
+    let (status, retry_after) = chat_with_retry_after(&gateway, MODEL).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(state.hits.load(Ordering::Relaxed), 1);
+    let seconds: u64 = retry_after
+        .as_deref()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX);
+    assert!(
+        seconds > 3_600,
+        "Retry-After must name the spent pool's reset, got {retry_after:?}"
+    );
+}
