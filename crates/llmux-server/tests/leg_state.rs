@@ -441,21 +441,22 @@ async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park(
 }
 
 #[tokio::test]
-async fn a_spent_balance_402_never_creates_a_leg_state_file_at_the_default_path() {
+async fn a_spent_balance_402_keeps_the_rows_already_in_the_leg_state_file() {
     env();
     let (a, calls) = spent_balance_upstream().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux.toml");
-    // No `server.leg_state_path`: the resolved path is the default, next to
-    // the config, and nothing is there.
-    let text = cantrust_config(&a.url(), &dir.path().join("unused.toml"))
-        .lines()
-        .filter(|line| !line.contains("leg_state_path"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(!text.contains("leg_state_path"));
-    std::fs::write(&path, text).unwrap();
-    let default = dir.path().join("llmux-leg-state.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    // An operator's row for another leg, and an active row for the leg
+    // about to answer 402: both are the file's before the request.
+    std::fs::write(
+        &state_path,
+        format!(
+            "[[leg]]\nid = \"other\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = 2026-12-04T00:00:00Z\n\n[[leg]]\nid = \"cantrust-tencent-hy3\"\nstate = \"active\"\n{OBSERVED}\n"
+        ),
+    )
+    .unwrap();
     let router =
         llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
             .await
@@ -472,11 +473,93 @@ async fn a_spent_balance_402_never_creates_a_leg_state_file_at_the_default_path(
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // The request is cooled in memory as before; the gateway does not
-    // create the file, so a deployment without one is unchanged by this
-    // feature until an operator adds the file or the setting.
-    assert!(
-        !default.exists(),
-        "the gateway never creates the leg state file"
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    // The other row is untouched; the leg's own row is replaced, not
+    // duplicated: same id means update.
+    assert_eq!(state.leg.len(), 2, "one row per id");
+    assert_eq!(
+        state.leg("other").unwrap().reason,
+        Some(llmux_types::ParkReason::Gone)
     );
+    let row = state.leg("cantrust-tencent-hy3").unwrap();
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_leaves_a_broken_leg_state_file_as_it_was() {
+    env();
+    let (a, _) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    std::fs::write(&state_path, "").unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    // The file breaks after startup (an operator's half-finished edit): a
+    // broken file refuses reload, and the writer must not repair it by
+    // writing over it either.
+    let broken = "[[leg]]\nid = 1\n";
+    std::fs::write(&state_path, broken).unwrap();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    // The request keeps its answer: the writer is never fatal to it.
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), broken);
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_with_no_leg_state_file_creates_it_at_the_default_path() {
+    env();
+    let (a, calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    // No `server.leg_state_path`: the resolved path is the default, next to
+    // the config, and nothing is there before the request.
+    let text = cantrust_config(&a.url(), &dir.path().join("unused.toml"))
+        .lines()
+        .filter(|line| !line.contains("leg_state_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("leg_state_path"));
+    std::fs::write(&path, text).unwrap();
+    let default = dir.path().join("llmux-leg-state.toml");
+    assert!(!default.exists());
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Production has no file today: the first spent-balance 402 creates it,
+    // so rows start appearing without an operator step.
+    let state = llmux_types::LegStateFile::load(&default).expect("the file is created");
+    let row = state
+        .leg("cantrust-tencent-hy3")
+        .expect("a park row keyed by the deployment id");
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
 }

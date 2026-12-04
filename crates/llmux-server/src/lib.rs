@@ -198,6 +198,14 @@ async fn app_with_state(
     )?;
     let credit_ledgers = Arc::new(llmux_core::CreditLedgers::new());
     let leg_state_path = leg_state_path(&config, config_path.as_deref());
+    // The gateway writes a runtime park row to the file it reads when the
+    // config file's directory names it (the binary always passes its config
+    // path). Embedded uses that name no config file write only to a
+    // configured `server.leg_state_path`, never into the working directory.
+    let leg_state_write_path = config_path.as_ref().map_or_else(
+        || config.server.leg_state_path.clone(),
+        |_| Some(leg_state_path.clone()),
+    );
     let leg_state = LegStateFile::read_strict(&leg_state_path)
         .map_err(|err| format!("leg state file: {err}"))?;
     let (config, executor, guard_auth) = build(
@@ -207,6 +215,7 @@ async fn app_with_state(
         &credit_ledgers,
         leg_state,
         leg_state_path,
+        leg_state_write_path,
     )
     .await?;
     let dashboard = config
@@ -247,26 +256,11 @@ async fn app_with_state(
     Ok((router, state))
 }
 
-/// The file the gateway writes a runtime park row to: the configured
-/// `server.leg_state_path`, or the default path once that file exists. The
-/// gateway never creates the leg state file: a deployment that has no file
-/// and names no path keeps having none, so a writer that appeared in a
-/// later version changes nothing for it until an operator adds the file or
-/// the setting.
-fn leg_state_write_path(
-    config: &RuntimeConfig,
-    resolved: &std::path::Path,
-) -> Option<std::path::PathBuf> {
-    config
-        .server
-        .leg_state_path
-        .clone()
-        .or_else(|| resolved.exists().then(|| resolved.to_path_buf()))
-}
-
 /// `leg_state_path` is the resolved runtime leg state file: the one
-/// `leg_state` was read from, and, when it exists or is configured, the one
-/// the gateway writes a runtime park row to.
+/// `leg_state` was read from. `leg_state_write_path` is the file the
+/// gateway writes a runtime park row to: the same file when the build knows
+/// the config file's directory, or a configured `server.leg_state_path`.
+/// Neither has to exist yet: the first spent-balance 402 creates it.
 async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
@@ -274,6 +268,7 @@ async fn build(
     credit_ledgers: &llmux_core::CreditLedgers,
     leg_state: LegStateFile,
     leg_state_path: std::path::PathBuf,
+    leg_state_write_path: Option<std::path::PathBuf>,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
     let mut sources = static_sources(&mut config)?;
@@ -388,7 +383,7 @@ async fn build(
         Some(leg_state),
     )?;
     executor.set_devin_catalog(live);
-    if let Some(path) = leg_state_write_path(&config, &leg_state_path) {
+    if let Some(path) = leg_state_write_path {
         executor.set_leg_state_path(path);
     }
     Ok((config, executor, guard_auth))
