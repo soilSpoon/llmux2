@@ -84,11 +84,14 @@ pub struct Report {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Status {
+    #[serde(rename = "SERVING_200")]
     Serving200,
+    #[serde(rename = "ZERO_200_BLOCKED_BILLED")]
     Zero200BlockedBilled,
+    #[serde(rename = "ZERO_200_ERR")]
     Zero200Err,
+    #[serde(rename = "ZERO_200_IDLE")]
     Zero200Idle,
 }
 
