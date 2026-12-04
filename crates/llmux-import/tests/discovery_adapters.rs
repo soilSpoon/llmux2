@@ -1292,3 +1292,42 @@ async fn a_leg_state_file_without_balance_rows_still_marks_free_rows() {
         flash.evidence
     );
 }
+
+#[tokio::test]
+async fn a_catalog_billed_row_with_a_balance_402_park_row_gets_no_balance_marker() {
+    // `anthropic/claude-haiku-4.5` is billed by the catalog itself. A park
+    // row for its id does not make it "demoted by a 402": the marker and
+    // the park reason belong to free rows the 402 turned billed only.
+    let leg_state = "[[leg]]\nid = \"anthropic/claude-haiku-4.5\"\nstate = \"parked\"\nreason = \"balance_402\"\nobserved_at = 2026-12-05T00:00:00Z\n";
+    let out = scan_with_leg_state("cantrust", Some(leg_state)).await;
+    let haiku = out
+        .iter()
+        .find(|r| r.id == "anthropic/claude-haiku-4.5")
+        .unwrap();
+    assert_eq!(verdict(haiku), "billed");
+    assert_eq!(haiku.park_reason, None, "{haiku:?}");
+    assert!(
+        !haiku.evidence.contains("leg state: parked balance_402"),
+        "{}",
+        haiku.evidence
+    );
+}
+
+#[tokio::test]
+async fn a_free_row_demoted_by_a_402_answer_carries_the_marker() {
+    let out =
+        scan_with_leg_state("cantrust", Some(&leg_state_fixture("cantrust-balance-402"))).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "billed");
+    assert_eq!(hy3.park_reason, Some(discovery::ParkReason::Balance402));
+    assert!(
+        hy3.evidence.ends_with("leg state: parked balance_402"),
+        "{}",
+        hy3.evidence
+    );
+    assert!(
+        !hy3.evidence.contains("no-402-evidence"),
+        "{}",
+        hy3.evidence
+    );
+}
