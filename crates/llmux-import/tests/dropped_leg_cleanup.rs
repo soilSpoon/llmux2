@@ -87,8 +87,7 @@ deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("budget guard")
-                && warning.contains("stale-guard-leg")),
+            .any(|warning| warning.contains("budget guard") && warning.contains("stale-guard-leg")),
         "the guard cleanup is reported: {warnings:?}"
     );
 }
@@ -132,6 +131,14 @@ name = "gemini-3.8-flash"
 
 [[models]]
 name = "*"
+
+[[models.deployments]]
+id = "catch-all"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "*"
+billing = "free"
 "#;
     let (text, _) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
