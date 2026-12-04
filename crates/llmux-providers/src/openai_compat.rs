@@ -1074,8 +1074,8 @@ fn classify_error_details(
     // DeepAI Code refuses an app lane the server no longer accepts with 426
     // `lane_version_unsupported`. The key is valid and no retry of this
     // build can pass, so the leg parks until a reload names a newer lane.
-    let client_version = status.as_u16() == 426
-        || [code, kind].contains(&"lane_version_unsupported");
+    let client_version =
+        status.as_u16() == 426 || [code, kind].contains(&"lane_version_unsupported");
     // DeepAI answers 401 `not_available` when the request comes from a
     // network it does not serve (datacenter or VPN egress). That names the
     // network, not the key: the leg parks and the key keeps its other legs.
@@ -2264,16 +2264,25 @@ mod tests {
         // A model id the provider no longer lists is a dead leg, not a bad
         // request: the request moves on to its next candidate.
         assert!(matches!(
-            classify(404, r#"{"error":{"code":"model_not_found","message":"The model `kimi-k3.1-pro:free` does not exist"}}"#),
+            classify(
+                404,
+                r#"{"error":{"code":"model_not_found","message":"The model `kimi-k3.1-pro:free` does not exist"}}"#
+            ),
             UpstreamError::ModelNotFound { .. }
         ));
         assert!(matches!(
-            classify(400, r#"{"error":{"code":"model_not_found","message":"The model `reflection/beam-free` does not exist"}}"#),
+            classify(
+                400,
+                r#"{"error":{"code":"model_not_found","message":"The model `reflection/beam-free` does not exist"}}"#
+            ),
             UpstreamError::ModelNotFound { .. }
         ));
         // A buyer's own bad request stays terminal.
         assert!(matches!(
-            classify(400, r#"{"error":{"code":"invalid_parameter","message":"messages must be a list"}}"#),
+            classify(
+                400,
+                r#"{"error":{"code":"invalid_parameter","message":"messages must be a list"}}"#
+            ),
             UpstreamError::BadRequest { .. }
         ));
     }
