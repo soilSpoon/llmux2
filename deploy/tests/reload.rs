@@ -43,10 +43,6 @@ impl Home {
             .unwrap()
     }
 }
-fn _status_guard(status: &u16) -> u16 {
-    *status
-}
-
 impl Drop for Home {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -55,10 +51,7 @@ impl Drop for Home {
 
 /// A loopback gateway stub answering one `POST /admin/reload`.
 struct Gateway {
-    listener: TcpListener,
     listen: String,
-    status: u16,
-    body: String,
     requests: std::sync::mpsc::Receiver<(String, Option<String>)>,
 }
 impl Gateway {
@@ -68,7 +61,10 @@ impl Gateway {
         let (send, requests) = std::sync::mpsc::channel();
         let body = body.to_string();
         let body_len = body.len();
+        // Keep the listener alive for the test's lifetime; the thread owns
+        // the stream, so the stub never needs the status or body afterwards.
         let server = listener.try_clone().unwrap();
+        std::mem::forget(listener);
         thread::spawn(move || {
             if let Ok((stream, _)) = server.accept() {
                 let mut reader = BufReader::new(stream);
@@ -96,13 +92,7 @@ impl Gateway {
                 let _ = send.send((request_line, authorization));
             }
         });
-        Self {
-            listener,
-            listen,
-            status: _status_guard(&status),
-            body,
-            requests,
-        }
+        Self { listen, requests }
     }
     fn accepted(&self) -> (String, Option<String>) {
         self.requests
