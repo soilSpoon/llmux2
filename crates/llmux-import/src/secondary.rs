@@ -108,10 +108,9 @@ pub(super) fn steps(
         .map(|model| {
             let mut step = connection.provider.step(model);
             step["connectionId"] = json!(connection.source_id);
+            // The importer trusts this `billing` only because these steps
+            // are expanded with `reviewed_free` set; see `Expander`.
             step["billing"] = json!(route.billing);
-            // Only a reviewed secondary may declare a leg free: the importer
-            // trusts this marker over its generic billed heuristics.
-            step["_reviewed_free"] = json!(route.billing == "free");
             step
         })
         .collect();
