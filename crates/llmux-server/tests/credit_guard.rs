@@ -492,6 +492,26 @@ async fn credit_denied_response_omits_zero_retry_after() {
     assert_eq!(state.hits.load(Ordering::Relaxed), 0);
 }
 
+/// A spent pool whose trusted input names a reset answers with that reset:
+/// the pool is the only candidate, so its recovery is the soonest one.
+#[tokio::test]
+async fn spent_pool_with_reset_names_its_reset_in_retry_after() {
+    let state = Arc::new(Upstream::default());
+    let pools = [valid("coding", 1_000)];
+    let (_dir, _remote, gateway) = start(state.clone(), &pools, &[(0, "coding")], false).await;
+    let gateway = gateway.url();
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::OK);
+    let (status, retry_after) = chat_with_retry_after(&gateway, MODEL).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(state.hits.load(Ordering::Relaxed), 1);
+    let retry_after = retry_after.expect("a spent pool with a reset must send Retry-After");
+    let seconds: u64 = retry_after.parse().unwrap();
+    assert!(
+        seconds > 3_600,
+        "Retry-After must name the pool's reset, got {retry_after:?}"
+    );
+}
+
 /// A spent credit pool denies credit, but a sibling leg without a pool that
 /// is cooling down recovers on its own. The hint names the soonest recovery
 /// among the remaining candidates, not the pool's reset, which may be years
@@ -522,12 +542,12 @@ async fn credit_denial_keeps_the_soonest_sibling_recovery_in_retry_after() {
         "a denied request must not reach upstream"
     );
     let seconds: u64 = retry_after
-        .as_deref()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(u64::MAX);
+        .expect("a denied request with a recovering sibling must send Retry-After")
+        .parse()
+        .unwrap();
     assert!(
         seconds < 60,
-        "Retry-After must follow the sibling's recovery, got {retry_after:?}"
+        "Retry-After must follow the sibling's recovery, got {seconds}"
     );
 }
 
@@ -546,11 +566,11 @@ async fn isolated_pool_credit_is_not_reported_as_immediate_recovery() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(state.hits.load(Ordering::Relaxed), 1);
     let seconds: u64 = retry_after
-        .as_deref()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(u64::MAX);
+        .expect("an isolated pool must not suppress the spent pool's reset")
+        .parse()
+        .unwrap();
     assert!(
         seconds > 3_600,
-        "Retry-After must name the spent pool's reset, got {retry_after:?}"
+        "Retry-After must name the spent pool's reset, got {seconds}"
     );
 }

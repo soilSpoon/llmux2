@@ -1790,11 +1790,20 @@ impl Executor {
             })
             // A leg kept out by another pool's credit denial on the same
             // account scope cannot serve this request; its own unused credit
-            // is not a recovery instant.
+            // is not a recovery instant. The denied leg itself is not kept
+            // out: it is the one carrying the reset the hint must name.
             .filter(|idx| {
                 let dep = &self.cfg.deployments[index(*idx)];
                 let binding = &self.bindings[index(*idx)];
-                !(binding.credit.is_some() && credit_blocked.contains(&Self::credit_scope(dep)))
+                let isolated = binding.credit.is_some()
+                    && credit_blocked.contains(&Self::credit_scope(dep))
+                    && !credit_denied.iter().any(|ledger| {
+                        binding
+                            .credit
+                            .as_ref()
+                            .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
+                    });
+                !isolated
             })
             .map(|idx| {
                 (
