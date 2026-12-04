@@ -4062,6 +4062,56 @@ async fn request_log_records_stream_usage_after_completion() {
     );
 }
 
+/// The request log records the usage a stream reported even when the
+/// stream ends without a completion marker: the log describes what was
+/// observed. Only the spend settlement waits for completion (pinned by
+/// `a_stream_cut_short_of_its_completion_keeps_the_spend_reservation`).
+#[tokio::test]
+async fn request_log_records_the_usage_of_a_stream_cut_short_of_its_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    // Anthropic opens with a usage block; the stream then ends before any
+    // `message_delta` states completion.
+    adapter.stream_events.lock().unwrap().push(SseEvent {
+        event: Some("message_start".into()),
+        data:
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}"#
+                .into(),
+    });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(events.iter().all(Result::is_ok));
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(record["usage"]["input_tokens"], 3);
+    assert_eq!(record["usage"]["output_tokens"], 0);
+}
+
 #[tokio::test]
 async fn request_log_records_nested_responses_stream_usage() {
     let dir = tempfile::tempdir().unwrap();

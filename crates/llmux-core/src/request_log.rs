@@ -177,8 +177,12 @@ pub struct PendingStreamRecord {
 }
 
 impl PendingStreamRecord {
-    fn finish(self, usage: Option<&TokenUsage>) {
-        if let (Some(settle), Some(usage)) = (self.settle, usage) {
+    /// `settled` is the usage the spend ledger may settle on: `None` until
+    /// the stream stated completion, so a stream cut short keeps its
+    /// admission estimate. `usage` is what the stream reported and is
+    /// recorded either way: the log describes what was observed.
+    fn finish(self, settled: Option<&TokenUsage>, usage: Option<&TokenUsage>) {
+        if let (Some(settle), Some(usage)) = (self.settle, settled) {
             settle(usage);
         }
         self.log.record(&RequestRecord {
@@ -233,7 +237,8 @@ impl UsageCaptureStream {
 
     fn finish(&mut self) {
         if let Some(pending) = self.pending.take() {
-            pending.finish(self.finished.then_some(self.usage.as_ref()).flatten());
+            let settled = self.finished.then_some(self.usage.as_ref()).flatten();
+            pending.finish(settled, self.usage.as_ref());
         }
     }
 }
