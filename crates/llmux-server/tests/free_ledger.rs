@@ -57,11 +57,17 @@ dashboard_key = "env:LLMUX_LEDGER_ADMIN"
 leg_state_path = "{}"
 ledger_recheck_secs = 1
 
-[credentials.key]
-source = "env:LLMUX_LEDGER_PROVIDER"
+[[credentials]]
+id = "key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_LEDGER_PROVIDER"
 
-[credentials.other]
-source = "env:LLMUX_LEDGER_PROVIDER"
+[[credentials]]
+id = "other"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_LEDGER_PROVIDER"
 disabled = {}
 
 [[models]]
