@@ -1596,11 +1596,8 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
-                let (free_until, free_until_source) = free_until_pair(
-                    &id,
-                    dep.free_until.clone(),
-                    dep.free_until_source.clone(),
-                )?;
+                let (free_until, free_until_source) =
+                    free_until_pair(&id, dep.free_until.clone(), dep.free_until_source.clone())?;
                 if dep.priority_boost.is_some() && priority_boost_until.is_none() {
                     return Err(invalid(&format!(
                         "deployment {id} priority_boost requires priority_boost_until"
