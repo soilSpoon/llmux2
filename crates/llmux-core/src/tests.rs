@@ -5089,7 +5089,7 @@ async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
         "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\nparked_untill = 2036-01-01T00:00:00Z\nobserved_at = 2026-12-04T00:00:00Z\n",
     )
     .unwrap();
-    let executor = executor_from_leg_state_path(path).await.unwrap();
+    let executor = executor_from_leg_state_path(path.clone()).await.unwrap();
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
 
