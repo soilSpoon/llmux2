@@ -1040,10 +1040,11 @@ async fn catalog_scan_without_leg_state_keeps_free_rows_and_marks_them_no_402_ev
     assert!(hy3.evidence.contains("no-402-evidence"), "{}", hy3.evidence);
 }
 
-#[test]
-fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() {
+/// Start a local catalog server for one provider's fixture and run the
+/// `--scan-free` CLI against it with the given extra arguments.
+async fn scan_cli(provider: &str, extra: &[(&str, std::path::PathBuf)]) -> std::process::Output {
     use llmux_testkit::TestServer;
-    let body = catalog("cantrust");
+    let body = catalog(provider);
     let router = axum::Router::new().route(
         "/api/v1/models",
         axum::routing::get(move || {
@@ -1051,66 +1052,57 @@ fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() {
             async move { axum::Json(body) }
         }),
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let server = runtime.block_on(TestServer::start(router)).unwrap();
+    let server = TestServer::start(router).await.unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .args(["--scan-free", provider])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()));
+    for (flag, value) in extra {
+        command.arg(flag).arg(value);
+    }
+    // The server lives on this runtime's worker threads; a blocking wait
+    // here would starve a current-thread runtime.
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() {
     let dir = tempfile::tempdir().unwrap();
     let leg_state = dir.path().join("llmux-leg-state.toml");
     std::fs::write(&leg_state, leg_state_fixture("cantrust-balance-402")).unwrap();
-
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
-        .args(["--scan-free", "cantrust"])
-        .arg("--scan-page-url")
-        .arg(format!("{}/api/v1/models", server.url()))
-        .arg("--leg-state")
-        .arg(&leg_state)
-        .output()
-        .unwrap();
+    let out = scan_cli("cantrust", &[("--leg-state", leg_state)]).await;
     assert!(
         out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let hy3 = stdout
         .lines()
-        .find(|l| l.starts_with("candidate tencent/hy3	"))
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(hy3.contains("verdict=billed"), "{hy3}");
     assert!(hy3.contains("park=balance_402"), "{hy3}");
+    assert!(hy3.contains("leg state: parked balance_402"), "{hy3}");
     let flash = stdout
         .lines()
-        .find(|l| l.starts_with("candidate deepseek/deepseek-v4.1-flash	"))
+        .find(|l| l.starts_with("candidate deepseek/deepseek-v4.1-flash\t"))
         .unwrap();
     assert!(flash.contains("verdict=free"), "{flash}");
     assert!(!flash.contains("no-402-evidence"), "{flash}");
 }
 
-#[test]
-fn scan_cli_without_leg_state_keeps_free_and_marks_no_402_evidence() {
-    use llmux_testkit::TestServer;
-    let body = catalog("cantrust");
-    let router = axum::Router::new().route(
-        "/api/v1/models",
-        axum::routing::get(move || {
-            let body = body.clone();
-            async move { axum::Json(body) }
-        }),
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let server = runtime.block_on(TestServer::start(router)).unwrap();
-
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
-        .args(["--scan-free", "cantrust"])
-        .arg("--scan-page-url")
-        .arg(format!("{}/api/v1/models", server.url()))
-        .output()
-        .unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_without_leg_state_keeps_free_and_marks_no_402_evidence() {
+    let out = scan_cli("cantrust", &[]).await;
     assert!(
         out.status.success(),
         "{}",
@@ -1119,48 +1111,27 @@ fn scan_cli_without_leg_state_keeps_free_and_marks_no_402_evidence() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let hy3 = stdout
         .lines()
-        .find(|l| l.starts_with("candidate tencent/hy3	"))
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(hy3.contains("verdict=free"), "{hy3}");
     assert!(hy3.contains("no-402-evidence"), "{hy3}");
     assert!(!hy3.contains("park="), "{hy3}");
 }
 
-#[test]
-fn scan_cli_with_a_missing_leg_state_file_warns_and_scans_on() {
-    use llmux_testkit::TestServer;
-    let body = catalog("cantrust");
-    let router = axum::Router::new().route(
-        "/api/v1/models",
-        axum::routing::get(move || {
-            let body = body.clone();
-            async move { axum::Json(body) }
-        }),
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let server = runtime.block_on(TestServer::start(router)).unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_with_a_missing_leg_state_file_warns_and_scans_on() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("no-such-leg-state.toml");
-
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
-        .args(["--scan-free", "cantrust"])
-        .arg("--scan-page-url")
-        .arg(format!("{}/api/v1/models", server.url()))
-        .arg("--leg-state")
-        .arg(&missing)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let out = scan_cli("cantrust", &[("--leg-state", missing.clone())]).await;
     assert!(
         out.status.success(),
-        "status {:?}; stderr {stderr}",
-        out.status
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    assert!(stderr.contains("leg state"), "{stderr}");
+    assert!(stderr.contains("--leg-state"), "{stderr}");
+    assert!(stderr.contains("scanning without 402 evidence"), "{stderr}");
     assert!(
         stderr.contains(missing.display().to_string().as_str()),
         "{stderr}"
@@ -1168,7 +1139,7 @@ fn scan_cli_with_a_missing_leg_state_file_warns_and_scans_on() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let hy3 = stdout
         .lines()
-        .find(|l| l.starts_with("candidate tencent/hy3	"))
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(hy3.contains("verdict=free"), "{hy3}");
     assert!(hy3.contains("no-402-evidence"), "{hy3}");
