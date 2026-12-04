@@ -9,7 +9,7 @@
 //! [`ParkReason::recovery_signal`] says which signal revives which park.
 //! Config `disabled = true` is not a park and is never touched.
 
-use llmux_types::{at_park_threshold, LedgerReset, LedgerUnit, ParkReason};
+use llmux_types::{cap_reached, LedgerReset, LedgerUnit, ParkReason};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -214,17 +214,7 @@ impl Ledger {
 
     /// Whether a leg on this ledger must park now.
     pub fn at_park(&self) -> bool {
-        at_park_threshold(
-            &llmux_types::FreeCap {
-                scope: "",
-                cap: self.cap,
-                unit: self.unit,
-                reset: LedgerReset::None,
-                free_until: None,
-                source: "",
-            },
-            self.used(),
-        )
+        cap_reached(self.cap, self.used())
     }
 
     /// Add `amount` of `unit` to the ledger's usage. A ledger with no cap

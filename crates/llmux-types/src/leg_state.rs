@@ -484,11 +484,17 @@ pub fn free_cap(scope: &str) -> Option<&'static FreeCap> {
 /// Whether a leg on this cap parks now: `false` for a cap of 0 (unknown,
 /// not enforced) and true once `used` reaches [`PARK_RATIO`] percent of it.
 pub fn at_park_threshold(cap: &FreeCap, used: u64) -> bool {
-    cap.cap > 0 && used.saturating_mul(100) >= cap.cap.saturating_mul(PARK_RATIO)
+    cap_reached(cap.cap, used)
+}
+
+/// The same line for a bare cap and usage, so callers with only the two
+/// numbers (a ledger row, a runtime ledger) need no `FreeCap`.
+pub fn cap_reached(cap: u64, used: u64) -> bool {
+    cap > 0 && used.saturating_mul(100) >= cap.saturating_mul(PARK_RATIO)
 }
 
 /// What the doctor knows about one leg, for the free-limit ledger table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegFact {
     pub id: String,
     /// The credential the leg draws on, if any.
@@ -535,7 +541,7 @@ impl FreeQuotaLedger {
     /// The legs of `facts` this ledger meters, in order: those whose
     /// credential or `shared_quota` family is `scope`, or whose own id is.
     /// This is the executor's rule too, so the doctor and routing agree.
-    pub fn meters(&self, scope: &str, facts: &[LegFact]) -> Vec<&str> {
+    pub fn meters<'a>(&self, scope: &str, facts: &'a [LegFact]) -> Vec<&'a str> {
         facts
             .iter()
             .filter(|fact| {
@@ -554,29 +560,19 @@ pub fn ledger_views(rows: &[LedgerRow], facts: &[LegFact], now: SystemTime) -> V
     rows.iter()
         .map(|row| {
             let legs = row.ledger.meters(&row.id, facts);
-            let past_threshold = at_park_threshold(
-                &FreeCap {
-                    scope: "",
-                    cap: row.ledger.cap,
-                    unit: row.ledger.unit,
-                    reset: LedgerReset::None,
-                    free_until: None,
-                    source: "",
-                },
-                row.used,
-            );
-            let active_past_threshold = past_threshold
-                .then(|| {
-                    legs.iter()
-                        .filter(|id| {
-                            facts.iter().any(|fact| {
-                                fact.id == id.as_str() && !fact.parked && !fact.config_disabled
-                            })
-                        })
-                        .map(|id| (*id).to_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let past_threshold = cap_reached(row.ledger.cap, row.used);
+            let active_past_threshold = if past_threshold {
+                legs.iter()
+                    .filter(|id| {
+                        facts
+                            .iter()
+                            .any(|fact| fact.id == **id && !fact.parked && !fact.config_disabled)
+                    })
+                    .map(|id| (*id).to_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             LedgerView {
                 scope: row.id.clone(),
                 cap: row.ledger.cap,
