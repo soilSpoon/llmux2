@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
-use time::{Months, OffsetDateTime};
+use time::OffsetDateTime;
 
 mod rfc3339 {
     use super::*;
@@ -337,39 +337,50 @@ impl LedgerReset {
     /// The first reset strictly after `now`. `None` never resets; `At`
     /// resets once and never again afterwards. A `WeeklyUtc` weekday must be
     /// 1..=7; anything else never resets so a bad row fails closed.
+    ///
+    /// Calendar arithmetic uses `time`'s date types only (no `Months` or
+    /// `Duration::days`, which need features this crate does not enable):
+    /// a day is 86,400 seconds, and a month is found by walking year and
+    /// month numbers, which is exact and needs no leap rule of its own.
     pub fn next_reset(&self, now: SystemTime) -> Option<SystemTime> {
-        const DAY: Duration = Duration::from_secs(86_400);
-        let now_stamp = OffsetDateTime::from(now);
-        let midnight_after = |days: i64| {
-            let date = now_stamp.date().checked_add(Duration::days(days)).ok()?;
-            Some(SystemTime::from(date.midnight().assume_utc()))
+        const DAY: i64 = 86_400;
+        let stamp = OffsetDateTime::from(now);
+        // Seconds since the epoch at 00:00 UTC on `stamp`'s date.
+        let today_secs = stamp.unix_timestamp()
+            - i64::from(stamp.hour()) * 3_600
+            - i64::from(stamp.minute()) * 60
+            - i64::from(stamp.second());
+        let at_secs = |secs: i64| {
+            OffsetDateTime::from_unix_timestamp(secs)
+                .ok()
+                .map(SystemTime::from)
         };
         match self {
-            Self::DailyUtc => {
-                let next = midnight_after(1)?;
-                (next > now).then_some(next)
-            }
+            Self::DailyUtc => at_secs(today_secs + DAY).filter(|next| *next > now),
             Self::WeeklyUtc { weekday } => {
-                let target = match weekday {
-                    1..=7 => weekday.get() - 1,
+                let target = match *weekday {
+                    1..=7 => i64::from(*weekday) - 1,
                     _ => return None,
                 };
-                let today = now_stamp.weekday().number_from_monday() - 1;
+                let today = i64::from(stamp.weekday().number_from_monday()) - 1;
+                // The coming `weekday`, never today: a reset on the weekday
+                // itself already happened at 00:00.
                 let mut ahead = (target - today).rem_euclid(7);
                 if ahead == 0 {
                     ahead = 7;
                 }
-                let next = midnight_after(i64::from(ahead))?;
-                (next > now).then_some(next)
+                at_secs(today_secs + DAY * ahead).filter(|next| *next > now)
             }
             Self::MonthlyUtc => {
-                let next_month = now_stamp
-                    .replace_day(1)
-                    .ok()
-                    .and_then(|first| first.checked_add(Months::new(1)))
-                    .ok()?;
-                let next = SystemTime::from(next_month.midnight().assume_utc());
-                (next > now).then_some(next)
+                let (year, month) = (stamp.year(), stamp.month() as u8);
+                let (year, month) = if month == 12 {
+                    (year + 1, 1)
+                } else {
+                    (year, month + 1)
+                };
+                let first =
+                    time::Date::from_calendar_date(year, time::Month::try_from(month)?, 1).ok()?;
+                at_secs(first.midnight().assume_utc().unix_timestamp()).filter(|next| *next > now)
             }
             Self::At(at) => (at > &now).then_some(*at),
             Self::None => None,
@@ -639,6 +650,7 @@ pub fn judge_substitution(canonical: &str, candidate: &str) -> SubstitutionVerdi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ErrorKind, UpstreamError};
 
     #[test]
     fn every_reason_has_a_recovery_signal() {
