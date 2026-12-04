@@ -169,6 +169,7 @@ provider = "openai_compat"
 base_url = "{url}/exact-free"
 upstream_model = "muse-spark-1.2"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 priority = 5
 [[models.deployments]]
 id = "exact-billed"
@@ -187,6 +188,7 @@ provider = "openai_compat"
 base_url = "{url}/upgrade-free"
 upstream_model = "muse-spark-1.3"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 priority = -10
 [[models.deployments]]
 id = "upgrade-billed"
@@ -278,6 +280,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "muse-spark-1.3"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 [[model_upgrades]]
 request = "muse-spark-1.2"
 supply = "muse-spark-1.3"
@@ -377,6 +380,7 @@ provider = "openai_compat"
 base_url = "{}/small"
 upstream_model = "muse-spark-1.3"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 max_context = 64
 "#,
             upstream.url()
@@ -420,6 +424,7 @@ provider = "openai_compat"
 base_url = "{}/small"
 upstream_model = "muse-spark-1.3"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 priority = 0
 max_context = 64
 [[models.deployments]]
@@ -429,6 +434,7 @@ provider = "openai_compat"
 base_url = "{}/large"
 upstream_model = "muse-spark-1.3"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 priority = 1
 max_context = 32000
 "#,
@@ -594,6 +600,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "muse-spark-1.3"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 [[model_upgrades]]
 request = "muse-spark-1.2"
 supply = "muse-spark-1.3"
@@ -758,6 +765,7 @@ provider = "openai_compat"
 base_url = "{url}/exact-free"
 upstream_model = "{request}"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 priority = 1
 [[models.deployments]]
 id = "exact-billed"
@@ -776,6 +784,7 @@ provider = "openai_compat"
 base_url = "{url}/upgrade"
 upstream_model = "{supply}"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 priority = 0
 [[model_upgrades]]
 request = "{request}"
