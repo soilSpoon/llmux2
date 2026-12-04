@@ -1306,6 +1306,88 @@ async fn a_503_from_the_first_leg_lets_the_same_request_finish_on_the_next_leg()
     assert_eq!(after, ["dep0"], "a 503 leaves the refusing leg eligible");
 }
 
+/// G: a provider-side 4xx refuses the leg, not the request. The next
+/// candidate is tried and the refusing leg is parked for the request.
+#[tokio::test]
+async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
+    let body = || Bytes::from_static(br#"{"error":{"code":"x"}}"#);
+    let cases: Vec<(&str, UpstreamError)> = vec![
+        (
+            "arrearage 400",
+            UpstreamError::QuotaExhausted { reset_at: None },
+        ),
+        (
+            "422",
+            UpstreamError::BadRequest {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: body(),
+            },
+        ),
+        (
+            "404 model not found",
+            UpstreamError::ModelNotFound {
+                status: StatusCode::NOT_FOUND,
+                body: body(),
+            },
+        ),
+        ("426 client version", UpstreamError::ClientVersion),
+        ("401 auth", UpstreamError::Auth { refreshable: false }),
+        ("403 not provisioned", UpstreamError::NotProvisioned),
+    ];
+    for (name, error) in cases {
+        let (executor, adapter, _, _server) = fixture(
+            vec![
+                error,
+                UpstreamError::Server {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    body: Bytes::new(),
+                },
+            ],
+            false,
+        )
+        .await;
+        let result = executor.execute(request()).await;
+        assert!(result.is_ok(), "{name}: {:?}", result.as_ref().err());
+        let calls: Vec<String> = adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dep, _)| dep.to_string())
+            .collect();
+        assert_eq!(calls, ["dep0", "dep1", "dep2"], "{name}");
+    }
+}
+
+/// G: a buyer's malformed 400 ends the request at once; the other
+/// candidates are not tried.
+#[tokio::test]
+async fn buyer_side_400_ends_the_request_without_failover() {
+    let (executor, adapter, _, _server) = fixture(
+        vec![UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"type":"invalid_request_error","message":"bad input"}}"#,
+            ),
+        }],
+        false,
+    )
+    .await;
+    let result = executor.execute(request()).await;
+    assert!(matches!(
+        result,
+        Err(GatewayError::Client(UpstreamError::BadRequest { .. }))
+    ));
+    let calls: Vec<String> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep0"], "a buyer-side 400 does not fail over");
+}
+
 #[tokio::test]
 async fn exhaustion_after_transient_then_quota_returns_limits() {
     let (executor, _, _, _server) = fixture(
