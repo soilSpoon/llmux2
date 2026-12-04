@@ -45,6 +45,14 @@ fn a_budget_guard_forgets_a_dropped_leg_and_keeps_the_rest() {
 [[models]]
 name = "gemini-2.5-flash"
 
+[[models.deployments]]
+id = "gemini-2.5-flash-overlay"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "gemini-3.8-flash"
+billing = "free"
+
 [[models]]
 name = "gemini-3.8-flash"
 
@@ -54,7 +62,7 @@ credential = "synthetic-client"
 usage_url = "https://example.com/usage"
 poll_interval_secs = 60
 internal_budget_usd = 1.0
-deployments = ["gemini-2.5-flash-0", "gemini-3.8-flash-0"]
+deployments = ["gemini-2.5-flash-overlay", "gemini-3.8-flash-0"]
 "#;
     let (text, warnings) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
@@ -62,9 +70,15 @@ deployments = ["gemini-2.5-flash-0", "gemini-3.8-flash-0"]
     let [guard] = &*config.budget_guards else {
         panic!("the one guard is kept: {text}");
     };
-    assert_eq!(&*guard.deployments, [std::sync::Arc::from("gemini-3.8-flash-0")]);
+    assert_eq!(
+        &*guard.deployments,
+        [std::sync::Arc::from("gemini-3.8-flash-0")]
+    );
     assert!(
-        warnings.iter().any(|warning| warning.contains("budget guard") && warning.contains("gemini-2.5-flash-0")),
+        warnings
+            .iter()
+            .any(|warning| warning.contains("budget guard")
+                && warning.contains("gemini-2.5-flash-overlay")),
         "the guard cleanup is reported: {warnings:?}"
     );
 }
@@ -83,9 +97,14 @@ supply = "gemini-3.8-flash"
 "#;
     let (text, warnings) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
-    assert!(!text.contains("[[model_upgrades]]"), "the pair leaves with its model: {text}");
     assert!(
-        warnings.iter().any(|warning| warning.contains("gemini-2.5-flash -> gemini-3.8-flash") && warning.contains("skipped")),
+        !text.contains("[[model_upgrades]]"),
+        "the pair leaves with its model: {text}"
+    );
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.contains("gemini-2.5-flash -> gemini-3.8-flash") && warning.contains("skipped")
+        }),
         "the skipped pair is reported: {warnings:?}"
     );
 }
