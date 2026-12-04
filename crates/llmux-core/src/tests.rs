@@ -293,6 +293,8 @@ async fn fixture_full(
             expires_at: expiry[i as usize],
             priority_boost: boost[i as usize].map(|(priority, _)| priority),
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         })
         .collect();
@@ -1628,6 +1630,8 @@ async fn fixture_shared_group(
                 expires_at: None,
                 priority_boost: None,
                 priority_boost_until: None,
+                free_until: None,
+                free_until_source: None,
                 billing: Billing::Billed,
             }
         })
@@ -2439,6 +2443,8 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
         expires_at: None,
         priority_boost: None,
         priority_boost_until: None,
+        free_until: None,
+        free_until_source: None,
         billing: Billing::Billed,
     }
 }
@@ -5089,5 +5095,92 @@ async fn request_log_names_every_candidate_skip_reason() {
             "free_only": false,
             "skip_reasons": {"expired": 1, "unsupported_conversion": 2},
         })
+
+/// `free_until` is provenance only: the leg is still gated by one instant,
+/// the earlier of `free_until` and `expires_at`, so a leg whose free offer
+/// lapsed is never selected even though `expires_at` is unset or later.
+#[tokio::test]
+async fn free_until_in_the_past_is_never_selected() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+        cfg.deployments[1].billing = Billing::Free;
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep0",
+        "a lapsed free offer must be skipped"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// The earlier of the two dates wins: a `free_until` ahead of `expires_at`
+/// never extends the leg past `expires_at`, and vice versa.
+#[tokio::test]
+async fn effective_expiry_is_the_earlier_of_free_until_and_expires_at() {
+    let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        // dep0: free_until later than an already-past expires_at.
+        let past = SystemTime::now() - Duration::from_secs(60);
+        cfg.deployments[0].expires_at = Some(past);
+        cfg.deployments[0].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+        // dep1: expires_at later than an already-past free_until.
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        cfg.deployments[1].free_until = Some(past);
+        // dep2: both in the future, stays eligible.
+        cfg.deployments[2].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        cfg.deployments[2].free_until = Some(SystemTime::now() + Duration::from_secs(1800));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+}
+
+/// A near `free_until` promotes the leg through the existing boost fields
+/// and the promotion stops at the instant, when the leg also stops being
+/// eligible.
+#[tokio::test]
+async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant() {
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].free_until = Some(future);
+        cfg.deployments[1].priority_boost = Some(-1);
+        cfg.deployments[1].priority_boost_until = Some(future);
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "boosted before the instant"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let lapsed = SystemTime::now() - Duration::from_secs(1);
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].free_until = Some(lapsed);
+        cfg.deployments[1].priority_boost = Some(-1);
+        cfg.deployments[1].priority_boost_until = Some(lapsed);
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep1",
+        "lapsed free_until is parked"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
     );
 }

@@ -1,5 +1,5 @@
 use crate::GatewayError;
-use llmux_types::{Deployment, ErrorKind};
+use llmux_types::{effective_expiry, Deployment, ErrorKind};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{collections::BTreeMap, sync::Mutex};
@@ -214,10 +214,8 @@ impl AttemptStats {
             priority: dep.priority,
             disabled: state.disabled,
             not_provisioned: state.not_provisioned,
-            expired: dep
-                .expires_at
-                .is_some_and(|end| std::time::SystemTime::now() >= end),
-            expires_at_unix: dep.expires_at.and_then(|end| {
+            expired: effective_expiry(dep).is_some_and(|end| std::time::SystemTime::now() >= end),
+            expires_at_unix: effective_expiry(dep).and_then(|end| {
                 end.duration_since(std::time::UNIX_EPOCH)
                     .ok()
                     .map(|span| span.as_secs())

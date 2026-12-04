@@ -22,10 +22,10 @@ use hyper_util::{
 use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
-    leg_state::{park_until, LegStateFile, ParkReason},
-    provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
-    FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, UpstreamError,
+    effective_expiry, provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment,
+    DeploymentIdx, FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState,
+    ProviderAdapter, ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support,
+    UpstreamError, leg_state::{park_until, LegStateFile, ParkReason},
 };
 use machine::Outcome;
 pub use request_log::RequestLog;
@@ -846,7 +846,7 @@ impl Executor {
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
-            || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
+            || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
             || self.devin_upstream_missing(dep)
             || !fits_context(dep, needed)
         {
@@ -962,14 +962,12 @@ impl Executor {
         match self.binding_index(id) {
             Some(idx) => {
                 let binding = &self.bindings[idx];
-                // Closed by config or a trip, or parked (state file, budget
-                // guard or `park_deployment`): never selected either way.
-                let dep = &self.cfg.deployments[idx];
                 // Closed by config or a trip, parked (state file, budget
                 // guard or `park_deployment`), or expired by config: never
                 // selected either way, the same three checks
                 // `deployment_available` and `skip_reason` apply.
-                let expired = dep.expires_at.is_some_and(|end| SystemTime::now() >= end);
+                let dep = &self.cfg.deployments[idx];
+                let expired = effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || expired
@@ -1033,7 +1031,7 @@ impl Executor {
         };
         // An expired deployment's auth failure says nothing about the account.
         let auth_fatal = outcome == Outcome::AuthFatal;
-        if trip.observe(&binding.disabled, error, auth_fatal, dep.expires_at) {
+        if trip.observe(&binding.disabled, error, auth_fatal, effective_expiry(dep)) {
             park_account(&binding.limits, &binding.key_peers);
         }
     }
@@ -1434,7 +1432,7 @@ impl Executor {
                         binding
                             .trip
                             .clone()
-                            .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
+                            .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
                     )),
                     move |state| async move {
                         let (mut events, stats, limits, observed, key_peers, mut idle, trip) =

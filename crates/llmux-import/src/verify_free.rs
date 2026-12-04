@@ -14,7 +14,8 @@ use http::{Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::RuntimeConfig;
 use llmux_types::{
-    is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx, HttpClient,
+    effective_expiry, is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx,
+    HttpClient,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -88,7 +89,25 @@ pub struct VerifyRow {
     pub observed_at: Option<String>,
     pub probed_at: Option<String>,
     pub expires_at: Option<String>,
+    /// When the provider said this free offer ends, and the metadata field
+    /// it came from. `None` is unknown: the provider gave no date.
+    pub free_until: Option<String>,
+    pub free_until_source: Option<String>,
+    /// `ok` when the offer is open; `unknown` when no end is recorded.
+    /// `free_expired_still_active` when the provider-announced `free_until`
+    /// has passed and the config still enables the leg, which fails the run.
+    /// A past configured `expires_at` alone is not this status: a leg still
+    /// serving free past it is the `promo_extended` case.
+    pub free_status: FreeStatus,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreeStatus {
+    Ok,
+    FreeExpiredStillActive,
+    Unknown,
 }
 
 /// Evidence for one capacity ref, shared by every row on it.
@@ -689,10 +708,19 @@ fn row(
 ) -> VerifyRow {
     // Serving free after the configured expiry means the promotion was
     // extended or the expiry metadata is stale; either way, not an end.
-    let expired = deployment.expires_at.is_some_and(|expires| expires < now);
+    let expired = effective_expiry(deployment).is_some_and(|expires| expires < now);
     let classification = match evidence.classification {
         Classification::StillFree if expired => Classification::PromoExtended,
         other => other,
+    };
+    let free_status = if deployment.billing == Billing::Free
+        && deployment.free_until.is_some_and(|end| end < now)
+    {
+        FreeStatus::FreeExpiredStillActive
+    } else if deployment.free_until.is_none() && deployment.expires_at.is_none() {
+        FreeStatus::Unknown
+    } else {
+        FreeStatus::Ok
     };
     VerifyRow {
         leg_id: deployment.id.to_string(),
@@ -709,11 +737,15 @@ fn row(
         observed_at: evidence.observed_at.map(rfc3339),
         probed_at: evidence.probed_at.map(rfc3339),
         expires_at: deployment.expires_at.map(rfc3339),
+        free_until: deployment.free_until.map(rfc3339),
+        free_until_source: deployment.free_until_source.as_deref().map(str::to_string),
+        free_status,
         reason: evidence.reason,
     }
 }
 
-fn rfc3339(stamp: SystemTime) -> String {
+/// An instant as RFC 3339, the form every free-end date is reported in.
+pub fn rfc3339(stamp: SystemTime) -> String {
     let nanos: i128 = match stamp.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos() as i128,
         Err(error) => -(error.duration().as_nanos() as i128),

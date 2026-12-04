@@ -110,7 +110,36 @@ fn kilo_is_free_flag_yields_free_ids_and_keeps_expiry() {
     let kilo_rows = rows("kilo");
     let glm = row(&kilo_rows, "z-ai/glm-4.5");
     assert_eq!(glm.verdict, CatalogVerdict::Billed);
-    assert_eq!(glm.free_until.as_deref(), Some("2026-12-31"));
+}
+
+/// The adapter path reads the free end date through the one parser, so a
+/// catalog date becomes the same instant and source field the Experlabs
+/// path reports, and a bare day means 00:00 UTC that day.
+#[test]
+fn adapter_rows_read_free_until_through_the_one_parser() {
+    let kilo_rows = rows("kilo");
+    let glm = row(&kilo_rows, "z-ai/glm-4.5");
+    let expected = discovery::free_until_from_metadata(&json!({
+        "id": "z-ai/glm-4.5",
+        "expiration_date": "2026-12-31",
+    }))
+    .expect("the fixture date parses");
+    assert_eq!(glm.free_until, Some(expected.free_until));
+    assert_eq!(glm.free_until_source, Some("expiration_date"));
+    assert_eq!(
+        glm.free_until,
+        Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_798_675_200))
+    );
+    // A billed row keeps its date too: the offer's end is metadata, not a
+    // free verdict.
+    let no_date = row(&kilo_rows, "recursive/flint-v1.1:free");
+    assert_eq!((no_date.free_until, no_date.free_until_source), (None, None));
+    // A promo end under `pricing` is read on this path as well.
+    let promo = discovery::classify_catalog(
+        &json!({"data": [{"id": "m", "isFree": true, "pricing": {"promo_ends_at": "2026-12-11"}}]}),
+        &adapter("kilo"),
+    );
+    assert_eq!(promo[0].free_until_source, Some("pricing.promo_ends_at"));
 }
 
 #[test]
