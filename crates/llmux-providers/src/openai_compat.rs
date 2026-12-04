@@ -2017,6 +2017,24 @@ mod tests {
         ));
     }
 
+    /// The top-level code is read only when the body has no `error` object.
+    /// An `error` code no rule knows still falls to the plain 403 refusal.
+    #[test]
+    fn autoclaw_envelope_code_is_ignored_when_the_body_has_an_error_object() {
+        for code in [810001, 410004] {
+            assert!(
+                matches!(
+                    classify(
+                        403,
+                        &format!(r#"{{"code":{code},"error":{{"code":"invalid_api_key"}}}}"#),
+                    ),
+                    UpstreamError::Auth { refreshable: false }
+                ),
+                "top-level code {code} must not classify a body with an error object"
+            );
+        }
+    }
+
     #[test]
     fn request_carries_a_default_user_agent_unless_the_deployment_sets_one() {
         use futures_util::FutureExt;
