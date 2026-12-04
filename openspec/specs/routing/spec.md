@@ -734,9 +734,17 @@ configured name their policy allows.
 
 Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
 (canonical or alias, never the catch-all) with at least one free,
-non-fallback deployment that config keeps eligible — it has not expired, and
+non-fallback deployment that config keeps eligible — it has not expired, it
+states an allowance, and
 its credential does not start disabled unless an admin override has
-re-enabled it until the next reload. Any other name, including one that
+re-enabled it until the next reload. A free deployment states an allowance
+when any one of these holds: its own quota carries a token cap or a priced
+spend cap; its credential's quota does; the shared group it draws on does;
+or the credit pool it draws on states a `budget_micros`. A credit pool
+without a budget states no allowance. The load-time unknown-allowance
+list, the `/v1/models` list, the request admission check and the doctor's
+inventory SHALL read the allowance from these same places, so they never
+disagree about a free leg. Any other name, including one that
 would only reach the catch-all, SHALL get the unknown-model 404
 `model_not_found` before any upstream call, so the requestable set matches
 what `/v1/models` can ever advertise and recomputes on every config load.
@@ -770,6 +778,21 @@ first.
 WHEN a model's only free deployment draws on a disabled credential
 THEN the model drops out of a free-only key's `/v1/models` list until a
 usable free leg returns.
+
+#### Scenario: Free leg on a budgeted credit pool states an allowance
+
+WHEN a model's only free deployment states no cap of its own and draws on a
+credit pool that sets `budget_micros`
+THEN it stays off the load-time unknown-allowance list, appears in a
+free-only key's `/v1/models` list, and its requests reach the upstream.
+
+#### Scenario: Free leg on an unbudgeted credit pool states no allowance
+
+WHEN a model's only free deployment states no cap of its own and draws on a
+credit pool with no `budget_micros`
+THEN it is on the load-time unknown-allowance list, omitted from a
+free-only key's `/v1/models` list, and its requests get 404
+`model_not_found` without an upstream call.
 
 #### Scenario: Exhausted free leg stops counting
 

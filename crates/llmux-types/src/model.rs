@@ -100,18 +100,6 @@ pub struct FixedWindowSpec {
     pub price: Option<PricePerMtok>,
 }
 
-/// Whether a leg's free allowance is known well enough to advertise it as
-/// free: it is `billing = "free"`, has not expired, and carries a token
-/// cap or a priced spend cap. A free leg with no cap is a free offer whose
-/// end is unknown, so free-only traffic must not find it.
-pub fn free_allowance_known(
-    quota: &QuotaSpec,
-    expires_at: Option<SystemTime>,
-    now: SystemTime,
-) -> bool {
-    expires_at.is_none_or(|end| now < end) && quota_states_an_allowance(quota)
-}
-
 /// Whether a quota states an allowance a free-only request can rely on: a
 /// token cap or a priced spend cap, counted on the leg, its credential or
 /// its shared group.
@@ -121,6 +109,34 @@ pub fn quota_states_an_allowance(quota: &QuotaSpec) -> bool {
         FixedUnit::Tokens => true,
         FixedUnit::UsdCents => window.price.is_some(),
     })
+}
+
+/// Where a leg's free allowance can be stated, in lookup order. One
+/// predicate for every caller — the router, the request prefilter, the
+/// load-time unknown list and the doctor's inventory — so the catalog, the
+/// request path and the operator reports cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllowanceSources<'a> {
+    /// The leg's own quota.
+    pub leg: &'a QuotaSpec,
+    /// The quota of the credential the leg uses, when it names one.
+    pub credential: Option<&'a QuotaSpec>,
+    /// The quota of the shared group the leg draws on, when it names one.
+    pub shared: Option<&'a QuotaSpec>,
+    /// Whether the credit pool the leg draws on states a budget: `None`
+    /// when the leg names no pool, `Some(false)` when the pool states none.
+    pub pool_budget: Option<bool>,
+}
+
+/// Whether a free leg states an allowance, from the leg's quota, its
+/// credential's, its shared group's, or the budget of the credit pool it
+/// draws on. Expiry is the caller's: the router and the load-time list
+/// already compare it separately.
+pub fn leg_states_an_allowance(sources: AllowanceSources<'_>) -> bool {
+    quota_states_an_allowance(sources.leg)
+        || sources.credential.is_some_and(quota_states_an_allowance)
+        || sources.shared.is_some_and(quota_states_an_allowance)
+        || sources.pool_budget.is_some_and(|budget| budget)
 }
 
 fn parse_rfc3339<'de, D>(deserializer: D) -> Result<SystemTime, D::Error>
@@ -424,11 +440,12 @@ mod tests {
     }
 
     /// A free leg is advertised to free-only traffic only when its
-    /// allowance is stated: a token cap, or a priced spend cap, and no
-    /// expiry in the past. A free leg with no cap is an offer whose end is
-    /// unknown.
+    /// allowance is stated: a token cap, a priced spend cap, or the budget
+    /// of the credit pool it draws on, counted on the leg, its credential
+    /// or its shared group. A free leg with none of them is an offer whose
+    /// end is unknown.
     #[test]
-    fn free_allowance_is_known_only_with_a_cap_and_before_expiry() {
+    fn free_allowance_is_stated_by_a_cap_or_a_pool_budget() {
         let anchor = SystemTime::UNIX_EPOCH;
         let window = |unit, price| FixedWindowSpec {
             unit,
@@ -437,17 +454,26 @@ mod tests {
             anchor,
             price,
         };
+        let empty = QuotaSpec::default();
         let token_cap = QuotaSpec {
             fixed: vec![window(FixedUnit::Tokens, None)],
             ..QuotaSpec::default()
         };
-        assert!(free_allowance_known(&token_cap, None, anchor));
+        let sources = |leg, credential, shared, pool_budget| AllowanceSources {
+            leg,
+            credential,
+            shared,
+            pool_budget,
+        };
+        assert!(leg_states_an_allowance(sources(
+            &token_cap, None, None, None
+        )));
         let request_cap = QuotaSpec {
             fixed: vec![window(FixedUnit::Requests, None)],
             ..QuotaSpec::default()
         };
         assert!(
-            !free_allowance_known(&request_cap, None, anchor),
+            !leg_states_an_allowance(sources(&request_cap, None, None, None)),
             "a request cap says nothing about tokens or spend"
         );
         let priced = PricePerMtok {
@@ -458,22 +484,41 @@ mod tests {
             fixed: vec![window(FixedUnit::UsdCents, Some(priced))],
             ..QuotaSpec::default()
         };
-        assert!(free_allowance_known(&spend_cap, None, anchor));
+        assert!(leg_states_an_allowance(sources(
+            &spend_cap, None, None, None
+        )));
         let unpriced = QuotaSpec {
             fixed: vec![window(FixedUnit::UsdCents, None)],
             ..QuotaSpec::default()
         };
         assert!(
-            !free_allowance_known(&unpriced, None, anchor),
+            !leg_states_an_allowance(sources(&unpriced, None, None, None)),
             "a spend cap without a price cannot be metered"
         );
         assert!(
-            !free_allowance_known(&QuotaSpec::default(), None, anchor),
+            !leg_states_an_allowance(sources(&empty, None, None, None)),
             "no cap at all"
         );
-        let expired = anchor + Duration::from_secs(1_000);
-        assert!(!free_allowance_known(&token_cap, Some(expired), expired));
-        assert!(free_allowance_known(&token_cap, Some(expired), anchor));
+        assert!(
+            leg_states_an_allowance(sources(&empty, Some(&token_cap), None, None)),
+            "the credential's cap is the leg's allowance"
+        );
+        assert!(
+            leg_states_an_allowance(sources(&empty, None, Some(&spend_cap), None)),
+            "the shared group's cap is the leg's allowance"
+        );
+        assert!(
+            leg_states_an_allowance(sources(&empty, None, None, Some(true))),
+            "a budgeted pool is the leg's allowance"
+        );
+        assert!(
+            !leg_states_an_allowance(sources(&empty, None, None, Some(false))),
+            "a pool without a budget states no allowance"
+        );
+        assert!(
+            !leg_states_an_allowance(sources(&empty, None, None, None)),
+            "a leg that names no pool and states nothing is unknown"
+        );
     }
 }
 

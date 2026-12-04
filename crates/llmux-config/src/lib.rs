@@ -251,6 +251,9 @@ pub struct ConfigInventory {
     pub request_log: Option<PathBuf>,
     pub credentials: HashMap<Arc<str>, CredentialInventory>,
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// The credit pools that state a budget, by name. A free leg bound to
+    /// one of them states an allowance.
+    pub budgeted_credit_pools: HashSet<Arc<str>>,
     pub models: Vec<ModelInventory>,
 }
 
@@ -302,22 +305,28 @@ impl DeploymentInventory {
 }
 
 impl ConfigInventory {
-    /// Whether a free leg states an allowance, read from the same three
-    /// places the router reads: the leg's quota, its credential's, or its
-    /// shared group's. A doctor row says a free leg is reachable by
-    /// free-only traffic only when this holds and the leg has not expired.
+    /// Whether a free leg states an allowance, read from the same places
+    /// the router reads: the leg's quota, its credential's, its shared
+    /// group's, or the budget of the credit pool it draws on. A doctor row
+    /// says a free leg is reachable by free-only traffic only when this
+    /// holds and the leg has not expired.
     pub fn free_leg_states_an_allowance(&self, dep: &DeploymentInventory) -> bool {
-        llmux_types::quota_states_an_allowance(&dep.quota)
-            || dep
+        llmux_types::leg_states_an_allowance(llmux_types::AllowanceSources {
+            leg: &dep.quota,
+            credential: dep
                 .credential
                 .as_ref()
                 .and_then(|credential| self.credentials.get(credential))
-                .is_some_and(|credential| llmux_types::quota_states_an_allowance(&credential.quota))
-            || dep
+                .map(|credential| &credential.quota),
+            shared: dep
                 .shared_quota
                 .as_ref()
-                .and_then(|group| self.shared_quotas.get(group))
-                .is_some_and(llmux_types::quota_states_an_allowance)
+                .and_then(|group| self.shared_quotas.get(group)),
+            pool_budget: dep
+                .shared_quota
+                .as_ref()
+                .map(|group| self.budgeted_credit_pools.contains(group)),
+        })
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -427,20 +436,30 @@ impl RuntimeConfig {
     /// model reachable for an opted-in free-only key while an unoffered name
     /// stays unknown instead of a retryable 429.
     /// Whether a free leg states the allowance free-only traffic relies on:
-    /// a token or priced spend cap on the leg, its credential, or its shared
-    /// group, and no expiry already passed.
+    /// a token or priced spend cap on the leg, its credential, its shared
+    /// group, or the budget of the credit pool it draws on, and no expiry
+    /// already passed.
     pub fn free_allowance_stated(&self, dep: &Deployment, now: SystemTime) -> bool {
         llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
-            && (llmux_types::quota_states_an_allowance(&dep.quota)
-                || self
-                    .credential_quotas
-                    .get(dep.credential.as_ref())
-                    .is_some_and(llmux_types::quota_states_an_allowance)
-                || dep
-                    .shared_quota
-                    .as_ref()
-                    .and_then(|group| self.shared_quotas.get(group))
-                    .is_some_and(llmux_types::quota_states_an_allowance))
+            && llmux_types::leg_states_an_allowance(self.allowance_sources(dep))
+    }
+
+    /// The places a leg's allowance can be stated, resolved against this
+    /// config's credential quotas, shared quotas and credit pools.
+    fn allowance_sources<'a>(&'a self, dep: &'a Deployment) -> llmux_types::AllowanceSources<'a> {
+        llmux_types::AllowanceSources {
+            leg: &dep.quota,
+            credential: self.credential_quotas.get(dep.credential.as_ref()),
+            shared: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.shared_quotas.get(group)),
+            pool_budget: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.credit_pools.get(group))
+                .map(|pool| pool.budget_micros.is_some()),
+        }
     }
 
     pub fn has_structural_offered_leg(
@@ -959,9 +978,15 @@ impl RawConfig {
             .collect();
         // A credit pool binds through the same `shared_quota` field, so the
         // inventory accepts its names too; its windows are not request-limit
-        // windows and are not exported.
+        // windows and are not exported. Only which pools state a budget is
+        // kept, the one fact the doctor's allowance check needs from a pool.
         let credit_pool_names: HashSet<Arc<str>> = raw_credit_pools
-            .into_iter()
+            .iter()
+            .map(|pool| Arc::from(pool.name.as_str()))
+            .collect();
+        let budgeted_credit_pools: HashSet<Arc<str>> = raw_credit_pools
+            .iter()
+            .filter(|pool| pool.budget_micros.is_some())
             .map(|pool| Arc::from(pool.name.as_str()))
             .collect();
         let mut inventory_models = Vec::new();
@@ -1039,6 +1064,7 @@ impl RawConfig {
             request_log: server.request_log,
             credentials: credential_inventories,
             shared_quotas,
+            budgeted_credit_pools,
             models: inventory_models,
         })
     }
@@ -1839,8 +1865,6 @@ impl RawConfig {
         }
 
         consistent_free_billing(&deployments)?;
-        let free_allowance_unknown =
-            unknown_free_allowance(&deployments, &credential_quotas, &shared_quotas);
         let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
         let mut exact_first_upgrade_requests = HashSet::new();
         let mut upgrade_pairs = HashSet::new();
@@ -1983,9 +2007,9 @@ impl RawConfig {
             resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
         let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
 
-        Ok(RuntimeConfig {
+        let mut config = RuntimeConfig {
             budget_guards,
-            free_allowance_unknown,
+            free_allowance_unknown: Box::new([]),
             shared_quotas,
             credit_pools,
             subscription_guards,
@@ -2042,7 +2066,9 @@ impl RawConfig {
             deployments: deployments.into_boxed_slice(),
             model_upgrade_deployments,
             exact_first_upgrade_requests,
-        })
+        };
+        config.free_allowance_unknown = unknown_free_allowance(&config);
+        Ok(config)
     }
 }
 
@@ -2541,34 +2567,17 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
 }
 
 /// The free legs whose allowance the config does not state: no token cap,
-/// no priced spend cap, or an expiry already passed. Free-only traffic
-/// skips them (`free_allowance_unknown`); the list is the operator's cue
-/// to add the cap or drop the `free` mark. Nothing is changed or refused.
-/// Free legs whose allowance is not stated on the leg, its credential or
-/// its shared group: routing hides them from free-only traffic, so the
-/// operator gets the list at every load. The same three places the runtime
-/// predicate reads, so the two never disagree.
-fn unknown_free_allowance(
-    deployments: &[Deployment],
-    credential_quotas: &HashMap<Arc<str>, QuotaSpec>,
-    shared_quotas: &HashMap<Arc<str>, QuotaSpec>,
-) -> Box<[Arc<str>]> {
+/// no priced spend cap, no budgeted credit pool, or an expiry already
+/// passed. Free-only traffic skips them (`free_allowance_unknown`); the
+/// list is the operator's cue to add the cap or drop the `free` mark.
+/// Nothing is changed or refused.
+fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
     let now = SystemTime::now();
-    deployments
+    config
+        .deployments
         .iter()
         .filter(|dep| dep.billing == Billing::Free)
-        .filter(|dep| {
-            !llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
-                || !(llmux_types::quota_states_an_allowance(&dep.quota)
-                    || credential_quotas
-                        .get(dep.credential.as_ref())
-                        .is_some_and(llmux_types::quota_states_an_allowance)
-                    || dep
-                        .shared_quota
-                        .as_ref()
-                        .and_then(|group| shared_quotas.get(group))
-                        .is_some_and(llmux_types::quota_states_an_allowance))
-        })
+        .filter(|dep| !config.free_allowance_stated(dep, now))
         .map(|dep| dep.id.clone())
         .collect()
 }
@@ -4797,8 +4806,8 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
                 .expect("the leg is in the inventory")
         }
         let budgeted = pool("budget_micros = 10000\n");
-        let config =
-            RuntimeConfig::parse(&budgeted).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let config = RuntimeConfig::parse(&budgeted)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
         assert!(
             config.free_allowance_unknown.is_empty(),
             "the pool's budget is the leg's allowance: {:?}",
