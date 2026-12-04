@@ -244,8 +244,14 @@ fn scan_free_candidates(
             .verdict
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
+        // A 402 parks the leg; name which kind so the operator can tell a
+        // subscription-only model from an empty balance.
+        let park = row
+            .park_reason
+            .map(|reason| format!("\tpark={}", reason.code()))
+            .unwrap_or_default();
         println!(
-            "candidate {}\tlisted={}\tverdict={}\tevidence={}",
+            "candidate {}\tlisted={}\tverdict={}{park}\tevidence={}",
             row.id, row.listed, verdict, row.evidence
         );
     }

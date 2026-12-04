@@ -888,6 +888,10 @@ pub struct ScanRow {
     pub listed: bool,
     /// `None` when no key was given — candidates stay unverified.
     pub verdict: Option<ProbeVerdict>,
+    /// Why a billed probe parks the leg (a 402); `None` for any other
+    /// answer. Kept apart from `verdict` so the printed line can name the
+    /// reason without changing the verdict.
+    pub park_reason: Option<ParkReason>,
 }
 
 async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
@@ -1020,6 +1024,7 @@ pub async fn scan_catalog(
             ScanRow {
                 listed: known.iter().any(|k| k == &row.id),
                 id: row.id,
+                park_reason: None,
                 evidence,
                 verdict: Some(match row.verdict {
                     CatalogVerdict::Free => ProbeVerdict::Free,
@@ -1045,15 +1050,26 @@ pub async fn scan_experlabs(
     let html = fetch_text(client, page_url).await?;
     let mut rows = Vec::new();
     for candidate in experlabs_promo_ids(&html) {
-        let verdict = match key {
-            Some(key) => Some(probe_model(client, probe_base, key, &candidate.id).await),
+        // The detailed probe: its verdict is what `probe_model` would
+        // return, and it also carries the 402 park reason the line reports.
+        let report = match key {
+            Some(key) => probe_model_detailed(
+                client,
+                probe_base,
+                Some(key),
+                &candidate.id,
+                &HeaderMap::new(),
+            )
+            .await
+            .into(),
             None => None,
         };
         rows.push(ScanRow {
             listed: known.iter().any(|k| k == &candidate.id),
             id: candidate.id,
             evidence: candidate.evidence,
-            verdict,
+            verdict: report.as_ref().map(ProbeReport::scan_verdict),
+            park_reason: report.as_ref().and_then(|r| r.park_reason),
         });
     }
     Ok(rows)
