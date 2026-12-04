@@ -3045,7 +3045,6 @@ async fn a_cancelled_stream_still_records_the_spent_balance_park() {
         Some(Err(UpstreamError::BalanceSpent { .. }))
     ));
     drop(events);
-    drop(routed);
     drop(executor);
     let row = wait_for_park_row(&path, "dep0").await;
     assert_eq!(row.state, LegState::Parked);
