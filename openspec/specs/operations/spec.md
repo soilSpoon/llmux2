@@ -1021,6 +1021,30 @@ free by buyer traffic or a budgeted probe
 THEN its row reports `classification = "promo_extended"` rather than
 `still_free`, so stale expiry metadata or a real extension can be reviewed.
 
+### Requirement: Scheduled free-model discovery
+
+The shipped `llmux2-discovery.timer` SHALL run the free-model discovery
+scan on a wall-clock schedule with randomized delay and `Persistent=true`,
+so enabling it never fires a scan immediately and a scan missed while the
+host was down runs at boot. The service SHALL scan every connected provider
+through the importer's existing key references and SHALL make zero model
+calls: no chat completion is sent, so a scan cannot spend quota or bill an
+account. It SHALL write the runtime leg state file the gateway reads, then
+reload the running gateway (`POST /admin/reload`) so the new state applies
+without a redeploy; a reload the gateway refuses SHALL fail the unit rather
+than leave stale state serving silently.
+
+#### Scenario: A missed discovery run catches up at boot
+
+WHEN the host was down at a scheduled discovery moment
+THEN the timer runs the scan once at boot instead of skipping it.
+
+#### Scenario: Discovery applies without a redeploy
+
+WHEN a discovery scan changes the leg state
+THEN the running gateway serves the new state after `POST /admin/reload`
+and no slot swap or binary deploy happens.
+
 ### Requirement: Reviewed free-tier conditions
 
 The importer SHALL keep a reviewed table of provider-documented free-tier

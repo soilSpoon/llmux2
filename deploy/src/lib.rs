@@ -4,6 +4,7 @@ mod billing;
 mod cli;
 mod handoff;
 mod host;
+pub mod reload;
 
 pub use cli::{main_entry, Tool};
 pub use host::{health, http_get, systemctl_args, unit_active, Host};
@@ -92,7 +93,7 @@ pub fn address_parts(listen: &str) -> Result<(IpAddr, i64)> {
     let (address, _, port) = scoped_address_parts(listen)?;
     Ok((address, port))
 }
-fn scoped_address_parts(listen: &str) -> Result<(IpAddr, Option<&str>, i64)> {
+pub(crate) fn scoped_address_parts(listen: &str) -> Result<(IpAddr, Option<&str>, i64)> {
     let (host, port) = listen
         .rsplit_once(':')
         .ok_or("not enough values to unpack (expected 2, got 1)")?;

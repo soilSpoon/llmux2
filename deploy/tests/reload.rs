@@ -5,7 +5,7 @@
 //! unreachable, 2 for a usage error.
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::PathBuf,

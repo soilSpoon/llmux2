@@ -365,6 +365,33 @@ install -m 700 target/release/llmux-import "$HOME/llmux2/bin/"
 systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 ```
 
+## Free-model discovery
+
+`llmux2-discovery.timer` (`OnCalendar=*-*-* 00/6:00` with
+`RandomizedDelaySec=15min` and `Persistent=true`, so a run missed while the
+host was down fires at boot) runs `llmux-import --scan-free --all
+--no-probe`, which reads every connected provider's models, pricing and plan
+metadata with the importer's existing keys and makes **zero model calls**.
+It writes the runtime leg state to `$HOME/llmux2/llmux-leg-state.toml`, then
+`ExecStartPost` runs `llmux2-reload`, a `POST /admin/reload` with the
+dashboard key, so parks, billing corrections and new free variants apply
+without a redeploy. The site's supplemental importer flags come from
+`~/llmux2/import.env` (`IMPORT_FLAGS`, the same array `llmux2-prune.service`
+sources); a missing or empty file means no extra flags.
+
+The reload is skipped only when neither gateway slot is active; a refused
+reload (bad key, invalid config) fails the unit so stale state is visible.
+
+```sh
+install -m 700 target/release/llmux2-reload "$HOME/llmux2/bin/"
+systemctl --user enable --now llmux2-discovery.timer
+```
+
+Discovery runs every 6 hours: free, mutable and promotional aliases
+change daily or more often (MODEL-IDENTITY-RULES §7) and promotion end
+dates are announced days ahead, while a 6-hour cadence keeps provider
+key-reads low.
+
 The probe reads the gateway client key from `--key-file`
 (`$HOME/llmux2/client.key`), prints a JSON report naming each check's status,
 latency and serving deployment, and exits 0 only when every probe passes;
