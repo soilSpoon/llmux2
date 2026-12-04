@@ -1538,11 +1538,22 @@ impl RawConfig {
                 }
                 if !is_catch_all {
                     if let Some(conflict) = model_identity_conflict(&name, &dep.upstream_model) {
-                        return Err(invalid(&format!(
-                            "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({})",
-                            dep.upstream_model,
-                            conflict.reason()
-                        )));
+                        // A parked leg never serves, so it cannot answer under a
+                        // name that is not its model. The importer parks a leg
+                        // whose combo name is for another release of the same
+                        // model, so the site patch can remove it by name and id;
+                        // a leg from another family is still rejected.
+                        let parked = dep
+                            .expires_at
+                            .and_then(|stamp| rfc3339(&id, "expires_at", stamp).ok())
+                            .is_some_and(|end| end < SystemTime::now());
+                        if !(parked && conflict == IdentityConflict::Version) {
+                            return Err(invalid(&format!(
+                                "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({})",
+                                dep.upstream_model,
+                                conflict.reason()
+                            )));
+                        }
                     }
                 }
                 if let Some(credential) = dep.credential.as_deref() {

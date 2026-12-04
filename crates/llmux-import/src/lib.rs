@@ -30,7 +30,12 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
-use llmux_config::snapshot_retarget;
+/// `expires_at` written on a leg the importer parks because its combo is
+/// named for another release of its model. Far enough in the past that the
+/// leg is expired on every clock.
+const PARKED_EXPIRY: &str = "2000-01-01T00:00:00Z";
+
+use llmux_config::{model_identity_conflict, snapshot_retarget, IdentityConflict};
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -2222,6 +2227,25 @@ pub fn import_with_options(
                 None => true,
             }
         });
+        // A combo can be named for a release none of its legs serve: the
+        // 2026-12-04 server export names the combo `gemini-2.5-flash` while
+        // every leg calls `gemini-3.8-flash`. The leg is not that model, so it
+        // must not serve under the combo's name, but rejecting it aborts the
+        // import before the site patch removes it by name and id. Keep the
+        // leg where it is, park it in the past so it never serves, and report
+        // it. A leg from another family or SKU is left for configuration
+        // validation to reject.
+        for dep in &mut deployments {
+            let upstream = string(dep, "upstream_model");
+            if model_identity_conflict(&name, upstream) == Some(IdentityConflict::Version) {
+                if dep.get("expires_at").is_none() {
+                    dep["expires_at"] = PARKED_EXPIRY.into();
+                }
+                warnings.push(format!(
+                    "combo {name}: parked leg {upstream} under a name for another release"
+                ));
+            }
+        }
         if deployments.is_empty() {
             warnings.push(format!("combo {name}: skipped: no deployments"));
             // A combo that collapsed entirely into dead references is dead
