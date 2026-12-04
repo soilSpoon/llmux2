@@ -3036,15 +3036,16 @@ async fn a_cancelled_stream_still_records_the_spent_balance_park() {
     let GatewayResponse::Stream(events) = routed.response else {
         panic!("expected stream")
     };
-    let mut events = std::pin::pin!(events);
     // First event, then the error that records the park; drop the stream
     // right after, without polling it to the end.
-    assert!(matches!(events.as_mut().next().await, Some(Ok(_))));
-    assert!(matches!(
-        events.as_mut().next().await,
-        Some(Err(UpstreamError::BalanceSpent { .. }))
-    ));
-    drop(events);
+    {
+        let mut events = std::pin::pin!(events);
+        assert!(matches!(events.next().await, Some(Ok(_))));
+        assert!(matches!(
+            events.next().await,
+            Some(Err(UpstreamError::BalanceSpent { .. }))
+        ));
+    }
     drop(executor);
     let row = wait_for_park_row(&path, "dep0").await;
     assert_eq!(row.state, LegState::Parked);
