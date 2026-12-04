@@ -6130,7 +6130,9 @@ async fn client_version_refusal_refreshes_tracker_once_and_recovers() {
 #[tokio::test]
 async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
     // The source cannot be re-read: no retry is sent, the leg parks and the
-    // request moves on to the next candidate.
+    // request moves on to the next candidate. dep1 serves another upstream
+    // model: legs of one route share a ledger, and a park on it would take
+    // dep1 down with dep0, which is not this test's subject.
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::ClientVersion],
         false,
@@ -6138,7 +6140,7 @@ async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
         &[("model", &[0, 1, 2])],
         Default::default(),
         Default::default(),
-        false,
+        true,
         None,
         [None; 3],
         [None; 3],
@@ -6147,21 +6149,11 @@ async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
     let tracker = fake_tracker("7", None);
     *adapter.tracker.lock().unwrap() = Some(tracker.clone());
     let response = executor.execute(request()).await.unwrap();
-    let now = Instant::now();
-    let cool: Vec<_> = (0..3)
-        .map(|i| executor.bindings[i].limits.cooldown_until(now).is_some())
-        .collect();
     assert_eq!(
         response.deployment.as_ref(),
         "dep1",
-        "calls {:?} attempts {} refreshes {} cooldown {:?} np {:?}",
-        adapter.calls.lock().unwrap(),
-        response.attempts,
-        tracker.refreshes.load(Ordering::Relaxed),
-        cool,
-        (0..3)
-            .map(|i| executor.bindings[i].limits.not_provisioned())
-            .collect::<Vec<_>>()
+        "{:?}",
+        adapter.calls.lock().unwrap()
     );
     // dep0's single refusal plus dep1's success: no retry was sent to dep0.
     assert_eq!(response.attempts, 2);
