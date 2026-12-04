@@ -262,7 +262,7 @@ fn free_until_reads_expiration_date_retires_on_and_promo_end() {
     use llmux_import::discovery::free_until_from_metadata as free_until;
     let at = |value: &str| free_until(&json!({"expiration_date": value}));
     assert_eq!(
-        at("2026-12-11").map(|seen| (seen.free_until, seen.source.as_str())),
+        at("2026-12-11").map(|seen| (seen.free_until, seen.source)),
         Some((
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_794_435_200),
             "expiration_date"
