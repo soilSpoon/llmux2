@@ -91,6 +91,46 @@ struct AppState {
     budget_wake: Arc<tokio::sync::Notify>,
 }
 
+/// The free-limit ledger's clock: every minute, and right after a reload,
+/// each ledger whose reset instant has passed starts a new window (usage
+/// back to zero). Parks themselves are timed to those instants and lapse on
+/// their own; a balance-402 park lapses after `ledger_recheck`. With no
+/// ledgers in the state file the loop only waits for the reload wake-up.
+mod ledger {
+    use super::AppState;
+    use std::{sync::Arc, time::Duration};
+
+    /// Runs the ledger clock until the app state is dropped. Each tick
+    /// advances every ledger to now; a reload wakes it at once so ledgers
+    /// added by the new state file are kept from the start.
+    pub(crate) fn spawn(state: std::sync::Weak<AppState>) {
+        tokio::spawn(async move {
+            let wake = match state.upgrade() {
+                Some(app) => Arc::clone(&app.budget_wake),
+                None => return,
+            };
+            loop {
+                let reset = state
+                    .upgrade()
+                    .map(|app| {
+                        app.active
+                            .load_full()
+                            .executor
+                            .ledger_tick(std::time::SystemTime::now())
+                    })
+                    .unwrap_or(0);
+                if reset > 0 {
+                    eprintln!("llmux-server: free ledger windows reset count={reset}");
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    () = wake.notified() => {}
+                }
+            }
+        });
+    }
+}
+
 fn provider_registry(
     devin: DevinAcpConfig,
     acp_agents: &std::collections::HashMap<Arc<str>, AcpAgentSpec>,
@@ -183,6 +223,7 @@ async fn app_with(
         Arc::downgrade(&state),
         Arc::new(budget_guard::HttpUsageSource::new()),
     );
+    ledger::spawn(Arc::downgrade(&state));
     Ok(router)
 }
 
@@ -393,12 +434,7 @@ pub(crate) fn leg_state_path(
     config: &RuntimeConfig,
     config_path: Option<&std::path::Path>,
 ) -> std::path::PathBuf {
-    config
-        .server
-        .leg_state_path
-        .clone()
-        .or_else(|| config_path.map(LegStateFile::default_path))
-        .unwrap_or_else(|| std::path::PathBuf::from("llmux-leg-state.toml"))
+    config.leg_state_path(config_path)
 }
 
 /// The explicit `x-llmux-free-only` request flag: absent and `false` are

@@ -304,6 +304,25 @@ fn verify_free_legs(
     ))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
+    // The free-limit ledger table is part of the check: a ledger past 90%
+    // of its cap with a leg still active would send traffic into a spent
+    // free quota, so that is a failure even when every free leg verifies.
+    if let Some(error) = &report.ledger_error {
+        eprintln!("llmux-import: --verify-free: leg state file: {error}");
+        return Err("the free-limit ledger table could not be read".into());
+    }
+    if report.ledger_overrun {
+        let scopes: Vec<&str> = report
+            .ledgers
+            .iter()
+            .filter(|view| !view.active_past_threshold.is_empty())
+            .map(|view| view.scope.as_str())
+            .collect();
+        return Err(format!(
+            "free-limit ledger past 90% with an active leg: {}",
+            scopes.join(", ")
+        ));
+    }
     // A free leg still enabled after the free offer's announced end is a
     // contradiction the operator must resolve: the table is still printed,
     // but the run fails so a timer or CI check notices.

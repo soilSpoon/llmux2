@@ -205,12 +205,11 @@ A `[[leg]]` row MAY carry `upstream_model`, the model id the deployment
 sends under when it differs from the row's `id` (a deployment id); a file
 without it SHALL load unchanged.
 
-When an upstream answers 402 and the error text does not mention a
-subscription, the gateway SHALL treat it as a spent balance (the same
-credential cooldown as any quota exhaustion) and SHALL record it in the
-leg state file: a `parked` row with `reason = "balance_402"` for that
-deployment, carrying `upstream_model` and a `parked_until` no earlier than
-the cooldown the gateway applied or the end already in the file. The file
+When an upstream answers a spent-balance 402 (one the gateway classifies as
+`balance_402`, not a subscription-only answer), the gateway SHALL record it
+in the leg state file: a `parked` row with `reason = "balance_402"` for
+that deployment, carrying `upstream_model` and a `parked_until` no earlier
+than the park the gateway applied or the end already in the file. The file
 SHALL be written atomically and SHALL keep its other rows; a file that
 cannot be read or written SHALL NOT fail the request. A 402 that mentions a
 subscription SHALL NOT write such a row. When the resolved file does not
@@ -220,11 +219,10 @@ that does not parse SHALL NOT be written over.
 
 #### Scenario: A spent balance is recorded in the leg state file
 
-WHEN a deployment's upstream answers 402 without mentioning a subscription
+WHEN a deployment's upstream answers a spent-balance 402
 and the config resolves a leg state file
 THEN the file gains one `parked` row with `reason = "balance_402"` for that
-deployment id, its `upstream_model`, and the cooldown end as `parked_until`,
-and the request is answered as a quota exhaustion.
+deployment id, its `upstream_model`, and the park end as `parked_until`.
 
 #### Scenario: No leg state file yet
 

@@ -10,17 +10,17 @@ pub enum UpstreamError {
     RateLimited { retry_after: Option<Duration> },
     #[error("quota exhausted")]
     QuotaExhausted { reset_at: Option<SystemTime> },
-    /// A 402 whose answer does not mention a subscription: the account's
-    /// balance ran out. The gateway treats it exactly like
-    /// [`Self::QuotaExhausted`] and additionally records the leg as parked
-    /// `balance_402` in the runtime leg state file, so a reader can tell a
-    /// spent balance from a quota window that refills on its own.
-    #[error("balance spent")]
-    BalanceSpent { reset_at: Option<SystemTime> },
     /// The credential still has capacity, but this deployment cannot serve
     /// until its own provider window resets.
     #[error("deployment quota exhausted")]
     DeploymentQuotaExhausted { reset_at: Option<SystemTime> },
+    /// A 402 from the provider: the credential cannot pay for this request.
+    /// `subscription_only` is true when the body says the model needs a
+    /// subscription; such a leg is never revived by a periodic re-check.
+    /// Without it the balance ran out and the free-limit ledger (G6)
+    /// re-checks the credential on a timer. Counts as `QuotaExhausted`.
+    #[error("balance spent")]
+    BalanceSpent { subscription_only: bool },
     /// The credential is valid but the provider does not provision API
     /// access for this deployment (for example a plan without an API
     /// allowance). Retrying can never succeed until the config or the
@@ -65,8 +65,8 @@ impl UpstreamError {
         match self {
             Self::RateLimited { .. } => ErrorKind::RateLimited,
             Self::QuotaExhausted { .. }
-            | Self::BalanceSpent { .. }
-            | Self::DeploymentQuotaExhausted { .. } => ErrorKind::QuotaExhausted,
+            | Self::DeploymentQuotaExhausted { .. }
+            | Self::BalanceSpent { .. } => ErrorKind::QuotaExhausted,
             Self::NotProvisioned => ErrorKind::NotProvisioned,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,

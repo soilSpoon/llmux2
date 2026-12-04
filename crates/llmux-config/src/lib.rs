@@ -26,6 +26,8 @@ use std::{
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Default period between balance re-checks of one parked credential.
+const DEFAULT_LEDGER_RECHECK_SECS: u64 = 6 * 3600;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_REQUEST_BODY_MEMORY_BYTES: u64 = 1024 * 1024;
@@ -75,6 +77,10 @@ pub struct ServerConfig {
     /// Where the runtime leg state file lives. `None` means
     /// `llmux-leg-state.toml` next to the active config file.
     pub leg_state_path: Option<PathBuf>,
+    /// How often a credential parked by a balance 402 is re-checked by the
+    /// free-limit ledger: the park lasts this long and then releases the
+    /// legs for one attempt.
+    pub ledger_recheck: Duration,
 }
 
 /// Whether chat requests may carry an http(s) image URL.
@@ -328,6 +334,18 @@ pub struct AutoClawPortalCredential {
 }
 
 impl RuntimeConfig {
+    /// Where the runtime leg state file lives: `server.leg_state_path`, else
+    /// `llmux-leg-state.toml` next to the active config file, else that name
+    /// in the working directory. One rule for the server, `/admin/reload`
+    /// and the `--verify-free` doctor, so they never read different files.
+    pub fn leg_state_path(&self, config_path: Option<&std::path::Path>) -> std::path::PathBuf {
+        self.server
+            .leg_state_path
+            .clone()
+            .or_else(|| config_path.map(llmux_types::LegStateFile::default_path))
+            .unwrap_or_else(|| std::path::PathBuf::from("llmux-leg-state.toml"))
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
         Self::parse(&content)
@@ -522,6 +540,7 @@ struct RawServer {
     remote_images: RemoteImages,
     max_image_bytes: Option<u64>,
     leg_state_path: Option<PathBuf>,
+    ledger_recheck_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
 }
@@ -555,6 +574,7 @@ impl Default for RawServer {
             remote_images: RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            ledger_recheck_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
         }
@@ -1916,6 +1936,11 @@ impl RawConfig {
                 request_body_memory_bytes,
                 request_body_spool_dir: server.request_body_spool_dir,
                 leg_state_path: server.leg_state_path,
+                ledger_recheck: Duration::from_secs(
+                    server
+                        .ledger_recheck_secs
+                        .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
+                ),
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),

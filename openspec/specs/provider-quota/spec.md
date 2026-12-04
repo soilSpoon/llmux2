@@ -458,3 +458,99 @@ in the future and within the reset-hint cap, else until a retry hint or the
 cooldown policy's estimate.
 The same value inside a Responses stream's `response.failed` event, in
 either `code` or `type`, SHALL be classified the same way.
+### Requirement: Free-limit ledger
+
+Each known free capacity SHALL be registered as data: scope (a credential id
+or a `[[shared_quotas]]` family), cap, unit (`tokens`, `requests` or
+`usd_micros`), reset (`daily_utc`, `weekly_utc`, `monthly_utc`, `at` or
+`none`), optional `free_until`, and the source the number comes from.
+A capacity whose cap is not published SHALL carry cap `0` and SHALL enforce
+nothing; no cap SHALL be inferred.
+A leg SHALL be metered by the `[[ledger]]` row whose id is the leg's own
+id, else its `shared_quota` family, else its credential.
+A request ledger SHALL charge one per completed request whatever its token
+count; a token ledger SHALL charge the response's input plus output tokens,
+counting cache counters only when no plain input count was reported.
+WHEN usage reaches 90% of a ledger's cap THEN every leg the ledger meters
+SHALL be parked with reason `quota_90` until the ledger's next reset, in
+the same park slot the budget guard and the leg state file use.
+WHEN the ledger's reset instant passes THEN the ledger's usage SHALL start
+at zero and the `quota_90` park SHALL have lapsed with it.
+WHEN the gateway restarts with a `[[ledger]]` row past 90% THEN the legs it
+meters SHALL be parked from startup with reason `quota_90`, for one of three
+durations:
+WHEN the row has `window_start` and the reset that ends that window is still
+ahead of now THEN the park SHALL last until that reset.
+WHEN the row has `window_start` and that reset has already passed THEN the
+park SHALL last one re-check interval and the first tick SHALL release it with
+the usage it zeroes.
+WHEN the row has no `window_start` THEN the window SHALL be taken as still
+open: a ledger with a reset SHALL park until its next reset, and a ledger
+without a reset SHALL park for one re-check interval
+(`server.ledger_recheck_secs`). Keeping the cap comes before availability: a
+restart just after a reset may then park the legs until the next one, which
+costs availability and never an overage.
+A leg the config disables SHALL never be enabled by the ledger: a park or
+a lapsed park changes only the park slot.
+
+#### Scenario: A token ledger parks both legs of a credential
+
+WHEN credential `k` has legs A and B, its `[[ledger]]` row caps 1,000
+tokens a day, and 900 have been used
+THEN A and B are parked with `quota_90` until the next 00:00 UTC, a request
+is served by a leg on another credential, and at 00:00 UTC usage is 0 and
+A and B are eligible again.
+
+#### Scenario: An unpublished cap enforces nothing
+
+WHEN the `google-free-tier` row has cap 0 and its legs serve requests
+THEN nothing is counted and no leg is parked on it.
+
+#### Scenario: A request ledger ignores token counts
+
+WHEN the `cantrust` row caps 10 requests a day and 9 have been served
+THEN the next completed request parks its legs, whether that request used
+10 or 900,000 tokens.
+
+### Requirement: A 402 parks the credential by its kind
+
+A 402 from an OpenAI-compatible upstream whose code, type or message says
+the balance is spent SHALL be classified as `BalanceSpent` and count as
+quota exhaustion for routing and logging. Any other 402 (a plan's quota, a
+free-usage or daily allowance, a spend limit, a body that cannot be read)
+SHALL keep the quota cooldown with its reset hint.
+WHEN the 402 body contains the word `subscription` (any field, ignoring
+case) THEN the kind is subscription-only.
+A balance 402 SHALL park every leg on the credential with reason
+`balance_402` for the configured re-check period (`server.ledger_recheck_secs`,
+6 hours by default); when that period passes the park SHALL lapse, which
+releases the legs for one attempt, and a further 402 SHALL park them again.
+A subscription-only 402 SHALL park every leg on the credential with reason
+`subscription_only` until an operator revives it; no timer SHALL release it.
+The re-check SHALL make no upstream call of its own: the released leg's
+next ordinary request is the probe, and a success revives it.
+A credential the config disables SHALL stay disabled across any park or
+release.
+
+#### Scenario: A balance 402 is re-checked
+
+WHEN leg A on credential `k` answers 402 `insufficient_balance`
+THEN A and its sibling B are parked for the re-check period, a request is
+served by another credential, and after the period A is tried again.
+
+#### Scenario: A subscription 402 is final
+
+WHEN leg A answers 402 `model_requires_subscription`
+THEN A and B are parked with `subscription_only` and remain parked well past
+the re-check period, while a leg on another credential keeps serving.
+
+### Requirement: The doctor shows the ledger table
+
+`llmux-import --verify-free` SHALL report one row per `[[ledger]]` row of
+the leg state file with scope, cap, unit, used, percent, next reset and
+the legs it meters.
+WHEN a ledger is past 90% of its cap and one of its legs is neither parked
+in the state file nor disabled in config THEN the command SHALL exit
+non-zero and name the ledger's scope.
+The table SHALL be read from the config and the state file only; building
+it SHALL make no upstream call.

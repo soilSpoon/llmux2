@@ -839,28 +839,23 @@ impl Executor {
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
             }
-            // A spent balance is the same credential cooldown, and the one
-            // park the gateway records in the leg state file so the scan
-            // can read that this leg is billed for this account.
-            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { reset_at }))) => {
-                cool_credential(
-                    &attempt.binding.limits,
-                    &attempt.binding.observed,
-                    &attempt.binding.key_peers,
-                    reset_at,
-                    self.cfg.cooldown.default,
-                    self.cfg.cooldown.max,
-                    self.cfg.cooldown.quota_max,
-                );
-                state.terminal_quota_until = state
-                    .terminal_quota_until
-                    .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
-                let until = attempt
-                    .binding
-                    .limits
-                    .quota_cooldown_until(Instant::now())
-                    .map(|end| SystemTime::now() + end.duration_since(Instant::now()));
-                self.record_balance_spent(&attempt.dep.id, &attempt.dep.upstream_model, until);
+            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { subscription_only }))) => {
+                // A 402 parks every leg on the credential through the
+                // ledger: `balance_402` for a re-check, `subscription_only`
+                // for good.
+                self.park_balance_spent(&attempt.dep.credential, subscription_only);
+                // The leg that answered is also recorded in the runtime
+                // leg state file, with its upstream model, so a reader can
+                // tell this leg is billed for this account. A
+                // subscription-only 402 is a plan problem, not a spent
+                // balance: it is not recorded.
+                if !subscription_only {
+                    self.record_balance_spent(
+                        &attempt.dep.id,
+                        &attempt.dep.upstream_model,
+                        Some(SystemTime::now() + self.ledger_recheck),
+                    );
+                }
             }
             (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                 // The credential itself works: only this leg is parked,
@@ -937,8 +932,8 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
         },
         Err(GatewayError::Client(
             UpstreamError::QuotaExhausted { .. }
-            | UpstreamError::BalanceSpent { .. }
-            | UpstreamError::DeploymentQuotaExhausted { .. },
+            | UpstreamError::DeploymentQuotaExhausted { .. }
+            | UpstreamError::BalanceSpent { .. },
         )) => Outcome::QuotaExhausted {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),
