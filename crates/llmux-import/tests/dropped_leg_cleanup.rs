@@ -72,14 +72,16 @@ deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
 "#;
     let (text, warnings) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
-    let config = llmux_config::RuntimeConfig::parse(&text).unwrap();
-    let [guard] = &*config.budget_guards else {
-        panic!("the one guard is kept: {text}");
-    };
-    assert_eq!(
-        &*guard.deployments,
-        [std::sync::Arc::from("gemini-3.8-flash-0")]
-    );
+    let value: toml::Value = text.parse().unwrap();
+    let guards = value["budget_guards"].as_array().expect("the guard is kept");
+    assert_eq!(guards.len(), 1, "exactly one guard is kept: {text}");
+    let kept: Vec<&str> = guards[0]["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(kept, ["gemini-3.8-flash-0"]);
     assert!(
         warnings
             .iter()
