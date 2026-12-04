@@ -1127,7 +1127,7 @@ pub async fn scan_catalog(
             if let Some(until) = row.free_until {
                 evidence.push_str(&format!(
                     " free_until={} ({})",
-                    verify_free::rfc3339(until),
+                    crate::verify_free::rfc3339(until),
                     row.free_until_source.unwrap_or("?")
                 ));
             }
