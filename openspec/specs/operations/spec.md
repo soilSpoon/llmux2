@@ -227,8 +227,14 @@ admin endpoints SHALL themselves be breaches.
 SHALL support `listen`, `key_file`, `failure_ratio`, `min_attempts`,
 `max_cooldowns` and `max_disabled`; a missing file uses defaults (only
 reachability checks). An unset threshold disables its check. `max_disabled`
-SHALL count deployments the provider left unprovisioned alongside
-admin-disabled ones, since a parked leg can serve no traffic until a reload.
+SHALL count unexpected disabled deployments, and deployments the provider left
+unprovisioned count alongside them since a parked leg can serve no traffic
+until a reload. A disabled deployment MAY be excluded as an intentional
+config park only when the admin snapshot explicitly reports a nonempty
+`credential`, `credential_disabled_in_config: true`,
+`credential_admin_enabled: false`, and no `not_provisioned` state. Missing or
+unclear lifecycle fields SHALL keep the deployment in the disabled count, and
+`not_provisioned` SHALL always count.
 `failure_ratio`
 SHALL compare against the previous counter snapshot persisted atomically in
 `alert-state.json`, counting `failed_attempts` plus `stream_errors` over new
@@ -479,10 +485,12 @@ THEN `/admin` routes do not exist.
 
 The admin API SHALL expose gateway status (uptime, version, counters),
 deployment state (provider, priority, limits, disabled, cooldown and its
-scope, in-flight, counters, and whether the provider left it unprovisioned),
-credential state (id, kind, provider — never secrets), and the
-canonical model map. It SHALL allow enabling or disabling a credential's
-routing state, which affects every deployment drawing on it.
+scope, in-flight, counters, whether the provider left it unprovisioned, the
+credential id, whether that credential is disabled in config, and whether the
+admin API re-enabled it since load), credential state (id, kind, provider —
+never secrets), and the canonical model map. It SHALL allow enabling or
+disabling a credential's routing state, which affects every deployment drawing
+on it.
 
 #### Scenario: Disable a provider's key
 

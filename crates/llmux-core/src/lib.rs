@@ -917,6 +917,12 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
+                                credential_disabled_in_config: self
+                                    .cfg
+                                    .credential_disabled
+                                    .contains(&dep.credential),
+                                credential_admin_enabled: self
+                                    .credential_admin_enabled(dep.credential.as_ref()),
                                 cooldown_ms: binding
                                     .limits
                                     .cooldown_until(now)

@@ -149,7 +149,10 @@ With `dashboard_key` set, the same key also unlocks an HTTP admin API under
 (`{"disabled": true}` stops routing through every deployment that draws on
 the credential; `false` resumes; a credential may instead set
 `disabled = true` in config so the state survives restarts, reported as
-`disabled_in_config` on `GET /admin/credentials`), and `POST /admin/reload`,
+`disabled_in_config` on `GET /admin/credentials`; each deployment in
+`GET /admin/deployments` also reports its credential id,
+`credential_disabled_in_config`, and whether the admin API re-enabled that
+credential since load as `credential_admin_enabled`), and `POST /admin/reload`,
 which re-reads the config file and atomically swaps routing. A rejected reload keeps the
 running configuration; changes to `server.listen`, `server.shutdown_timeout`
 and `server.drain_grace` only apply on restart and are reported in the
