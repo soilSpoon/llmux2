@@ -260,29 +260,32 @@ fn malformed_bodies_are_unknown_and_never_free() {
     // neither free nor billed, and a row without a string id is skipped.
     // (An id without the free suffix is a genuine `billed` for a suffix
     // adapter, so those adapters are not part of this table.)
-    let signalless = [
-        (["kilo", "iteracompute"], json!({"data": [{"id": "a"}]})),
-        (["kilo"], json!({"data": [{"id": "a", "isFree": "true"}]})),
-        (["cantrust"], json!({"data": [{"id": "a"}]})),
-        (["cantrust"], json!({"models": [{"id": "a", "tier": True}]})),
+    let signalless: [(&[&str], Value); 9] = [
+        (&["kilo", "iteracompute"], json!({"data": [{"id": "a"}]})),
+        (&["kilo"], json!({"data": [{"id": "a", "isFree": "true"}]})),
+        (&["cantrust"], json!({"data": [{"id": "a"}]})),
         (
-            ["respan"],
+            &["cantrust"],
+            json!({"models": [{"id": "a", "tier": true}]}),
+        ),
+        (
+            &["respan"],
             json!({"data": [{"id": "a", "pricing": {"input_cost": 0}}]}),
         ),
         (
-            ["apinex"],
-            json!({"data": [{"id": "a", "allowFree": True}]}),
+            &["apinex"],
+            json!({"data": [{"id": "a", "allowFree": true}]}),
         ),
         (
-            ["runcrate"],
+            &["runcrate"],
             json!({"data": [{"id": "a", "free_tier": "true"}]}),
         ),
         (
-            ["kenari"],
+            &["kenari"],
             json!({"data": [{"id": "a", "pricing": {"free": "yes"}}]}),
         ),
         (
-            ["100milionseek"],
+            &["100milionseek"],
             json!({"data": [{"id": "a", "quota_multiplier": 1}]}),
         ),
     ];
@@ -520,7 +523,7 @@ fn catalog_scan_refuses_to_send_the_key_over_plaintext_http() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_scan_of_an_unknown_shape_logs_keys_not_the_body() {
-    use axum::response::Json;
+    use axum::{response::Json, Router};
     use llmux_testkit::TestServer;
 
     let router = Router::new().route(
@@ -677,7 +680,7 @@ fn a_free_id_the_operator_has_not_configured_is_an_adoption_candidate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_output_names_an_unconfigured_free_id_an_adoption_candidate() {
-    use axum::response::Json;
+    use axum::{response::Json, Router};
     use llmux_testkit::TestServer;
 
     let router = Router::new().route(
