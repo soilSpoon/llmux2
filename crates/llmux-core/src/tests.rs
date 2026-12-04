@@ -4885,7 +4885,7 @@ async fn a_leg_state_free_until_that_has_passed_is_not_selected() {
     // dep0 is parked `gone`, dep1 is an eligible candidate: the request
     // lands on dep1 alone.
     let routed = executor.execute(request()).await.unwrap();
-    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(routed.deployment.as_deref(), Some("dep1"));
     assert_eq!(
         adapter
             .calls
