@@ -26,7 +26,7 @@ use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
     provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
     FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, UpstreamError,
+    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, SseEvent, Support, UpstreamError,
 };
 use machine::Outcome;
 pub use request_log::RequestLog;
@@ -861,6 +861,8 @@ impl Executor {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(30))
             .retry_canceled_requests(false);
+        // Read before `cfg` moves into the struct.
+        let ledger_recheck = cfg.server.ledger_recheck;
         Ok(Self {
             catch_all_stats: cfg.server.dashboard_key.is_some().then(Default::default),
             cfg,
@@ -878,7 +880,7 @@ impl Executor {
             leg_state_file: Arc::new(leg_state_file),
             ledgers,
             ledger_index: ledger_of,
-            ledger_recheck: cfg.server.ledger_recheck,
+            ledger_recheck,
         })
     }
 
@@ -1731,11 +1733,11 @@ impl Stream for LedgerChargeStream {
     type Item = Result<SseEvent, UpstreamError>;
 
     fn poll_next(
-        mut self: Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = &mut *self;
-        let poll = this.inner.as_mut().poll_next(cx);
+        let poll = std::pin::Pin::as_mut(&mut this.inner).poll_next(cx);
         if let std::task::Poll::Ready(Some(Ok(event))) = &poll {
             if !this.charged && event.data.contains("\"usage\"") {
                 if let Some(tokens) = serde_json::from_str::<serde_json::Value>(&event.data)

@@ -508,7 +508,7 @@ pub struct LegFact {
 }
 
 /// One ledger as the doctor prints it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LedgerView {
     pub scope: String,
     pub cap: u64,
