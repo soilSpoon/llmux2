@@ -4670,16 +4670,18 @@ quota = {quota}
 
     /// freemodel.in's reviewed row (F2: 30 RPM / 400K TPM / 33,333 tokens a
     /// day, all sliding) is the shape the 2026-12-04 reading found three
-    /// paid leaks on. The ledger must hold all three without a per-leak
-    /// rule: a free leg with only the row's sliding windows, a leg with no
-    /// window at all, and a leg whose upstream model name does not match the
-    /// requested model are all unknown and therefore never advertised to
-    /// free-only traffic. The row's windows keep working as rate limits.
+    /// paid leaks on. Two of them reach the ledger and are held by one rule,
+    /// not a per-leak rule: a free leg with no window at all and a free leg
+    /// with only the row's sliding windows are both unknown, therefore never
+    /// advertised to free-only traffic; the row's windows keep working as
+    /// rate limits. The third, a leg whose upstream model is a different
+    /// model than the one requested, never reaches the ledger: the loader
+    /// refuses it (#228), so it cannot be configured at all.
     #[test]
     fn freemodel_legs_with_sliding_or_missing_windows_are_not_advertised_as_free() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
-        let config = free_leg_config("{}").replace(
+        let held = free_leg_config("{}").replace(
             "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
             "https://freemodel.in/v1",
         ) + r#"
@@ -4692,7 +4694,29 @@ base_url = "https://freemodel.in/v1"
 upstream_model = "free/gpt-6-luna"
 billing = "free"
 quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+"#;
+        let config =
+            RuntimeConfig::parse(&held).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            ["dashscope-kimi-k27", "freemodel-sliding-only"],
+            "a free leg with no window and one with only sliding windows are both unknown; the row's rate limits stay in the config"
+        );
+        assert_eq!(
+            config.models.len(),
+            2,
+            "listing changes nothing: every model is still loaded"
+        );
 
+        // The third leak: the production leg that served claude-opus-4.6
+        // from an upstream named orcarouter-free-hy4-preview.
+        let mismatched = held
+            + r#"
 [[models]]
 name = "claude-opus-4.6"
 [[models.deployments]]
@@ -4703,26 +4727,14 @@ upstream_model = "orcarouter-free-hy4-preview"
 billing = "free"
 quota = { rpm = 30, tpm = 400000, tpd = 33333 }
 "#;
-        let config = RuntimeConfig::parse(&config)
-            .unwrap_or_else(|error| panic!("the config loads: {error}"));
-        let listed: Vec<&str> = config
-            .free_allowance_unknown
-            .iter()
-            .map(|id| id.as_ref())
-            .collect();
-        assert_eq!(
-            listed,
-            [
-                "dashscope-kimi-k27",
-                "freemodel-sliding-only",
-                "freemodel-mismatched",
-            ],
-            "a sliding-only free leg and a model-name mismatch are both unknown; the row's rate limits stay in the config"
-        );
-        assert_eq!(
-            config.models.len(),
-            3,
-            "listing changes nothing: every model is still loaded"
+        let refused = RuntimeConfig::parse(&mismatched).err().unwrap_or_else(|| {
+            panic!("a leg may not serve one model from another model's upstream")
+        });
+        assert!(
+            refused
+                .to_string()
+                .contains("freemodel-mismatched model identity mismatch"),
+            "{refused}"
         );
     }
 
