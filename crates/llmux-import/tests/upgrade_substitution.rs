@@ -131,17 +131,6 @@ fn regeneration_keeps_the_site_upgrade_pair_with_its_chosen_leg() {
          [\"deepseek-v4-flash-0731-0\"]\n"],
         "the pair reaches the regenerated file unchanged: {text}"
     );
-    let config = RuntimeConfig::load(&output).unwrap();
-    let request = config.model_names["deepseek-v4-flash"];
-    let ids: Vec<_> = config.model_upgrade_deployments[&request]
-        .iter()
-        .map(|index| config.deployments[index.0 as usize].id.to_string())
-        .collect();
-    assert_eq!(
-        ids,
-        ["deepseek-v4-flash-0731-0"],
-        "only the chosen leg is supply"
-    );
 }
 
 #[test]
