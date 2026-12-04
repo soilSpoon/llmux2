@@ -578,8 +578,10 @@ const LEDGER_ROW_KEYS: &[&str] = &[
 /// The top-level keys of the file this version reads.
 const FILE_KEYS: &[&str] = &["leg", "ledger"];
 
-/// One warning per row that carries keys this version does not read, in
-/// file order. A row is named by its id; the file itself by nothing.
+/// One warning per row that carries keys this version does not read. Keys
+/// are named in alphabetical order (a `toml::Table` is a map, not the
+/// file's order), so the warning text is stable. A row is named by its id;
+/// the file itself by nothing.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
     fn extra(known: &[&str], row: &toml::Table) -> Vec<String> {
         row.keys()
@@ -885,7 +887,7 @@ observed_at = 2026-12-04T00:00:00Z
         assert_eq!(
             warnings,
             [
-                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys upstream_model, extra (ignored)"#
+                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys extra, upstream_model (ignored)"#
             ]
         );
 
