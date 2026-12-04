@@ -36,49 +36,98 @@ use llmux_config::{model_identity_conflict, snapshot_retarget};
 /// every `[[model_upgrades]]` pair the result cannot serve. Configuration
 /// validation rejects both; dropping them here lets the rest of the import
 /// through and tells the site which routes it lost.
+///
+/// Returns the models left without a leg. The caller removes them, prunes the
+/// references that named a dropped leg, and then runs
+/// `drop_unserving_upgrades` again so a pair naming a removed model leaves
+/// with it.
 fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
-    let (dropped, emptied) = {
-        let Some(models) = config["models"].as_array_mut() else {
-            return Vec::new();
-        };
-        let mut dropped = Vec::new();
-        let mut emptied = Vec::new();
-        for model in models.iter_mut() {
-            let name = string(model, "name").to_owned();
-            let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut)
-            else {
-                continue;
-            };
-            deployments.retain(|deployment| {
-                let upstream = string(deployment, "upstream_model");
-                let Some(conflict) = model_identity_conflict(&name, upstream) else {
-                    return true;
-                };
-                dropped.push(format!(
-                    "model {name}: dropped leg {} (upstream {}, {})",
-                    string(deployment, "id"),
-                    upstream,
-                    conflict.reason()
-                ));
-                false
-            });
-            if deployments.is_empty() {
-                emptied.push(name);
-            }
-        }
-        (dropped, emptied)
-    };
-    if !dropped.is_empty() {
-        warnings.extend(dropped);
-    }
+    let (dropped_ids, emptied) = drop_unserving_legs(config, warnings);
+    drop_unserving_upgrades(config, warnings);
+    prune_dropped_leg_references(config, &dropped_ids, warnings);
     if !emptied.is_empty() {
         warnings.push(format!(
             "models left without a leg, not advertised: {}",
             emptied.join(", ")
         ));
     }
-    drop_unserving_upgrades(config, warnings);
     emptied
+}
+
+/// Removes identity-conflicting legs. Returns their ids and the models that
+/// had a leg before and none after.
+fn drop_unserving_legs(
+    config: &mut Value,
+    warnings: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let Some(models) = config["models"].as_array_mut() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut dropped = Vec::new();
+    let mut dropped_ids = Vec::new();
+    let mut emptied = Vec::new();
+    for model in models.iter_mut() {
+        let name = string(model, "name").to_owned();
+        let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let had_legs = !deployments.is_empty();
+        deployments.retain(|deployment| {
+            let upstream = string(deployment, "upstream_model");
+            let Some(conflict) = model_identity_conflict(&name, upstream) else {
+                return true;
+            };
+            dropped_ids.push(string(deployment, "id").to_owned());
+            dropped.push(format!(
+                "model {name}: dropped leg {} (upstream {}, {})",
+                string(deployment, "id"),
+                upstream,
+                conflict.reason()
+            ));
+            false
+        });
+        if had_legs && deployments.is_empty() {
+            emptied.push(name);
+        }
+    }
+    warnings.extend(dropped);
+    (dropped_ids, emptied)
+}
+
+/// A budget guard that parked a dropped leg keeps its other entries and is
+/// told about the removed reference.
+fn prune_dropped_leg_references(
+    config: &mut Value,
+    dropped_ids: &[String],
+    warnings: &mut Vec<String>,
+) {
+    let Some(guards) = config
+        .get_mut("budget_guards")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for guard in guards.iter_mut() {
+        let Some(deployments) = guard
+            .get_mut("deployments")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let before = deployments.len();
+        deployments.retain(|deployment| {
+            !dropped_ids
+                .iter()
+                .any(|id| deployment.as_str() == Some(id.as_str()))
+        });
+        if deployments.len() != before {
+            warnings.push(format!(
+                "budget guard {}: dropped {} removed deployment reference(s)",
+                string(guard, "id"),
+                before - deployments.len()
+            ));
+        }
+    }
 }
 
 /// Leaves out an overlay `[[model_upgrades]]` pair whose request or supply
@@ -2639,9 +2688,21 @@ pub fn import_with_options(
     let emptied = drop_unserving_parts(&mut config, &mut warnings);
     if !emptied.is_empty() {
         // A model without a leg fails validation; the same cleanup that
-        // handles user-approved drops removes it everywhere.
+        // handles user-approved drops removes it everywhere. Its aliases
+        // leave with it, so the catch-all cannot serve them either.
         if let Some(models) = config["models"].as_array_mut() {
-            models.retain(|model| !emptied.contains(&string(model, "name").to_owned()));
+            models.retain(|model| {
+                if emptied.contains(&string(model, "name").to_owned()) {
+                    for alias in array(model, "aliases") {
+                        if let Some(alias) = alias.as_str() {
+                            dead.insert(alias.to_owned());
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         }
         for spelling in &emptied {
             dead.insert(spelling.clone());
@@ -2658,7 +2719,7 @@ pub fn import_with_options(
                         }
                     }
                     if let Some(exclude) = model.get_mut("exclude").and_then(Value::as_array_mut) {
-                        for name in &emptied {
+                        for name in &dead {
                             if !exclude.iter().any(|e| e.as_str() == Some(name)) {
                                 exclude.push(json!(name));
                             }
@@ -2667,6 +2728,8 @@ pub fn import_with_options(
                 }
             }
         }
+        // A pair naming a model that just left goes with it.
+        drop_unserving_upgrades(&mut config, &mut warnings);
     }
     if config["models"]
         .as_array()
