@@ -1200,13 +1200,9 @@ async fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
     );
     let server = TestServer::start(router).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // Park rows are keyed by deployment id; this one is not a catalog id.
+    // The park row is keyed by a deployment id, not a catalog id.
     let leg_state = dir.path().join("llmux-leg-state.toml");
-    std::fs::write(
-        &leg_state,
-        "[[leg]]\nid = \"cantrust-hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\nobserved_at = 2026-12-05T00:00:00Z\n",
-    )
-    .unwrap();
+    std::fs::write(&leg_state, leg_state_fixture("cantrust-deployment-id")).unwrap();
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
     command
         .args(["--scan-free", "cantrust"])

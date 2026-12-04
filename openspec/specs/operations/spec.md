@@ -798,8 +798,9 @@ model from one already deployed.
 
 For a provider whose adapter reads a model catalog (`/models`, pricing or
 plan metadata) the scan SHALL make exactly one metadata GET and no chat
-completion. It SHALL decide free, billed or unknown from the provider's own
-signal alone: the free id suffix (`:free`, `-free`), a boolean free flag
+completion. It SHALL decide free, billed or unknown from two sources: the
+provider's own signal, and the balance evidence the operator gives with
+`--leg-state` (below). The provider's signal is read first: the free id suffix (`:free`, `-free`), a boolean free flag
 (`isFree`, `is_free`, `free_tier` with its allowance not paused,
 `pricing.free`), input and output cost both zero, a `tier` of `free`, or
 `allowFree` with both token rates zero and the row not a decision model.
@@ -809,6 +810,35 @@ signal (an account-level free quota, such as a quota multiplier) SHALL
 report every row `unknown` and SHALL NOT be advertised as free from
 metadata. A provider-stated free expiry (`expiration_date`, `retires_on`)
 SHALL be reported with the row when present.
+
+With `--leg-state PATH` the scan SHALL also read the runtime leg state file
+(`llmux-leg-state.toml`) and apply its balance evidence. A leg row that is
+`state = "parked"` and `reason = "balance_402"`, and whose park is still on
+at the time of the scan, SHALL turn the `free` verdict of the catalog model
+with that id into `billed`, reported as `park=balance_402` with the evidence
+`leg state: parked balance_402`. A `parked_until` in the past ends the park,
+the same rule as `park_until`: a row with a `parked_until` is evidence until
+that instant, a row without one is evidence until its recovery signal. A
+`parked` row with any other reason (`subscription_only`, `manual`, ...) and
+an `active` or `candidate` row SHALL NOT be evidence. A row turned `billed`
+this way SHALL NOT be an adoption candidate.
+
+Park rows are keyed by deployment id. The scan does not read the operator's
+config, so it SHALL NOT map a deployment id to a model id; a `balance_402`
+park row whose id matches no catalog model id SHALL change no verdict and
+SHALL be named in one stderr line telling the operator that park rows are
+keyed by deployment id. A leg state file with no such row SHALL change no
+catalog row.
+
+When `--leg-state` names a file that is missing, unreadable or not a valid
+leg state file, the scan SHALL write one warning line to stderr naming the
+path and SHALL continue with the provider's signal alone. Without
+`--leg-state` the scan SHALL make no 402 evidence change and SHALL end the
+evidence of every `free` row with `no-402-evidence`.
+
+Limit: no code writes a `balance_402` row into the leg state file yet. The
+writer is a separate change after #301; until it lands a runtime file holds
+no such row and `--leg-state` changes no verdict.
 
 A row the provider reports `free` whose id is not in the operator's
 configured ids (`--scan-configured`, one upstream id per line) SHALL be
@@ -894,6 +924,45 @@ advertised and not adopted.
 
 WHEN a probe answers 402 with a body that does not mention a subscription
 THEN the reason is `balance_402` and the leg is parked.
+
+#### Scenario: Balance evidence from the leg state file
+
+WHEN `--leg-state` names a leg state file with a row `state = "parked"`,
+`reason = "balance_402"` and a `parked_until` in the future (or none), and
+the catalog lists a model with that id as `free`
+THEN that row is `verdict=billed park=balance_402` with the evidence
+`leg state: parked balance_402`, and it is not an adoption candidate.
+
+#### Scenario: An expired balance park is not evidence
+
+WHEN the leg state file holds a `balance_402` park row whose `parked_until`
+is already past
+THEN the row is not evidence and the `free` catalog row stays `free`.
+
+#### Scenario: Other park reasons are not balance evidence
+
+WHEN the leg state file holds a `parked` row with another reason, or an
+`active` or `candidate` row carrying `balance_402`
+THEN no catalog row changes.
+
+#### Scenario: A park row keyed by a deployment id
+
+WHEN a `balance_402` park row's id matches no catalog model id
+THEN no verdict changes and stderr names the row in one line saying park
+rows are keyed by deployment id.
+
+#### Scenario: A missing or broken leg state file
+
+WHEN `--leg-state` names a file that is missing, unreadable or not a valid
+leg state file
+THEN stderr carries one warning line naming the path and the scan continues
+with the provider's signal alone.
+
+#### Scenario: No leg state file given
+
+WHEN `--scan-free` runs without `--leg-state`
+THEN every `free` row's evidence ends with `no-402-evidence` and no verdict
+changes.
 
 #### Scenario: Unknown response shape
 
