@@ -386,7 +386,8 @@ pub(crate) fn build_ledger_table(
 ) {
     let path = config.leg_state_path(config_path);
     let state = match llmux_types::LegStateFile::read_strict(&path) {
-        Ok(state) => state,
+        // Unknown keys are tolerated; the report has no field for them.
+        Ok((state, _unknown_keys)) => state,
         Err(error) => {
             report.ledger_error = Some(error);
             return;

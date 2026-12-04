@@ -183,19 +183,58 @@ async fn a_malformed_leg_state_file_rejects_the_reload_and_keeps_routing() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(chat(&client, &gateway).await, "from-b");
 
-    // A typo in a key must not load as "no park": the reload is refused and
+    // Malformed TOML must not load as "no park": the reload is refused and
     // the previous routing (leg-a parked) stays in place.
     std::fs::write(
         &state_path,
-        format!(
-            "[[leg]]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\nparked_untill = 2026-12-11T00:00:00Z\n{OBSERVED}\n"
-        ),
+        "[[leg]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n",
     )
     .unwrap();
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_leg_state");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("llmux-leg-state.toml"),
+        "{}",
+        body["error"]["message"]
+    );
     assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
+}
+
+#[tokio::test]
+async fn an_unknown_key_in_the_leg_state_file_is_tolerated_and_the_park_applies() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
+    // A file an older version wrote plus one new key (as a newer writer
+    // adds `upstream_model` after a spent-balance 402): the server starts
+    // and the park in that row still applies.
+    std::fs::write(
+        &state_path,
+        format!(
+            "[[leg]]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\nupstream_model = \"test\"\n{OBSERVED}\n"
+        ),
+    )
+    .unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-b");
+
+    // The same file reloads without a refusal and the park stays.
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(chat(&client, &gateway).await, "from-b");
 }
 
 #[tokio::test]
@@ -312,7 +351,7 @@ async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_mod
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one upstream call");
 
     let file = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
-    let state = llmux_types::LegStateFile::parse(&file).expect("the file it wrote parses");
+    let (state, _) = llmux_types::LegStateFile::parse(&file).expect("the file it wrote parses");
     let row = state
         .leg("cantrust-tencent-hy3")
         .expect("a park row keyed by the deployment id");

@@ -247,8 +247,11 @@ async fn app_with_state(
         || config.server.leg_state_path.clone(),
         |_| Some(leg_state_path.clone()),
     );
-    let leg_state = LegStateFile::read_strict(&leg_state_path)
+    let (leg_state, unknown_keys) = LegStateFile::read_strict(&leg_state_path)
         .map_err(|err| format!("leg state file: {err}"))?;
+    for warning in leg_state_warnings(&leg_state_path, &unknown_keys) {
+        eprintln!("llmux-server: {warning}");
+    }
     let (config, executor, guard_auth) = build(
         config,
         devin,
@@ -435,6 +438,17 @@ pub(crate) fn leg_state_path(
     config_path: Option<&std::path::Path>,
 ) -> std::path::PathBuf {
     config.leg_state_path(config_path)
+}
+
+/// One line per unknown key the leg state file carried, each naming the
+/// file so an operator can find and remove the key. Reported once per
+/// startup and once per reload; the file still loads (see
+/// `LegStateFile::parse`).
+pub(crate) fn leg_state_warnings(path: &std::path::Path, warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|warning| format!("{}: {warning}", path.display()))
+        .collect()
 }
 
 /// The explicit `x-llmux-free-only` request flag: absent and `false` are

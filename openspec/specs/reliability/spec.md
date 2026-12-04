@@ -191,8 +191,14 @@ signal when `parked_until` is omitted; a park in this file is the same park
 the budget guard sets, so routing, `deployment_available` and the retry
 hint SHALL agree on it. The state file is the source of truth for runtime
 parks; a deployment's config `expires_at` remains a compatible input that
-closes the leg on its own. Unknown keys in the file SHALL be rejected, and
-a malformed file SHALL refuse the reload instead of loading as "no park".
+closes the leg on its own. An unknown key in the file (a key this version
+does not read, in a `[[leg]]` row, a `[[ledger]]` row or at the top level)
+SHALL be ignored with every known key of that row keeping its value, and
+SHALL be reported in one warning per row that names the key and the row id
+(the file, for a top-level key), once at startup and once per
+`/admin/reload`. A malformed file (a TOML syntax error, or a known key whose
+value does not parse) SHALL refuse the reload instead of loading as "no
+park".
 The file SHALL never enable a deployment the config disables: a recovery
 row for a config-disabled credential or an expired deployment leaves it
 closed. `state = "candidate"` rows SHALL NOT park or adopt anything; they
@@ -246,9 +252,16 @@ THEN requests for its model are routed to another deployment and
 WHEN the parked row is removed and `/admin/reload` runs
 THEN the deployment is selected again.
 
-#### Scenario: A typo cannot un-park a leg
+#### Scenario: An unknown key is ignored and reported
 
-WHEN the file contains an unknown key
+WHEN the file contains a key this version does not read
+THEN the file loads with every known key unchanged, the park or recovery in
+that row applies, and one warning names the key and the row id.
+
+#### Scenario: A malformed file cannot un-park a leg
+
+WHEN the file has a TOML syntax error, or a known key whose value does not
+parse
 THEN the reload is rejected with `invalid_leg_state` and routing keeps the
 previously loaded state.
 
