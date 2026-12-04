@@ -1,0 +1,120 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "zai-org/GLM-5.3",
+   "object": "model",
+   "owned_by": "zai-org",
+   "free_tier": true,
+   "free_allowance": {
+    "requires": "github",
+    "google_signup_requires_card": true,
+    "github_account_min_age_days": 30,
+    "paid_discount_pct": 50,
+    "paid_discount_on": "shared_capacity",
+    "paused": false,
+    "details_url": "https://www.runcrate.ai/inference/free"
+   },
+   "pricing": {
+    "prompt": "0.000000590625",
+    "completion": "0.000002625",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.0000000861651",
+    "input_cache_write": "0.000000590625",
+    "input": 0.590625,
+    "output": 2.625
+   }
+  },
+  {
+   "id": "openai/gpt-oss-120b",
+   "object": "model",
+   "owned_by": "openai",
+   "free_tier": true,
+   "free_allowance": {
+    "requires": "github",
+    "google_signup_requires_card": true,
+    "github_account_min_age_days": 30,
+    "paid_discount_pct": 50,
+    "paid_discount_on": "shared_capacity",
+    "paused": false,
+    "details_url": "https://www.runcrate.ai/inference/free"
+   },
+   "pricing": {
+    "prompt": "0.00000003885",
+    "completion": "0.0000001785",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.0000000058275",
+    "input_cache_write": "0.00000003885",
+    "input": 0.03885,
+    "output": 0.1785
+   }
+  },
+  {
+   "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "object": "model",
+   "owned_by": "deepseek-ai",
+   "free_tier": true,
+   "free_allowance": {
+    "requires": "github",
+    "google_signup_requires_card": true,
+    "github_account_min_age_days": 30,
+    "paid_discount_pct": 50,
+    "paid_discount_on": "shared_capacity",
+    "paused": false,
+    "details_url": "https://www.runcrate.ai/inference/free"
+   },
+   "pricing": {
+    "prompt": "0.0000001029",
+    "completion": "0.0000003087",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.000000003087",
+    "input_cache_write": "0.0000001029",
+    "input": 0.1029,
+    "output": 0.3087
+   }
+  },
+  {
+   "id": "zai-org/GLM-4.7",
+   "object": "model",
+   "owned_by": "zai-org",
+   "pricing": {
+    "prompt": "0.00000042",
+    "completion": "0.0000018375",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.000000084",
+    "input_cache_write": "0.00000042",
+    "input": 0.42,
+    "output": 1.8375
+   }
+  },
+  {
+   "id": "zai-org/paused-example",
+   "object": "model",
+   "owned_by": "zai-org",
+   "free_tier": true,
+   "free_allowance": {
+    "requires": "github",
+    "google_signup_requires_card": true,
+    "github_account_min_age_days": 30,
+    "paid_discount_pct": 50,
+    "paid_discount_on": "shared_capacity",
+    "paused": true,
+    "details_url": "https://www.runcrate.ai/inference/free"
+   },
+   "pricing": {
+    "prompt": "0.000000590625",
+    "completion": "0.000002625",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.0000000861651",
+    "input_cache_write": "0.000000590625",
+    "input": 0.590625,
+    "output": 2.625
+   }
+  }
+ ]
+}
