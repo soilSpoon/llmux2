@@ -5137,9 +5137,10 @@ async fn an_unknown_cap_is_not_enforced() {
 
 #[tokio::test]
 async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
+    // A ledger on "first" (dep0 and dep1) records the park's reason; dep2
+    // rides on "second", which has none.
     let (mut executor, adapter, _server) =
-        fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
-    // dep0 and dep1 ride on "first"; dep2 on "second".
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
     adapter
         .errors
         .lock()
@@ -5185,7 +5186,7 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
 #[tokio::test]
 async fn subscription_only_402_is_never_revived_by_the_recheck() {
     let (mut executor, adapter, _server) =
-        fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
     adapter
         .errors
         .lock()
