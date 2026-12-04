@@ -1242,7 +1242,8 @@ observed_at = 2026-12-04T00:00:00Z
             LegRow::parked("dep", ParkReason::Balance402, Some(second_end), first_end),
         )
         .unwrap();
-        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
         assert_eq!(row.parked_until, Some(second_end));
         assert_eq!(
             row.free_until,
@@ -1268,7 +1269,8 @@ observed_at = 2026-12-04T00:00:00Z
             LegRow::parked("dep", ParkReason::Balance402, Some(timed), t0),
         )
         .unwrap();
-        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
         assert_eq!(
             row.parked_until, None,
             "an untimed park is the longest park: it must not become a timed one"
@@ -1292,7 +1294,8 @@ observed_at = 2026-12-04T00:00:00Z
             LegRow::parked("dep", ParkReason::Balance402, Some(balance_end), t0),
         )
         .unwrap();
-        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
         assert_eq!(row.parked_until, Some(manual_end), "the longer park stays");
         assert_eq!(
             row.reason,

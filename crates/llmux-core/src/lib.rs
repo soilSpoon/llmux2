@@ -2494,8 +2494,9 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
 #[cfg(test)]
 mod balance_spent_writer_tests {
     use super::BalanceSpentWriter;
+    use llmux_types::{LegStateFile, ParkReason};
     use std::os::unix::io::AsRawFd;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     fn writer(dir: &tempfile::TempDir) -> (BalanceSpentWriter, std::path::PathBuf) {
         let path = dir.path().join("llmux-leg-state.toml");
