@@ -285,11 +285,6 @@ impl Ledger {
     }
 }
 
-/// Whether `reason` is a park the ledger owns (and so may release).
-pub fn is_ledger_park(reason: ParkReason) -> bool {
-    matches!(reason, ParkReason::Quota90 | ParkReason::Balance402)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,24 +346,6 @@ mod tests {
         tokens.reset_used();
         assert_eq!(tokens.used(), 0);
         assert!(!tokens.at_park());
-    }
-
-    #[test]
-    fn the_ledger_owns_only_its_two_park_reasons() {
-        assert!(is_ledger_park(ParkReason::Quota90));
-        assert!(is_ledger_park(ParkReason::Balance402));
-        // A subscription-only 402, a manual park, an allowance park and the
-        // discovery parks are not the ledger's to release.
-        for reason in [
-            ParkReason::SubscriptionOnly,
-            ParkReason::Manual,
-            ParkReason::Allowance,
-            ParkReason::Gone,
-            ParkReason::PaidNow,
-            ParkReason::Expired,
-        ] {
-            assert!(!is_ledger_park(reason), "{reason:?}");
-        }
     }
 
     #[test]
