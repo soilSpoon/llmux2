@@ -187,14 +187,26 @@ impl ClientVersionTracker for FileClientVersionTracker {
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|_| TrackerError::Unavailable)?
-            .to_bytes();
+        // The feed is a small JSON document. A body past the cap is a faulty
+        // or hostile endpoint, not a version: keep the last known value
+        // rather than buffer an unbounded response in memory.
+        const MAX_FEED_BYTES: u64 = 64 * 1024;
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| TrackerError::Unavailable)?;
+            if frame
+                .data_ref()
+                .is_some_and(|data| bytes.len() as u64 + data.len() as u64 > MAX_FEED_BYTES)
+            {
+                return Err(TrackerError::Unavailable);
+            }
+            if let Some(data) = frame.data_ref() {
+                bytes.extend_from_slice(data);
+            }
+        }
         let document: serde_json::Value =
-            serde_json::from_slice(&body).map_err(|_| TrackerError::Unavailable)?;
+            serde_json::from_slice(&bytes).map_err(|_| TrackerError::Unavailable)?;
         let value = Self::parse_feed(&document, &self.feed)?;
         let observed: Arc<str> = Arc::from(value.as_str());
         let tracked = TrackedVersion {

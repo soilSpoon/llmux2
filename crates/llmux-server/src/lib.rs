@@ -89,6 +89,10 @@ struct AppState {
     credit_ledgers: Arc<llmux_core::CreditLedgers>,
     /// Wakes the budget-guard poller after a reload so changed guards apply now.
     budget_wake: Arc<tokio::sync::Notify>,
+    /// The one DeepAI Code version tracker: shared by the daily poller and
+    /// by the adapter every build (startup or reload) installs, so an
+    /// observed value reaches request headers without a second refresh.
+    tracker: DeepAiCodeTracker,
 }
 
 /// The free-limit ledger's clock: every minute, and right after a reload,
@@ -274,7 +278,11 @@ async fn app_with(
     config_path: Option<std::path::PathBuf>,
     devin: DevinAcpConfig,
 ) -> Result<Router, Box<dyn Error + Send + Sync>> {
-    let (router, state) = app_with_state(config, config_path, devin).await?;
+    // One tracker instance serves both the daily poller and the adapter
+    // that stamps the lane header: two instances over one state file leave
+    // the adapter on a stale value until its own refresh.
+    let tracker = deepai_code_tracker(DeepAiCodeFeed::from_env());
+    let (router, state) = app_with_state(config, config_path, devin, Some(tracker.clone())).await?;
     // Always running, so guards added later by `/admin/reload` are polled
     // too; with no guards configured it only waits for the reload wake-up.
     budget_guard::spawn(
@@ -282,7 +290,7 @@ async fn app_with(
         Arc::new(budget_guard::HttpUsageSource::new()),
     );
     ledger::spawn(Arc::downgrade(&state));
-    version_tracker::spawn(deepai_code_tracker(DeepAiCodeFeed::from_env()));
+    version_tracker::spawn(tracker);
     Ok(router)
 }
 
@@ -299,7 +307,15 @@ mod version_tracker {
     /// log, if any.
     pub(super) async fn tick(tracker: &DeepAiCodeTracker) -> Option<String> {
         let line = if tracker.feed().is_configured() {
-            match tracker.refresh().await {
+            // The daily poll runs outside any request deadline, so a feed
+            // that never answers must not hold the poller (and the state
+            // reload after it) forever.
+            const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+            let refreshed = match tokio::time::timeout(FEED_TIMEOUT, tracker.refresh()).await {
+                (Ok(result)) => result,
+                Err(_) => Err(TrackerError::Unavailable),
+            };
+            match refreshed {
                 Ok(Some(value)) => Some(format!(
                     "llmux-server: deepai_code lane version {value} observed"
                 )),
@@ -404,7 +420,9 @@ async fn app_with_state(
     config: RuntimeConfig,
     config_path: Option<std::path::PathBuf>,
     devin: DevinAcpConfig,
+    tracker: Option<DeepAiCodeTracker>,
 ) -> Result<(Router, Arc<AppState>), Box<dyn Error + Send + Sync>> {
+    let tracker = tracker.unwrap_or_else(|| deepai_code_tracker(DeepAiCodeFeed::from_env()));
     let catalog = Arc::new(catalog::Catalog::new(devin.clone()));
     let spool = SpoolStore::open(
         &config.server.request_body_spool_dir,
@@ -414,8 +432,15 @@ async fn app_with_state(
     let leg_state_path = leg_state_path(&config, config_path.as_deref());
     let leg_state = LegStateFile::read_strict(&leg_state_path)
         .map_err(|err| format!("leg state file: {err}"))?;
-    let (config, executor, guard_auth) =
-        build(config, devin, catalog.live(), &credit_ledgers, leg_state).await?;
+    let (config, executor, guard_auth) = build(
+        config,
+        devin,
+        catalog.live(),
+        &credit_ledgers,
+        leg_state,
+        tracker,
+    )
+    .await?;
     let dashboard = config
         .server
         .dashboard_key
@@ -435,6 +460,7 @@ async fn app_with_state(
         catalog,
         credit_ledgers,
         budget_wake: Arc::default(),
+        tracker,
     });
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the
@@ -460,12 +486,9 @@ async fn build(
     live: Arc<LiveModels>,
     credit_ledgers: &llmux_core::CreditLedgers,
     leg_state: LegStateFile,
+    tracker: DeepAiCodeTracker,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
-    let registry = provider_registry(
-        devin,
-        &config.acp_agents,
-        deepai_code_tracker(DeepAiCodeFeed::from_env()),
-    );
+    let registry = provider_registry(devin, &config.acp_agents, tracker);
     // Free legs without a stated allowance are not advertised to free-only
     // traffic; the list is logged at every load and reload so the operator
     // can see which legs need a cap or lose the `free` mark.
@@ -1567,6 +1590,7 @@ priority = 0
                 home: dir.path().to_owned(),
                 turn_timeout: Duration::from_secs(10),
             },
+            None,
         )
         .await
         .unwrap();
