@@ -1945,6 +1945,77 @@ async fn shared_quota_binds_legs_on_one_scope_to_one_window() {
     assert_eq!(calls, ["dep0", "dep2"]);
 }
 
+/// Apinex shape (WO-SUPPLY-REPAIR, Revenue Analyst reading 2026-12-04): 23
+/// free legs on one key (`apinex-key`) share one `[[shared_quotas]]`
+/// family. gemini-3.1-pro's 402s (108 of 134) parked every other model on
+/// the key. The reading attributed that to the shared family; this test
+/// pins what the config actually does. A 402 is a credential-scope quota
+/// refusal: it parks the leg and every peer on the same credential, and
+/// does not touch a peer that merely shares the family.
+#[tokio::test]
+async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
+    let (executor, adapter, _, _server) = fixture_shared_group(
+        &[("a", &[0]), ("b", &[1]), ("c", &[2])],
+        &[(
+            "apinex-free",
+            llmux_types::QuotaSpec {
+                rpm: Some(1),
+                ..Default::default()
+            },
+        )],
+        // dep0 and dep1 share only the family; dep0's 402 reaches dep1
+        // only if a refusal parks the whole family.
+        [Some("apinex-free"), Some("apinex-free"), None],
+        ["first", "second", "second"],
+        ["gemini-3.1-pro", "gpt-6-luna", "mimo"],
+        std::array::from_fn(|_| Default::default()),
+        None,
+    )
+    .await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::QuotaExhausted { reset_at: None });
+    let first = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await;
+    assert!(
+        matches!(first, Err(GatewayError::AllCandidatesExhausted { .. })),
+        "{first:?}"
+    );
+    // dep1: same family as the exhausted dep0, different credential. The
+    // family window is not spent by a refusal, so the sibling is still
+    // attempted. A family-wide park would change this to 0 calls.
+    let second = executor
+        .execute(GatewayRequest {
+            model: "b".into(),
+            ..request()
+        })
+        .await;
+    assert!(second.is_ok(), "{second:?}");
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep0", "dep1"]);
+    // dep2: no family, same credential as dep1 (never refused). It is
+    // served, which shows the second call was not parked by key either.
+    let third = executor
+        .execute(GatewayRequest {
+            model: "c".into(),
+            ..request()
+        })
+        .await;
+    assert!(third.is_ok(), "{third:?}");
+}
+
 #[tokio::test]
 async fn shared_quota_scopes_anonymous_legs_by_provider_and_base_url() {
     // Anonymous legs carry no credential, so the family scope is provider +
