@@ -1165,8 +1165,7 @@ pub async fn scan_catalog(
     let rows = with_adoption_state(classify_catalog(&body, adapter), known);
     let rows = match balance_402 {
         Some(answers) => with_balance_402(rows, answers),
-        // No leg state file: the free verdicts carry no balance evidence
-        // and their lines say so.
+        // No leg state file: the free verdicts carry no balance evidence.
         None => rows,
     };
     Ok(rows
@@ -1183,9 +1182,12 @@ pub async fn scan_catalog(
             if let Some(until) = &row.free_until {
                 evidence.push_str(&format!(" free_until={until}"));
             }
+            // A free row with no balance evidence for its id says so, whether
+            // the operator gave no leg state file or one without a
+            // `balance_402` park for that id.
             if balance_spent {
                 evidence.push_str(" leg state: parked balance_402");
-            } else if row.verdict == CatalogVerdict::Free && balance_402.is_none() {
+            } else if row.verdict == CatalogVerdict::Free {
                 evidence.push_str(" no-402-evidence");
             }
             ScanRow {

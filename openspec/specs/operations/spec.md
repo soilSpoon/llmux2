@@ -834,7 +834,11 @@ When `--leg-state` names a file that is missing, unreadable or not a valid
 leg state file, the scan SHALL write one warning line to stderr naming the
 path and SHALL continue with the provider's signal alone. Without
 `--leg-state` the scan SHALL make no 402 evidence change and SHALL end the
-evidence of every `free` row with `no-402-evidence`.
+evidence of every `free` row with `no-402-evidence`. The same marker SHALL
+end the evidence of a `free` row when the `--leg-state` file holds no
+`balance_402` park row at all, or none for that row's id: the marker means
+this free verdict has no 402 evidence behind it. A row turned `billed` by
+balance evidence SHALL NOT carry it.
 
 Limit: no code writes a `balance_402` row into the leg state file yet. The
 writer is a separate change after #301; until it lands a runtime file holds
@@ -962,6 +966,13 @@ with the provider's signal alone.
 
 WHEN `--scan-free` runs without `--leg-state`
 THEN every `free` row's evidence ends with `no-402-evidence` and no verdict
+changes.
+
+#### Scenario: A leg state file with no balance park row
+
+WHEN `--leg-state` names a valid leg state file with no `balance_402` park
+row, or none for a given free row's id
+THEN that `free` row's evidence ends with `no-402-evidence` and no verdict
 changes.
 
 #### Scenario: Unknown response shape

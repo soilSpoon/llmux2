@@ -1000,14 +1000,14 @@ async fn catalog_scan_with_a_balance_402_leg_state_row_reports_billed_with_the_p
         "{}",
         hy3.evidence
     );
-    // A free row with no 402 answer is untouched and says it has none.
+    // A free row with no balance evidence for its id stays free and says so.
     let flash = out
         .iter()
         .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
         .unwrap();
     assert_eq!(verdict(flash), "free");
     assert!(
-        !flash.evidence.contains("no-402-evidence"),
+        flash.evidence.contains("no-402-evidence"),
         "{}",
         flash.evidence
     );
@@ -1097,7 +1097,7 @@ async fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() 
         .find(|l| l.starts_with("candidate deepseek/deepseek-v4.1-flash\t"))
         .unwrap();
     assert!(flash.contains("verdict=free"), "{flash}");
-    assert!(!flash.contains("no-402-evidence"), "{flash}");
+    assert!(flash.contains("no-402-evidence"), "{flash}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
