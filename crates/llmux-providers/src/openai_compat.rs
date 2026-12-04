@@ -2208,6 +2208,107 @@ mod tests {
         assert_eq!(build(&deployment).headers()[header::USER_AGENT], "custom/1");
     }
 
+    /// A tracker whose observed value the test moves by hand between builds,
+    /// standing in for the state file a feed-backed tracker re-reads.
+    struct StaticTracker {
+        header: &'static str,
+        value: Mutex<Option<Arc<str>>>,
+    }
+
+    #[async_trait]
+    impl llmux_types::ClientVersionTracker for StaticTracker {
+        fn header(&self) -> &'static str {
+            self.header
+        }
+
+        fn current(&self) -> Option<Arc<str>> {
+            self.value.lock().unwrap().clone()
+        }
+
+        async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+            Ok(self.current())
+        }
+    }
+
+    #[test]
+    fn tracked_client_version_replaces_the_deployment_header_value() {
+        use futures_util::FutureExt;
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        let tracker = Arc::new(StaticTracker {
+            header: "x-deepai-code-theos",
+            value: Mutex::new(Some("8".into())),
+        });
+        let adapter = OpenAiCompat::with_version_tracker(provider::DEEPAI_CODE, tracker.clone());
+        assert!(adapter.version_tracker().is_some());
+        let mut deployment = Deployment {
+            headers: HeaderMap::new(),
+            idx: DeploymentIdx(0),
+            id: "d".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            billing: Billing::Billed,
+            fallback: false,
+        };
+        // The deployment header carries the value the bundle shipped with;
+        // the tracker's observed value is what goes on the wire.
+        deployment.headers.insert(
+            "x-deepai-code-theos",
+            HeaderValue::from_static("7"),
+        );
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "m".into(),
+            stream: false,
+            body: Bytes::from_static(br#"{"model":"m","messages":[]}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let build = |dep: &Deployment| {
+            adapter
+                .build_request(&req, dep, &AuthMaterial::None)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            build(&deployment).headers()["x-deepai-code-theos"],
+            "8"
+        );
+        // The observed value changes (new state file): the next build sends it
+        // without any code or configuration change.
+        *tracker.value.lock().unwrap() = Some("9".into());
+        assert_eq!(
+            build(&deployment).headers()["x-deepai-code-theos"],
+            "9"
+        );
+        // A tracker without an observed value leaves the deployment header.
+        *tracker.value.lock().unwrap() = None;
+        assert_eq!(
+            build(&deployment).headers()["x-deepai-code-theos"],
+            "7"
+        );
+    }
+
     #[test]
     fn classifies_status_even_without_a_valid_body() {
         for body in ["", "not json", r#"{"error":null}"#] {
