@@ -4165,18 +4165,22 @@ async fn a_stream_settles_its_spend_estimate_with_logging_off() {
             sink.lock().unwrap().push(usage.clone());
         });
     let mut step = 0usize;
-    let inner: llmux_types::BoxStream<'static, Result<SseEvent, UpstreamError>> =
-        Box::pin(futures_util::stream::poll_fn(move |_cx| {
+    let inner: llmux_types::BoxStream<'static, Result<SseEvent, UpstreamError>> = Box::pin(
+        futures_util::stream::poll_fn(move |_cx| {
             step += 1;
             match step {
+                // The closing chunk of an OpenAI stream carries both the
+                // finish reason and the final usage; a stream that states
+                // no completion keeps its reservation (the test below).
                 1 => std::task::Poll::Ready(Some(Ok(SseEvent {
                     event: None,
-                    data: r#"{"choices":[],"usage":{"prompt_tokens":31,"completion_tokens":8}}"#
+                    data: r#"{"choices":[{"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":31,"completion_tokens":8}}"#
                         .into(),
                 }))),
                 _ => std::task::Poll::Ready(None),
             }
-        }));
+        }),
+    );
     let mut events = crate::request_log::SettleStream::new(inner, Some(settle));
     assert!(events.next().await.unwrap().is_ok());
     assert!(events.next().await.is_none());
