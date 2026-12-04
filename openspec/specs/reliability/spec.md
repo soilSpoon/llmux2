@@ -347,3 +347,28 @@ in `tla/` (names in parentheses):
 
 WHEN `max_attempts` is reached in `Select` or `Admit`
 THEN `step` returns `StopGroups` and no further attempt starts.
+
+#### Scenario: Attempt cap applies across a refresh
+
+WHEN the send that used the last allowed attempt is refused for a stale
+client version or a refreshable credential error, and the refresh that
+follows succeeds
+THEN `step` returns `StopGroups` from `Refresh` instead of `Build` or
+`Admit`, and the upstream is not called a second time.
+
+### Requirement: Request-log error summaries are key-free
+
+The request log's summary of an upstream error body SHALL mask every secret
+value of the leg's credential. A header credential sent as
+`<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
+both the whole header value and the bare token treated as secrets, so an
+upstream that echoes the key without its scheme in a 400 or 500 body does
+not place it in the log in plain text. A body carrying no secret SHALL be
+summarised unchanged.
+
+#### Scenario: Bare key echoed without its scheme
+
+WHEN a leg's credential is a preformatted `Bearer <key>` header and the
+upstream's error body contains only `<key>`
+THEN the logged `body_head` and `error.code`/`error.type` contain
+`<masked>` in its place and no copy of the key.

@@ -535,13 +535,35 @@ fn mask_markers(text: &str) -> String {
 }
 
 /// The secret values of a credential, for redaction from log-bound text.
+///
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
 pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
+    fn header_secrets<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+        let Ok(value) = value.to_str() else {
+            return;
+        };
+        if value.is_empty() {
+            return;
+        }
+        secrets.push(value);
+        // `<scheme> <token>`: the token runs to the end of the value.
+        if let Some((scheme, token)) = value.split_once(' ') {
+            if !scheme.is_empty() && !token.is_empty() {
+                secrets.push(token);
+            }
+        }
+    }
     let mut secrets = Vec::new();
     match material {
         AuthMaterial::Bearer(token) => secrets.push(token.as_ref()),
-        AuthMaterial::Header { value, .. } => secrets.push(value.to_str().unwrap_or_default()),
+        AuthMaterial::Header { value, .. } => header_secrets(&mut secrets, value),
         AuthMaterial::Headers(entries) => {
-            secrets.extend(entries.iter().filter_map(|(_, value)| value.to_str().ok()))
+            for (_, value) in entries {
+                header_secrets(&mut secrets, value);
+            }
         }
         AuthMaterial::None => {}
     }

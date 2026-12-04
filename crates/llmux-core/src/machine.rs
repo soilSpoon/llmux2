@@ -259,6 +259,10 @@ impl State {
                 | E::Refreshed(_) => invalid(P::Send, event),
             },
             P::Refresh => match event {
+                // The attempts cap binds here as it does at `Select` and
+                // `Admit`: a refresh that used the last attempt to get
+                // here must not start another build, admission or send.
+                E::Refreshed(true) if self.exhausted() => Effect::StopGroups,
                 // A build-time refresh rebuilds first: the gate re-admits the
                 // deployment against the current quota report only once the
                 // refreshed credential can actually build a request. A
@@ -543,27 +547,23 @@ mod tests {
             // send.
             (
                 State {
+                    max_attempts: 1,
                     refresh_for_version: true,
                     ..at(P::Refresh, 1, false)
                 },
                 E::Refreshed(true),
-                F::Apply {
-                    outcome: Outcome::Transient,
-                    stop_groups: true,
-                },
+                F::StopGroups,
                 P::Refresh,
                 1,
             ),
             (
                 State {
+                    max_attempts: 1,
                     refresh_for_build: true,
                     ..at(P::Refresh, 1, false)
                 },
                 E::Refreshed(true),
-                F::Apply {
-                    outcome: Outcome::Transient,
-                    stop_groups: true,
-                },
+                F::StopGroups,
                 P::Refresh,
                 1,
             ),
@@ -573,11 +573,19 @@ mod tests {
                     ..at(P::Refresh, 1, true)
                 },
                 E::Refreshed(true),
-                F::Apply {
-                    outcome: Outcome::Transient,
-                    stop_groups: true,
-                },
+                F::StopGroups,
                 P::Refresh,
+                1,
+            ),
+            // A refresh that still has an attempt left goes on as before.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
                 1,
             ),
             (
@@ -669,8 +677,8 @@ mod tests {
 
     /// With one attempt allowed, a client-version refusal on the only send
     /// spends the budget. The refresh that follows may succeed, but it must
-    /// not start a second send: the machine stops as it does at `Select`
-    /// and `Admit` when the budget is already spent.
+    /// not start a second send: the machine stops the group loop as it does
+    /// at `Select` and `Admit` when the budget is already spent.
     #[test]
     fn a_spent_attempt_budget_stops_a_version_refresh_instead_of_resending() {
         let mut state = State::new(1);
@@ -684,10 +692,7 @@ mod tests {
         );
         assert_eq!(
             state.step(E::Refreshed(true)),
-            F::Apply {
-                outcome: Outcome::Transient,
-                stop_groups: true,
-            },
+            F::StopGroups,
             "a successful refresh must not lead to a second upstream send"
         );
         assert_eq!((state.phase, state.attempts), (P::Refresh, 1));
