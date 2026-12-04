@@ -143,6 +143,7 @@ pub fn validate_startup(mut config: RuntimeConfig) -> Result<(), Box<dyn Error +
         .chain(config.oauth.keys())
         .chain(config.nous.keys())
         .chain(config.dahl.keys())
+        .chain(config.autoclaw.keys())
         .chain(config.acp_agents.keys())
         .cloned()
         .collect();
