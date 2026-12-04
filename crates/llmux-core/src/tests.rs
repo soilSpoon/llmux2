@@ -4085,7 +4085,7 @@ async fn request_log_records_the_usage_of_a_stream_cut_short_of_its_completion()
     .await;
     // Anthropic opens with a usage block; the stream then ends before any
     // `message_delta` states completion.
-    adapter.stream_events.lock().unwrap().push(SseEvent {
+    adapter.stream_events.lock().unwrap().push_back(SseEvent {
         event: Some("message_start".into()),
         data:
             r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}"#
