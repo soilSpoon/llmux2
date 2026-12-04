@@ -1003,7 +1003,11 @@ capx = 2
         assert!(subscription_only_402(
             b"{\"error\":{\"type\":\"Subscription_Required\"}}"
         ));
-        assert!(subscription_only_402(b"subscribe"));
+        assert!(subscription_only_402(
+            br#"{"error":{"code":"model_requires_subscription","message":"This model requires an active subscription"}}"#
+        ));
+        // The verb is not the word: "subscribe" alone names no subscription.
+        assert!(!subscription_only_402(b"subscribe"));
         assert!(!subscription_only_402(
             br#"{"error":{"code":"insufficient_balance","message":"Not enough credits"}}"#
         ));
