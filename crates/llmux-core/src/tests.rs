@@ -1443,6 +1443,138 @@ async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
     assert!(retry_after.is_some_and(|wait| wait > Duration::from_secs(2)));
 }
 
+/// Response → outcome → park → recovery, one row per upstream answer.
+///
+/// | # | Upstream answer | Core outcome | Parked after the answer | Scope | Served next request | Served once the park ends |
+/// |---|-----------------|--------------|-------------------------|-------|---------------------|---------------------------|
+/// | 1 | Runcrate 529 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 2 | OrcaRouter 429 with window end `QuotaExhausted` | `QuotaExhausted` | `dep0`+`dep1`, until the reset | credential | `dep2` | `dep0` |
+/// | 3 | OrcaRouter 429 without window end `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+/// | 4 | Google 503 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 5 | Google 40s `Timeout` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 6 | freemodel 200 `overloaded_error` → `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+///
+/// `dep0` and `dep1` are one upstream route (same provider, credential, base
+/// URL, model and quota), so they share one `DeploymentLimits`; whatever
+/// parks one parks both, and `dep2` (another credential) serves meanwhile.
+/// The scope column is what `cooldown_scope` reports for the route.
+///
+/// Rows 1, 4 and 5 are the control: an answer that parks nothing keeps the
+/// same leg selected, so the table shows the fix is row 6's park and not an
+/// accident of the fixture.
+#[tokio::test]
+async fn response_outcome_recovery_table() {
+    let cooldown = |executor: &Executor, idx: usize| {
+        let now = Instant::now();
+        executor.bindings[idx]
+            .limits
+            .cooldown_until(now)
+            .map(|end| end - now)
+    };
+    let served = |adapter: &Adapter| call_order(adapter).pop().unwrap();
+    let elapse = |duration: Duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    };
+    let reset_in = |seconds: u64| SystemTime::now() + Duration::from_secs(seconds);
+    let server = |status: u16| {
+        vec![UpstreamError::Server {
+            status: StatusCode::from_u16(status).unwrap(),
+            body: Bytes::new(),
+        }]
+    };
+    let limited = || vec![UpstreamError::RateLimited { retry_after: None }];
+    let rows: [Vec<UpstreamError>; 6] = [
+        server(529), // 1
+        vec![UpstreamError::QuotaExhausted {
+            reset_at: Some(reset_in(4)),
+        }], // 2
+        limited(),   // 3
+        server(503), // 4
+        vec![UpstreamError::Timeout], // 5
+        limited(),   // 6
+    ];
+    // What each row parks: the longest cooldown on the dep0+dep1 route after
+    // the first request, and the scope `cooldown_scope` reports for it.
+    let parked: [Option<(Duration, &'static str)>; 6] = [
+        None,
+        Some((Duration::from_secs(4), "credential")),
+        Some((Duration::from_secs(1), "deployment")),
+        None,
+        None,
+        Some((Duration::from_secs(1), "deployment")),
+    ];
+    for (row, errors) in rows.into_iter().enumerate() {
+        // `_server` must stay bound for the row's scope: dropping the fixture
+        // aborts its loopback server and every leg then fails with `Connect`.
+        let (executor, adapter, _, _server) = fixture(errors, false).await;
+        let parked = parked[row];
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} first request: {err:?}", row + 1));
+        let after_first = match parked {
+            Some((wait, scope)) => {
+                for idx in [0, 1] {
+                    let parked = cooldown(&executor, idx)
+                        .unwrap_or_else(|| panic!("row {} parks dep{idx}", row + 1));
+                    assert!(
+                        parked <= wait && parked > Duration::ZERO,
+                        "row {} parks dep{idx} for {parked:?}, at most {wait:?}",
+                        row + 1
+                    );
+                    assert_eq!(
+                        executor.bindings[idx].limits.cooldown_scope(Instant::now()),
+                        Some(scope),
+                        "row {} dep{idx} scope",
+                        row + 1
+                    );
+                }
+                assert!(
+                    cooldown(&executor, 2).is_none(),
+                    "row {} leaves dep2 alone",
+                    row + 1
+                );
+                cooldown(&executor, 0).unwrap()
+            }
+            None => {
+                for idx in [0, 1, 2] {
+                    assert!(
+                        executor.bindings[idx]
+                            .limits
+                            .cooldown_until(Instant::now())
+                            .is_none(),
+                        "row {} parks nothing (dep{idx})",
+                        row + 1
+                    );
+                }
+                Duration::ZERO
+            }
+        };
+        // The next request: a parked route is skipped as a whole, so the
+        // other credential's leg answers. An unparked dep0 is simply retried.
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} next request: {err:?}", row + 1));
+        assert_eq!(
+            served(&adapter),
+            if parked.is_some() { "dep2" } else { "dep0" },
+            "row {} next request",
+            row + 1
+        );
+        // Once the park ends the same leg is selected again, with no operator
+        // and no config change.
+        elapse(after_first + Duration::from_millis(100)).await;
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} recovery request: {err:?}", row + 1));
+        assert_eq!(served(&adapter), "dep0", "row {} recovery", row + 1);
+    }
+}
+
 #[tokio::test]
 async fn repeated_rate_limits_lengthen_cooldown_until_a_success() {
     let limited = || UpstreamError::RateLimited { retry_after: None };
