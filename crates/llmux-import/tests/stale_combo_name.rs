@@ -127,11 +127,7 @@ fn the_unrelated_canonical_keeps_its_own_legs() {
 
 #[test]
 fn a_different_family_or_sku_is_still_rejected() {
-    for upstream in [
-        "gemini/gemini-2.5-pro",
-        "gemini/claude-sonnet-4-5",
-        "gemini/gemini-2.5-flash-1017",
-    ] {
+    for upstream in ["gemini/gemini-2.5-pro", "gemini/claude-sonnet-4-5"] {
         let mut root = fixture();
         root["combos"] = json!([{"name":"gemini-2.5-flash","models":[
             {"kind":"model","model":upstream,"providerId":"gemini","connectionId":"gemini-main"}
@@ -171,5 +167,25 @@ fn a_parked_leg_keeps_its_own_credential() {
     assert_eq!(
         seconds, 1,
         "the second connection's leg survives: {names:?}"
+    );
+}
+
+#[test]
+fn a_dated_leg_is_moved_not_parked() {
+    let mut root = fixture();
+    root["combos"][0]["models"][1]["model"] = json!("gemini/gemini-2.5-flash-1017");
+
+    let (config, report) = run(&root).unwrap();
+
+    let legs = legs(&config, "gemini-2.5-flash");
+    assert_eq!(legs.len(), 1, "{legs:?}");
+    assert!(!legs[0].parked, "{legs:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("moved dated leg")),
+        "{:?}",
+        report.warnings
     );
 }
