@@ -5131,6 +5131,8 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
     let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
     cfg.deployments[1].credential = "".into();
     cfg.deployments[2].shared_quota = Some("first".into());
+    cfg.shared_quotas
+        .insert(Arc::from("first"), llmux_types::QuotaSpec::default());
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
