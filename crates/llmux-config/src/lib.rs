@@ -2236,7 +2236,7 @@ fn free_named_billing(
     let free_upstream = FREE_TIER_UPSTREAM_MODELS.iter().any(|(free_host, models)| {
         host.eq_ignore_ascii_case(free_host) && models.contains(&upstream_model)
     });
-    if free_upstream || upstream_model.ends_with(":free") {
+    if free_upstream {
         return Err(invalid(&format!(
             "deployment {id} on free-tier supply ({provider}, {upstream_model}) must declare billing = \"free\"; a billed marker hides it from free-only traffic"
         )));
@@ -4015,8 +4015,6 @@ billing = "{billing}"
             "free-named leg marked billed must be refused: {refused}"
         );
         assert!(RuntimeConfig::parse(&leg("morph-kimik31", "free")).is_ok());
-        // A `:free` upstream id is free supply wherever it is served.
-        assert!(RuntimeConfig::parse(&leg("deepseek-v4.1-flash:free", "billed")).is_err());
         // Morph's list-price models stay billed on the same host: the rule
         // is per upstream id, never per host.
         assert!(RuntimeConfig::parse(&leg("morph-v3-large", "billed")).is_ok());

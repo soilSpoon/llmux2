@@ -76,7 +76,6 @@ id = "nous-free"
 credential = "nous"
 base_url = "{url}/v1"
 upstream_model = "vendor/free:free"
-billing = "free"
 "#,
         dir.display(),
         state_file.display()
