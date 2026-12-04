@@ -1726,9 +1726,10 @@ mod tests {
     /// accounting rounded it to nothing.
     #[test]
     fn spend_below_one_cent_still_draws_the_allowance() {
+        // Prices are cents per million tokens; the ledger meters micro-cents.
         let price = llmux_types::PricePerMtok {
             input: 1_000,
-            output: 2_000,
+            output: 200,
         };
         let window = Window::for_credential(QuotaSpec {
             fixed: vec![llmux_types::FixedWindowSpec {
@@ -1741,8 +1742,9 @@ mod tests {
             ..QuotaSpec::default()
         });
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
-        // 200 tokens at the higher price ($2 per million) is 0.0004 cents.
-        for _ in 0..2_500 {
+        // 200 tokens at the higher price ($2 per million) is 0.04 cents:
+        // nothing to whole-cent accounting, a 25th of the cent here.
+        for _ in 0..25 {
             limits
                 .admit(200)
                 .expect("a sub-cent request fits the one-cent allowance");
@@ -1750,7 +1752,7 @@ mod tests {
         assert_eq!(
             limits.admit_with_reason(200).err(),
             Some(AdmissionDenial::FixedTokens),
-            "2,500 sub-cent requests add up to the cent"
+            "25 sub-cent requests add up to the cent"
         );
     }
 
