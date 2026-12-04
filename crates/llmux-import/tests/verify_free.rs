@@ -1208,6 +1208,7 @@ base_url = "{base}"
 upstream_model = "free-model"
 billing = "free"
 free_until = 2020-01-01T00:00:00Z
+free_until_source = "kilo:expiration_date"
 "#
     );
     let dir = tempfile::tempdir().unwrap();
