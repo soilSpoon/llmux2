@@ -12,7 +12,7 @@ use llmux_types::{ClientVersionTracker, TrackerError};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
 };
 
 /// Where the current value is read from.
@@ -57,7 +57,7 @@ pub struct FileClientVersionTracker {
     /// The value to send now; mirrors the state file after every load.
     current: RwLock<Option<Arc<str>>>,
     /// Serialises refreshes so two 426s never read the feed at once.
-    refreshing: Mutex<()>,
+    refreshing: tokio::sync::Mutex<()>,
 }
 
 impl FileClientVersionTracker {
@@ -74,7 +74,7 @@ impl FileClientVersionTracker {
             feed,
             client: llmux_types::http_client(),
             current: RwLock::new(current),
-            refreshing: Mutex::new(()),
+            refreshing: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -154,7 +154,7 @@ impl ClientVersionTracker for FileClientVersionTracker {
             // Quietly skip: the last known value stays in use.
             return Err(TrackerError::Unconfigured);
         }
-        let _guard = self.refreshing.lock().unwrap();
+        let _guard = self.refreshing.lock().await;
         let url = self.feed.url.clone().expect("configured url");
         let request = http::Request::builder()
             .uri(&url)

@@ -2124,7 +2124,7 @@ mod tests {
         use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
         let tracker = Arc::new(StaticTracker {
             header: "x-deepai-code-theos",
-            value: Mutex::new(Some("8".into())),
+            value: std::sync::Mutex::new(Some("8".into())),
         });
         let adapter = OpenAiCompat::with_version_tracker(provider::DEEPAI_CODE, tracker.clone());
         assert!(adapter.version_tracker().is_some());
