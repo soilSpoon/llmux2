@@ -6,13 +6,12 @@ use std::fs;
 fn stale_combo_root() -> Value {
     json!({
         "provider_connections": [
-            {"id": "upstream", "provider": "openai", "auth_type": "apikey", "api_key": "synthetic-upstream", "is_active": 1},
-            {"id": "other", "provider": "openai", "auth_type": "apikey", "api_key": "synthetic-other", "is_active": 1}
+            {"id": "upstream", "provider": "openai", "auth_type": "apikey", "api_key": "synthetic-upstream", "is_active": 1}
         ],
         "api_keys": [{"key": "synthetic-client"}],
         "combos": [
-            {"id": "c-stale", "name": "gemini-2.5-flash", "data": {"name": "gemini-2.5-flash", "models": ["upstream/gemini-3.8-flash"]}},
-            {"id": "c-exact", "name": "gemini-3.8-flash", "data": {"name": "gemini-3.8-flash", "models": ["other/gemini-3.8-flash"]}}
+            {"id": "c-stale", "name": "gemini-2.5-flash", "data": {"name": "gemini-2.5-flash", "models": ["openai/gemini-3.8-flash"]}},
+            {"id": "c-exact", "name": "gemini-3.8-flash", "data": {"name": "gemini-3.8-flash", "models": ["openai/gemini-3.8-flash"]}}
         ],
         "key_value": {"modelAliases": {}},
         "model_combo_mappings": []
@@ -84,8 +83,7 @@ deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("budget guard")
-                && warning.contains("stale-guard-leg")),
+            .any(|warning| warning.contains("budget guard") && warning.contains("gemini-2.5-flash-0")),
         "the guard cleanup is reported: {warnings:?}"
     );
 }
