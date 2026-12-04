@@ -65,17 +65,28 @@ pub(crate) enum Event {
     Refreshed(bool),
 }
 
+/// What the driver must do next. One variant per driver step: the driver
+/// never has to ask which phase it is in to run an effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
+    /// Take or check the permit before the request is built.
     Admit,
     Build,
+    /// Re-check the permit after the build: a park or cooldown that landed
+    /// meanwhile recalls the earlier one.
+    Gate,
     Send,
     Refresh,
-    Skip { unavailable: bool },
+    Skip {
+        unavailable: bool,
+    },
     Incompatible,
     StopGroups,
     FailTimeout,
-    Apply { outcome: Outcome, stop_groups: bool },
+    Apply {
+        outcome: Outcome,
+        stop_groups: bool,
+    },
     Respond,
     Abort,
 }
@@ -114,98 +125,138 @@ impl State {
         self.attempts >= self.max_attempts
     }
 
+    /// The transition table: one block per phase, one row per event the
+    /// phase accepts. Every other event of that phase is listed in its last
+    /// row as invalid, so adding an `Event` variant without deciding where
+    /// it belongs fails to compile instead of panicking at runtime.
     pub fn step(&mut self, event: Event) -> Effect {
         use Event as E;
         use Phase as P;
-        match (self.phase, event) {
-            (P::Select, _) if self.exhausted() => Effect::StopGroups,
-            (P::Select, E::Ineligible) => Effect::Skip { unavailable: false },
-            (P::Select, E::Cooling) => Effect::Skip { unavailable: true },
-            (P::Select, E::DeadlinePassed) => Effect::FailTimeout,
-            (P::Select, E::Eligible) => {
-                self.phase = P::Admit;
-                Effect::Admit
-            }
-            (P::Admit, _) if self.exhausted() => Effect::StopGroups,
-            (P::Admit, E::Admit { permit: false, .. }) => Effect::Skip { unavailable: true },
-            (P::Admit, E::Admit { .. }) => {
-                self.phase = P::Build;
-                Effect::Build
-            }
-            (P::Build, E::Built(Built::Unsupported)) => Effect::Incompatible,
-            (P::Build, E::Built(Built::Auth)) => {
-                if self.refreshed {
-                    Effect::Apply {
-                        outcome: Outcome::AuthFatal,
-                        stop_groups: false,
-                    }
-                } else {
+        match self.phase {
+            P::Select => match event {
+                _ if self.exhausted() => Effect::StopGroups,
+                E::Ineligible => Effect::Skip { unavailable: false },
+                E::Cooling => Effect::Skip { unavailable: true },
+                E::DeadlinePassed => Effect::FailTimeout,
+                E::Eligible => self.go(P::Admit, Effect::Admit),
+                E::Admit { .. } | E::Built(_) | E::Gate { .. } | E::Result(_) | E::Refreshed(_) => {
+                    invalid(P::Select, event)
+                }
+            },
+            P::Admit => match event {
+                _ if self.exhausted() => Effect::StopGroups,
+                E::Admit { permit: false } => Effect::Skip { unavailable: true },
+                E::Admit { permit: true } => self.go(P::Build, Effect::Build),
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Built(_)
+                | E::Gate { .. }
+                | E::Result(_)
+                | E::Refreshed(_) => invalid(P::Admit, event),
+            },
+            P::Build => match event {
+                E::Built(Built::Unsupported) => Effect::Incompatible,
+                // No usable credential material: one refresh may recover it
+                // before the candidate is given up.
+                E::Built(Built::Auth) if !self.refreshed => {
                     self.refreshed = true;
                     self.refresh_for_build = true;
-                    self.phase = P::Refresh;
-                    Effect::Refresh
+                    self.go(P::Refresh, Effect::Refresh)
                 }
-            }
-            (P::Build, E::Built(Built::Other)) => {
-                self.phase = P::Gate;
-                Effect::Admit
-            }
-            (P::Gate, E::Gate { permit: false }) => Effect::Skip { unavailable: true },
-            (P::Gate, E::Gate { permit: true }) => {
-                self.attempts += 1;
-                self.phase = P::Send;
-                Effect::Send
-            }
-            (P::Send, E::Result(Outcome::Success)) => {
-                self.phase = P::Done;
-                Effect::Respond
-            }
-            (P::Send, E::Result(Outcome::Refreshable { can_refresh })) => {
-                if can_refresh && !self.refreshed {
-                    self.refreshed = true;
-                    self.refresh_for_build = false;
-                    self.phase = P::Refresh;
-                    return Effect::Refresh;
-                }
-                Effect::Apply {
+                E::Built(Built::Auth) => Effect::Apply {
                     outcome: Outcome::AuthFatal,
                     stop_groups: false,
+                },
+                E::Built(Built::Other) => self.go(P::Gate, Effect::Gate),
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Gate { .. }
+                | E::Result(_)
+                | E::Refreshed(_) => invalid(P::Build, event),
+            },
+            P::Gate => match event {
+                E::Gate { permit: false } => Effect::Skip { unavailable: true },
+                E::Gate { permit: true } => {
+                    self.attempts += 1;
+                    self.go(P::Send, Effect::Send)
                 }
-            }
-            (P::Send, E::Result(Outcome::Fatal)) => Effect::Abort,
-            (
-                P::Send,
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Built(_)
+                | E::Result(_)
+                | E::Refreshed(_) => invalid(P::Gate, event),
+            },
+            P::Send => match event {
+                E::Result(Outcome::Success) => self.go(P::Done, Effect::Respond),
+                E::Result(Outcome::Refreshable { can_refresh: true }) if !self.refreshed => {
+                    self.refreshed = true;
+                    self.refresh_for_build = false;
+                    self.go(P::Refresh, Effect::Refresh)
+                }
+                E::Result(Outcome::Refreshable { .. }) => Effect::Apply {
+                    outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
+                E::Result(Outcome::Fatal) => Effect::Abort,
                 E::Result(
                     outcome @ (Outcome::Limited { fallback: false }
                     | Outcome::QuotaExhausted { fallback: false }),
-                ),
-            ) => Effect::Apply {
-                outcome,
-                stop_groups: true,
+                ) => Effect::Apply {
+                    outcome,
+                    stop_groups: true,
+                },
+                E::Result(outcome) => Effect::Apply {
+                    outcome,
+                    stop_groups: false,
+                },
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Built(_)
+                | E::Gate { .. }
+                | E::Refreshed(_) => invalid(P::Send, event),
             },
-            (P::Send, E::Result(outcome)) => Effect::Apply {
-                outcome,
-                stop_groups: false,
-            },
-            (P::Refresh, E::Refreshed(true)) => {
+            P::Refresh => match event {
                 // A build-time refresh rebuilds first: the gate re-admits the
                 // deployment against the current quota report only once the
                 // refreshed credential can actually build a request.
-                if self.refresh_for_build {
-                    self.phase = P::Build;
-                    Effect::Build
-                } else {
-                    self.phase = P::Admit;
-                    Effect::Admit
-                }
-            }
-            (P::Refresh, E::Refreshed(false)) => Effect::Apply {
-                outcome: Outcome::AuthFatal,
-                stop_groups: false,
+                E::Refreshed(true) if self.refresh_for_build => self.go(P::Build, Effect::Build),
+                E::Refreshed(true) => self.go(P::Admit, Effect::Admit),
+                E::Refreshed(false) => Effect::Apply {
+                    outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Built(_)
+                | E::Gate { .. }
+                | E::Result(_) => invalid(P::Refresh, event),
             },
-            (phase, event) => unreachable!("invalid transition {phase:?} on {event:?}"),
+            P::Done => invalid(P::Done, event),
         }
     }
+
+    fn go(&mut self, phase: Phase, effect: Effect) -> Effect {
+        self.phase = phase;
+        effect
+    }
+}
+
+fn invalid(phase: Phase, event: Event) -> ! {
+    unreachable!("invalid transition {phase:?} on {event:?}")
 }
 
 #[cfg(test)]
@@ -306,7 +357,7 @@ mod tests {
             (
                 at(P::Build, 0, false),
                 E::Built(Built::Other),
-                F::Admit,
+                F::Gate,
                 P::Gate,
                 0,
             ),
