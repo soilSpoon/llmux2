@@ -5151,6 +5151,21 @@ async fn a_restart_after_the_reset_does_not_park_on_yesterdays_usage() {
 }
 
 #[tokio::test]
+async fn a_restart_after_the_reset_parks_until_the_first_tick() {
+    // Rule 2: the file says the window is over. The legs are parked from
+    // startup until the first tick starts the new window; a tick-less read
+    // must not find them free while the old usage is still on the ledger.
+    let now = SystemTime::now();
+    let file = ledger_file_from(950, now - Duration::from_secs(25 * 3600));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+}
+
+#[tokio::test]
 async fn a_restart_before_the_reset_keeps_the_park() {
     // The usage belongs to the window that is still open: the park is
     // re-seeded, and a tick in the same window changes nothing.
