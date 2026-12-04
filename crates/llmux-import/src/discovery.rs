@@ -492,9 +492,12 @@ fn parse_provider_date(value: &Value) -> Option<SystemTime> {
         return None;
     }
     let parsed = OffsetDateTime::parse(text, &Rfc3339).ok().or_else(|| {
-        time::Date::parse(text, &time::macros::format_description!("[year]-[month]-[day]"))
-            .ok()
-            .map(|date| date.midnight().assume_utc())
+        time::Date::parse(
+            text,
+            &time::macros::format_description!("[year]-[month]-[day]"),
+        )
+        .ok()
+        .map(|date| date.midnight().assume_utc())
     })?;
     unix_time(parsed)
 }
