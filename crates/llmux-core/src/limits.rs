@@ -1614,10 +1614,7 @@ mod tests {
             park_at_percent: 90,
             ..QuotaSpec::default()
         });
-        let limits = Arc::new(DeploymentLimits::with_shared(
-            QuotaSpec::default(),
-            &[window],
-        ));
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         assert!(
             limits.admit(900_000).is_some(),
             "exactly the park level still fits"
@@ -1666,10 +1663,7 @@ mod tests {
             park_at_percent: 90,
             ..QuotaSpec::default()
         });
-        let limits = Arc::new(DeploymentLimits::with_shared(
-            QuotaSpec::default(),
-            &[window],
-        ));
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         // Admission charges every estimated token at the higher price ($2
         // for a million), so the estimate overstates a mostly-input request.
         let permit = limits
@@ -1714,10 +1708,7 @@ mod tests {
             park_at_percent: 90,
             ..QuotaSpec::default()
         });
-        let limits = Arc::new(DeploymentLimits::with_shared(
-            QuotaSpec::default(),
-            &[window],
-        ));
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         let _first = limits.admit(900).expect("the park level fits");
         assert_eq!(
             limits.admit_with_reason(1).err(),
@@ -1784,10 +1775,7 @@ mod tests {
         })
         .pop()
         .unwrap();
-        let limits = Arc::new(DeploymentLimits::with_shared(
-            QuotaSpec::default(),
-            &[window],
-        ));
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         assert!(
             limits.admit(200_000_000).is_none(),
             "200 cents of estimated tokens never fit a 100-cent allowance"
@@ -1851,10 +1839,7 @@ mod tests {
         })
         .pop()
         .unwrap();
-        let limits = Arc::new(DeploymentLimits::with_shared(
-            QuotaSpec::default(),
-            &[window],
-        ));
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         let first = limits.admit(1_000_000).expect("one dollar fits");
         // Cross the two-second boundary.
         tokio::time::advance(Duration::from_secs(3)).await;
