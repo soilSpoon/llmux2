@@ -974,6 +974,9 @@ pub async fn scan_catalog(
     }
     let fetch = async {
         let builder = Request::get(url).header("user-agent", "llmux-free-scan");
+        // A public catalog is read anonymously even when a key was given:
+        // the key is sent only where the catalog needs it.
+        let key = key.filter(|_| !adapter.public);
         let request = with_headers(builder, &HeaderMap::new(), key, Full::new(Bytes::new()))?;
         let response = client.request(request).await.map_err(|e| e.to_string())?;
         let status = response.status();
