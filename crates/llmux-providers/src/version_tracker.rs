@@ -28,7 +28,9 @@ pub struct FeedSpec {
 
 impl FeedSpec {
     pub fn is_configured(&self) -> bool {
-        self.url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        self.url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
             && self
                 .field_path
                 .as_deref()
@@ -157,7 +159,10 @@ impl ClientVersionTracker for FileClientVersionTracker {
         let request = http::Request::builder()
             .uri(&url)
             .header(http::header::ACCEPT, "application/json")
-            .header(http::header::USER_AGENT, concat!("llmux/", env!("CARGO_PKG_VERSION")))
+            .header(
+                http::header::USER_AGENT,
+                concat!("llmux/", env!("CARGO_PKG_VERSION")),
+            )
             .body(http_body_util::Full::new(bytes::Bytes::new()))
             .map_err(|_| TrackerError::Unavailable)?;
         let response = self
@@ -208,8 +213,14 @@ mod tests {
     #[test]
     fn extracts_a_dotted_path_from_objects_and_arrays() {
         let document = serde_json::json!({"releases": [{"version": "0.3.57"}], "lane": 8});
-        assert_eq!(FileClientVersionTracker::extract(&document, "releases.0.version").unwrap(), "0.3.57");
-        assert_eq!(FileClientVersionTracker::extract(&document, "lane").unwrap(), 8);
+        assert_eq!(
+            FileClientVersionTracker::extract(&document, "releases.0.version").unwrap(),
+            "0.3.57"
+        );
+        assert_eq!(
+            FileClientVersionTracker::extract(&document, "lane").unwrap(),
+            8
+        );
         assert!(FileClientVersionTracker::extract(&document, "releases.3.version").is_none());
         assert!(FileClientVersionTracker::extract(&document, "nope").is_none());
     }
@@ -228,7 +239,11 @@ mod tests {
             FileClientVersionTracker::parse_feed(&serde_json::json!({"lane": 9}), &spec).unwrap(),
             "9"
         );
-        assert!(FileClientVersionTracker::parse_feed(&serde_json::json!({"lane": {"n": 9}}), &spec).is_err());
+        assert!(FileClientVersionTracker::parse_feed(
+            &serde_json::json!({"lane": {"n": 9}}),
+            &spec
+        )
+        .is_err());
         let unconfigured = FeedSpec::default();
         assert_eq!(
             FileClientVersionTracker::parse_feed(&serde_json::json!({"lane": 9}), &unconfigured),
@@ -250,7 +265,8 @@ mod tests {
             },
         )
         .unwrap();
-        let tracker = FileClientVersionTracker::new("x-deepai-code-theos", path.clone(), FeedSpec::default());
+        let tracker =
+            FileClientVersionTracker::new("x-deepai-code-theos", path.clone(), FeedSpec::default());
         assert_eq!(tracker.current().as_deref(), Some("8"));
         assert_eq!(tracker.refresh().await, Err(TrackerError::Unconfigured));
         assert_eq!(tracker.current().as_deref(), Some("8"));
@@ -260,9 +276,7 @@ mod tests {
     async fn refresh_records_the_feed_value_in_the_state_file_and_memory() {
         let server = llmux_testkit::TestServer::start(Router::new().route(
             "/feed",
-            get(|| async {
-                axum::Json(serde_json::json!({"lane": "9"}))
-            }),
+            get(|| async { axum::Json(serde_json::json!({"lane": "9"})) }),
         ))
         .await
         .unwrap();
@@ -279,7 +293,8 @@ mod tests {
         assert_eq!(tracker.current(), None);
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
         assert_eq!(tracker.current().as_deref(), Some("9"));
-        let on_disk: TrackedVersion = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let on_disk: TrackedVersion =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(on_disk.value, "9");
         assert_eq!(on_disk.source, format!("{}/feed", server.url()));
         assert!(on_disk.observed_at_ms > 0);
@@ -307,7 +322,8 @@ mod tests {
     async fn reload_picks_up_a_value_another_process_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deepai_code.json");
-        let tracker = FileClientVersionTracker::new("x-deepai-code-theos", path.clone(), FeedSpec::default());
+        let tracker =
+            FileClientVersionTracker::new("x-deepai-code-theos", path.clone(), FeedSpec::default());
         assert_eq!(tracker.current(), None);
         FileClientVersionTracker::persist(
             &path,

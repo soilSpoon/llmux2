@@ -926,7 +926,9 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),
         },
-        Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
+        Err(GatewayError::Client(
+            UpstreamError::NotProvisioned | UpstreamError::ClientVersion,
+        )) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }
