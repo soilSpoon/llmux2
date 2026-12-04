@@ -53,9 +53,23 @@ impl Default for QuotaSpec {
 }
 
 impl QuotaSpec {
-    /// The `max` a fixed window stops admitting at, given its full cap.
+    /// The `max` a fixed window stops admitting at, given its full cap. A
+    /// positive cap with a positive percentage never parks at zero: a
+    /// one-cent window at 90 percent rounds up to one cent, since the
+    /// percentage is a floor to leave room and not a way to close a window
+    /// that still has room.
     pub fn park_at(&self, max: u32) -> u64 {
-        u64::from(max) * u64::from(self.park_at_percent.min(100)) / 100
+        let percent = u64::from(self.park_at_percent.min(100));
+        if percent == 0 {
+            return 0;
+        }
+        let scaled = u64::from(max) * percent;
+        let parked = scaled / 100 + u64::from(scaled % 100 != 0);
+        if max > 0 {
+            parked.max(1)
+        } else {
+            parked
+        }
     }
 }
 

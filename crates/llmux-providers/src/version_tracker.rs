@@ -107,11 +107,17 @@ impl FileClientVersionTracker {
             .filter(|path| !path.trim().is_empty())
             .ok_or(TrackerError::Unconfigured)?;
         let node = Self::extract(document, path).ok_or(TrackerError::Unavailable)?;
-        match node {
-            serde_json::Value::String(value) => Ok(value.trim().to_owned()),
-            serde_json::Value::Number(number) => Ok(number.to_string()),
-            _ => Err(TrackerError::Unavailable),
+        let value = match node {
+            serde_json::Value::String(value) => value.trim().to_owned(),
+            serde_json::Value::Number(number) => number.to_string(),
+            _ => return Err(TrackerError::Unavailable),
+        };
+        // An empty value is no version: replacing the last known value
+        // with "" would send an empty header on the next request.
+        if value.is_empty() {
+            return Err(TrackerError::Unavailable);
         }
+        Ok(value)
     }
 
     /// Atomically replaces the state file.

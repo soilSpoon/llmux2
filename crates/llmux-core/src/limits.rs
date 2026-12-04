@@ -855,7 +855,9 @@ impl Window {
     }
 
     fn windows(spec: QuotaSpec, hard: bool) -> Vec<Arc<Self>> {
-        let park_at = |max: u32| u64::from(max) * u64::from(spec.park_at_percent.min(100)) / 100;
+        // One park rule for every reader of the percentage, so a window of
+        // one cent at 90 percent parks at one cent here too.
+        let park_at = |max: u32| spec.park_at(max);
         let sliding = [
             (spec.rpm, MINUTE, Unit::Requests),
             (spec.rpd, DAY, Unit::Requests),

@@ -516,6 +516,11 @@ windows remain the conservative choice — a sliding span never admits more in
 any interval of that length than its cap, whatever the provider's real
 boundaries.
 
+A leg MAY stop short of a fixed window's `max` by a `park_at_percent`
+below 100, so a window whose crossing bills the account is not spent to
+the last unit. The park point SHALL never be zero while `max` is positive:
+90 percent of a one-cent spend window parks at one cent, not none.
+
 #### Scenario: Weekly window front-loads after reset
 
 WHEN a credential carries a fixed weekly window anchored at the provider's
