@@ -5,7 +5,7 @@
 //! subscription-only 402 for good). A credential the config disables is
 //! never enabled by any of this.
 
-use axum::{response::IntoResponse, routing::post, Json, Router};
+use axum::{response::IntoResponse, routing::post, Router};
 use http::{header, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};

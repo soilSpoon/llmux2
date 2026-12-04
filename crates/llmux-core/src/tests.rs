@@ -5039,7 +5039,7 @@ async fn ledger_parks_the_credential_legs_at_ninety_percent_and_recovers_at_rese
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
     // The leg on "second" has no ledger and is untouched.
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
-    assert_eq!(executor.ledger_of("dep2"), None);
+    assert!(executor.ledger_of("dep2").is_none());
     // The park is timed to the ledger's next reset, so it recovers then.
     let until = executor
         .budget_parked_until("dep0", SystemTime::now())
@@ -5137,7 +5137,7 @@ async fn an_unknown_cap_is_not_enforced() {
 
 #[tokio::test]
 async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
-    let (executor, adapter, _server) =
+    let (mut executor, adapter, _server) =
         fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
     // dep0 and dep1 ride on "first"; dep2 on "second".
     adapter
@@ -5184,7 +5184,7 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
 
 #[tokio::test]
 async fn subscription_only_402_is_never_revived_by_the_recheck() {
-    let (executor, adapter, _server) =
+    let (mut executor, adapter, _server) =
         fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
     adapter
         .errors
@@ -5211,7 +5211,7 @@ async fn subscription_only_402_is_never_revived_by_the_recheck() {
 #[tokio::test]
 async fn the_ledger_never_enables_a_credential_a_human_switched_off() {
     // "second" is `disabled = true` in config; dep2 rides on it.
-    let (executor, _adapter, _server) =
+    let (mut executor, _adapter, _server) =
         fixture_with_leg_state(llmux_types::LegStateFile::default(), &["second"]).await;
     assert_eq!(executor.park_balance_spent("second", false), 1);
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
