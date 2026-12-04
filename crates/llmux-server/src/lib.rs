@@ -246,27 +246,108 @@ mod version_tracker {
     use super::DeepAiCodeTracker;
     use llmux_types::{ClientVersionTracker, TrackerError};
 
+    /// One poll: refresh from the feed when configured, then pick up a state
+    /// file another process (a scheduled job) replaced. Returns the line to
+    /// log, if any.
+    pub(super) async fn tick(tracker: &DeepAiCodeTracker) -> Option<String> {
+        let line = if tracker.feed().is_configured() {
+            match tracker.refresh().await {
+                Ok(Some(value)) => Some(format!(
+                    "llmux-server: deepai_code lane version {value} observed"
+                )),
+                Ok(None) => None,
+                Err(TrackerError::Unavailable) => Some(
+                    "llmux-server: deepai_code lane version feed unreadable; keeping the last known value"
+                        .to_owned(),
+                ),
+                Err(TrackerError::Unconfigured) => None,
+            }
+        } else {
+            None
+        };
+        tracker.reload();
+        line
+    }
+
     pub(super) fn spawn(tracker: DeepAiCodeTracker) {
         tokio::spawn(async move {
             loop {
-                if tracker.feed().is_configured() {
-                    match tracker.refresh().await {
-                        Ok(Some(value)) => {
-                            eprintln!("llmux-server: deepai_code lane version {value} observed")
-                        }
-                        Ok(None) => {}
-                        Err(TrackerError::Unavailable) => eprintln!(
-                            "llmux-server: deepai_code lane version feed unreadable; keeping the last known value"
-                        ),
-                        Err(TrackerError::Unconfigured) => {}
-                    }
+                if let Some(line) = tick(&tracker).await {
+                    eprintln!("{line}");
                 }
-                // Also pick up a state file another process (a scheduled
-                // job) replaced.
-                tracker.reload();
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::tick;
+        use llmux_providers::version_tracker::{FeedSpec, FileClientVersionTracker};
+
+        fn tracker(path: std::path::PathBuf, feed: FeedSpec) -> super::DeepAiCodeTracker {
+            std::sync::Arc::new(FileClientVersionTracker::new(
+                llmux_types::provider::DEEPAI_CODE_LANE_HEADER,
+                path,
+                feed,
+            ))
+        }
+
+        #[tokio::test]
+        async fn an_unconfigured_feed_polls_quietly() {
+            let dir = tempfile::tempdir().unwrap();
+            let tracker = tracker(dir.path().join("v.json"), FeedSpec::default());
+            assert_eq!(tick(&tracker).await, None);
+            assert_eq!(tracker.current(), None);
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_feed_is_reported_and_the_last_value_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("v.json");
+            let tracker = tracker(
+                path.clone(),
+                FeedSpec {
+                    url: Some("http://127.0.0.1:9/feed".into()),
+                    field_path: Some("lane".into()),
+                },
+            );
+            // A value an earlier run left behind is still what is sent.
+            llmux_providers::version_tracker::FileClientVersionTracker::persist_for_test(
+                &path, "8",
+            );
+            tracker.reload();
+            assert_eq!(
+                tick(&tracker).await.as_deref(),
+                Some(
+                    "llmux-server: deepai_code lane version feed unreadable; keeping the last known value"
+                )
+            );
+            assert_eq!(tracker.current().as_deref(), Some("8"));
+        }
+
+        #[tokio::test]
+        async fn a_feed_value_is_observed_and_reported() {
+            let server = llmux_testkit::TestServer::start(axum::Router::new().route(
+                "/feed",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"lane": "9"})) }),
+            ))
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tracker = tracker(
+                dir.path().join("v.json"),
+                FeedSpec {
+                    url: Some(format!("{}/feed", server.url())),
+                    field_path: Some("lane".into()),
+                },
+            );
+            assert_eq!(
+                tick(&tracker).await.as_deref(),
+                Some("llmux-server: deepai_code lane version 9 observed")
+            );
+            assert_eq!(tracker.current().as_deref(), Some("9"));
+        }
     }
 }
 

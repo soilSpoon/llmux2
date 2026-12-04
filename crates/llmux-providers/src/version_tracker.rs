@@ -125,6 +125,20 @@ impl FileClientVersionTracker {
         std::fs::rename(&temp, path)
     }
 
+    /// Writes a state file as an earlier run would have, for tests that need
+    /// a pre-existing value.
+    pub fn persist_for_test(path: &Path, value: &str) {
+        Self::persist(
+            path,
+            &TrackedVersion {
+                value: value.to_owned(),
+                source: "test".into(),
+                observed_at_ms: 1,
+            },
+        )
+        .unwrap();
+    }
+
     /// Re-reads the state file from disk so a value another process wrote
     /// (the scheduled refresh) is picked up without a restart.
     pub fn reload(&self) -> Option<Arc<str>> {
