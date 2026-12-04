@@ -131,6 +131,33 @@ fn parked(id: &str) -> String {
     format!("[[leg]]\nid = \"{id}\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n")
 }
 
+/// The leg state file at `path` once it holds a row for `id`. The gateway
+/// records a spent-balance park off the request's thread, so the row can
+/// land just after the response: wait for it, with a bound, instead of
+/// reading the file in the same instant.
+async fn park_row(path: &std::path::Path, id: &str) -> llmux_types::LegStateFile {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(state) = llmux_types::LegStateFile::load(path) {
+            if state.leg(id).is_some() {
+                return state;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no row for {id} in {} after 5s",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// How long a test waits before it asserts that the writer wrote nothing:
+/// past the bound the writer gives up at.
+async fn writer_has_had_its_chance() {
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+}
+
 #[tokio::test]
 async fn park_and_recover_in_the_leg_state_file_apply_on_reload() {
     env();
@@ -350,8 +377,8 @@ async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_mod
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one upstream call");
 
+    let state = park_row(&state_path, "cantrust-tencent-hy3").await;
     let file = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
-    let (state, _) = llmux_types::LegStateFile::parse(&file).expect("the file it wrote parses");
     let row = state
         .leg("cantrust-tencent-hy3")
         .expect("a park row keyed by the deployment id");
@@ -431,6 +458,7 @@ async fn a_balance_402_row_with_upstream_model_raises_no_unknown_key_warning() {
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    park_row(&state_path, "cantrust-tencent-hy3").await;
     let text = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
     assert!(text.contains("upstream_model"), "{text}");
 
@@ -488,7 +516,9 @@ async fn a_402_that_mentions_a_subscription_writes_no_balance_402_row() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     // Still a quota cooldown (the request is refused), but never recorded
-    // as a spent balance: the model needs a plan, not a top-up.
+    // as a spent balance: the model needs a plan, not a top-up. The writer
+    // runs off the request's thread, so give it time to not write.
+    writer_has_had_its_chance().await;
     assert!(
         !state_path.exists(),
         "a subscription-only 402 writes no balance_402 row"
@@ -559,7 +589,7 @@ async fn a_spent_balance_402_keeps_the_rows_already_in_the_leg_state_file() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    let state = park_row(&state_path, "cantrust-tencent-hy3").await;
     // The other row is untouched; the leg's own row is replaced, not
     // duplicated: same id means update.
     assert_eq!(state.leg.len(), 2, "one row per id");
@@ -603,6 +633,8 @@ async fn a_spent_balance_402_leaves_a_broken_leg_state_file_as_it_was() {
     .await;
     // The request keeps its answer: the writer is never fatal to it.
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // The writer runs off the request's thread: give it time to (not) write.
+    writer_has_had_its_chance().await;
     assert_eq!(std::fs::read_to_string(&state_path).unwrap(), broken);
 }
 
@@ -641,7 +673,7 @@ async fn a_spent_balance_402_with_no_leg_state_file_creates_it_at_the_default_pa
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     // Production has no file today: the first spent-balance 402 creates it,
     // so rows start appearing without an operator step.
-    let state = llmux_types::LegStateFile::load(&default).expect("the file is created");
+    let state = park_row(&default, "cantrust-tencent-hy3").await;
     let row = state
         .leg("cantrust-tencent-hy3")
         .expect("a park row keyed by the deployment id");
