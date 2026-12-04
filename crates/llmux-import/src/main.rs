@@ -295,7 +295,7 @@ fn scan_free_candidates(
             );
         }
     }
-    for row in rows {
+    for row in &rows {
         let verdict = row
             .verdict
             .map(|v| v.to_string())
