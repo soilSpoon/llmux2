@@ -502,6 +502,10 @@ mod tests {
     use crate::upstream::ProviderIdentity;
     use serde_json::json;
 
+    /// Alibaba DashScope's free quota bills past the cap. The reviewed table
+    /// states no cap yet, so --free-providers evidence alone must not mark a
+    /// DashScope leg free: it stays billed until a reviewed allowance exists.
+    #[test]
     fn dashscope_legs_stay_billed_until_their_allowance_is_reviewed() {
         let custom = ProviderIdentity::Custom("dashscope".into());
         let policy = options_policy(
