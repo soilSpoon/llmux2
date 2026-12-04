@@ -675,8 +675,14 @@ A dedicated low-rate sweep SHALL cover the whole catalog: `--sweep` SHALL
 probe every listed model once in a single run without moving the rotation
 cursor, and SHALL be rejected in combination with `--models`. The sweep
 SHALL never call a deployment that can bill or consume a shared quota: the
-importer SHALL mark each emitted deployment `billing = "free"` or
-`"billed"` (verified-free legs are free; custom provider legs bill unless
+importer SHALL mark each emitted deployment `billing = "free"`,
+`"included"`, or `"billed"` — free is no-cost for everyone, included is
+flat-rate capacity already paid for (a plan, a subscription, or a benefit
+allowance: one more request adds no cost, and the plan's own limits and
+expiry still apply), billed is metered spend; a free-only request may use
+free and included legs and never a billed one, and `/v1/models` SHALL list a
+model to a free-only key only when it has at least one open free or included
+leg (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
 entry may also name one upstream `model` id, marking only that leg free on a
 mixed node; a builtin commercial provider's legs are free only when a
@@ -690,11 +696,11 @@ an unknown kind aborts the import — and commercial,
 quota-capped, and OmniRoute fallback legs are otherwise billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
-`free` only when every non-fallback leg is free. Each `/v1/models` entry
+`free` only when every non-fallback leg is free or included. Each `/v1/models` entry
 SHALL also carry `root`, the canonical model name its id (canonical or alias)
 routes to. Within each emitted model
-the importer SHALL order `billing = "free"` legs ahead of billed legs,
-preserving each group's relative order; reviewed placement passes (Morph
+the importer SHALL order `billing = "free"` and `"included"` legs ahead of
+billed legs, preserving each group's relative order; reviewed placement passes (Morph
 logprobs order, XPLabs free-route placement, Devin paid-last, and reviewed
 secondaries) still decide the positions of the legs they manage. Sweep requests carry
 `x-llmux-free-only`; under it the gateway SHALL never route to a billed

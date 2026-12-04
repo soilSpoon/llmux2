@@ -355,6 +355,12 @@ fn string<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("").trim()
 }
 
+/// Whether a `billing` value adds no cost to a free-only request: free
+/// offers and flat-rate capacity already paid for both qualify.
+fn no_cost(billing: &str) -> bool {
+    matches!(billing, "free" | "included")
+}
+
 fn array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
     value[field].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
@@ -564,11 +570,11 @@ fn merge_relocated(
                 ));
                 continue;
             }
-            let free = string(&leg, "billing") == "free";
-            let position = if free {
+            let leg_is_no_cost = no_cost(string(&leg, "billing"));
+            let position = if leg_is_no_cost {
                 deployments
                     .iter()
-                    .position(|existing| string(existing, "billing") != "free")
+                    .position(|existing| !no_cost(string(existing, "billing")))
                     .unwrap_or(deployments.len())
             } else {
                 deployments.len()
@@ -1111,7 +1117,9 @@ impl Expander<'_> {
                     continue;
                 }
                 let mut deployment = json!({"base_url":c.base_url,"upstream_model":model});
-                deployment["billing"] = if policy::billed(c, &model, self.policy) {
+                deployment["billing"] = if morph::is_included(c, &model) {
+                    "included".into()
+                } else if policy::billed(c, &model, self.policy) {
                     "billed".into()
                 } else {
                     "free".into()
@@ -2274,11 +2282,11 @@ pub fn import_with_options(
                 }
             }
         }
-        // Verified-free legs go ahead of billed ones; stable sort keeps each
+        // Free and included legs go ahead of billed ones; stable sort keeps each
         // group's existing relative order. Deliberate placement passes below
         // (Morph logprobs order, XPLabs placement, secondary expansion) still
         // decide the positions of the legs they manage.
-        deployments.sort_by_key(|dep| usize::from(string(dep, "billing") != "free"));
+        deployments.sort_by_key(|dep| usize::from(!no_cost(string(dep, "billing"))));
         morph::order(&name, &mut deployments, &connections, nodes, &mut warnings);
         if let Some(step) = combos
             .contains_key(&name)
