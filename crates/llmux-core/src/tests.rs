@@ -2747,6 +2747,99 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
     }
 }
 
+/// The config alone decides whether a free leg states an allowance; the
+/// executor's predicate is this function. A leg bound to a credit pool
+/// spends against the pool's budget, so a pool with a budget is a stated
+/// allowance and a pool without one is not.
+#[test]
+fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
+    let mut leg = route_leg(0, "first", "org", 0);
+    leg.billing = Billing::Free;
+    leg.shared_quota = Some("coding".into());
+    let config = |pools: HashMap<Arc<str>, llmux_config::CreditPool>| RuntimeConfig {
+        model_allowed_keys: Default::default(),
+        credential_disabled: Default::default(),
+        server: llmux_config::ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_keys: Box::new([]),
+            key_policies: Box::new([]),
+            deny: Box::new([]),
+            request_timeout: Duration::from_secs(5),
+            max_request_bytes: 32 * 1024 * 1024,
+            request_body_memory_bytes: 1024 * 1024,
+            request_body_spool_dir: std::path::PathBuf::from("/tmp/llmux-core-test-spool"),
+            request_body_spool_budget_bytes: 512 * 1024 * 1024,
+            shutdown_timeout: Duration::from_secs(60),
+            drain_grace: Duration::from_secs(2),
+            expose_routing_headers: true,
+            dashboard_key: None,
+            request_log: None,
+            end_user_header: None,
+            end_user_salt: None,
+            end_user_from_body: false,
+            remote_images: llmux_config::RemoteImages::Allow,
+            max_image_bytes: None,
+            leg_state_path: None,
+            ledger_recheck: Duration::from_secs(6 * 3600),
+        },
+        routing: llmux_config::RoutingConfig {
+            max_attempts: 4,
+            fallback_on: Box::new([ErrorKind::RateLimited, ErrorKind::QuotaExhausted]),
+        },
+        cooldown: llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        api_keys: HashMap::new(),
+        shared_quotas: HashMap::new(),
+        credit_pools: pools,
+        subscription_guards: HashMap::new(),
+        credential_quotas: HashMap::new(),
+        credential_meta: HashMap::new(),
+        oauth: HashMap::new(),
+        nous: HashMap::new(),
+        dahl: HashMap::new(),
+        autoclaw: HashMap::new(),
+        acp_agents: HashMap::new(),
+        catch_all: None,
+        catch_all_exclude: Vec::new(),
+        model_names: HashMap::new(),
+        models: Box::new([]),
+        deployments: Box::new([]),
+        model_upgrade_deployments: HashMap::new(),
+        exact_first_upgrade_requests: Default::default(),
+        budget_guards: Box::new([]),
+        free_allowance_unknown: Box::new([]),
+    };
+    let future = SystemTime::UNIX_EPOCH + Duration::from_secs(4_077_264_000);
+    let pool = |budget: Option<u64>| llmux_config::CreditPool {
+        name: "coding".into(),
+        budget_micros: budget,
+        reserve_micros_per_request: 1000,
+        reset_at: Some(future),
+        valid_until: Some(future),
+    };
+    assert!(
+        free_allowance_stated_for(
+            &config(HashMap::from([("coding".into(), pool(Some(1_000)))])),
+            &leg,
+        ),
+        "a pool with a budget is the leg's spend cap"
+    );
+    assert!(
+        !free_allowance_stated_for(
+            &config(HashMap::from([("coding".into(), pool(None))])),
+            &leg
+        ),
+        "a pool without a budget blocks the request and states no allowance"
+    );
+    assert!(
+        !free_allowance_stated_for(&config(HashMap::new()), &leg),
+        "a group that names no pool and no shared quota states nothing"
+    );
+}
+
 /// Without a named credential, static headers are what pick the upstream
 /// account: legs that authenticate as different accounts keep separate
 /// observed budgets, while legs with the same headers share one. Even under

@@ -914,7 +914,8 @@ impl Executor {
     /// right now, applying the same disabled, parked, expired,
     /// Whether a free leg's allowance is stated well enough to advertise it
     /// to free-only traffic: a token or priced spend cap counted on the leg,
-    /// its credential, or its shared group, and no expiry already passed.
+    /// its credential, or its shared group, or a credit pool with a budget
+    /// the leg draws on, and no expiry already passed.
     pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
@@ -924,17 +925,7 @@ impl Executor {
     }
 
     fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
-        llmux_types::quota_states_an_allowance(&dep.quota)
-            || self
-                .cfg
-                .credential_quotas
-                .get(dep.credential.as_ref())
-                .is_some_and(llmux_types::quota_states_an_allowance)
-            || dep
-                .shared_quota
-                .as_ref()
-                .and_then(|group| self.cfg.shared_quotas.get(group))
-                .is_some_and(llmux_types::quota_states_an_allowance)
+        free_allowance_stated_for(&self.cfg, dep)
     }
 
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
@@ -1849,6 +1840,28 @@ fn rate_limited(
 }
 
 /// Park every leg on an owned subscription's account for a day.
+/// Whether a free leg's allowance is stated: a token or priced spend cap
+/// counted on the leg, its credential or its shared group, or a credit
+/// pool with a budget the leg draws on. A pool without one blocks the
+/// request before the upstream and states no allowance.
+pub fn free_allowance_stated_for(config: &RuntimeConfig, dep: &Deployment) -> bool {
+    llmux_types::quota_states_an_allowance(&dep.quota)
+        || config
+            .credential_quotas
+            .get(dep.credential.as_ref())
+            .is_some_and(llmux_types::quota_states_an_allowance)
+        || dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.shared_quotas.get(group))
+            .is_some_and(llmux_types::quota_states_an_allowance)
+        || dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.credit_pools.get(group))
+            .is_some_and(|pool| pool.budget_micros.is_some())
+}
+
 fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
     limits.cool_down_credential(trip::DAY);
     for peer in peers {

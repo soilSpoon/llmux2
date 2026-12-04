@@ -275,12 +275,7 @@ async fn model_discovery_drops_a_model_whose_only_free_leg_is_a_spent_credit_poo
         &[(0, "coding")],
         false,
         false,
-        |text| {
-            text.replace(
-                "priority = 0",
-                "priority = 0\nbilling = \"free\"\nquota = { fixed = [ { unit = \"tokens\", max = 100000000, span_secs = 86400, anchor = \"2026-12-01T00:00:00Z\" } ] }",
-            )
-        },
+        |text| text.replace("priority = 0", "priority = 0\nbilling = \"free\""),
     )
     .await;
     let gateway = gateway.url();
