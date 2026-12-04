@@ -30,91 +30,7 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
-use llmux_config::{model_identity_conflict, snapshot_retarget};
-
-/// Removes every leg whose upstream is not the model it is filed under, and
-/// every `[[model_upgrades]]` pair the result cannot serve. Configuration
-/// validation rejects both; dropping them here lets the rest of the import
-/// through and tells the site which routes it lost.
-fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
-    let dropped = {
-        let Some(models) = config["models"].as_array_mut() else {
-            return;
-        };
-        let mut dropped = Vec::new();
-        for model in models.iter_mut() {
-            let name = string(model, "name").to_owned();
-            let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut)
-            else {
-                continue;
-            };
-            deployments.retain(|deployment| {
-                let upstream = string(deployment, "upstream_model");
-                let Some(conflict) = model_identity_conflict(&name, upstream) else {
-                    return true;
-                };
-                dropped.push(format!(
-                    "model {name}: dropped leg {} (upstream {}, {})",
-                    string(deployment, "id"),
-                    upstream,
-                    conflict.reason()
-                ));
-                false
-            });
-        }
-        dropped
-    };
-    if !dropped.is_empty() {
-        warnings.extend(dropped);
-    }
-    let names: HashSet<String> = array(config, "models")
-        .iter()
-        .map(|model| string(model, "name").to_owned())
-        .collect();
-    let leg_ids: HashSet<String> = array(config, "models")
-        .iter()
-        .flat_map(|model| array(model, "deployments").iter())
-        .map(|deployment| string(deployment, "id").to_owned())
-        .collect();
-    let Some(upgrades) = config
-        .get_mut("model_upgrades")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    let mut dropped = Vec::new();
-    upgrades.retain(|pair| {
-        let request = string(pair, "request");
-        let supply = string(pair, "supply");
-        let missing: Vec<String> = [request, supply]
-            .into_iter()
-            .filter(|name| !names.contains(*name))
-            .map(|name| format!("model {name}"))
-            .collect();
-        let missing_legs: Vec<String> = array(pair, "supply_deployments")
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|id| !leg_ids.contains(*id))
-            .map(|id| format!("leg {id}"))
-            .collect();
-        if !missing.is_empty() || !missing_legs.is_empty() {
-            dropped.push(format!(
-                "model upgrade {request} -> {supply}: skipped, the result has no {}",
-                missing
-                    .into_iter()
-                    .chain(missing_legs)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            false
-        } else {
-            true
-        }
-    });
-    if !dropped.is_empty() {
-        warnings.extend(dropped);
-    }
-}
+use llmux_config::snapshot_retarget;
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -2623,7 +2539,6 @@ pub fn import_with_options(
     {
         return Err(no_importable_models_error(&warnings));
     }
-    drop_unserving_parts(&mut config, &mut warnings);
     validation::validate(&config, &dir)?;
     if let Some(path) = options.canonical_map {
         write_canonical_map(path, &config, &dropped_suffixed, &dead)?;
