@@ -1003,8 +1003,18 @@ fn classify_error_details(
     // For Runcrate's weekly allowance, only the exact free_tier.resets_at
     // timestamp is quota evidence. Generic retry hints belong to transient
     // throttling and must not shorten the weekly boundary.
+    // 100milionseek answers a spent daily free quota with 429
+    // `daily_quota_exceeded` and no reset hint; the quota refills at 00:00 UTC.
+    // Only a standard `Retry-After` states that window's end: generic
+    // throttle hints describe a per-minute limit and must not shorten the
+    // daily park.
+    let daily_quota = [code, kind]
+        .iter()
+        .any(|marker| normalized_code(marker).contains("daily_quota_exceeded"));
     let wait_raw = if free_allowance {
         free_allowance_reset
+    } else if daily_quota {
+        retry_after_cap(headers, hint_now)
     } else {
         wait_raw
     };
@@ -1036,11 +1046,6 @@ fn classify_error_details(
         });
     // Morph's account-wide Ultra daily allowance refills at UTC midnight.
     let ultra_daily = [code, kind].contains(&"ultra_daily_budget_exceeded");
-    // 100milionseek answers a spent daily free quota with 429
-    // `daily_quota_exceeded` and no reset hint; the quota refills at 00:00 UTC.
-    let daily_quota = [code, kind]
-        .iter()
-        .any(|marker| normalized_code(marker).contains("daily_quota_exceeded"));
     // The ChatGPT Codex backend reports a spent 5-hour or weekly plan window
     // as `usage_limit_reached`, with the window's end in `resets_at` (unix
     // seconds). A reset in the past or beyond the hint cap is not trusted.
@@ -2526,6 +2531,31 @@ mod tests {
             classify_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 &headers,
+                Bytes::from_static(daily.as_bytes()),
+                now,
+            )
+        );
+
+        // Generic throttle hints (per-minute windows) do not end a daily
+        // quota: without a standard `Retry-After` the park still runs to
+        // midnight instead of reopening the credential after a second.
+        let mut throttle = HeaderMap::new();
+        throttle.insert("retry-after-ms", HeaderValue::from_static("1000"));
+        throttle.insert("x-ratelimit-reset", HeaderValue::from_static("2"));
+        assert!(
+            matches!(
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &throttle,
+                    Bytes::from_static(daily.as_bytes()),
+                    now,
+                ),
+                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+            ),
+            "a generic throttle hint must not shorten the daily park, got {:?}",
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &throttle,
                 Bytes::from_static(daily.as_bytes()),
                 now,
             )
