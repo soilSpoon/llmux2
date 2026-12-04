@@ -349,9 +349,10 @@ pub fn mask_secret_fragments(text: &str) -> String {
             Some(at) => scan + at,
             None => break,
         };
-        let Some((marker_len, token_start)) = MARKERS.iter().find_map(|(marker, len)| {
-            lower[at..].starts_with(marker).then_some((*len, at + len))
-        }) else {
+        let Some((marker_len, token_start)) = MARKERS
+            .iter()
+            .find_map(|(marker, len)| lower[at..].starts_with(marker).then_some((*len, at + len)))
+        else {
             scan = at + 1;
             continue;
         };
@@ -624,9 +625,10 @@ mod tests {
         assert_eq!(summary.code.as_deref(), Some("invalid_api_key"));
         assert_eq!(summary.r#type.as_deref(), Some("invalid_request_error"));
         assert!(
-            summary.body_head.as_deref().is_some_and(|head| {
-                !head.contains("file:/run/secrets/upstream-key")
-            }),
+            summary
+                .body_head
+                .as_deref()
+                .is_some_and(|head| { !head.contains("file:/run/secrets/upstream-key") }),
             "a secret reference inside a body must be masked"
         );
         // A leg record with the summary serialises the fields and no key.

@@ -1515,7 +1515,7 @@ credential = "morph-cred"
 base_url = "https://api.morphllm.com/v1"
 upstream_model = "morph-ultra"
 billing = "billed"
-"#
+"#,
     )
     .unwrap();
     let now = 1_800_000_000_000u64;
@@ -1548,7 +1548,10 @@ billing = "billed"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(!out.status.success(), "doctor must fail on ZERO_200 rows: {text}");
+    assert!(
+        !out.status.success(),
+        "doctor must fail on ZERO_200 rows: {text}"
+    );
     assert_eq!(out.status.code(), Some(2), "{text}");
     let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     assert_eq!(body["source"], "llmux2");
@@ -1570,7 +1573,10 @@ billing = "billed"
     assert_eq!(err["status"], "ZERO_200_ERR");
     let morph = row("morph-leg");
     assert_eq!(morph["billing_mode"], "billed");
-    assert_eq!(morph["24h_200_count"], 0, "a 200 older than 24h must not count: {morph}");
+    assert_eq!(
+        morph["24h_200_count"], 0,
+        "a 200 older than 24h must not count: {morph}"
+    );
     assert_eq!(morph["last_error_class"], "rate_limited");
     // A billed leg with zero 200s is not free supply, so it must not be
     // reported as a free-only contradiction.

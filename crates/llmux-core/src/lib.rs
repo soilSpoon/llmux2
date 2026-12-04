@@ -1567,14 +1567,14 @@ impl Executor {
                                             _ => None,
                                         },
                                     ),
-                                    error_summary: result.as_ref().err().and_then(
-                                        |error| match error {
+                                    error_summary: result.as_ref().err().and_then(|error| {
+                                        match error {
                                             GatewayError::Client(error) => {
                                                 request_log::UpstreamErrorSummary::from_error(error)
                                             }
                                             _ => None,
-                                        },
-                                    ),
+                                        }
+                                    }),
                                 });
                             }
                             last_transient = None;

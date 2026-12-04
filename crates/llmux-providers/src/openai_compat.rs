@@ -1060,7 +1060,9 @@ fn classify_error_details(
     // as a 400 whose code or message says `Arrearage`. It is account state,
     // not a malformed request: the credential is parked until the balance is
     // settled, which for a free-tier daily grant is 00:00 UTC.
-    let arrearage = [code, kind].iter().any(|marker| marker.eq_ignore_ascii_case("arrearage"))
+    let arrearage = [code, kind]
+        .iter()
+        .any(|marker| marker.eq_ignore_ascii_case("arrearage"))
         || message.contains("arrearage");
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.
@@ -2145,10 +2147,7 @@ mod tests {
             "FILE:/run/secrets/key",
         ] {
             assert!(
-                matches!(
-                    StaticKey::bearer(key),
-                    Err(BuildError::InvalidAuth)
-                ),
+                matches!(StaticKey::bearer(key), Err(BuildError::InvalidAuth)),
                 "{key}"
             );
             assert!(
@@ -2184,13 +2183,20 @@ mod tests {
             classify_error(
                 StatusCode::from_u16(status).unwrap(),
                 &HeaderMap::new(),
-                Bytes::from_static(body),
+                Bytes::copy_from_slice(body),
                 now,
             )
         };
-        let upgrade = br#"{"error":{"code":"lane_version_unsupported","message":"please upgrade your app"}}"#;
-        assert!(matches!(classify(426, upgrade), UpstreamError::ClientVersion));
-        assert!(!matches!(classify(426, upgrade), UpstreamError::Auth { .. }));
+        let upgrade =
+            br#"{"error":{"code":"lane_version_unsupported","message":"please upgrade your app"}}"#;
+        assert!(matches!(
+            classify(426, upgrade),
+            UpstreamError::ClientVersion
+        ));
+        assert!(!matches!(
+            classify(426, upgrade),
+            UpstreamError::Auth { .. }
+        ));
         for field in ["code", "type"] {
             for marker in ["Arrearage", "arrearage", "ARREARAGE"] {
                 let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
