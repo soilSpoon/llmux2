@@ -1673,7 +1673,7 @@ credential = "exp-cred"
 base_url = "https://example.com/v1"
 upstream_model = "exp-upstream"
 billing = "free"
-expires_at = "2027-01-10T00:00:00Z"
+expires_at = 2027-01-10T00:00:00Z
 quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 
 [[models]]
