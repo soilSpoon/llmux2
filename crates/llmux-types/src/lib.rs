@@ -2,6 +2,7 @@
 
 mod acp;
 mod adapter;
+pub mod client_version;
 mod devin;
 mod error;
 mod model;
@@ -15,6 +16,7 @@ pub mod upstream_expiry;
 
 pub use acp::*;
 pub use adapter::*;
+pub use client_version::{ClientVersionTracker, TrackerError};
 pub use devin::*;
 pub use error::*;
 pub use model::*;

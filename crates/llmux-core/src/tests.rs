@@ -55,6 +55,7 @@ struct Adapter {
     park_on_repair: Mutex<Option<Arc<AtomicU64>>>,
     wire_calls: Arc<AtomicUsize>,
     wire_model: Mutex<Option<Arc<str>>>,
+    tracker: Mutex<Option<Arc<dyn llmux_types::ClientVersionTracker>>>,
 }
 
 #[async_trait]
@@ -252,6 +253,7 @@ async fn fixture_full(
         park_on_repair: Mutex::new(None),
         wire_calls,
         wire_model: Mutex::new(None),
+        tracker: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -1592,6 +1594,7 @@ async fn fixture_shared_group(
         park_on_repair: Mutex::new(None),
         wire_calls,
         wire_model: Mutex::new(None),
+        tracker: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -4599,3 +4602,124 @@ async fn refresh_cut_off_by_request_deadline_does_not_disable_credential() {
         "a refresh still running when the request deadline passes is not proof the credential is dead"
     );
 }
+
+/// A tracker whose source is a value the test moves by hand: `refresh()`
+/// hands out whatever the source holds now, exactly as a feed-backed tracker
+/// would after re-reading it.
+struct FakeTracker {
+    header: &'static str,
+    value: Mutex<Option<Arc<str>>>,
+    source: Mutex<Option<&'static str>>,
+    refreshes: AtomicUsize,
+}
+
+#[async_trait]
+impl llmux_types::ClientVersionTracker for FakeTracker {
+    fn header(&self) -> &'static str {
+        self.header
+    }
+
+    fn current(&self) -> Option<Arc<str>> {
+        self.value.lock().unwrap().clone()
+    }
+
+    async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+        self.refreshes.fetch_add(1, Ordering::Relaxed);
+        match *self.source.lock().unwrap() {
+            Some(value) => {
+                let value: Arc<str> = value.into();
+                *self.value.lock().unwrap() = Some(value.clone());
+                Ok(Some(value))
+            }
+            None => Err(llmux_types::TrackerError::Unavailable),
+        }
+    }
+}
+
+fn fake_tracker(initial: &'static str, source: Option<&'static str>) -> Arc<FakeTracker> {
+    Arc::new(FakeTracker {
+        header: "x-client-version",
+        value: Mutex::new(Some(initial.into())),
+        source: Mutex::new(source),
+        refreshes: AtomicUsize::new(0),
+    })
+}
+
+#[tokio::test]
+async fn client_version_refusal_refreshes_tracker_once_and_recovers() {
+    // The upstream refuses the lane version (426). The executor re-reads the
+    // tracker, sends the new value once, and the retry succeeds. The tracker
+    // is consulted exactly once and the leg is never parked.
+    let (executor, adapter, credential, _server) =
+        fixture(vec![UpstreamError::ClientVersion], false).await;
+    let tracker = fake_tracker("7", Some("8"));
+    *adapter.tracker.lock().unwrap() = Some(tracker.clone());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(response.attempts, 2);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(tracker.current().as_deref(), Some("8"));
+    // A version refresh never touches the credential.
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 0);
+    assert!(!executor.bindings[0].limits.not_provisioned());
+}
+
+#[tokio::test]
+async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
+    // The source cannot be re-read: no retry is sent, the leg parks and the
+    // request moves on to the next candidate.
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::ClientVersion],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let tracker = fake_tracker("7", None);
+    *adapter.tracker.lock().unwrap() = Some(tracker.clone());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(response.attempts, 1);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+    assert!(executor.bindings[0].limits.not_provisioned());
+    assert!(!executor.bindings[1].limits.not_provisioned());
+    // The parked leg is skipped without an attempt or a second refresh.
+    let served = adapter.calls.lock().unwrap().len();
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(adapter.calls.lock().unwrap().len(), served + 1);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn client_version_refusal_that_persists_after_refresh_parks_the_leg() {
+    // The tracker hands out a new value but the upstream still refuses: one
+    // retry only, then the leg parks and the request moves on.
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::ClientVersion, UpstreamError::ClientVersion],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let tracker = fake_tracker("7", Some("8"));
+    *adapter.tracker.lock().unwrap() = Some(tracker.clone());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(response.attempts, 2);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+    assert!(executor.bindings[0].limits.not_provisioned());
+}
+
