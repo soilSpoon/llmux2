@@ -2763,22 +2763,26 @@ upstream_model = "up"
 billing = "free"
 "#
             .to_owned(),
-            leg("free", "billing = \"free\"").replace(
+            // Every free leg states an allowance: the ledger only lets a free
+            // leg with a stated cap count as free capacity, and this test is
+            // about billing, fallback, expiry and disabled credentials.
+            leg("free", "billing = \"free\"\n{CAP}").replace(
                 "name = \"free\"",
                 "name = \"free\"\naliases = [\"free-alias\"]",
             ),
             leg("billed", "billing = \"billed\""),
             leg("unmarked", ""),
-            leg("fallback-free", "billing = \"free\"\nfallback = true"),
+            leg("fallback-free", "billing = \"free\"\n{CAP}\nfallback = true"),
             leg(
                 "dated",
-                "billing = \"free\"\nexpires_at = 2030-01-01T00:00:00Z",
+                "billing = \"free\"\n{CAP}\nexpires_at = 2030-01-01T00:00:00Z",
             ),
-            leg("*", "billing = \"free\"")
+            leg("*", "billing = \"free\"\n{CAP}")
                 .replace("upstream_model = \"up\"", "upstream_model = \"*\"")
                 .replace("id = \"*-leg\"", "id = \"catch-all\""),
         ]
-        .concat();
+        .concat()
+        .replace("{CAP}", "quota = { fixed = [ { unit = \"tokens\", max = 100000000, span_secs = 86400, anchor = \"2026-12-01T00:00:00Z\" } ] }");
         let config = RuntimeConfig::parse(&text).unwrap();
         let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let after = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
