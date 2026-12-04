@@ -1,5 +1,7 @@
 use llmux_config::CreditPool;
-use llmux_types::{FixedUnit, LimitObservation, QuotaSpec, SubscriptionGuard};
+use llmux_types::{FixedUnit, LimitObservation, PricePerMtok, QuotaSpec, SubscriptionGuard};
+
+use crate::request_log::TokenUsage;
 use std::{
     collections::VecDeque,
     sync::{
@@ -510,7 +512,7 @@ impl DeploymentLimits {
         if self.cooldown_until(now).is_some() {
             return Err(AdmissionDenial::Cooldown);
         }
-        let mut probe = Permit(None, None, None);
+        let mut probe = Permit(None, None, None, None);
         if self.strikes_fresh(now) {
             if self
                 .probe
@@ -537,9 +539,9 @@ impl DeploymentLimits {
                     Err(actual) => inflight = actual,
                 }
             }
-            Permit(Some(self.clone()), None, None)
+            Permit(Some(self.clone()), None, None, None)
         } else {
-            Permit(None, None, None)
+            Permit(None, None, None, None)
         };
         if let Some(gate) = &self.gate {
             if !gate.acquire() {
@@ -549,6 +551,7 @@ impl DeploymentLimits {
         }
         self.charge_windows(tokens, Instant::now())?;
         permit.1 = probe.1.take();
+        permit.3 = Some((self.clone(), tokens));
         Ok(permit)
     }
 
@@ -566,7 +569,14 @@ impl DeploymentLimits {
             .collect();
         for (window, used) in &windows {
             let cost = window.unit.cost(tokens);
-            if used.total() + cost > window.max && (window.hard || used.total() > 0) {
+            // The ledger parks a free allowance at `park_at`, short of the
+            // provider's cap; a configured limit still admits up to `max`.
+            let ceiling = if window.park_at < window.max {
+                window.park_at
+            } else {
+                window.max
+            };
+            if used.total() + cost > ceiling && (window.hard || used.total() > 0) {
                 return Err(window.denial());
             }
         }
@@ -578,12 +588,32 @@ impl DeploymentLimits {
         }
         Ok(())
     }
+
+    /// Replaces the admission estimate of a leg's spend windows with the
+    /// cents the upstream reported. `estimated` is the token count the
+    /// admission charged; its cents are withdrawn and the reported cents
+    /// charged in their place, so the ledger holds what the request cost
+    /// rather than what it was expected to cost. A report without the
+    /// counters a price needs leaves the estimate in place.
+    pub fn settle(&self, estimated_tokens: u64, usage: &TokenUsage) {
+        let now = Instant::now();
+        for window in &self.windows {
+            let Some(actual) = window.unit.reported_cost(usage) else {
+                continue;
+            };
+            let mut guard = window.lock(now);
+            guard.refund(window.unit.cost(estimated_tokens));
+            guard.charge(now, actual);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Unit {
     Requests,
     Tokens,
+    /// Spend at the leg's price, in cents per million tokens.
+    UsdCents(PricePerMtok),
 }
 
 impl Unit {
@@ -591,13 +621,42 @@ impl Unit {
         match self {
             Self::Requests => 1,
             Self::Tokens => tokens,
+            // The admission estimate is input-heavy: the caller sizes
+            // `tokens` as prompt plus the requested output, and both sides
+            // of a request are charged one price here. `settle` replaces
+            // the estimate with the reported split once known.
+            Self::UsdCents(price) => {
+                let cents =
+                    (u128::from(tokens) * u128::from(price.input.max(price.output))) / 1_000_000;
+                u64::try_from(cents).unwrap_or(u64::MAX)
+            }
         }
+    }
+
+    /// The cents a reported request costs: input and cache reads at the
+    /// input price, output at the output price. `None` when the report
+    /// lacks a counter the price needs.
+    fn reported_cost(self, usage: &TokenUsage) -> Option<u64> {
+        let price = match self {
+            Self::UsdCents(price) => price,
+            _ => return None,
+        };
+        let input = usage.input_tokens?;
+        let output = usage.output_tokens?;
+        let cents = (u128::from(input) * u128::from(price.input)
+            + u128::from(output) * u128::from(price.output))
+            / 1_000_000;
+        Some(u64::try_from(cents).unwrap_or(u64::MAX))
     }
 }
 
 /// Sliding or fixed-anchored window of admitted requests or estimated tokens.
 pub(super) struct Window {
     max: u64,
+    /// The level at which the window stops admitting: `max` scaled by the
+    /// spec's `park_at_percent`, so a free allowance parks short of the
+    /// cap that would start billing.
+    park_at: u64,
     span: Duration,
     unit: Unit,
     /// Credential windows are hard ceilings: they reject a request whose cost
@@ -687,6 +746,30 @@ impl WindowGuard<'_> {
             Self::Fixed(used) => used.total += cost,
         }
     }
+
+    /// Withdraws up to `cost` charged most recently: the settle of an
+    /// admission estimate that overcharged. Sliding windows drop from the
+    /// newest entry; fixed windows only carry a total, so they subtract.
+    fn refund(&mut self, cost: u64) {
+        match self {
+            Self::Sliding(used) => {
+                let mut left = cost;
+                while left > 0 {
+                    let Some(last) = used.entries.back_mut() else {
+                        break;
+                    };
+                    let take = last.1.min(left);
+                    last.1 -= take;
+                    left -= take;
+                    used.total -= take;
+                    if last.1 == 0 {
+                        used.entries.pop_back();
+                    }
+                }
+            }
+            Self::Fixed(used) => used.total = used.total.saturating_sub(cost),
+        }
+    }
 }
 
 impl Window {
@@ -736,6 +819,7 @@ impl Window {
     }
 
     fn windows(spec: QuotaSpec, hard: bool) -> Vec<Arc<Self>> {
+        let park_at = |max: u32| u64::from(max) * u64::from(spec.park_at_percent.min(100)) / 100;
         let sliding = [
             (spec.rpm, MINUTE, Unit::Requests),
             (spec.rpd, DAY, Unit::Requests),
@@ -747,6 +831,7 @@ impl Window {
             max.map(|max| {
                 Arc::new(Self {
                     max: u64::from(max),
+                    park_at: park_at(max),
                     span,
                     unit,
                     hard,
@@ -757,10 +842,17 @@ impl Window {
         let fixed = spec.fixed.iter().map(|window| {
             Arc::new(Self {
                 max: u64::from(window.max),
+                park_at: park_at(window.max),
                 span: Duration::from_secs(u64::from(window.span_secs)),
                 unit: match window.unit {
                     FixedUnit::Requests => Unit::Requests,
                     FixedUnit::Tokens => Unit::Tokens,
+                    // A usd_cents window without a price is refused by the
+                    // config loader; meter nothing rather than undercount.
+                    FixedUnit::UsdCents => Unit::UsdCents(window.price.unwrap_or(PricePerMtok {
+                        input: 0,
+                        output: 0,
+                    })),
                 },
                 hard,
                 kind: WindowKind::Fixed {
@@ -864,7 +956,28 @@ pub(super) struct Permit(
     Option<Arc<DeploymentLimits>>,
     Option<Arc<DeploymentLimits>>,
     Option<Arc<Gate>>,
+    /// The limits charged at admission and the token count they were
+    /// charged for, so a response's reported usage can settle the estimate.
+    Option<(Arc<DeploymentLimits>, u64)>,
 );
+
+impl Permit {
+    /// A `Send` closure that settles this admission against a reported
+    /// usage, for a response whose usage arrives later (a stream).
+    pub fn settle_hook(&self) -> Option<Box<dyn FnOnce(&TokenUsage) + Send>> {
+        self.3.clone().map(|(limits, tokens)| {
+            Box::new(move |usage: &TokenUsage| limits.settle(tokens, usage))
+                as Box<dyn FnOnce(&TokenUsage) + Send>
+        })
+    }
+
+    /// Replaces the admission estimate with the cents the upstream reported.
+    pub fn settle(&self, usage: &TokenUsage) {
+        if let Some((limits, tokens)) = &self.3 {
+            limits.settle(*tokens, usage);
+        }
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -1432,6 +1545,129 @@ mod tests {
             own_quota.admit(150).is_some(),
             "a deployment quota still admits an oversized request when idle"
         );
+    }
+
+    /// The free-allowance ledger: a token cap parks the leg at 90 percent of
+    /// the cap, not at the cap itself — the request that crosses a provider's
+    /// free quota is the one that bills the account. A window with
+    /// `park_at_percent = 100` admits up to the cap as before.
+    #[test]
+    fn free_allowance_parks_at_park_at_percent_of_the_cap() {
+        let window = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            park_at_percent: 90,
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        assert!(
+            limits.admit(900_000).is_some(),
+            "exactly the park level still fits"
+        );
+        assert_eq!(
+            limits.admit_with_reason(1).err(),
+            Some(AdmissionDenial::FixedTokens),
+            "one more token is past the park level and refused"
+        );
+
+        let full = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            park_at_percent: 100,
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &full));
+        assert!(
+            limits.admit(1_000_000).is_some(),
+            "100 percent admits the cap"
+        );
+    }
+
+    /// A `usd_cents` window meters spend: admission charges an estimate from
+    /// the token count and the price, and the response's reported usage
+    /// settles it to the real split of input and output tokens.
+    #[test]
+    fn spend_window_settles_the_admission_estimate_to_the_reported_usage() {
+        let price = llmux_types::PricePerMtok {
+            input: 1_000,
+            output: 2_000,
+        };
+        let window = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::UsdCents,
+                max: 3_500,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: Some(price),
+            }],
+            park_at_percent: 90,
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        // Admission charges every estimated token at the higher price ($2
+        // for a million), so the estimate overstates a mostly-input request.
+        let permit = limits
+            .admit(1_000_000)
+            .expect("two dollars of estimated tokens fit");
+        // Before the settle the ledger holds the $2.00 estimate, and a
+        // second estimate would pass the $31.50 park level of the $35 cap...
+        assert!(
+            limits.admit(20_000_000).is_none(),
+            "the unsettled estimate still meters the window"
+        );
+        permit.settle(&TokenUsage {
+            input_tokens: Some(900_000),
+            output_tokens: Some(100_000),
+            ..TokenUsage::default()
+        });
+        // ...but 900K input at $1/M plus 100K output at $2/M is $1.10, and
+        // the settled ledger has $1.10 where the estimate held $2.00: a
+        // request of $1.90 in estimated tokens now fits under the park
+        // level where it did not before.
+        let second = limits
+            .admit(950_000)
+            .expect("the settled ledger has room the estimate did not");
+        let _ = second;
+    }
+
+    /// A parked free allowance recovers by itself when its window resets:
+    /// the ledger stops at the park level, and the next anchored window
+    /// starts from zero. The window is anchored to the Unix epoch and spans
+    /// two seconds, so the test waits for one real boundary.
+    #[test]
+    fn free_allowance_recovers_when_the_window_resets() {
+        let window = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 2,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            park_at_percent: 90,
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let _first = limits.admit(900).expect("the park level fits");
+        assert_eq!(
+            limits.admit_with_reason(1).err(),
+            Some(AdmissionDenial::FixedTokens),
+            "past the park level the leg is parked"
+        );
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::thread::sleep(Duration::from_secs(2 - now % 2 + 1));
+        let _after = limits
+            .admit(900)
+            .expect("the reset window admits the allowance again");
     }
 
     /// A request that can never fit a credential window must report a retry

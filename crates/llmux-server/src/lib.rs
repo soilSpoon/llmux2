@@ -466,6 +466,21 @@ async fn build(
         &config.acp_agents,
         deepai_code_tracker(DeepAiCodeFeed::from_env()),
     );
+    // Free legs without a stated allowance are not advertised to free-only
+    // traffic; the list is logged at every load and reload so the operator
+    // can see which legs need a cap or lose the `free` mark.
+    if !config.free_allowance_unknown.is_empty() {
+        let legs: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        eprintln!(
+            "llmux-server: {} free leg(s) without a known allowance are not advertised to free-only traffic: {}",
+            legs.len(),
+            legs.join(", ")
+        );
+    }
     let mut sources = static_sources(&mut config)?;
     // Validate before starting OAuth sources: a rejected build must not
     // rotate refresh tokens the running gateway still relies on.

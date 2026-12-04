@@ -10,9 +10,10 @@ pub use model_identity::{
 
 use http::{HeaderName, Uri};
 use llmux_types::{
-    provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
-    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
-    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
+    free_allowance_known, provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing,
+    CanonicalModel, Capabilities, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx,
+    ErrorKind, FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
+    DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -242,6 +243,9 @@ pub struct RuntimeConfig {
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
+    /// Free legs whose allowance the config does not state, so free-only
+    /// traffic skips them. The server logs the list at load and reload.
+    pub free_allowance_unknown: Box<[Arc<str>]>,
 }
 
 pub struct ConfigInventory {
@@ -1096,9 +1100,10 @@ impl RawConfig {
                 ]
                 .contains(&Some(0))
                 || invalid_fixed_windows(&group.quota)
+                || unpriced_spend_window(&group.quota)
             {
                 return Err(invalid(
-                    "shared quota supports positive rpm, rpd, tpm, tpd and fixed windows only",
+                    "shared quota supports positive rpm, rpd, tpm, tpd and fixed windows only; a usd_cents window needs a price",
                 ));
             }
             let name: Arc<str> = group.name.as_str().into();
@@ -1203,9 +1208,10 @@ impl RawConfig {
             };
             if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                 || invalid_fixed_windows(&quota)
+                || unpriced_spend_window(&quota)
             {
                 return Err(invalid(
-                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only",
+                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only; a usd_cents window needs a price",
                 ));
             }
             if id.is_empty() || provider.is_empty() || provider_kinds.contains_key(id.as_str()) {
@@ -1710,8 +1716,11 @@ impl RawConfig {
                 let quota = &dep.quota;
                 if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                     || invalid_fixed_windows(quota)
+                    || unpriced_spend_window(quota)
                 {
-                    return Err(invalid("configured limits must be positive"));
+                    return Err(invalid(
+                        "configured limits must be positive; a usd_cents window needs a price",
+                    ));
                 }
                 let shared_quota = dep
                     .shared_quota
@@ -1778,6 +1787,7 @@ impl RawConfig {
         }
 
         consistent_free_billing(&deployments)?;
+        let free_allowance_unknown = unknown_free_allowance(&deployments);
         let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
         let mut exact_first_upgrade_requests = HashSet::new();
         let mut upgrade_pairs = HashSet::new();
@@ -1922,6 +1932,7 @@ impl RawConfig {
 
         Ok(RuntimeConfig {
             budget_guards,
+            free_allowance_unknown,
             shared_quotas,
             credit_pools,
             subscription_guards,
@@ -2350,6 +2361,16 @@ fn free_marked(base_url: &str, upstream_model: &str) -> bool {
     FREE_MARKED_HOSTS.contains(&host)
 }
 
+/// Refuses a `usd_cents` quota window without a price, or a price on a
+/// window that does not meter spend: the ledger cannot turn tokens into
+/// cents without one and would count nothing.
+fn unpriced_spend_window(quota: &QuotaSpec) -> bool {
+    quota.fixed.iter().any(|window| match window.unit {
+        FixedUnit::UsdCents => window.price.is_none(),
+        _ => window.price.is_some(),
+    })
+}
+
 fn rfc3339(
     deployment: &str,
     field: &str,
@@ -2464,6 +2485,20 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
         }
     }
     Ok(())
+}
+
+/// The free legs whose allowance the config does not state: no token cap,
+/// no priced spend cap, or an expiry already passed. Free-only traffic
+/// skips them (`free_allowance_unknown`); the list is the operator's cue
+/// to add the cap or drop the `free` mark. Nothing is changed or refused.
+fn unknown_free_allowance(deployments: &[Deployment]) -> Box<[Arc<str>]> {
+    let now = SystemTime::now();
+    deployments
+        .iter()
+        .filter(|dep| dep.billing == Billing::Free)
+        .filter(|dep| !free_allowance_known(&dep.quota, dep.expires_at, now))
+        .map(|dep| dep.id.clone())
+        .collect()
 }
 
 fn deployment_headers(
@@ -4534,5 +4569,121 @@ billing = "billed"
         assert!(RuntimeConfig::parse(&legs("free", "free")).is_ok());
         // No Ultra seat: every included leg pays list price and stays billed.
         assert!(RuntimeConfig::parse(&legs("billed", "billed")).is_ok());
+    }
+
+    fn free_leg_config(quota: &str) -> String {
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "dashscope"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "kimi-k2.7-code"
+[[models.deployments]]
+id = "dashscope-kimi-k27"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "kimi-k2.7-code"
+billing = "free"
+quota = {quota}
+"#
+        )
+    }
+
+    /// A spend window needs a price: without one the ledger cannot turn
+    /// tokens into cents and would count nothing while the leg looks capped.
+    #[test]
+    fn usd_cents_window_without_price_is_refused() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let unpriced = free_leg_config(
+            r#"{ park_at_percent = 90, fixed = [ { unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#,
+        );
+        let refused = match RuntimeConfig::parse(&unpriced) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a usd_cents window without a price must be refused"),
+        };
+        assert!(
+            refused.contains("usd_cents window needs a price"),
+            "refusal must name the missing price: {refused}"
+        );
+        let priced = free_leg_config(
+            r#"{ park_at_percent = 90, fixed = [ { unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z", price = { input = 1000, output = 2000 } } ] }"#,
+        );
+        let config = RuntimeConfig::parse(&priced).expect("a priced spend window loads");
+        assert!(config.free_allowance_unknown.is_empty());
+        let mispriced = free_leg_config(
+            r#"{ fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z", price = { input = 1000, output = 2000 } } ] }"#,
+        );
+        assert!(
+            RuntimeConfig::parse(&mispriced).is_err(),
+            "a price on a token window is refused too"
+        );
+    }
+
+    /// The loader lists every free leg whose allowance it cannot state, and
+    /// changes nothing else: the leg stays in the config and the server
+    /// logs the list. A free leg with a token cap, or a priced spend cap,
+    /// is not on it; one with no cap or an expired offer is.
+    #[test]
+    fn free_legs_without_a_stated_allowance_are_listed_not_advertised() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let mut config = free_leg_config("{}");
+        config.push_str(
+            r#"
+[[models]]
+name = "qwen3.8-27b"
+[[models.deployments]]
+id = "dashscope-qwen-capped"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "qwen3.8-27b"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "glm-5.3"
+[[models.deployments]]
+id = "dashscope-glm-expired"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "glm-5.3"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+expires_at = "2000-01-01T00:00:00Z"
+
+[[models]]
+name = "paid-model"
+[[models.deployments]]
+id = "dashscope-paid"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "paid-model"
+billing = "billed"
+"#,
+        );
+        let config = RuntimeConfig::parse(&config).expect("the config loads");
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            ["dashscope-glm-expired", "dashscope-kimi-k27"],
+            "the uncapped and the expired free leg are listed; the capped and the billed are not"
+        );
+        assert_eq!(
+            config.models.len(),
+            4,
+            "listing changes nothing: every model is still loaded"
+        );
     }
 }

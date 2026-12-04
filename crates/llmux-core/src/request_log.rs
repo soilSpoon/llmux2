@@ -170,10 +170,17 @@ pub struct PendingStreamRecord {
     pub latency_ms: u64,
     pub candidate_selection: Option<CandidateSelection>,
     pub quota_remaining: Option<QuotaRemaining>,
+    /// Settles the serving leg's spend ledger against the stream's usage
+    /// once it is known: replaces the admission estimate with the cents
+    /// the upstream reported.
+    pub settle: Option<Box<dyn FnOnce(&TokenUsage) + Send>>,
 }
 
 impl PendingStreamRecord {
     fn finish(self, usage: Option<&TokenUsage>) {
+        if let (Some(settle), Some(usage)) = (self.settle, usage) {
+            settle(usage);
+        }
         self.log.record(&RequestRecord {
             ts_ms: self.ts_ms,
             request_id: &self.request_id,

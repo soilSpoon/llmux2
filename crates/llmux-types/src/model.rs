@@ -13,7 +13,7 @@ pub struct ProviderKind(pub Arc<str>);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(pub Arc<str>);
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuotaSpec {
     pub rpm: Option<u32>,
@@ -28,6 +28,33 @@ pub struct QuotaSpec {
     /// boundary, so a fresh window can be front-loaded — matching what the
     /// provider actually grants.
     pub fixed: Vec<FixedWindowSpec>,
+    /// The share of a fixed window's `max` a leg may use before it is
+    /// parked until the window resets. A provider's free allowance ends at
+    /// its cap, but the request that crosses it is billed, so the ledger
+    /// stops short: at 90 percent no further request is admitted. The
+    /// default is 90; 100 admits up to the cap.
+    pub park_at_percent: u8,
+}
+
+impl Default for QuotaSpec {
+    fn default() -> Self {
+        Self {
+            rpm: None,
+            rpd: None,
+            tpm: None,
+            tpd: None,
+            concurrent: None,
+            fixed: Vec::new(),
+            park_at_percent: 90,
+        }
+    }
+}
+
+impl QuotaSpec {
+    /// The `max` a fixed window stops admitting at, given its full cap.
+    pub fn park_at(&self, max: u32) -> u64 {
+        u64::from(max) * u64::from(self.park_at_percent.min(100)) / 100
+    }
 }
 
 /// What a fixed window meters.
@@ -36,6 +63,18 @@ pub struct QuotaSpec {
 pub enum FixedUnit {
     Requests,
     Tokens,
+    /// Spend at the leg's list price, in US cents. The window needs the
+    /// leg's price (`FixedWindowSpec::price`) to turn tokens into cents.
+    UsdCents,
+}
+
+/// Price per million tokens that turns a leg's usage into the cents a
+/// `usd_cents` window meters.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PricePerMtok {
+    pub input: u32,
+    pub output: u32,
 }
 
 /// One wall-clock-anchored fixed quota window: at most `max` units per
@@ -53,6 +92,27 @@ pub struct FixedWindowSpec {
     /// string (`anchor = "2026-11-17T00:00:00Z"`).
     #[serde(deserialize_with = "parse_rfc3339", serialize_with = "format_rfc3339")]
     pub anchor: SystemTime,
+    /// Price for a `usd_cents` window; required for that unit, refused
+    /// for the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<PricePerMtok>,
+}
+
+/// Whether a leg's free allowance is known well enough to advertise it as
+/// free: it is `billing = "free"`, has not expired, and carries a token
+/// cap or a priced spend cap. A free leg with no cap is a free offer whose
+/// end is unknown, so free-only traffic must not find it.
+pub fn free_allowance_known(
+    quota: &QuotaSpec,
+    expires_at: Option<SystemTime>,
+    now: SystemTime,
+) -> bool {
+    expires_at.is_none_or(|end| now < end)
+        && quota.fixed.iter().any(|window| match window.unit {
+            FixedUnit::Requests => false,
+            FixedUnit::Tokens => true,
+            FixedUnit::UsdCents => window.price.is_some(),
+        })
 }
 
 fn parse_rfc3339<'de, D>(deserializer: D) -> Result<SystemTime, D::Error>
@@ -315,6 +375,92 @@ mod tests {
         let spec: QuotaSpec = serde_json::from_str("{}").unwrap();
         assert!(spec.fixed.is_empty());
         assert!(serde_json::from_str::<QuotaSpec>(r#"{"fixed":[{"unit":"requests"}]}"#).is_err());
+    }
+
+    /// The default park level is 90 percent of a cap: a free allowance is
+    /// parked short of the cap whose crossing bills the account, unless the
+    /// config says otherwise.
+    #[test]
+    fn quota_spec_parks_at_ninety_percent_by_default() {
+        let spec = QuotaSpec::default();
+        assert_eq!(spec.park_at_percent, 90);
+        assert_eq!(spec.park_at(1_000), 900);
+        assert_eq!(
+            QuotaSpec {
+                park_at_percent: 100,
+                ..QuotaSpec::default()
+            }
+            .park_at(1_000),
+            1_000
+        );
+        assert_eq!(
+            QuotaSpec {
+                park_at_percent: 150,
+                ..QuotaSpec::default()
+            }
+            .park_at(1_000),
+            1_000,
+            "over 100 is capped at the full cap"
+        );
+        let parsed: QuotaSpec =
+            serde_json::from_str(r#"{"fixed":[{"unit":"usd_cents","max":7000,"span_secs":86400,"anchor":"2026-12-01T00:00:00Z","price":{"input":1000,"output":2000}}]}"#)
+                .unwrap();
+        assert_eq!(parsed.fixed[0].unit, FixedUnit::UsdCents);
+        assert_eq!(parsed.fixed[0].price.unwrap().output, 2_000);
+        assert_eq!(parsed.park_at_percent, 90);
+    }
+
+    /// A free leg is advertised to free-only traffic only when its
+    /// allowance is stated: a token cap, or a priced spend cap, and no
+    /// expiry in the past. A free leg with no cap is an offer whose end is
+    /// unknown.
+    #[test]
+    fn free_allowance_is_known_only_with_a_cap_and_before_expiry() {
+        let anchor = SystemTime::UNIX_EPOCH;
+        let window = |unit, price| FixedWindowSpec {
+            unit,
+            max: 1_000,
+            span_secs: 86_400,
+            anchor,
+            price,
+        };
+        let token_cap = QuotaSpec {
+            fixed: vec![window(FixedUnit::Tokens, None)],
+            ..QuotaSpec::default()
+        };
+        assert!(free_allowance_known(&token_cap, None, anchor));
+        let request_cap = QuotaSpec {
+            fixed: vec![window(FixedUnit::Requests, None)],
+            ..QuotaSpec::default()
+        };
+        assert!(
+            !free_allowance_known(&request_cap, None, anchor),
+            "a request cap says nothing about tokens or spend"
+        );
+        let priced = llmux_types::PricePerMtok {
+            input: 1,
+            output: 2,
+        };
+        let spend_cap = QuotaSpec {
+            fixed: vec![window(FixedUnit::UsdCents, Some(priced))],
+            ..QuotaSpec::default()
+        };
+        assert!(free_allowance_known(&spend_cap, None, anchor));
+        let unpriced = QuotaSpec {
+            fixed: vec![window(FixedUnit::UsdCents, None)],
+            ..QuotaSpec::default()
+        };
+        assert!(
+            !free_allowance_known(&unpriced, None, anchor),
+            "a spend cap without a price cannot be metered"
+        );
+        assert!(
+            !free_allowance_known(&QuotaSpec::default(), None, anchor),
+            "no cap at all"
+        );
+        let expired = anchor + Duration::from_secs(1_000);
+        assert!(!free_allowance_known(&token_cap, Some(expired), expired));
+        assert!(free_allowance_known(&token_cap, Some(expired), anchor));
     }
 }
 

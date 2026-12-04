@@ -55,6 +55,14 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
     if crate::free_conditions::asserts_free(&connection.base_url, model, connection.anonymous()) {
         return false;
     }
+    // Alibaba DashScope's free quota is a per-model token allowance that
+    // switches to pay-as-you-go once used, and the reviewed table states no
+    // cap for it yet. A leg there stays billed until its allowance is a
+    // ledger entry with a cap: evidence alone once marked such legs free and
+    // the account was billed past the quota.
+    if host(&connection.base_url) == "dashscope-intl.aliyuncs.com" {
+        return !crate::free_conditions::has_allowance(&connection.base_url, model);
+    }
     match &connection.provider {
         ProviderIdentity::Custom(id) => !evidence_free(
             policy,
@@ -532,6 +540,30 @@ mod tests {
             deepai_code: None,
             deepai_code_token: None,
         }
+    }
+
+    /// Alibaba DashScope's free quota bills past the cap. The reviewed table
+    /// states no cap yet, so --free-providers evidence alone must not mark a
+    /// DashScope leg free: it stays billed until a reviewed allowance exists.
+    #[test]
+    fn dashscope_legs_stay_billed_until_their_allowance_is_reviewed() {
+        let custom = ProviderIdentity::Custom("dashscope".into());
+        let policy = options_policy(
+            None,
+            Some(HashMap::from([(
+                FreeEvidence::Node("dashscope-intl.aliyuncs.com".into()),
+                None,
+            )])),
+        );
+        let mut dashscope = connection(custom.clone(), ModelPolicy::Any);
+        dashscope.base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into();
+        assert!(
+            billed(&dashscope, "kimi-k2.7-code", &policy),
+            "evidence alone must not mark a DashScope leg free without a reviewed cap"
+        );
+        // Another host with the same evidence is free as before.
+        let other = connection(custom, ModelPolicy::Any);
+        assert!(!billed(&other, "m", &policy));
     }
 
     #[test]

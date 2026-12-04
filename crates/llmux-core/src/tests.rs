@@ -233,6 +233,37 @@ async fn fixture_full(
     expiry: [Option<SystemTime>; 3],
     boost: [Option<(i32, SystemTime)>; 3],
 ) -> Fixture {
+    fixture_full_billing(
+        errors,
+        refresh_fails,
+        max_context,
+        models,
+        shared_quota,
+        second_quota,
+        split_routes,
+        request_log,
+        expiry,
+        boost,
+        [Billing::Billed; 3],
+    )
+    .await
+}
+
+/// `billing[i]` sets dep i's billing; the rest is `fixture_full`.
+#[allow(clippy::too_many_arguments)]
+async fn fixture_full_billing(
+    errors: Vec<UpstreamError>,
+    refresh_fails: bool,
+    max_context: [Option<u32>; 3],
+    models: &[(&str, &[u32])],
+    shared_quota: llmux_types::QuotaSpec,
+    second_quota: llmux_types::QuotaSpec,
+    split_routes: bool,
+    request_log: Option<std::path::PathBuf>,
+    expiry: [Option<SystemTime>; 3],
+    boost: [Option<(i32, SystemTime)>; 3],
+    billing: [Billing; 3],
+) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
     let wire_calls = Arc::new(AtomicUsize::new(0));
@@ -302,7 +333,7 @@ async fn fixture_full(
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
             free_until: None,
             free_until_source: None,
-            billing: Billing::Billed,
+            billing: billing[i as usize], (feat(quota): free allowance ledger — park at 90% of a cap, settle spend to reported usage, and do not advertise a free leg without a stated allowance)
         })
         .collect();
     let cfg = RuntimeConfig {
@@ -371,6 +402,7 @@ async fn fixture_full(
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
         budget_guards: Box::new([]),
+        free_allowance_unknown: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -1846,6 +1878,7 @@ async fn fixture_shared_group(
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
         budget_guards: Box::new([]),
+        free_allowance_unknown: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -3678,6 +3711,91 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
     );
 }
 
+/// A free leg whose allowance the config does not state is not advertised
+/// to free-only traffic: the request skips it with a recorded reason and
+/// makes no upstream call. The same leg with a token cap is used.
+#[tokio::test]
+async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, _adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+    )
+    .await;
+
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a free leg with no stated allowance must not be advertised");
+    assert!(matches!(
+        &error,
+        GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+    ));
+    drop(executor);
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"free_allowance_unknown": 1})
+    );
+
+    // With a token cap the same free leg is advertised and serves the request.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        },
+        Default::default(),
+        false,
+        Some(path),
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+    )
+    .await;
+    let response = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .expect("a capped free leg serves free-only traffic");
+    assert_eq!(response.deployment, "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn request_log_names_the_admission_window_that_zeroed_attempts() {
     let dir = tempfile::tempdir().unwrap();
@@ -3951,6 +4069,7 @@ async fn request_log_writes_stream_record_on_first_upstream_error() {
         latency_ms: 0,
         candidate_selection: None,
         quota_remaining: None,
+        settle: None,
     };
     let mut events = crate::request_log::UsageCaptureStream::new(inner, pending);
 

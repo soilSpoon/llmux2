@@ -126,7 +126,31 @@ const TABLE: &[Conditions] = &[
         shared: None,
         expires_at: Some("2026-12-16T00:00:00Z"),
     },
+    // Alibaba DashScope: each model has its own free token allowance and
+    // billing switches to pay-as-you-go once it is used [A1]. The cap and
+    // its reset are not yet reviewed, so the row states none: the importer
+    // keeps these legs billed (`policy::billed`) until a reviewed cap is
+    // added here, and the gateway does not advertise a free leg without
+    // a stated allowance.
+    Conditions {
+        host: "dashscope-intl.aliyuncs.com",
+        model_suffix: None,
+        model_prefix: None,
+        anonymous_only: false,
+        asserts_free: false,
+        quota: &[],
+        shared: None,
+        expires_at: None,
+    },
 ];
+
+/// Whether the reviewed table states an allowance for this leg: a token
+/// or spend cap the gateway can meter. A row with no cap is a free offer
+/// whose end is unknown.
+pub(super) fn has_allowance(base_url: &str, model: &str) -> bool {
+    lookup(base_url, model, false)
+        .is_some_and(|cond| !cond.quota.is_empty() || cond.shared.is_some())
+}
 
 /// The conditions matching a leg, if any row applies.
 pub(super) fn lookup(base_url: &str, model: &str, anonymous: bool) -> Option<&'static Conditions> {
