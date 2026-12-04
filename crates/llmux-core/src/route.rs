@@ -888,21 +888,16 @@ impl Executor {
             unreachable!("respond follows success")
         };
         let complete = matches!(response, GatewayResponse::Complete { .. });
+        let settle = (!complete).then(|| attempt.permit.as_ref().and_then(Permit::settle_hook));
         if complete {
             attempt.binding.limits.succeeded();
-        }
-        // A complete response carries its usage now: the spend ledger is
-        // settled before the response leaves the route. A stream's usage
-        // arrives in its events, so its settle travels with the response.
-        let settle = attempt.permit.as_ref().and_then(Permit::settle_hook);
-        if complete {
-            if let (Some(settle), Some(usage)) = (
-                settle,
-                match &response {
-                    GatewayResponse::Complete { body, .. } => request_log::usage_from_body(body),
-                    _ => None,
-                },
-            ) {
+            let usage = match &response {
+                GatewayResponse::Complete { body, .. } => request_log::usage_from_body(body),
+                _ => None,
+            };
+            if let (Some(settle), Some(usage)) =
+                (attempt.permit.as_ref().and_then(Permit::settle_hook), usage)
+            {
                 settle(&usage);
             }
         }
@@ -913,7 +908,7 @@ impl Executor {
                 Some(permit) => hold_permit(response, permit),
                 None => response,
             },
-            settle: (!complete).then_some(settle).flatten(),
+            settle: settle.flatten(),
         })
     }
 
