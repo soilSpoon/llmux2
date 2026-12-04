@@ -112,7 +112,6 @@ fn prune_dropped_leg_references(
         let Some(deployments) = guard.get_mut("deployments").and_then(Value::as_array_mut) else {
             continue;
         };
-        let before = deployments.len();
         let mut removed = Vec::new();
         deployments.retain(|deployment| {
             let id = deployment.as_str().unwrap_or("");

@@ -88,7 +88,7 @@ deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
         warnings
             .iter()
             .any(|warning| warning.contains("budget guard")
-                && warning.contains("gemini-2.5-flash-0")),
+                && warning.contains("stale-guard-leg")),
         "the guard cleanup is reported: {warnings:?}"
     );
 }
