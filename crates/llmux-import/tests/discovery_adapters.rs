@@ -847,7 +847,6 @@ fn cantrust_402(id: &str) -> discovery::Balance402Answer {
         id: id.to_string(),
         status: axum::http::StatusCode::PAYMENT_REQUIRED,
         body: probe_fixture("cantrust-402-insufficient-balance"),
-        upstream_model: None,
     }
 }
 
@@ -914,7 +913,6 @@ fn a_402_subscription_answer_is_not_balance_evidence() {
             id: "tencent/hy3".to_string(),
             status: axum::http::StatusCode::PAYMENT_REQUIRED,
             body: probe_fixture("apinex-402-subscription"),
-            upstream_model: None,
         }],
     );
     assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
@@ -1268,53 +1266,6 @@ async fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
         .find(|l| l.starts_with("candidate tencent/hy3\t"))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(hy3.contains("verdict=free"), "{hy3}");
-}
-
-/// The leg state file as the gateway writes it for a deployment whose id
-/// is not the catalog model id: the row carries the upstream model id.
-fn deployment_id_leg_state_with_upstream_model() -> String {
-    "[[leg]]\nid = \"cantrust-tencent-hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\n\
-     parked_until = 2126-12-05T00:00:00Z\nupstream_model = \"tencent/hy3\"\n\
-     observed_at = 2026-12-05T00:00:00Z\n"
-        .to_string()
-}
-
-#[tokio::test]
-async fn a_balance_402_row_demotes_the_catalog_row_of_its_upstream_model() {
-    let text = deployment_id_leg_state_with_upstream_model();
-    let (file, _) = llmux_types::LegStateFile::parse(&text).unwrap();
-    let answers = discovery::balance_402_answers(&file, std::time::SystemTime::now());
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].id, "cantrust-tencent-hy3");
-    // The catalog knows model ids, not deployment ids.
-    let (applied, demoted) = discovery::demote_balance_spent(rows("cantrust"), &answers);
-    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Billed);
-    assert_eq!(demoted, ["tencent/hy3"]);
-    // The scan no longer reports the row as unmapped.
-    let scan = scan_with_leg_state("cantrust", Some(&text)).await;
-    let hy3 = scan.iter().find(|r| r.id == "tencent/hy3").unwrap();
-    assert!(
-        matches!(hy3.verdict, Some(discovery::ProbeVerdict::Billed)),
-        "{:?}",
-        hy3.verdict
-    );
-    assert_eq!(hy3.park_reason, Some(discovery::ParkReason::Balance402));
-    let unmatched =
-        discovery::unmatched_balance_402_ids(&file, &scan, std::time::SystemTime::now());
-    assert!(unmatched.is_empty(), "{unmatched:?}");
-}
-
-#[test]
-fn a_balance_402_row_without_an_upstream_model_matches_only_its_own_id() {
-    let (file, _) =
-        llmux_types::LegStateFile::parse(&leg_state_fixture("cantrust-deployment-id")).unwrap();
-    let answers = discovery::balance_402_answers(&file, std::time::SystemTime::now());
-    let applied = discovery::with_balance_402(rows("cantrust"), &answers);
-    assert_eq!(
-        row(&applied, "tencent/hy3").verdict,
-        CatalogVerdict::Free,
-        "a deployment-id row with no upstream model still maps nothing"
-    );
 }
 
 #[tokio::test]
