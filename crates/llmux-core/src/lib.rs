@@ -768,6 +768,7 @@ impl Executor {
                     row.id.as_str(),
                     &row.ledger,
                     row.used,
+                    cfg.server.ledger_recheck,
                     SystemTime::now(),
                 ))
             })

@@ -2233,6 +2233,27 @@ mod tests {
     }
 
     #[test]
+    fn a_balance_code_in_any_letter_case_is_a_balance_park() {
+        // Providers differ in how they spell the code: the same code may
+        // arrive upper-cased or mixed-case, and it is still a spent balance.
+        for body in [
+            r#"{"error":{"code":"INSUFFICIENT_BALANCE","message":"Payment required"}}"#,
+            r#"{"error":{"type":"Insufficient_Credits","message":"Payment required"}}"#,
+        ] {
+            let error = classify(402, body);
+            assert!(
+                matches!(
+                    error,
+                    UpstreamError::BalanceSpent {
+                        subscription_only: false
+                    }
+                ),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_402_that_names_a_quota_window_keeps_the_cooldown() {
         // The plan's allowance (not a balance) refills on a window: the
         // 402 stays a quota exhaustion with its reset hint.

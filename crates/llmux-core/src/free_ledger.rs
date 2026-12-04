@@ -47,6 +47,9 @@ pub struct Ledger {
     /// Start of the window `used` belongs to, as epoch seconds. A tick
     /// before which the window's reset falls starts a new window.
     window_start: Mutex<u64>,
+    /// How long a leg stays parked when the ledger has no reset to wait
+    /// for (`server.ledger_recheck_secs`, 6h by default).
+    recheck: Duration,
     /// The park slots of the legs this ledger meters, with their ids, as
     /// `(slot, id)`. The slot is the binding's own `budget_parked_until`, so
     /// a park from here is the same park routing, `deployment_available` and
@@ -61,8 +64,13 @@ pub struct Ledger {
 pub type ParkSlot = Arc<AtomicU64>;
 
 impl Ledger {
-    pub fn new(scope: impl Into<String>, ledger: &llmux_types::FreeQuotaLedger, used: u64) -> Self {
-        Self::at(scope, ledger, used, SystemTime::now())
+    pub fn new(
+        scope: impl Into<String>,
+        ledger: &llmux_types::FreeQuotaLedger,
+        used: u64,
+        recheck: Duration,
+    ) -> Self {
+        Self::at(scope, ledger, used, recheck, SystemTime::now())
     }
 
     /// `window_start` is `now`: the caller's clock decides the window.
@@ -70,6 +78,7 @@ impl Ledger {
         scope: impl Into<String>,
         ledger: &llmux_types::FreeQuotaLedger,
         used: u64,
+        recheck: Duration,
         now: SystemTime,
     ) -> Self {
         let secs = now
@@ -83,6 +92,7 @@ impl Ledger {
             free_until: ledger.free_until,
             used: AtomicU64::new(used),
             window_start: Mutex::new(secs),
+            recheck,
             covered: Mutex::new(Vec::new()),
             reasons: Mutex::new(Vec::new()),
         }
@@ -322,6 +332,7 @@ mod tests {
                 free_until: None,
             },
             0,
+            RECHECK,
         )
     }
 
@@ -380,6 +391,7 @@ mod tests {
                 LedgerReset::At(dec(24) + Duration::from_secs(3600)),
             ),
             0,
+            RECHECK,
             dec(10),
         );
         let row = once.row(dec(10));
@@ -424,6 +436,8 @@ mod tests {
 
     /// 2026-12-04T00:00:00Z plus `hours`: a fixed anchor so window tests
     /// do not read the wall clock.
+    const RECHECK: Duration = Duration::from_secs(6 * 3600);
+
     fn dec(hours: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1796342400 + hours * 3600)
     }
@@ -443,6 +457,7 @@ mod tests {
             "t",
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
+            RECHECK,
             dec(10),
         );
         tokens.charge(LedgerUnit::Tokens, 95);
@@ -463,6 +478,7 @@ mod tests {
             "t",
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
+            RECHECK,
             dec(10),
         );
         tokens.charge(LedgerUnit::Tokens, 95);
@@ -508,12 +524,51 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_without_a_reset_parks_for_a_recheck_not_for_good() {
+        // No reset means "until the next reset" cannot apply. The 90% park
+        // then lasts one re-check interval, like a balance 402: the leg is
+        // let out for one attempt and parked again if the ledger is still
+        // at or past 90%.
+        let fixed = ledger(100, LedgerUnit::Requests, LedgerReset::None);
+        let a = Arc::new(AtomicU64::new(0));
+        fixed.cover(Arc::clone(&a), "dep0");
+        let now = dec(10);
+        assert!(fixed.charge_and_park(90, now));
+        let recheck = dec(10) + RECHECK;
+        let parked = a.load(Ordering::Relaxed);
+        assert!(
+            parked.abs_diff(epoch_nanos(recheck))
+                <= epoch_nanos(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            "parked until {parked}, expected the re-check at {}",
+            epoch_nanos(recheck)
+        );
+        assert_eq!(fixed.reason_on("dep0", now), Some(ParkReason::Quota90));
+        // One second past the re-check the leg is selectable again.
+        assert_eq!(
+            fixed.covered(dec(10) + RECHECK + Duration::from_secs(1)),
+            vec![]
+        );
+        assert_eq!(
+            fixed.reason_on("dep0", dec(10) + RECHECK + Duration::from_secs(1)),
+            None
+        );
+        // The usage did not go away (no reset), so the next charge parks again.
+        assert!(fixed.at_park());
+        assert!(fixed.charge_and_park(1, dec(10) + RECHECK + Duration::from_secs(1)));
+        assert_eq!(
+            fixed.reason_on("dep0", dec(10) + RECHECK + Duration::from_secs(1)),
+            Some(ParkReason::Quota90)
+        );
+    }
+
+    #[test]
     fn a_ledger_that_never_resets_never_ticks() {
         let now = dec(10);
         let fixed = Ledger::at(
             "t",
             &spec(100, LedgerUnit::Requests, LedgerReset::None),
             0,
+            RECHECK,
             now,
         );
         fixed.charge(LedgerUnit::Requests, 100);
