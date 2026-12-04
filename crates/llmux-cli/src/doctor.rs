@@ -242,7 +242,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 // A free marker only reaches free-only traffic from a regular
                 // leg whose credential is enabled and unexpired at the
                 // report's reference time.
-                let reference = now.unix_timestamp_nanos();
+                let reference = now.unix_timestamp_nanos().unsigned_abs();
                 let free_only_eligible = deployments.iter().any(|dep| {
                     dep.billing == Billing::Free
                         && !dep.fallback
@@ -253,7 +253,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                             .is_none_or(|credential| !credential.disabled)
                         && dep.expires_at.is_none_or(|end| {
                             end.duration_since(UNIX_EPOCH)
-                                .map_or(false, |age| i128::from(age.as_nanos()) > reference)
+                                .map_or(false, |age| age.as_nanos() > reference)
                         })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);

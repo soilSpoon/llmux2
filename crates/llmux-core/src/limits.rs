@@ -1775,7 +1775,7 @@ mod tests {
         })
         .pop()
         .unwrap();
-        let limits = DeploymentLimits::with_shared(QuotaSpec::default(), &window);
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         assert!(
             limits.admit(200_000_000).is_none(),
             "200 cents of estimated tokens never fit a 100-cent allowance"
@@ -1789,7 +1789,7 @@ mod tests {
     /// allowance is unused, whatever the percentage.
     #[tokio::test(start_paused = true)]
     async fn park_percent_leaves_sliding_rate_limits_alone() {
-        let limits = DeploymentLimits::with_shared(
+        let limits = Arc::new(DeploymentLimits::with_shared(
             QuotaSpec {
                 rpm: Some(1),
                 park_at_percent: 90,
@@ -1806,7 +1806,7 @@ mod tests {
                 park_at_percent: 90,
                 ..QuotaSpec::default()
             }),
-        );
+        ));
         let _first = limits.admit(1).expect("the first request fits");
         assert_eq!(
             limits.admit_with_reason(1).err(),
