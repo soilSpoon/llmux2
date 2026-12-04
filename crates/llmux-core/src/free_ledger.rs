@@ -256,12 +256,15 @@ impl Ledger {
         // `(until, set_at)`: the second case is a park for a window that is
         // over, so it is recorded as set at that window's reset, before the
         // new window; the tick that finds the reset releases it.
-        let (until, set_at) = match (self.window_start_known, reset) {
-            // A window that is known to be over cannot be waited for.
-            (true, Some(reset)) if reset > now => (Some(reset), now),
-            (true, Some(reset)) => (now.checked_add(self.recheck), reset),
+        let (until, set_at) = if !self.window_start_known {
             // A window that may still be open: hold the cap until the reset.
-            (false, reset) => (reset.or_else(|| now.checked_add(self.recheck)), now),
+            (Some(reset), now)
+        } else if reset > now {
+            // The reset that ends the window is still ahead.
+            (Some(reset), now)
+        } else {
+            // A window that is known to be over cannot be waited for.
+            (now.checked_add(self.recheck), reset)
         };
         self.park_all(ParkReason::Quota90, until, set_at);
     }
