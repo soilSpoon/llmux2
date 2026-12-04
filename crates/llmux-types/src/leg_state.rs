@@ -1093,7 +1093,7 @@ observed_at = 2026-12-04T00:00:00Z
         };
         let text = file.to_toml();
         assert!(text.contains(r#"upstream_model = "tencent/hy3""#), "{text}");
-        let (parsed, warnings) = LegStateFile::parse(&text).unwrap();
+        let (parsed, _warnings) = LegStateFile::parse(&text).unwrap();
         assert_eq!(parsed.leg("cantrust-tencent-hy3"), file.leg.first());
         assert_eq!(
             parsed.leg("cantrust-tencent-hy3").unwrap().upstream_model,
@@ -1109,7 +1109,7 @@ state = "parked"
 reason = "balance_402"
 observed_at = 2026-12-04T00:00:00Z
 "#;
-        let (parsed, warnings) = LegStateFile::parse(old).unwrap();
+        let (parsed, _warnings) = LegStateFile::parse(old).unwrap();
         assert_eq!(
             parsed.leg("cantrust-tencent-hy3").unwrap().state,
             LegState::Parked
