@@ -1187,8 +1187,8 @@ fn a_free_row_demoted_by_balance_evidence_is_no_adoption_candidate() {
     );
 }
 
-#[test]
-fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
     use llmux_testkit::TestServer;
     let body = catalog("cantrust");
     let router = axum::Router::new().route(
