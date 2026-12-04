@@ -178,13 +178,17 @@ fn a_dated_leg_is_moved_not_parked() {
     let (config, report) = run(&root).unwrap();
 
     let legs = legs(&config, "gemini-2.5-flash");
-    assert_eq!(legs.len(), 1, "{legs:?}");
-    assert!(!legs[0].parked, "{legs:?}");
+    assert_eq!(
+        legs.len(),
+        1,
+        "the dated leg leaves the undated combo: {legs:?}"
+    );
+    assert_eq!(legs[0].upstream, "gemini-3.8-flash", "{legs:?}");
     assert!(
         report
             .warnings
             .iter()
-            .any(|warning| warning.contains("moved dated leg")),
+            .any(|warning| warning.contains("moved dated leg gemini-2.5-flash-1017")),
         "{:?}",
         report.warnings
     );
