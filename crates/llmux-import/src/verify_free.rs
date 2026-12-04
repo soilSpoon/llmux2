@@ -377,19 +377,14 @@ pub(crate) fn build_ledger_table(
     if state.ledger.is_empty() {
         return;
     }
-    // One fact per deployment. Ids are leaked so the views can borrow them:
-    // the report lives as long as the process.
+    // One owned fact per deployment.
     let facts: Vec<LegFact> = config
         .deployments
         .iter()
         .map(|dep| {
-            let id: &'static str = Box::leak(dep.id.to_string().into_boxed_str());
-            let credential: Option<&'static str> =
-                Some(Box::leak(dep.credential.to_string().into_boxed_str()));
-            let shared_quota: Option<&'static str> = dep
-                .shared_quota
-                .as_ref()
-                .map(|family| Box::leak(family.to_string().into_boxed_str()) as &'static str);
+            let id = dep.id.to_string();
+            let credential = Some(dep.credential.to_string());
+            let shared_quota = dep.shared_quota.as_ref().map(|family| family.to_string());
             let parked = state
                 .leg
                 .iter()

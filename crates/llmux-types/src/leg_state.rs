@@ -379,7 +379,8 @@ impl LedgerReset {
                     (year, month + 1)
                 };
                 let first =
-                    time::Date::from_calendar_date(year, time::Month::try_from(month)?, 1).ok()?;
+                    time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, 1)
+                        .ok()?;
                 at_secs(first.midnight().assume_utc().unix_timestamp()).filter(|next| *next > now)
             }
             Self::At(at) => (at > &now).then_some(*at),
@@ -489,11 +490,11 @@ pub fn at_park_threshold(cap: &FreeCap, used: u64) -> bool {
 /// What the doctor knows about one leg, for the free-limit ledger table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LegFact {
-    pub id: &'static str,
+    pub id: String,
     /// The credential the leg draws on, if any.
-    pub credential: Option<&'static str>,
+    pub credential: Option<String>,
     /// The `[[shared_quotas]]` family the leg belongs to, if any.
-    pub shared_quota: Option<&'static str>,
+    pub shared_quota: Option<String>,
     /// `disabled = true` in config, for the leg or its credential.
     pub config_disabled: bool,
     /// Parked in the leg state file at `now`.
@@ -516,10 +517,10 @@ pub struct LedgerView {
     /// Whether the legs on this ledger must be parked now (past 90%).
     pub past_threshold: bool,
     /// The legs this ledger meters, by id.
-    pub legs: Vec<&'static str>,
+    pub legs: Vec<String>,
     /// Legs past the 90% line that are still active: neither parked in the
     /// state file nor disabled in config. The doctor's failure condition.
-    pub active_past_threshold: Vec<&'static str>,
+    pub active_past_threshold: Vec<String>,
 }
 
 impl FreeQuotaLedger {
@@ -534,15 +535,15 @@ impl FreeQuotaLedger {
     /// The legs of `facts` this ledger meters, in order: those whose
     /// credential or `shared_quota` family is `scope`, or whose own id is.
     /// This is the executor's rule too, so the doctor and routing agree.
-    pub fn meters<'a>(&self, scope: &str, facts: &'a [LegFact]) -> Vec<&'a str> {
+    pub fn meters(&self, scope: &str, facts: &[LegFact]) -> Vec<&str> {
         facts
             .iter()
             .filter(|fact| {
                 fact.id == scope
-                    || fact.shared_quota == Some(scope)
-                    || fact.credential == Some(scope)
+                    || fact.shared_quota.as_deref() == Some(scope)
+                    || fact.credential.as_deref() == Some(scope)
             })
-            .map(|fact| fact.id)
+            .map(|fact| fact.id.as_str())
             .collect()
     }
 }
@@ -567,12 +568,12 @@ pub fn ledger_views(rows: &[LedgerRow], facts: &[LegFact], now: SystemTime) -> V
             let active_past_threshold = past_threshold
                 .then(|| {
                     legs.iter()
-                        .copied()
                         .filter(|id| {
-                            facts
-                                .iter()
-                                .any(|fact| fact.id == *id && !fact.parked && !fact.config_disabled)
+                            facts.iter().any(|fact| {
+                                fact.id == id.as_str() && !fact.parked && !fact.config_disabled
+                            })
                         })
+                        .map(|id| (*id).to_owned())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -586,7 +587,7 @@ pub fn ledger_views(rows: &[LedgerRow], facts: &[LegFact], now: SystemTime) -> V
                 next_reset: row.ledger.reset.next_reset(now),
                 free_until: row.ledger.free_until,
                 past_threshold,
-                legs,
+                legs: legs.iter().map(|id| (*id).to_owned()).collect(),
                 active_past_threshold,
             }
         })
@@ -934,10 +935,10 @@ capx = 2
         assert_eq!(LedgerReset::None.next_reset(now), None);
     }
 
-    fn fact(id: &'static str, credential: Option<&'static str>) -> LegFact {
+    fn fact(id: &str, credential: Option<&str>) -> LegFact {
         LegFact {
-            id,
-            credential,
+            id: id.to_owned(),
+            credential: credential.map(str::to_owned),
             shared_quota: None,
             config_disabled: false,
             parked: false,
@@ -968,7 +969,7 @@ capx = 2
             },
             used: 950,
         }];
-        let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12));
+        let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views.len(), 1);
         let view = &views[0];
         assert_eq!(view.percent, 95);
@@ -976,25 +977,28 @@ capx = 2
         assert_eq!(view.legs, ["leg-live", "leg-parked", "leg-disabled"]);
         // Only the live leg is a failure: parked and disabled legs are off.
         assert_eq!(view.active_past_threshold, ["leg-live"]);
-        assert_eq!(view.next_reset, Some(at(2026, time::Month::December, 5, 0)));
+        assert_eq!(
+            view.next_reset,
+            Some(at(2026, time::Month::December, 5, 0, 0))
+        );
         // At 50% nothing is past the line.
         let rows = [LedgerRow {
             id: "key".into(),
             ledger: rows[0].ledger.clone(),
             used: 500,
         }];
-        let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12));
+        let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert!(!views[0].past_threshold);
         assert!(views[0].active_past_threshold.is_empty());
         // A `shared_quota` family row meters the legs of that family.
         let mut family = fact("leg-fam", Some("whoever"));
-        family.shared_quota = Some("pool");
+        family.shared_quota = Some("pool".to_owned());
         let rows = [LedgerRow {
             id: "pool".into(),
             ledger: rows[0].ledger.clone(),
             used: 0,
         }];
-        let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12));
+        let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views[0].legs, ["leg-fam"]);
     }
 
