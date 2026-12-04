@@ -103,7 +103,55 @@ fn added_test(diff: &str) -> bool {
         })
 }
 
+fn commit_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn plugin_pins(config: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(config)
+        .map_err(|e| format!(".devin/config.json is not valid JSON: {e}"))?;
+    let plugins = value
+        .get("requiredPlugins")
+        .and_then(|p| p.as_array())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ".devin/config.json has no requiredPlugins entries".to_string())?;
+    plugins
+        .iter()
+        .map(|plugin| {
+            let sha = plugin.get("sha").and_then(|s| s.as_str()).unwrap_or("");
+            let name = plugin
+                .get("path")
+                .or_else(|| plugin.get("repo"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("<unnamed>");
+            if commit_sha(sha) {
+                Ok(name.to_owned())
+            } else {
+                Err(format!(
+                    "required plugin '{name}' is not pinned to a 40-character commit SHA (found '{sha}'); pin it to the reviewed full commit, not a branch, tag, or short SHA."
+                ))
+            }
+        })
+        .collect()
+}
+
 pub fn check(body: &str, files: &[&str], diff: &str) -> Vec<String> {
+    let mut errors = check_body(body, files, diff);
+    match std::fs::read_to_string(".devin/config.json") {
+        Ok(config) => {
+            if let Err(error) = plugin_pins(&config) {
+                errors.push(error);
+            }
+        }
+        Err(error) => errors.push(format!(".devin/config.json could not be read: {error}")),
+    }
+    errors
+}
+
+fn check_body(body: &str, files: &[&str], diff: &str) -> Vec<String> {
     let text = without_comments(body);
     let found = sections(&text);
     let mut errors = Vec::new();
@@ -135,6 +183,12 @@ pub fn check(body: &str, files: &[&str], diff: &str) -> Vec<String> {
     });
     if !sources.is_empty() && !files.iter().any(|f| test_file(f)) && !added_test(diff) && !exempt {
         errors.push(format!("Rust source changed without a test change: {}. Add or update a test that fails without the change, or add a 'Test exemption: <reason>' line to the PR description.", sources.join(", ")));
+    }
+    if crate::merge_gate::authors(&text).len() != 1 {
+        errors.push(
+            "PR body must contain exactly one 'Author-Session: <id>' line (letters, digits, '.', '_', ':', '-'; no leading space, no trailing carriage return)."
+                .into(),
+        );
     }
     errors
 }

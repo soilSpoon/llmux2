@@ -26,7 +26,7 @@ Check the risks the change touches, not every row in every PR:
 
 Keep provider-specific behavior out of the routing core where the adapter contract suffices. Reuse shared fixtures and abstractions; avoid speculative dependencies, unbounded work, and unrelated cleanup.
 
-Run the applicable checks locally and require the GitHub Actions `check` job to pass on the PR head. The `pr-policy` job fails a PR whose template sections are empty, or whose workspace package Rust source changes come without a test change (a package `tests/` or `llmux-testkit` file, or an added `#[test]` or `assert!`); this includes `crates/*/src`, `deploy/src`, `bench/src`, and `xtask/src`. When no deterministic test applies, write `Test exemption: <reason>` in the Verification section. The `coverage` job fails when workspace line coverage drops below `.github/coverage-floor` or a PR lowers that number; raise it when coverage rises. Address Devin Review findings before merging; explain any finding you do not act on.
+Run the applicable checks locally and require the GitHub Actions `check` job to pass on the PR head. The `pr-policy` job fails a PR whose template sections are empty or whose workspace package Rust source changes come without a test change (a package `tests/` or `llmux-testkit` file, or an added `#[test]` or `assert!`); this includes `crates/*/src`, `deploy/src`, `bench/src`, and `xtask/src`. The `coverage` job fails when workspace line coverage drops below `.github/coverage-floor` or a PR lowers that number; raise it when coverage rises. Address Devin Review findings before merging; explain any finding you do not act on.
 
 ```sh
 cargo fmt --all -- --check
@@ -44,7 +44,7 @@ cargo test --locked -p llmux-bench
 - Run the gate from a trusted, up-to-date `main` checkout so a PR cannot weaken its own policy. Bootstrap changes to the gate require independent review before using the updated gate.
 - Verification markers count only from accounts in `.github/merge-policy.json`'s `verifier_logins` allowlist (`devin-ai-integration`, `soilspoon`, and `capy-ai`, case-insensitive with `[bot]` stripped). `capy-ai` is the Capy app that posts a Captain's review; the bot flag does not make it less independent than `devin-ai-integration` was.
 - The owner never merges. Devin bots merge as the `devin-ai-integration` app, only after `cargo xtask merge-gate <n>` succeeds; then run `command gh pr merge <n> --squash --match-head-commit <sha>` using the exact SHA the gate passed. Until the ruleset is imported, this gate is the enforcement; do not bypass it.
-- Put exactly one `Author-Session: <id>` line in the PR body. Session IDs use letters, digits, `.`, `_`, `:`, or `-`. A different verifier session must check every applicable `REVIEW.md` item against the diff and inspect the red/green evidence, then post an issue comment with `<!-- llmux-verify:v1 sha=<full head sha> verdict=pass reviewer=<session id> -->` (use `verdict=fail` for a failure). The latest marker for that SHA wins. These are trusted session attestations, not authenticated identities.
+- A different verifier session must check every applicable `REVIEW.md` item against the diff and inspect the red/green evidence, then post an issue comment with `<!-- llmux-verify:v1 sha=<full head sha> verdict=pass reviewer=<session id> -->` (use `verdict=fail` for a failure). The latest marker for that SHA wins. These are trusted session attestations, not authenticated identities.
 - Any new commit invalidates Devin Review and independent verification: obtain both for the new head. Resolve all review threads and blocking latest reviews. The gate reads required checks from `.github/rulesets/main.json` and reviewer markers from `.github/merge-policy.json`; API errors and unknown mergeability block merging.
 
 ## Rules and what enforces them
@@ -57,8 +57,9 @@ Each standard above pairs with the mechanism that makes it fail before merge. A 
 | Tests pass | `cargo test --locked --workspace --doc` and `node --test crates/llmux-server/tests/dashboard.cjs` in the `check` job; workspace unit/integration tests via `cargo llvm-cov nextest --locked --workspace` in the `coverage` job | CI |
 | Workspace package Rust source changes need test evidence or `Test exemption:` | `pr-policy` job (`cargo xtask pr-policy`) | CI |
 | PR template sections non-empty | `pr-policy` job | CI |
+| PR body has exactly one well-formed `Author-Session: <id>` line | `pr-policy` job; `merge-gate` re-checks at merge time | CI |
 | Workspace line coverage never drops | `coverage` job vs `.github/coverage-floor` | CI |
-| Required plugins pinned to reviewed commits | `.devin/config.json` requiredPlugins SHAs | Config |
+| Required plugins pinned to full commit SHAs | `pr-policy` job reads `.devin/config.json` | CI |
 | Review findings addressed | Devin Review on each PR | Review |
 | Spec changes ship with behavior changes (OpenSpec) | `openspec/` workflow | Review/docs |
 | Small, atomic PRs focused on one outcome | PR scope review | Review/docs |

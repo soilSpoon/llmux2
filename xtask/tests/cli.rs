@@ -6,6 +6,8 @@ use std::{
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+const PINNED: &str = r#"{"requiredPlugins":[{"source":"github","repo":"a/b","sha":"467f92cebc17f25735ba1e80bc86f38ccd1cf098"}]}"#;
+const BODY: &str = "## Summary\nWorks\n## Verification\nTests\n## Reliability and compatibility\nUnchanged\n## Workflow and learning\nNative\nAuthor-Session: cli-author-01\n";
 struct Repo(PathBuf);
 impl Repo {
     fn new() -> Self {
@@ -16,9 +18,12 @@ impl Repo {
         ));
         fs::create_dir_all(path.join(".github")).unwrap();
         fs::write(path.join(".github/coverage-floor"), "90.0\n").unwrap();
+        fs::create_dir_all(path.join(".devin")).unwrap();
+        fs::write(path.join(".devin/config.json"), PINNED).unwrap();
         let repo = Self(path);
         repo.git(&["init", "-q"]);
         repo.git(&["add", ".github/coverage-floor"]);
+        repo.git(&["add", ".devin/config.json"]);
         repo.git(&[
             "-c",
             "user.name=Test",
@@ -59,7 +64,7 @@ impl Drop for Repo {
 #[test]
 fn pr_policy_exit_codes_and_git_errors() {
     let repo = Repo::new();
-    let body="## Summary\nWorks\n## Verification\nTests\n## Reliability and compatibility\nUnchanged\n## Workflow and learning\nNative\n";
+    let body = BODY;
     let valid = repo.run(&["pr-policy"], body, "HEAD");
     assert!(valid.status.success());
     assert_eq!(
@@ -73,11 +78,43 @@ fn pr_policy_exit_codes_and_git_errors() {
             .unwrap()
             .matches("::error::")
             .count(),
-        4
+        5
     );
+    let two_authors = repo.run(
+        &["pr-policy"],
+        &format!("{BODY}Author-Session: b\n"),
+        "HEAD",
+    );
+    assert_eq!(two_authors.status.code(), Some(1));
+    assert!(String::from_utf8(two_authors.stdout)
+        .unwrap()
+        .contains("exactly one 'Author-Session: <id>' line"));
     let invalid = repo.run(&["pr-policy"], body, "missing-ref");
     assert_eq!(invalid.status.code(), Some(1));
     assert!(!invalid.stderr.is_empty());
+}
+
+#[test]
+fn pr_policy_rejects_unpinned_devin_plugin() {
+    let repo = Repo::new();
+    for (config, expected) in [
+        (
+            r#"{"requiredPlugins":[{"source":"github","repo":"a/b","sha":"main"}]}"#,
+            "not pinned to a 40-character commit SHA",
+        ),
+        (r#"{"requiredPlugins":[]}"#, "no requiredPlugins entries"),
+        ("{bad", "not valid JSON"),
+    ] {
+        fs::write(repo.0.join(".devin/config.json"), config).unwrap();
+        let output = repo.run(&["pr-policy"], BODY, "HEAD");
+        assert_eq!(output.status.code(), Some(1), "{config}");
+        assert!(
+            String::from_utf8(output.stdout).unwrap().contains(expected),
+            "{config}"
+        );
+    }
+    fs::write(repo.0.join(".devin/config.json"), PINNED).unwrap();
+    assert!(repo.run(&["pr-policy"], BODY, "HEAD").status.success());
 }
 
 #[test]
