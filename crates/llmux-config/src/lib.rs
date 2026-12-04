@@ -1739,6 +1739,13 @@ impl RawConfig {
                         "deployment {id} priority_boost requires priority_boost_until"
                     )));
                 }
+                let billing = free_named_billing(
+                    dep.billing,
+                    provider.0.as_ref(),
+                    base_url,
+                    &dep.upstream_model,
+                    &id,
+                )?;
                 deployments.push(Deployment {
                     headers: deployment_headers(
                         dep.headers,
@@ -1764,13 +1771,7 @@ impl RawConfig {
                     free_until_source,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
-                    billing: free_named_billing(
-                        dep.billing,
-                        provider.0.as_ref(),
-                        base_url,
-                        dep.upstream_model.as_str(),
-                        &id,
-                    )?,
+                    billing,
                 });
             }
 
@@ -2452,12 +2453,9 @@ fn free_named_billing(
         .next()
         .and_then(|rest| rest.split(['/', ':']).next())
         .unwrap_or_default();
-    let free_upstream = FREE_TIER_UPSTREAM_MODELS
-        .iter()
-        .any(|(free_host, models)| {
-            host.eq_ignore_ascii_case(free_host)
-                && models.contains(&upstream_model)
-        });
+    let free_upstream = FREE_TIER_UPSTREAM_MODELS.iter().any(|(free_host, models)| {
+        host.eq_ignore_ascii_case(free_host) && models.contains(&upstream_model)
+    });
     if free_upstream || upstream_model.ends_with(":free") {
         return Err(invalid(&format!(
             "deployment {id} on free-tier supply ({provider}, {upstream_model}) must declare billing = \"free\"; a billed marker hides it from free-only traffic"
@@ -4521,4 +4519,3 @@ billing = "{billing}"
         assert!(RuntimeConfig::parse(&unmarked).is_err());
     }
 }
-

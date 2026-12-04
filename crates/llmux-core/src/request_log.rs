@@ -362,9 +362,10 @@ pub fn mask_secret_fragments(text: &str) -> String {
             Some(at) => scan + at,
             None => break,
         };
-        let Some((marker_len, token_start)) = MARKERS.iter().find_map(|(marker, len)| {
-            lower[at..].starts_with(marker).then_some((*len, at + len))
-        }) else {
+        let Some((marker_len, token_start)) = MARKERS
+            .iter()
+            .find_map(|(marker, len)| lower[at..].starts_with(marker).then_some((*len, at + len)))
+        else {
             scan = at + 1;
             continue;
         };

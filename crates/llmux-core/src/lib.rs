@@ -1670,7 +1670,7 @@ impl Executor {
                                     cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::NotProvisioned => {
+                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}

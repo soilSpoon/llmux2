@@ -40,7 +40,11 @@ pub struct DoctorOptions {
 
 /// Exit code for the report: 0 when every row served a 200, else 2.
 pub fn exit_code(report: &Report) -> u8 {
-    if report.rows.iter().all(|row| row.status == Status::Serving200) {
+    if report
+        .rows
+        .iter()
+        .all(|row| row.status == Status::Serving200)
+    {
         EXIT_OK
     } else {
         EXIT_UNHEALTHY
@@ -151,9 +155,8 @@ fn read_traffic(path: &PathBuf, window: &Window) -> Result<Traffic, String> {
         if line.trim().is_empty() {
             continue;
         }
-        let record: LogRecord = serde_json::from_str(&line).map_err(|err| {
-            format!("request log line {} is not a record: {err}", index + 1)
-        })?;
+        let record: LogRecord = serde_json::from_str(&line)
+            .map_err(|err| format!("request log line {} is not a record: {err}", index + 1))?;
         if record.ts_ms < window.start_ms || record.ts_ms > window.end_ms {
             continue;
         }
@@ -196,64 +199,64 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic) -> Report {
     }
     let rows = groups
         .into_iter()
-        .map(|((provider, credential_scope, billing_mode, model), deployments)| {
-            let ids: Vec<String> = deployments
-                .iter()
-                .map(|dep| dep.id.to_string())
-                .collect();
-            let count_200_24h: u64 = ids
-                .iter()
-                .map(|id| traffic.served.get(id).copied().unwrap_or_default())
-                .sum();
-            let error_count_24h: u64 = ids
-                .iter()
-                .map(|id| traffic.errored.get(id).copied().unwrap_or_default())
-                .sum();
-            let last_error_class = ids
-                .iter()
-                .rev()
-                .find_map(|id| traffic.last_error.get(id).cloned());
-            // A free marker only reaches free-only traffic from a regular
-            // leg whose credential is enabled and unexpired.
-            let free_only_eligible = deployments.iter().any(|dep| {
-                dep.billing == Billing::Free
-                    && dep.upstream_model.as_ref() != "*"
-                    && inventory
-                        .credentials
-                        .get(dep.credential.as_deref().unwrap_or_default())
-                        .is_none_or(|credential| !credential.disabled)
-                    && dep.expires_at.is_none_or(|end| end > SystemTime::now())
-            });
-            let free_marked = deployments
-                .iter()
-                .any(|dep| dep.billing == Billing::Free);
-            let status = if count_200_24h > 0 {
-                Status::Serving200
-            } else if free_marked && !free_only_eligible {
-                // Free supply that free-only traffic cannot reach is hidden
-                // whether or not it saw traffic; the traffic-only statuses
-                // would call it healthy-or-idle and hide the mislabel.
-                Status::Zero200BlockedBilled
-            } else if error_count_24h > 0 {
-                Status::Zero200Err
-            } else {
-                Status::Zero200Idle
-            };
-            Row {
-                provider,
-                credential_scope,
-                billing_mode,
-                model,
-                deployments: ids,
-                count_200_24h,
-                error_count_24h,
-                free_only_eligible,
-                last_error_class,
-                status,
-            }
-        })
+        .map(
+            |((provider, credential_scope, billing_mode, model), deployments)| {
+                let ids: Vec<String> = deployments.iter().map(|dep| dep.id.to_string()).collect();
+                let count_200_24h: u64 = ids
+                    .iter()
+                    .map(|id| traffic.served.get(id).copied().unwrap_or_default())
+                    .sum();
+                let error_count_24h: u64 = ids
+                    .iter()
+                    .map(|id| traffic.errored.get(id).copied().unwrap_or_default())
+                    .sum();
+                let last_error_class = ids
+                    .iter()
+                    .rev()
+                    .find_map(|id| traffic.last_error.get(id).cloned());
+                // A free marker only reaches free-only traffic from a regular
+                // leg whose credential is enabled and unexpired.
+                let free_only_eligible = deployments.iter().any(|dep| {
+                    dep.billing == Billing::Free
+                        && dep.upstream_model.as_ref() != "*"
+                        && inventory
+                            .credentials
+                            .get(dep.credential.as_deref().unwrap_or_default())
+                            .is_none_or(|credential| !credential.disabled)
+                        && dep.expires_at.is_none_or(|end| end > SystemTime::now())
+                });
+                let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);
+                let status = if count_200_24h > 0 {
+                    Status::Serving200
+                } else if free_marked && !free_only_eligible {
+                    // Free supply that free-only traffic cannot reach is hidden
+                    // whether or not it saw traffic; the traffic-only statuses
+                    // would call it healthy-or-idle and hide the mislabel.
+                    Status::Zero200BlockedBilled
+                } else if error_count_24h > 0 {
+                    Status::Zero200Err
+                } else {
+                    Status::Zero200Idle
+                };
+                Row {
+                    provider,
+                    credential_scope,
+                    billing_mode,
+                    model,
+                    deployments: ids,
+                    count_200_24h,
+                    error_count_24h,
+                    free_only_eligible,
+                    last_error_class,
+                    status,
+                }
+            },
+        )
         .collect();
-    let unhealthy = rows.iter().filter(|row| row.status != Status::Serving200).count();
+    let unhealthy = rows
+        .iter()
+        .filter(|row| row.status != Status::Serving200)
+        .count();
     Report {
         source: "llmux2",
         unhealthy,
@@ -272,4 +275,3 @@ fn billing_mode(billing: Billing) -> &'static str {
 fn now_ms(time: OffsetDateTime) -> u64 {
     u64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(u64::MAX)
 }
-
