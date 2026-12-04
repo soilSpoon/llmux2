@@ -736,3 +736,77 @@ async fn scan_output_names_an_unconfigured_free_id_an_adoption_candidate() {
     // The scan proposes; it never says a model was adopted.
     assert!(!stdout.contains("adopted"), "{stdout}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_output_reports_the_402_park_reason_on_the_candidate_line() {
+    use axum::{http::StatusCode, response::Json, routing::post, Router};
+    use llmux_testkit::TestServer;
+
+    // Two promotion markers whose probes both answer 402: one because the
+    // model needs a subscription, one because the balance is empty.
+    let router = Router::new()
+        .route(
+            "/models",
+            axum::routing::get(|| async {
+                r#"{"promotion":"Free as sub-plan:free"} Free as balance-empty:free"#
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |body: Json<Value>| async move {
+                match body["model"].as_str().unwrap() {
+                    "sub-plan:free" => (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": {"message": "This model is currently available only with a subscription"}})),
+                    ),
+                    _ => (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": {"message": "Insufficient credits: top up to continue"}})),
+                    ),
+                }
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "experlabs"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/models", server.url()))
+        .arg("--scan-probe-base")
+        .arg(format!("{}/v1", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = |id: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(&format!("candidate {id}\t")))
+            .unwrap_or_else(|| panic!("no line for {id} in:\n{stdout}"))
+            .to_string()
+    };
+    let subscription = line("sub-plan:free");
+    assert!(subscription.contains("verdict=billed"), "{subscription}");
+    assert!(
+        subscription.contains("park=subscription_only"),
+        "the operator must see why the leg parks: {subscription}"
+    );
+    let balance = line("balance-empty:free");
+    assert!(balance.contains("verdict=billed"), "{balance}");
+    assert!(
+        balance.contains("park=balance_402"),
+        "the operator must see why the leg parks: {balance}"
+    );
+    // Each line names exactly its own reason.
+    assert!(!subscription.contains("balance_402"), "{subscription}");
+    assert!(!balance.contains("subscription_only"), "{balance}");
+}
