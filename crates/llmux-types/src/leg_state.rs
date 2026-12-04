@@ -490,6 +490,63 @@ capx = 2
     }
 
     #[test]
+    fn upstream_model_round_trips_and_an_old_row_without_it_still_parses() {
+        let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // A row the gateway writes for a spent balance: the deployment id
+        // stays the key and the upstream model id rides along.
+        let mut row = LegRow::parked(
+            "cantrust-tencent-hy3",
+            ParkReason::Balance402,
+            None,
+            observed,
+        );
+        row.upstream_model = Some("tencent/hy3".into());
+        let file = LegStateFile {
+            leg: vec![row],
+            ledger: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(text.contains(r#"upstream_model = "tencent/hy3""#), "{text}");
+        let parsed = LegStateFile::parse(&text).unwrap();
+        assert_eq!(parsed.leg("cantrust-tencent-hy3"), file.leg.first());
+        assert_eq!(
+            parsed.leg("cantrust-tencent-hy3").unwrap().upstream_model,
+            Some("tencent/hy3".into())
+        );
+
+        // A row written before the field existed: no key, still loads, and
+        // the field is absent rather than an error.
+        let old = r#"
+[[leg]]
+id = "cantrust-tencent-hy3"
+state = "parked"
+reason = "balance_402"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let parsed = LegStateFile::parse(old).unwrap();
+        assert_eq!(
+            parsed.leg("cantrust-tencent-hy3").unwrap().state,
+            LegState::Parked
+        );
+        assert_eq!(
+            parsed.leg("cantrust-tencent-hy3").unwrap().upstream_model,
+            None
+        );
+
+        // A row with no upstream model does not write the key at all.
+        let plain = LegStateFile {
+            leg: vec![LegRow::parked(
+                "kilo-beam",
+                ParkReason::Gone,
+                None,
+                observed,
+            )],
+            ledger: Vec::new(),
+        };
+        assert!(!plain.to_toml().contains("upstream_model"));
+    }
+
+    #[test]
     fn free_until_source_and_weekly_reset_round_trip() {
         let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         let mut row = LegRow::parked("runcrate", ParkReason::Allowance, None, observed);

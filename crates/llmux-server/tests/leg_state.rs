@@ -8,6 +8,9 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_config::RuntimeConfig;
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 fn env() {
     std::env::set_var("LLMUX_LEG_STATE_CLIENT", "client-key");
@@ -225,4 +228,209 @@ async fn a_leg_the_config_disables_stays_disabled_after_recovery() {
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(chat(&client, &gateway).await, "from-b");
+}
+
+/// An upstream that answers 402 with a spent balance (the CanTrust shape:
+/// `code: insufficient_balance`). `calls` counts the requests it served.
+async fn spent_balance_upstream() -> (TestServer, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let served = calls.clone();
+    let server = TestServer::start(
+        Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let served = served.clone();
+                async move {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}})),
+                    )
+                }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    (server, calls)
+}
+
+/// One leg, `cantrust-tencent-hy3`, whose upstream model is `tencent/hy3`:
+/// a deployment id that differs from the model id, as in production.
+fn cantrust_config(a: &str, leg_state_path: &std::path::Path) -> String {
+    format!(
+        r#"
+[server]
+client_keys = ["env:LLMUX_LEG_STATE_CLIENT"]
+dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
+leg_state_path = "{}"
+[[credentials]]
+id = "key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_LEG_STATE_PROVIDER"
+[[models]]
+name = "tencent/hy3"
+[[models.deployments]]
+id = "cantrust-tencent-hy3"
+credential = "key"
+base_url = "{a}/v1"
+upstream_model = "tencent/hy3"
+priority = 0
+billing = "free"
+"#,
+        leg_state_path.display()
+    )
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_model() {
+    env();
+    let (a, calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    // No leg state file exists yet: the writer creates it.
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one upstream call");
+
+    let file = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
+    let state = llmux_types::LegStateFile::parse(&file).expect("the file it wrote parses");
+    let row = state
+        .leg("cantrust-tencent-hy3")
+        .expect("a park row keyed by the deployment id");
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+    // The row carries a real end: the park it records is the cooldown the
+    // gateway applied, so a reload reproduces the same park, not a longer one.
+    let until = row.parked_until.expect("the cooldown end is recorded");
+    assert!(
+        until > SystemTime::now(),
+        "parked_until {until:?} has passed"
+    );
+    assert!(row.observed_at > SystemTime::UNIX_EPOCH);
+
+    // The parked leg is skipped until the reload says otherwise: the next
+    // request sends nothing upstream.
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the parked leg sends nothing"
+    );
+
+    // A reload reads the row back: the park survives the rebuild.
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the park survives the reload"
+    );
+
+    // One row per deployment: a second 402 after recovery does not duplicate.
+    assert_eq!(state.leg.len(), 1);
+}
+
+#[tokio::test]
+async fn a_402_that_mentions_a_subscription_writes_no_balance_402_row() {
+    env();
+    let a = TestServer::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                Json(json!({"error":{"message":"This model requires an active subscription."}})),
+            )
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Still a quota cooldown (the request is refused), but never recorded
+    // as a spent balance: the model needs a plan, not a top-up.
+    assert!(
+        !state_path.exists(),
+        "a subscription-only 402 writes no balance_402 row"
+    );
+}
+
+#[tokio::test]
+async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    // No `server.leg_state_path`: the resolved path is the default, next to
+    // the config. Nothing is written there before startup.
+    let text = config(&a.url(), &b.url(), &dir.path().join("unused.toml"))
+        .replace(r#"leg_state_path = ".*""#, "");
+    assert!(!text.contains("leg_state_path"));
+    std::fs::write(&path, text).unwrap();
+    let default = dir.path().join("llmux-leg-state.toml");
+    assert!(!default.exists());
+
+    // Today a missing file is no park and startup succeeds: a gateway with
+    // no file yet serves every leg. This test fixes that behaviour.
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+    assert!(!default.exists(), "startup alone writes no file");
 }

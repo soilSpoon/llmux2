@@ -2400,6 +2400,55 @@ mod tests {
     }
 
     #[test]
+    fn a_402_without_a_subscription_marker_is_a_spent_balance() {
+        // The CanTrust shape: a free-marked model answered 402 with a spent
+        // balance. It is a balance park, so the gateway can record it.
+        let spent = classify(
+            402,
+            r#"{"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}}"#,
+        );
+        assert!(
+            matches!(spent, UpstreamError::BalanceSpent { reset_at: None }),
+            "{spent:?}"
+        );
+        // A body that is not JSON is still a 402: a spent balance.
+        assert!(matches!(
+            classify(402, ""),
+            UpstreamError::BalanceSpent { reset_at: None }
+        ));
+        // A Retry-After hint rides along as the reset.
+        let now = SystemTime::UNIX_EPOCH;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
+        assert!(matches!(
+            classify_error(StatusCode::PAYMENT_REQUIRED, &headers, Bytes::from_static(b"quota"), now),
+            UpstreamError::BalanceSpent { reset_at: Some(reset) } if reset == now + Duration::from_secs(120)
+        ));
+    }
+
+    #[test]
+    fn a_402_that_mentions_a_subscription_is_not_a_spent_balance() {
+        // The word "subscription", any case: the model needs a plan this key
+        // lacks, which is not a balance the gateway should record as spent.
+        for body in [
+            r#"{"error":{"message":"This model requires an active subscription."}}"#,
+            r#"{"error":{"code":"subscription_required","message":"subscribe to use"}}"#,
+            r#"{"error":"Upgrade your Subscription"}"#,
+        ] {
+            let error = classify(402, body);
+            assert!(
+                matches!(error, UpstreamError::QuotaExhausted { reset_at: None }),
+                "{body:?} -> {error:?}"
+            );
+        }
+        // Not a 402: never a balance park.
+        assert!(matches!(
+            classify(429, r#"{"error":{"code":"insufficient_balance"}}"#),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+    }
+
+    #[test]
     fn quota_reset_hints_longer_than_a_week_survive_parsing() {
         let now = SystemTime::UNIX_EPOCH;
         let mut headers = HeaderMap::new();
