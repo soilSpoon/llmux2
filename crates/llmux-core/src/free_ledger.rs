@@ -349,10 +349,12 @@ mod tests {
         assert_eq!(charge_amount(LedgerUnit::Requests, 9_999), 1);
         assert_eq!(charge_amount(LedgerUnit::Tokens, 9_999), 9_999);
         assert_eq!(charge_amount(LedgerUnit::UsdMicros, 9_999), 9_999);
-        // `charge_and_park` charges in the ledger's own unit only: another
-        // unit or an unpublished cap changes nothing and parks nothing.
-        assert!(!requests.charge_and_park(10_000, dec(10)));
-        assert_eq!(requests.used(), 1);
+        // `charge_and_park` adds to `used` and reports whether that crossed
+        // the line: under it, false; an unpublished cap counts nothing.
+        assert!(!requests.charge_and_park(4, dec(10)));
+        assert_eq!(requests.used(), 5);
+        assert!(requests.charge_and_park(40, dec(10)));
+        assert_eq!(requests.used(), 45);
         let unknown = ledger(0, LedgerUnit::Requests, LedgerReset::DailyUtc);
         assert!(!unknown.charge_and_park(1, dec(10)));
         assert_eq!(unknown.used(), 0);
