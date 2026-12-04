@@ -1,7 +1,7 @@
 use axum::{
     http::{HeaderMap, StatusCode},
     response::Json,
-    routing::post,
+    routing::{get, post},
     Router,
 };
 use llmux_import::discovery::{self, ProbeVerdict};
@@ -252,4 +252,105 @@ async fn scan_free_cli_without_key_probes_nothing() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("candidate gpt-test-alpha:free\tlisted=false\tverdict=unverified"));
     assert!(probed.lock().unwrap().is_empty(), "no key, no probe");
+}
+
+/// Provider metadata carries the free offer's end under different names.
+/// Each must become the same `free_until` with the field it came from;
+/// a date-less model stays `None` (unknown), never a guessed date.
+#[test]
+fn free_until_reads_expiration_date_retires_on_and_promo_end() {
+    use llmux_import::discovery::free_until_from_metadata as free_until;
+    let at = |value: &str| free_until(&json!({"expiration_date": value}));
+    assert_eq!(
+        at("2026-12-11").map(|seen| (seen.free_until, seen.source.as_str())),
+        Some((
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_794_435_200),
+            "expiration_date"
+        ))
+    );
+    let retires = free_until(&json!({"retires_on": "2026-12-11T00:00:00Z"})).unwrap();
+    assert_eq!(retires.source, "retires_on");
+    assert_eq!(retires.free_until, at("2026-12-11").unwrap().free_until);
+    let promo = free_until(&json!({"pricing": {"promo_ends_at": "2026-12-11"}})).unwrap();
+    assert_eq!(promo.source, "pricing.promo_ends_at");
+    assert!(free_until(&json!({"id": "m"})).is_none());
+    assert!(free_until(&json!({"expiration_date": "soon"})).is_none());
+    assert!(free_until(&json!({"expiration_date": null})).is_none());
+}
+
+/// The scan result carries the free offer's end next to the candidate, so
+/// the caller does not have to re-read provider metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_rows_carry_free_until_or_unknown() {
+    let router = Router::new()
+        .route(
+            "/models",
+            axum::routing::get(|| async {
+                r#"{"promotion":"Free as gpt-test-alpha:free"} Free as deepseek-v4.1-flash"#
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data": [
+                    {"id": "gpt-test-alpha:free", "expiration_date": "2026-12-11"},
+                    {"id": "deepseek-v4.1-flash"}
+                ]}))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async { (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}}))) }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let client = discovery::client().unwrap();
+    let rows = discovery::scan_experlabs(
+        &client,
+        &format!("{}/models", server.url()),
+        &format!("{}/v1", server.url()),
+        Some("synthetic-key"),
+        &[],
+    )
+    .await
+    .unwrap();
+    let by_id = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    let alpha = by_id("gpt-test-alpha:free");
+    assert_eq!(
+        alpha.free_until,
+        Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_794_435_200))
+    );
+    assert_eq!(alpha.free_until_source.as_deref(), Some("expiration_date"));
+    let unknown = by_id("deepseek-v4.1-flash");
+    assert_eq!(unknown.free_until, None, "no date in metadata means unknown");
+    assert_eq!(unknown.free_until_source, None);
+}
+
+/// Two observations of one capacity ref, compared: the end date appeared,
+/// moved later, moved earlier, or went away. Unchanged dates produce no
+/// change; an unreadable date is unknown, not a removal.
+#[test]
+fn diff_free_until_reports_added_extended_shortened_and_removed() {
+    use llmux_import::discovery::{diff_free_until, FreeUntilChange};
+    let day = |n: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * n);
+    let case = |previous: Option<u64>, observed: Option<u64>| {
+        diff_free_until(previous.map(day), observed.map(day))
+    };
+    assert_eq!(case(None, Some(10)), vec![FreeUntilChange::Added(day(10))]);
+    assert_eq!(
+        case(Some(10), Some(20)),
+        vec![FreeUntilChange::Extended {
+            from: day(10),
+            to: day(20),
+        }]
+    );
+    assert_eq!(
+        case(Some(20), Some(10)),
+        vec![FreeUntilChange::Shortened {
+            from: day(20),
+            to: day(10),
+        }]
+    );
+    assert_eq!(case(Some(10), None), vec![FreeUntilChange::Removed(day(10))]);
+    assert!(case(Some(10), Some(10)).is_empty());
+    assert!(case(None, None).is_empty());
 }

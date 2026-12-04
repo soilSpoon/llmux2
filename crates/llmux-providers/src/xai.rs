@@ -200,6 +200,8 @@ impl ProviderAdapter for Xai {
             expires_at: dep.expires_at,
             priority_boost: dep.priority_boost,
             priority_boost_until: dep.priority_boost_until,
+            free_until: None,
+            free_until_source: None,
             billing: dep.billing,
         };
         if responses(&model) {
@@ -277,6 +279,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         }
     }

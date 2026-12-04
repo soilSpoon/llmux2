@@ -256,6 +256,8 @@ pub struct DeploymentInventory {
     pub expires_at: Option<SystemTime>,
     pub priority_boost: Option<i32>,
     pub priority_boost_until: Option<SystemTime>,
+    pub free_until: Option<SystemTime>,
+    pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
 }
 
@@ -743,6 +745,8 @@ struct RawDeployment {
     expires_at: Option<toml::value::Datetime>,
     priority_boost: Option<i32>,
     priority_boost_until: Option<toml::value::Datetime>,
+    free_until: Option<toml::value::Datetime>,
+    free_until_source: Option<String>,
     #[serde(default)]
     billing: Billing,
 }
@@ -882,6 +886,8 @@ impl RawConfig {
                     expires_at,
                     priority_boost: deployment.priority_boost,
                     priority_boost_until,
+                    free_until: None,
+                    free_until_source: None,
                     billing: deployment.billing,
                 });
             }
@@ -1613,6 +1619,8 @@ impl RawConfig {
                     expires_at,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
+                    free_until: None,
+                    free_until_source: None,
                     billing: dep.billing,
                 });
             }
