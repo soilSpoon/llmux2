@@ -1,3 +1,4 @@
+use llmux_import::verify_free::{rfc3339, FreeStatus};
 use std::{env, fs, path::PathBuf};
 
 fn run() -> Result<(), String> {
@@ -294,9 +295,21 @@ fn scan_free_candidates(
             .park_reason
             .map(|reason| format!("\tpark={}", reason.code()))
             .unwrap_or_default();
+        // FREE_UNTIL is the offer's end from provider metadata, or
+        // `unknown` when the provider gave none.
+        let free_until = row
+            .free_until
+            .map(|until| {
+                format!(
+                    "{} ({})",
+                    rfc3339(until),
+                    row.free_until_source.unwrap_or("?")
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
         println!(
-            "candidate {}\tlisted={}\tverdict={}{park}\tevidence={}",
-            row.id, row.listed, verdict, row.evidence
+            "candidate {}\tlisted={}\tverdict={}{park}\tfree_until={}\tevidence={}",
+            row.id, row.listed, verdict, free_until, row.evidence
         );
     }
     Ok(())
@@ -335,6 +348,42 @@ fn verify_free_legs(
     ))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
+    // The free-limit ledger table is part of the check: a ledger past 90%
+    // of its cap with a leg still active would send traffic into a spent
+    // free quota, so that is a failure even when every free leg verifies.
+    if let Some(error) = &report.ledger_error {
+        eprintln!("llmux-import: --verify-free: leg state file: {error}");
+        return Err("the free-limit ledger table could not be read".into());
+    }
+    if report.ledger_overrun {
+        let scopes: Vec<&str> = report
+            .ledgers
+            .iter()
+            .filter(|view| !view.active_past_threshold.is_empty())
+            .map(|view| view.scope.as_str())
+            .collect();
+        return Err(format!(
+            "free-limit ledger past 90% with an active leg: {}",
+            scopes.join(", ")
+        ));
+    }
+    // A free leg still enabled after the free offer's announced end is a
+    // contradiction the operator must resolve: the table is still printed,
+    // but the run fails so a timer or CI check notices.
+    let lapsed = report
+        .legs
+        .iter()
+        .filter(|row| row.free_status == FreeStatus::FreeExpiredStillActive)
+        .count();
+    if lapsed > 0 {
+        // `main` exits with `process::exit`, which does not flush a piped
+        // stdout; the table is the evidence, so flush it before the error.
+        use std::io::Write as _;
+        std::io::stdout().flush().ok();
+        return Err(format!(
+            "FREE_EXPIRED_STILL_ACTIVE: {lapsed} free leg(s) are enabled after their free end"
+        ));
+    }
     Ok(())
 }
 

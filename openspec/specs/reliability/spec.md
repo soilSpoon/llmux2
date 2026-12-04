@@ -78,10 +78,11 @@ before any committing frame, sends an SSE data frame whose JSON has an `error`
 object and no non-empty `choices`
 THEN the gateway classifies that frame the same way as a non-streaming embedded
 error (a 429 payload is rate limited, including a `Retry-After` hint from the
-response headers; a quota marker is quota exhausted; an explicit client status
-stays terminal; otherwise it is a server error) and tries the next eligible
-deployment within the attempt budget. The failing deployment receives the same
-cooldown as a non-stream error of that class. If every deployment fails that
+response headers; a quota marker is quota exhausted; a payload
+with an overload marker and no explicit status is rate limited; an explicit
+client status stays terminal; otherwise it is a server error) and tries the
+next eligible deployment within the attempt budget. The failing deployment
+receives the same cooldown as a non-stream error of that class. If every deployment fails that
 way, the client receives the classified error, not an empty 200 stream.
 
 ### Requirement: Cooldowns

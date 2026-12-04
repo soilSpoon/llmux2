@@ -15,6 +15,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{http_client, is_https_or_loopback_http, HttpClient};
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub const EXPERLABS_PAGE: &str = "https://platform.experientiallabs.ai/models";
 pub const EXPERLABS_API: &str = "https://api.experientiallabs.ai/v1";
@@ -655,8 +656,10 @@ pub fn unsupported_provider_error(provider: &str) -> String {
 pub struct CatalogRow {
     pub id: String,
     pub verdict: CatalogVerdict,
-    /// Provider-stated free expiry (`expiration_date`, `retires_on`), if any.
-    pub free_until: Option<String>,
+    /// The free offer's end from provider metadata; `None` is unknown.
+    pub free_until: Option<SystemTime>,
+    /// The metadata field `free_until` was read from; `None` when unknown.
+    pub free_until_source: Option<&'static str>,
     /// The provider says free and the operator's config does not list the
     /// id: a candidate to adopt, never adopted by the scan itself.
     pub adoption_candidate: bool,
@@ -944,15 +947,14 @@ pub fn classify_catalog(body: &Value, adapter: &ProviderAdapter) -> Vec<CatalogR
         if out.iter().any(|r| r.id == id) {
             continue;
         }
-        let free_until = ["expiration_date", "retires_on"]
-            .into_iter()
-            .filter_map(|field| row.get(field).and_then(Value::as_str))
-            .find(|s| !s.is_empty())
-            .map(str::to_string);
+        // One reader for the free end date: it also knows `promo_ends_at`
+        // and the `pricing` envelope, and names the field it came from.
+        let free = free_until_from_metadata(row);
         out.push(CatalogRow {
             id: id.to_string(),
             verdict: classify_row(row, adapter, &decisions),
-            free_until,
+            free_until: free.map(|seen| seen.free_until),
+            free_until_source: free.map(|seen| seen.source),
             adoption_candidate: false,
         });
     }
@@ -993,6 +995,106 @@ pub fn unknown_shape_note(provider: &str, url: &str, body: &Value) -> String {
     )
 }
 
+/// Where a free offer's end date came from in provider metadata: the
+/// instant plus the field it was read from, so a report can say both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeUntil {
+    pub free_until: SystemTime,
+    pub source: &'static str,
+}
+
+/// Metadata field names providers use for a free offer's end date, in the
+/// order they are tried. A date in any of them is the offer's end; a model
+/// with none is unknown, never assumed open-ended.
+const FREE_UNTIL_FIELDS: &[&str] = &["expiration_date", "retires_on", "promo_ends_at"];
+
+/// The free offer's end from one provider model entry, or `None` when the
+/// entry carries no readable date. Unparseable values are unknown too: a
+/// wrong date would park a live leg or keep a dead one.
+pub fn free_until_from_metadata(entry: &Value) -> Option<FreeUntil> {
+    let direct = FREE_UNTIL_FIELDS.iter().find_map(|field| {
+        entry
+            .get(field)
+            .and_then(parse_provider_date)
+            .map(|free_until| FreeUntil {
+                free_until,
+                source: field,
+            })
+    });
+    direct.or_else(|| {
+        entry.get("pricing").and_then(|pricing| {
+            FREE_UNTIL_FIELDS.iter().find_map(|field| {
+                pricing
+                    .get(field)
+                    .and_then(parse_provider_date)
+                    .map(|free_until| FreeUntil {
+                        free_until,
+                        source: match *field {
+                            "expiration_date" => "pricing.expiration_date",
+                            "retires_on" => "pricing.retires_on",
+                            _ => "pricing.promo_ends_at",
+                        },
+                    })
+            })
+        })
+    })
+}
+
+/// Provider dates arrive as RFC 3339 (`2026-12-11T00:00:00Z`), a bare day
+/// (`2026-12-11`, meaning 00:00:00 UTC that day) or a bare epoch count.
+/// Anything else is not a date this code can act on.
+fn parse_provider_date(value: &Value) -> Option<SystemTime> {
+    if let Some(secs) = value.as_u64() {
+        return (secs <= i64::MAX as u64)
+            .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+    }
+    let text = value.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parsed = OffsetDateTime::parse(text, &Rfc3339).ok().or_else(|| {
+        time::Date::parse(
+            text,
+            &time::macros::format_description!("[year]-[month]-[day]"),
+        )
+        .ok()
+        .map(|date| date.midnight().assume_utc())
+    })?;
+    unix_time(parsed)
+}
+
+fn unix_time(stamp: OffsetDateTime) -> Option<SystemTime> {
+    let nanos = stamp.unix_timestamp_nanos();
+    if nanos < 0 {
+        return None;
+    }
+    Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos.min(u64::MAX as i128) as u64))
+}
+
+/// How one capacity ref's free end changed between two observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeUntilChange {
+    Added(SystemTime),
+    Extended { from: SystemTime, to: SystemTime },
+    Shortened { from: SystemTime, to: SystemTime },
+    Removed(SystemTime),
+}
+
+/// Compare the previously observed free end of one capacity ref with the
+/// current one. Empty when nothing changed, including when both are unknown.
+pub fn diff_free_until(
+    previous: Option<SystemTime>,
+    observed: Option<SystemTime>,
+) -> Vec<FreeUntilChange> {
+    match (previous, observed) {
+        (None, Some(to)) => vec![FreeUntilChange::Added(to)],
+        (Some(from), Some(to)) if from < to => vec![FreeUntilChange::Extended { from, to }],
+        (Some(from), Some(to)) if from > to => vec![FreeUntilChange::Shortened { from, to }],
+        (Some(from), None) => vec![FreeUntilChange::Removed(from)],
+        _ => Vec::new(),
+    }
+}
+
 pub struct ScanRow {
     pub id: String,
     pub evidence: String,
@@ -1004,6 +1106,10 @@ pub struct ScanRow {
     /// answer. Kept apart from `verdict` so the printed line can name the
     /// reason without changing the verdict.
     pub park_reason: Option<ParkReason>,
+    /// When the provider said this offer stops being free; `None` is unknown.
+    pub free_until: Option<SystemTime>,
+    /// The metadata field `free_until` was read from; `None` when unknown.
+    pub free_until_source: Option<&'static str>,
 }
 
 async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
@@ -1179,8 +1285,12 @@ pub async fn scan_catalog(
                     })
             });
             let mut evidence = format!("{provider} catalog {:?} {}", adapter.kind, row.evidence());
-            if let Some(until) = &row.free_until {
-                evidence.push_str(&format!(" free_until={until}"));
+            if let Some(until) = row.free_until {
+                evidence.push_str(&format!(
+                    " free_until={} ({})",
+                    crate::verify_free::rfc3339(until),
+                    row.free_until_source.unwrap_or("?")
+                ));
             }
             // A free row with no balance evidence for its id says so, whether
             // the operator gave no leg state file or one without a
@@ -1194,6 +1304,8 @@ pub async fn scan_catalog(
                 listed: known.iter().any(|k| k == &row.id),
                 id: row.id,
                 park_reason: balance_spent.then_some(ParkReason::Balance402),
+                free_until: row.free_until,
+                free_until_source: row.free_until_source,
                 evidence,
                 verdict: Some(match row.verdict {
                     CatalogVerdict::Free => ProbeVerdict::Free,
@@ -1209,6 +1321,8 @@ pub async fn scan_catalog(
 
 /// Scan one provider for free-model candidates and verify each against
 /// `key`. `known` marks ids already in the provider's reviewed free map.
+/// The provider's `/models` catalog is read once for free end dates; a
+/// candidate the catalog does not date stays unknown.
 pub async fn scan_experlabs(
     client: &HttpClient,
     page_url: &str,
@@ -1217,6 +1331,12 @@ pub async fn scan_experlabs(
     known: &[String],
 ) -> Result<Vec<ScanRow>, String> {
     let html = fetch_text(client, page_url).await?;
+    let catalog = fetch_json(
+        client,
+        &format!("{}/models", probe_base.trim_end_matches('/')),
+    )
+    .await
+    .ok();
     let mut rows = Vec::new();
     for candidate in experlabs_promo_ids(&html) {
         // The detailed probe: its verdict is what `probe_model` would
@@ -1233,8 +1353,17 @@ pub async fn scan_experlabs(
             .into(),
             None => None,
         };
+        let entry = catalog.as_ref().and_then(|catalog| {
+            catalog["data"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(candidate.id.as_str()))
+        });
+        let free = entry.and_then(free_until_from_metadata);
         rows.push(ScanRow {
             listed: known.iter().any(|k| k == &candidate.id),
+            free_until: free.map(|seen| seen.free_until),
+            free_until_source: free.map(|seen| seen.source),
             id: candidate.id,
             evidence: candidate.evidence,
             verdict: report.as_ref().map(ProbeReport::scan_verdict),
@@ -1242,4 +1371,9 @@ pub async fn scan_experlabs(
         });
     }
     Ok(rows)
+}
+
+async fn fetch_json(client: &HttpClient, url: &str) -> Result<Value, String> {
+    let text = fetch_text(client, url).await?;
+    serde_json::from_str(&text).map_err(|e| format!("{url}: not JSON: {e}"))
 }

@@ -8,9 +8,9 @@
 //! for what one request accumulates across candidates, `Attempt` for one.
 
 use super::{
-    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_priority,
-    fits_context, fits_output, hold_permit, index, materialize_attempt_request, rate_limited,
-    skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
+    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
+    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
 };
 use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -212,7 +212,7 @@ impl Executor {
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
-                || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
+                || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
             {
                 continue;
             }
@@ -235,7 +235,7 @@ impl Executor {
                 support,
                 plan.fits(dep),
                 plan.output_fits(dep),
-                dep.expires_at,
+                effective_expiry(dep),
             ) {
                 binding.record_skip(reason);
             }
@@ -524,7 +524,7 @@ impl Executor {
             support,
             plan.fits(dep),
             plan.output_fits(dep),
-            dep.expires_at,
+            effective_expiry(dep),
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
@@ -799,11 +799,7 @@ impl Executor {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
                 // shared disabled flag.
-                if attempt
-                    .dep
-                    .expires_at
-                    .is_none_or(|end| SystemTime::now() < end)
-                {
+                if effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end) {
                     attempt.binding.disabled.store(true, Ordering::Relaxed);
                 }
                 // A credential that cannot be built or refreshed makes the
@@ -842,6 +838,12 @@ impl Executor {
                 state.terminal_quota_until = state
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
+            }
+            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { subscription_only }))) => {
+                // A 402 parks every leg on the credential through the
+                // ledger: `balance_402` for a re-check, `subscription_only`
+                // for good.
+                self.park_balance_spent(&attempt.dep.credential, subscription_only);
             }
             (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                 // The credential itself works: only this leg is parked,
@@ -910,17 +912,16 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             Outcome::Refreshable {
                 can_refresh: attempt.binding.auth.is_some()
                     && *refreshable
-                    && attempt
-                        .dep
-                        .expires_at
-                        .is_none_or(|end| SystemTime::now() < end),
+                    && effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end),
             }
         }
         Err(GatewayError::Client(UpstreamError::RateLimited { .. })) => Outcome::Limited {
             fallback: fallback_on.contains(&ErrorKind::RateLimited),
         },
         Err(GatewayError::Client(
-            UpstreamError::QuotaExhausted { .. } | UpstreamError::DeploymentQuotaExhausted { .. },
+            UpstreamError::QuotaExhausted { .. }
+            | UpstreamError::DeploymentQuotaExhausted { .. }
+            | UpstreamError::BalanceSpent { .. },
         )) => Outcome::QuotaExhausted {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),
@@ -1018,7 +1019,7 @@ impl Executor {
                 let dep = &self.cfg.deployments[*idx];
                 plan.billing_eligible(dep.billing)
                     && plan.fits(dep)
-                    && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
+                    && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
             // A leg kept out by another pool's credit denial on the same

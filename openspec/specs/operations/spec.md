@@ -522,9 +522,25 @@ cache. xtask tests SHALL run in the coverage job rather than again in check.
 ### Requirement: Rust benchmark tools
 
 The non-default `llmux-bench` workspace member SHALL provide `mock-upstream`,
-`compare-gateways`, and `live-reliability` subcommands. `cargo xtask bench` SHALL
-delegate to the release benchmark binary without depending on benchmark or
-gateway crates. Benchmark tests SHALL use local fake upstreams, not providers.
+`copy-census`, `compare-gateways`, and `live-reliability` subcommands.
+`cargo xtask bench` SHALL delegate to the release benchmark binary without
+depending on benchmark or gateway crates. Benchmark tests SHALL use local fake
+upstreams, not providers.
+
+#### Scenario: Copy allocation census
+
+WHEN running `copy-census`
+THEN the harness SHALL use in-process loopback servers and a process-wide
+benchmark allocator, reject any option, and report gross allocator requests and
+bytes for paired direct and via-gateway batches plus isolated admission-parse
+and provider-build cases. Allocator bytes SHALL NOT be reported as memcpy
+counts.
+
+#### Scenario: Optional PSS measurement
+
+WHEN `mock-upstream` runs where `/proc/self/smaps_rollup` is unavailable
+THEN it SHALL still run the latency measurements and report the incremental
+PSS row as `n/a` instead of failing; on Linux it SHALL measure PSS.
 
 #### Scenario: Comparable fixed-rate measurements
 
@@ -1172,6 +1188,19 @@ WHEN a configured free leg with an `expires_at` in the past is still served
 free by buyer traffic or a budgeted probe
 THEN its row reports `classification = "promo_extended"` rather than
 `still_free`, so stale expiry metadata or a real extension can be reviewed.
+
+#### Scenario: Lapsed free offer still active
+
+WHEN a configured free leg has a `free_until` that the gateway treats as
+passed (`now >= free_until`, the same boundary as its expiry gate) and the
+leg is not already closed by its configured `expires_at`
+THEN its row reports `free_status = "free_expired_still_active"` and the
+verifier exits with `FREE_EXPIRED_STILL_ACTIVE` instead of `0`, because the
+gateway is still routing to a leg whose announced free period has ended.
+
+WHEN the leg's configured `expires_at` has itself passed
+THEN the gateway already skips that leg, so its row SHALL NOT report
+`free_expired_still_active` whatever its `free_until`.
 
 ### Requirement: Reviewed free-tier conditions
 

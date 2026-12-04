@@ -1,0 +1,956 @@
+//! The free-limit ledger (G6): each known free capacity's cap, reset period
+//! and expiry are registered as data; usage is charged against the cap; a
+//! leg parks with `quota_90` at 90% of the cap and recovers at the ledger's
+//! reset, or after one re-check interval when the ledger has no reset. A 402 without a subscription marker parks with `balance_402` and
+//! is re-checked on a timer; a subscription-only 402 is never revived by it.
+//!
+//! Everything here is a table decision: [`LedgerReset::next_reset`] says when
+//! a ledger fills up, [`at_park_threshold`] says when a leg parks, and
+//! [`ParkReason::recovery_signal`] says which signal revives which park.
+//! Config `disabled = true` is not a park and is never touched.
+
+use llmux_types::{cap_reached, LedgerReset, LedgerUnit, ParkReason};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime},
+};
+
+/// What a charged amount means to a ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Charge {
+    /// The amount is in the ledger's unit and was added to `used`.
+    Charged,
+    /// The ledger does not meter this unit: nothing changed.
+    DifferentUnit,
+    /// The ledger has no cap to enforce (not published): nothing is counted.
+    NoCap,
+}
+
+/// One free capacity in force: the registered cap plus what has been used
+/// of it in the current window.
+#[derive(Debug)]
+pub struct Ledger {
+    /// Credential id or `[[shared_quotas]]` family this ledger meters.
+    pub scope: String,
+    pub cap: u64,
+    pub unit: LedgerUnit,
+    pub reset: LedgerReset,
+    /// When the offer stops being free; the ledger does not park on it
+    /// (`expired` is the discovery loop's park) but the doctor shows it.
+    pub free_until: Option<SystemTime>,
+    /// Units consumed in the current window, seeded from the state file's
+    /// `used` so a restart does not forget the day's spend.
+    used: AtomicU64,
+    /// Start of the window `used` belongs to, as epoch seconds. A tick
+    /// before which the window's reset falls starts a new window.
+    window_start: Mutex<u64>,
+    /// How long a leg stays parked when the ledger has no reset to wait
+    /// for (`server.ledger_recheck_secs`, 6h by default).
+    recheck: Duration,
+    /// Whether the file said when the window started. Without it a restart
+    /// cannot tell a window that is still open from one that is over.
+    window_start_known: bool,
+    /// The park slots of the legs this ledger meters, with their ids, as
+    /// `(slot, id)`. The slot is the binding's own `budget_parked_until`, so
+    /// a park from here is the same park routing, `deployment_available` and
+    /// the budget guard all read. Filled once by the executor's build.
+    covered: Mutex<Vec<(ParkSlot, String)>>,
+    /// The ledger park reason in force for each covered leg, by index into
+    /// `covered`: the slot alone says "parked", this says why.
+    reasons: Mutex<Vec<Option<ParkReason>>>,
+    /// The start of the window in which each covered leg's park was set, as
+    /// epoch seconds, by index into `covered`. Only this module reads it;
+    /// the state file does not carry it.
+    parked_window: Mutex<Vec<Option<u64>>>,
+}
+
+/// A leg's park slot: epoch nanos of the park's end, 0 for none.
+pub type ParkSlot = Arc<AtomicU64>;
+
+impl Ledger {
+    pub fn new(
+        scope: impl Into<String>,
+        ledger: &llmux_types::FreeQuotaLedger,
+        used: u64,
+        recheck: Duration,
+    ) -> Self {
+        Self::at(scope, ledger, used, recheck, None, SystemTime::now())
+    }
+
+    /// `window_start` is when the window that `used` belongs to started;
+    /// `None` means it is not known and `now` is taken.
+    pub fn at(
+        scope: impl Into<String>,
+        ledger: &llmux_types::FreeQuotaLedger,
+        used: u64,
+        recheck: Duration,
+        window_start: Option<u64>,
+        now: SystemTime,
+    ) -> Self {
+        let window_start_known = window_start.is_some();
+        let secs = window_start.unwrap_or_else(|| {
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs())
+        });
+        Self {
+            scope: scope.into(),
+            cap: ledger.cap,
+            unit: ledger.unit,
+            reset: ledger.reset.clone(),
+            free_until: ledger.free_until,
+            used: AtomicU64::new(used),
+            window_start: Mutex::new(secs),
+            recheck,
+            window_start_known,
+            covered: Mutex::new(Vec::new()),
+            reasons: Mutex::new(Vec::new()),
+            parked_window: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The start of the window an instant belongs to, as epoch seconds:
+    /// the newest reset at or before it, or the ledger's window start when
+    /// there is none (a ledger without a reset has one endless window).
+    fn window_of(&self, now: SystemTime, window_started: u64) -> u64 {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(window_started);
+        let mut begin = started;
+        while let Some(next) = self.reset.next_reset(begin) {
+            if next > now {
+                break;
+            }
+            begin = next;
+        }
+        begin
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    }
+
+    /// Register `slot` as the park slot of leg `id`, metered by this ledger.
+    pub fn cover(&self, slot: ParkSlot, id: &str) {
+        self.covered
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((slot, id.to_owned()));
+        self.reasons
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(None);
+        self.parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(None);
+    }
+
+    /// The legs this ledger meters, with the ledger park reason in force on
+    /// each (after its park has lapsed the reason reads `None`).
+    pub fn covered(&self, now: SystemTime) -> Vec<(String, Option<ParkReason>)> {
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let now = epoch_nanos(now);
+        covered
+            .iter()
+            .zip(reasons.iter())
+            .map(|((slot, id), reason)| {
+                let in_force = slot.load(Ordering::Relaxed) > now;
+                (id.clone(), reason.filter(|_| in_force))
+            })
+            .collect()
+    }
+
+    /// The ledger park reason in force on leg `id`, if this ledger meters it.
+    pub fn reason_on(&self, id: &str, now: SystemTime) -> Option<ParkReason> {
+        self.covered(now)
+            .into_iter()
+            .find(|(other, _)| *other == id)
+            .and_then(|(_, reason)| reason)
+    }
+
+    /// Park every covered leg until `until` (or until a recovery signal when
+    /// `None`) with `reason`, for the window that starts at `window_started`
+    /// (epoch seconds). A park already set for longer is kept, with its own
+    /// reason and its own window: a shorter park arriving later changes
+    /// nothing. Callers that hold the window lock pass the value they read;
+    /// this method does not take it.
+    pub fn park_all(
+        &self,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+        window_started: u64,
+    ) -> usize {
+        let until = epoch_nanos(llmux_types::park_until(until));
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let mut parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for (((slot, _), stored), set_in) in covered
+            .iter()
+            .zip(reasons.iter_mut())
+            .zip(parked_window.iter_mut())
+        {
+            // `fetch_max` returns the previous value; equal means it was
+            // already parked until then (or longer, which it keeps).
+            if slot.fetch_max(until, Ordering::Relaxed) <= until {
+                *stored = Some(reason);
+                *set_in = Some(window_started);
+            }
+        }
+        covered.len()
+    }
+
+    /// Record `reason` as the park in force on the metered leg `id`, set
+    /// at `now` through the leg's own slot (a 402 park), in the window `now`
+    /// belongs to. No-op for a leg this ledger does not meter.
+    pub fn set_reason(&self, id: &str, reason: ParkReason, now: SystemTime) {
+        let window_started = *self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let mut parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(position) = covered.iter().position(|(_, other)| other == id) {
+            reasons[position] = Some(reason);
+            parked_window[position] = Some(self.window_of(now, window_started));
+        }
+    }
+
+    /// Charge `amount` of the ledger's unit and park the covered legs when
+    /// that takes usage to 90% of the cap. Returns true when the legs were
+    /// parked (by this charge or already). This is the one call a completed
+    /// request makes, from the executor or from a stream wrapper holding an
+    /// `Arc` to this ledger.
+    pub fn charge_and_park(&self, amount: u64, now: SystemTime) -> bool {
+        // Taken under the same lock as `tick`, so a reset's "usage starts
+        // over" and a charge that reaches the line are ordered. The park a
+        // charge sets is recorded against the window that is current when
+        // it is set: the old one before the tick moves it, the new one after.
+        // Held for the whole call, through the park below.
+        let window = self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !matches!(self.charge(self.unit, amount), Charge::Charged) {
+            return false;
+        }
+        if !self.at_park() {
+            return false;
+        }
+        // With a reset the park lasts until it. A ledger without one has
+        // no instant to wait for, so the park lasts one re-check interval,
+        // like a balance 402: the legs are let out for an attempt and parked
+        // again by the next charge while usage is still at or past 90%.
+        let until = self
+            .reset
+            .next_reset(now)
+            .or_else(|| now.checked_add(self.recheck));
+        // The window this charge belongs to. Before the first tick after a
+        // reset the ledger still points at the window that is over, while a
+        // request completing now belongs to the new one: its park is that
+        // window's and outlives the tick.
+        let set_in = self.window_of(now, *window);
+        self.park_all(ParkReason::Quota90, until, set_in);
+        true
+    }
+
+    /// Re-seed the 90% park after a restart, for a ledger whose `used` is
+    /// past the line, for one of three durations.
+    ///
+    /// - The file says when the window started (`window_start`) and the
+    ///   reset that ends it is still ahead: until that reset.
+    /// - `window_start` is present and that reset has passed: the window is
+    ///   over, so the park lasts one re-check interval and the first tick
+    ///   releases it with the usage it zeroes.
+    /// - No `window_start` (the usual hand-written row): the window is taken
+    ///   as still open, the side that keeps the cap. A ledger with a reset
+    ///   parks until the next reset; one without parks for one re-check
+    ///   interval.
+    pub fn reseed_park(&self, now: SystemTime) {
+        let window = self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        // The park is recorded in the window the file's usage belongs to:
+        // the start that window points at, or the start of the window `now`
+        // belongs to when the file has none. The park's end (`until`) is
+        // not what classifies it: that is the end of a wait, and the
+        // re-check park for an over window exists because of that window's
+        // usage.
+        let window_started = if self.window_start_known {
+            // The window the file's usage belongs to, over or not.
+            *window
+        } else {
+            // No window in the file: the window `now` is in.
+            self.window_of(now, *window)
+        };
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(window_started);
+        let Some(reset) = self.reset.next_reset(if self.window_start_known {
+            started
+        } else {
+            now
+        }) else {
+            // No reset to wait for: one re-check interval.
+            self.park_all(
+                ParkReason::Quota90,
+                now.checked_add(self.recheck),
+                window_started,
+            );
+            return;
+        };
+        // When that window is over the park lasts one re-check interval,
+        // and the first tick, finding the window's reset passed, releases
+        // it because it is recorded in that window.
+        let until = if !self.window_start_known {
+            // A window that may still be open: hold the cap until the reset.
+            Some(reset)
+        } else if reset > now {
+            // The reset that ends the window is still ahead.
+            Some(reset)
+        } else {
+            // A window that is known to be over cannot be waited for.
+            now.checked_add(self.recheck)
+        };
+        self.park_all(ParkReason::Quota90, until, window_started);
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn reset(&self) -> &LedgerReset {
+        &self.reset
+    }
+
+    /// Advance the ledger to `now`. When a reset instant has passed since
+    /// the window started, usage starts over, the new window begins at
+    /// that reset, and every covered leg whose park ended at a reset that
+    /// has passed is released (a 402 park set for later stays); returns
+    /// true when that happened. Several missed resets collapse into one
+    /// new window (usage is not replayed).
+    pub fn tick(&self, now: SystemTime) -> bool {
+        let mut start = self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(*start);
+        let Some(reset) = self.reset.next_reset(started) else {
+            return false;
+        };
+        if reset > now {
+            return false;
+        }
+        // Parks set for the window that starts at `started` are parks of
+        // the window that is over once this tick moves the start.
+        let was_started = *start;
+        // The newest reset at or before `now` is the window's start.
+        let mut begin = reset;
+        while let Some(next) = self.reset.next_reset(begin) {
+            if next > now {
+                break;
+            }
+            begin = next;
+        }
+        self.used.store(0, Ordering::Relaxed);
+        *start = begin
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        self.release_parks_passed(begin, was_started);
+        true
+    }
+
+    /// Clear the park of every covered leg that was set for a window
+    /// that is over. `reset` is the instant the new window begins at and
+    /// `window_started` the start, as epoch seconds, of the window the tick
+    /// ends. For each park:
+    ///
+    /// 1. Its end is at or before `reset`: it is released, whatever its
+    ///    reason.
+    /// 2. Its end is after `reset` and its reason is `quota_90`: it is
+    ///    released when it was set for the window that is over (the
+    ///    restart re-seed for a window whose reset has passed, which parks
+    ///    for one re-check interval); a `quota_90` park set for the new
+    ///    window, by a request that completed after the reset and before
+    ///    this tick, is kept.
+    /// 3. Any other park that ends after `reset` is kept, with its reason.
+    ///
+    /// The window a park was set in is `parked_window`; it is compared
+    /// with the start of the window the tick ends, so a park set in that
+    /// window or earlier is a park of a window that is over.
+    fn release_parks_passed(&self, reset: SystemTime, window_started: u64) {
+        let line = epoch_nanos(reset);
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for (((slot, _), stored), set_in) in covered
+            .iter()
+            .zip(reasons.iter_mut())
+            .zip(parked_window.iter())
+        {
+            let until = slot.load(Ordering::Relaxed);
+            if until == 0 {
+                continue;
+            }
+            // 1. Ended at or before the reset. 2. A 90% park of a window
+            // that is over, even when its end is later. 3. Everything else
+            // is kept.
+            let past_window = set_in.is_none_or(|start| start <= window_started);
+            if until <= line || (*stored == Some(ParkReason::Quota90) && past_window) {
+                slot.store(0, Ordering::Relaxed);
+                *stored = None;
+            }
+        }
+    }
+
+    /// The share of the cap used, in whole percent; 0 for an unknown cap.
+    pub fn percent(&self) -> u64 {
+        if self.cap == 0 {
+            return 0;
+        }
+        (self.used().saturating_mul(100) / self.cap).min(100)
+    }
+
+    /// Whether a leg on this ledger must park now.
+    pub fn at_park(&self) -> bool {
+        cap_reached(self.cap, self.used())
+    }
+
+    /// Add `amount` of `unit` to the ledger's usage. A ledger with no cap
+    /// meters nothing (fail closed: an unpublished cap is never guessed).
+    pub fn charge(&self, unit: LedgerUnit, amount: u64) -> Charge {
+        if self.cap == 0 {
+            return Charge::NoCap;
+        }
+        if unit != self.unit {
+            return Charge::DifferentUnit;
+        }
+        self.used.fetch_add(amount, Ordering::Relaxed);
+        Charge::Charged
+    }
+
+    /// Start a new window by hand: usage counted so far is gone. The clock
+    /// tick ([`Ledger::tick`]) does this on its own at each reset.
+    pub fn reset_used(&self) {
+        self.used.store(0, Ordering::Relaxed);
+    }
+}
+
+/// How much of `unit` one completed request consumed, in ledger units. A
+/// request-based ledger charges one per request whatever its token count.
+pub fn charge_amount(unit: LedgerUnit, tokens: u64) -> u64 {
+    match unit {
+        LedgerUnit::Requests => 1,
+        LedgerUnit::Tokens | LedgerUnit::UsdMicros => tokens,
+    }
+}
+
+fn epoch_nanos(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        })
+}
+
+/// One ledger as the doctor prints it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerRow {
+    pub scope: String,
+    pub unit: LedgerUnit,
+    pub cap: u64,
+    pub used: u64,
+    /// Percent of the cap used; 0 for an unpublished cap.
+    pub percent: u64,
+    /// The next reset from `now`, when there is one.
+    pub next_reset: Option<SystemTime>,
+    pub free_until: Option<SystemTime>,
+    /// Whether the legs on this ledger must be parked now.
+    pub past_threshold: bool,
+}
+
+impl Ledger {
+    /// The doctor's view of this ledger at `now`.
+    pub fn row(&self, now: SystemTime) -> LedgerRow {
+        LedgerRow {
+            scope: self.scope.clone(),
+            unit: self.unit,
+            cap: self.cap,
+            used: self.used(),
+            percent: self.percent(),
+            next_reset: self.reset.next_reset(now),
+            free_until: self.free_until,
+            past_threshold: self.at_park(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger(cap: u64, unit: LedgerUnit, reset: LedgerReset) -> Ledger {
+        Ledger::new(
+            "test",
+            &llmux_types::FreeQuotaLedger {
+                cap,
+                unit,
+                reset,
+                free_until: None,
+            },
+            0,
+            RECHECK,
+        )
+    }
+
+    #[test]
+    fn a_ledger_parks_at_ninety_percent_of_a_documented_cap() {
+        let tokens = ledger(1_000, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        assert_eq!(tokens.charge(LedgerUnit::Tokens, 899), Charge::Charged);
+        assert!(!tokens.at_park(), "89.9% is below the park line");
+        assert_eq!(tokens.charge(LedgerUnit::Tokens, 1), Charge::Charged);
+        assert!(tokens.at_park(), "90% parks");
+        assert_eq!(tokens.percent(), 90);
+    }
+
+    #[test]
+    fn a_ledger_meters_only_its_own_unit() {
+        let requests = ledger(50, LedgerUnit::Requests, LedgerReset::DailyUtc);
+        // A token count does not move a request ledger, and vice versa.
+        assert_eq!(
+            requests.charge(LedgerUnit::Tokens, 10_000),
+            Charge::DifferentUnit
+        );
+        assert_eq!(requests.used(), 0);
+        assert_eq!(requests.charge(LedgerUnit::Requests, 1), Charge::Charged);
+        assert_eq!(requests.used(), 1);
+        assert_eq!(charge_amount(LedgerUnit::Requests, 9_999), 1);
+        assert_eq!(charge_amount(LedgerUnit::Tokens, 9_999), 9_999);
+        assert_eq!(charge_amount(LedgerUnit::UsdMicros, 9_999), 9_999);
+        // `charge_and_park` adds to `used` and reports whether that crossed
+        // the line: under it, false; an unpublished cap counts nothing.
+        assert!(!requests.charge_and_park(4, dec(10)));
+        assert_eq!(requests.used(), 5);
+        assert!(requests.charge_and_park(40, dec(10)));
+        assert_eq!(requests.used(), 45);
+        let unknown = ledger(0, LedgerUnit::Requests, LedgerReset::DailyUtc);
+        assert!(!unknown.charge_and_park(1, dec(10)));
+        assert_eq!(unknown.used(), 0);
+    }
+
+    #[test]
+    fn a_row_reports_the_window_and_the_line() {
+        let tokens = ledger(1_000, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        tokens.charge(LedgerUnit::Tokens, 899);
+        let row = tokens.row(dec(10));
+        assert_eq!((row.cap, row.used, row.percent), (1_000, 899, 89));
+        assert!(!row.past_threshold);
+        assert_eq!(row.next_reset, Some(dec(24)));
+        assert_eq!(row.free_until, None);
+        // One more token is 90%: the row says so.
+        tokens.charge(LedgerUnit::Tokens, 1);
+        assert!(tokens.row(dec(10)).past_threshold);
+        let once = Ledger::at(
+            "once",
+            &spec(
+                1_000,
+                LedgerUnit::UsdMicros,
+                LedgerReset::At(dec(24) + Duration::from_secs(3600)),
+            ),
+            0,
+            RECHECK,
+            None,
+            dec(10),
+        );
+        let row = once.row(dec(10));
+        assert_eq!(row.next_reset, Some(dec(25)));
+        assert_eq!(row.percent, 0);
+    }
+
+    #[test]
+    fn an_unpublished_cap_meters_nothing() {
+        // Google Free Tier: RPM/RPD not public. Nothing is counted, so
+        // nothing parks on an invented number.
+        let unknown = ledger(0, LedgerUnit::Requests, LedgerReset::DailyUtc);
+        assert_eq!(unknown.charge(LedgerUnit::Requests, 1), Charge::NoCap);
+        assert_eq!(unknown.used(), 0);
+        assert!(!unknown.at_park());
+        assert_eq!(unknown.percent(), 0);
+    }
+
+    #[test]
+    fn a_reset_starts_a_new_window() {
+        let tokens = ledger(100, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        tokens.charge(LedgerUnit::Tokens, 95);
+        assert!(tokens.at_park());
+        tokens.reset_used();
+        assert_eq!(tokens.used(), 0);
+        assert!(!tokens.at_park());
+    }
+
+    #[test]
+    fn a_request_ledger_counts_requests_not_tokens() {
+        // CanTrust: 10,000 requests a day. A huge request and a tiny one
+        // both cost one.
+        let requests = ledger(10_000, LedgerUnit::Requests, LedgerReset::DailyUtc);
+        for tokens in [10, 900_000] {
+            requests.charge(
+                LedgerUnit::Requests,
+                charge_amount(LedgerUnit::Requests, tokens),
+            );
+        }
+        assert_eq!(requests.used(), 2);
+    }
+
+    /// 2026-12-04T00:00:00Z plus `hours`: a fixed anchor so window tests
+    /// do not read the wall clock.
+    const RECHECK: Duration = Duration::from_secs(6 * 3600);
+
+    fn dec(hours: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1796342400 + hours * 3600)
+    }
+
+    fn epoch_secs(at: SystemTime) -> u64 {
+        at.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    }
+
+    fn spec(cap: u64, unit: LedgerUnit, reset: LedgerReset) -> llmux_types::FreeQuotaLedger {
+        llmux_types::FreeQuotaLedger {
+            cap,
+            unit,
+            reset,
+            free_until: None,
+        }
+    }
+
+    #[test]
+    fn a_tick_before_the_reset_keeps_usage_and_one_after_starts_over() {
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            dec(10),
+        );
+        tokens.charge(LedgerUnit::Tokens, 95);
+        // 23:00 same day: the window is still open, nothing changes.
+        assert!(!tokens.tick(dec(23)));
+        assert_eq!(tokens.used(), 95);
+        // 00:30 next day: the reset at 00:00 passed, usage starts over.
+        assert!(tokens.tick(dec(24) + Duration::from_secs(1800)));
+        assert_eq!(tokens.used(), 0);
+        assert!(!tokens.at_park());
+        // A second tick in the same window is not another reset.
+        assert!(!tokens.tick(dec(25)));
+    }
+
+    #[test]
+    fn a_tick_inside_the_window_leaves_a_park_set_for_the_reset_in_place() {
+        // Runtime: the charge that reaches 90% parks until the next reset.
+        // Ticks before that reset must not touch the park; the tick that
+        // passes it zeroes the usage and releases the park with it.
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            dec(10),
+        );
+        let a = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&a), "dep0");
+        assert!(tokens.charge_and_park(95, dec(12)));
+        let until = epoch_nanos(dec(24));
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        // Same window: no reset passed, nothing is released.
+        assert!(!tokens.tick(dec(23)));
+        assert!(!tokens.tick(dec(24) - Duration::from_secs(1)));
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", dec(23)), Some(ParkReason::Quota90));
+        // Just after the reset: the usage starts over and the park goes.
+        assert!(tokens.tick(dec(24) + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(a.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            tokens.reason_on("dep0", dec(24) + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_park_set_in_the_new_window_before_the_first_tick_survives_it() {
+        // Yesterday's usage is past the line and the file says so. The
+        // server comes up just after the reset and, before the first tick,
+        // a request completes on that old usage: the charge parks the legs
+        // until tomorrow's reset. That park was set in the new window and
+        // must outlive the tick that zeroes the usage it was set on.
+        let started = dec(0) - Duration::from_secs(3600);
+        let now = dec(1);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        // The request completes before the first tick.
+        assert!(tokens.charge_and_park(1, now));
+        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        // The first tick starts the new window. The park set on the old
+        // usage, in this window, stays: the ledger is still past the line
+        // until the window's usage is charged.
+        assert!(tokens.tick(now + Duration::from_secs(60)));
+        // Usage starts over with the window, as on every tick that passes
+        // a reset; the park is what must survive.
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert_eq!(tokens.reason_on("dep0", dec(2)), Some(ParkReason::Quota90));
+    }
+
+    #[test]
+    fn a_park_set_after_a_tick_survives_the_next_tick_in_the_same_window() {
+        // After the first tick the window is new and empty. A charge that
+        // reaches the line in it parks until tomorrow's reset; a later tick
+        // in the same window must leave that park, its reason and the usage
+        // it stands on alone.
+        let started = dec(0) - Duration::from_secs(3600);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            dec(1),
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(dec(1));
+        assert!(tokens.tick(dec(24) + Duration::from_secs(3600)));
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        // In the new window, a charge takes usage past the line.
+        assert!(tokens.charge_and_park(95, dec(25)));
+        let until = epoch_nanos(dec(48));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        // A tick in the same window changes nothing.
+        assert!(!tokens.tick(dec(30)));
+        assert!(!tokens.tick(dec(47)));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", dec(30)), Some(ParkReason::Quota90));
+        assert_eq!(tokens.used(), 95);
+    }
+
+    #[test]
+    fn a_new_window_park_survives_a_restart_and_the_first_tick() {
+        // The file's usage is past the line and its window is the current
+        // one. The re-seeded park is recorded in that window, so a tick in
+        // the same window leaves it, its reason and the usage alone.
+        let now = dec(1);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(epoch_secs(dec(0))),
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert_eq!(
+            tokens.reason_on("dep0", now + Duration::from_secs(60)),
+            Some(ParkReason::Quota90)
+        );
+        assert_eq!(tokens.used(), 95);
+    }
+
+    #[test]
+    fn a_reseed_without_a_window_start_is_recorded_in_the_window_of_now() {
+        // No window start in the file: the re-seeded park belongs to the
+        // window `now` is in, and a tick in that window leaves it alone.
+        let now = dec(30);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            None,
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        let until = slot.load(Ordering::Relaxed);
+        assert!(until > epoch_nanos(now));
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        assert_eq!(
+            tokens.reason_on("dep0", now + Duration::from_secs(60)),
+            Some(ParkReason::Quota90)
+        );
+    }
+
+    #[test]
+    fn a_reseeded_park_for_an_over_window_is_recorded_in_that_window() {
+        // The file's window is over: the re-seeded park lasts one re-check
+        // interval, and it is recorded against the window the file names,
+        // so the first tick (which moves the start to the reset that passed)
+        // releases it.
+        let started = dec(0) - Duration::from_secs(25 * 3600);
+        let now = dec(25);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        // Parked for a re-check interval, past the reset that has passed.
+        let recheck = epoch_nanos(now + RECHECK);
+        assert_eq!(slot.load(Ordering::Relaxed), recheck);
+        // Before any tick the legs read as parked: the instant is ahead.
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
+        assert!(tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            tokens.reason_on("dep0", now + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn several_missed_resets_collapse_into_one_new_window() {
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            dec(10),
+        );
+        tokens.charge(LedgerUnit::Tokens, 95);
+        // Three days later: one new window, counted from the last reset.
+        assert!(tokens.tick(dec(24 * 3 + 10)));
+        assert_eq!(tokens.used(), 0);
+        // The next reset is the midnight after the last one, not three
+        // days of catch-up ticks.
+        assert!(!tokens.tick(dec(24 * 3 + 23)));
+        assert!(tokens.tick(dec(24 * 4 + 1)));
+    }
+
+    #[test]
+    fn a_park_lands_in_the_covered_legs_slots_with_its_reason() {
+        let tokens = ledger(100, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        let a = Arc::new(AtomicU64::new(0));
+        let b = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&a), "dep0");
+        tokens.cover(Arc::clone(&b), "dep1");
+        let now = dec(10);
+        assert!(!tokens.charge_and_park(89, now));
+        assert_eq!(a.load(Ordering::Relaxed), 0, "89% does not park");
+        // The charge that reaches 90% parks both legs until the next reset.
+        assert!(tokens.charge_and_park(1, now));
+        let until = epoch_nanos(dec(24));
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        assert_eq!(b.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
+        assert_eq!(tokens.reason_on("dep1", now), Some(ParkReason::Quota90));
+        assert_eq!(tokens.reason_on("dep9", now), None);
+        // After the reset the slot has lapsed and no reason is in force.
+        assert_eq!(tokens.reason_on("dep0", dec(25)), None);
+        // A later 402 park that would end sooner never shortens the park
+        // already set, and does not relabel it.
+        tokens.park_all(ParkReason::Balance402, Some(dec(20)), 0);
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
+        // A park that ends later replaces it, with its reason.
+        let far = dec(30);
+        tokens.park_all(ParkReason::Balance402, Some(far), 0);
+        assert_eq!(a.load(Ordering::Relaxed), epoch_nanos(far));
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Balance402));
+    }
+
+    #[test]
+    fn a_ledger_without_a_reset_parks_for_a_recheck_not_for_good() {
+        // No reset means "until the next reset" cannot apply. The 90% park
+        // then lasts one re-check interval, like a balance 402: the leg is
+        // let out for one attempt and parked again if the ledger is still
+        // at or past 90%.
+        let fixed = ledger(100, LedgerUnit::Requests, LedgerReset::None);
+        let a = Arc::new(AtomicU64::new(0));
+        fixed.cover(Arc::clone(&a), "dep0");
+        let now = dec(10);
+        assert!(fixed.charge_and_park(90, now));
+        let recheck = dec(10) + RECHECK;
+        let parked = a.load(Ordering::Relaxed);
+        assert!(
+            parked.abs_diff(epoch_nanos(recheck))
+                <= epoch_nanos(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            "parked until {parked}, expected the re-check at {}",
+            epoch_nanos(recheck)
+        );
+        assert_eq!(fixed.reason_on("dep0", now), Some(ParkReason::Quota90));
+        // One second past the re-check the park has lapsed: no reason is in
+        // force on the leg, so routing may select it again.
+        assert_eq!(
+            fixed.reason_on("dep0", dec(10) + RECHECK + Duration::from_secs(1)),
+            None
+        );
+        // The usage did not go away (no reset), so the next charge parks again.
+        assert!(fixed.at_park());
+        assert!(fixed.charge_and_park(1, dec(10) + RECHECK + Duration::from_secs(1)));
+        assert_eq!(
+            fixed.reason_on("dep0", dec(10) + RECHECK + Duration::from_secs(1)),
+            Some(ParkReason::Quota90)
+        );
+    }
+
+    #[test]
+    fn a_ledger_that_never_resets_never_ticks() {
+        let now = dec(10);
+        let fixed = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Requests, LedgerReset::None),
+            0,
+            RECHECK,
+            None,
+            now,
+        );
+        fixed.charge(LedgerUnit::Requests, 100);
+        assert!(!fixed.tick(dec(24 * 30)));
+        assert_eq!(fixed.used(), 100);
+    }
+}

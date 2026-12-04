@@ -26,6 +26,8 @@ use std::{
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Default period between balance re-checks of one parked credential.
+const DEFAULT_LEDGER_RECHECK_SECS: u64 = 6 * 3600;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_REQUEST_BODY_MEMORY_BYTES: u64 = 1024 * 1024;
@@ -75,6 +77,10 @@ pub struct ServerConfig {
     /// Where the runtime leg state file lives. `None` means
     /// `llmux-leg-state.toml` next to the active config file.
     pub leg_state_path: Option<PathBuf>,
+    /// How often a credential parked by a balance 402 is re-checked by the
+    /// free-limit ledger: the park lasts this long and then releases the
+    /// legs for one attempt.
+    pub ledger_recheck: Duration,
 }
 
 /// Whether chat requests may carry an http(s) image URL.
@@ -271,6 +277,8 @@ pub struct DeploymentInventory {
     pub expires_at: Option<SystemTime>,
     pub priority_boost: Option<i32>,
     pub priority_boost_until: Option<SystemTime>,
+    pub free_until: Option<SystemTime>,
+    pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
 }
 
@@ -326,6 +334,18 @@ pub struct AutoClawPortalCredential {
 }
 
 impl RuntimeConfig {
+    /// Where the runtime leg state file lives: `server.leg_state_path`, else
+    /// `llmux-leg-state.toml` next to the active config file, else that name
+    /// in the working directory. One rule for the server, `/admin/reload`
+    /// and the `--verify-free` doctor, so they never read different files.
+    pub fn leg_state_path(&self, config_path: Option<&std::path::Path>) -> std::path::PathBuf {
+        self.server
+            .leg_state_path
+            .clone()
+            .or_else(|| config_path.map(llmux_types::LegStateFile::default_path))
+            .unwrap_or_else(|| std::path::PathBuf::from("llmux-leg-state.toml"))
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
         Self::parse(&content)
@@ -394,7 +414,7 @@ impl RuntimeConfig {
                     && dep.billing.eligible(true, owned_subscription)
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
-                    && dep.expires_at.is_none_or(|end| now < end)
+                    && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             })
         })
     }
@@ -520,6 +540,7 @@ struct RawServer {
     remote_images: RemoteImages,
     max_image_bytes: Option<u64>,
     leg_state_path: Option<PathBuf>,
+    ledger_recheck_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
 }
@@ -553,6 +574,7 @@ impl Default for RawServer {
             remote_images: RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            ledger_recheck_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
         }
@@ -793,6 +815,8 @@ struct RawDeployment {
     expires_at: Option<toml::value::Datetime>,
     priority_boost: Option<i32>,
     priority_boost_until: Option<toml::value::Datetime>,
+    free_until: Option<toml::value::Datetime>,
+    free_until_source: Option<String>,
     #[serde(default)]
     billing: Billing,
 }
@@ -927,6 +951,11 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) = free_until_pair(
+                    &id,
+                    deployment.free_until,
+                    deployment.free_until_source.clone(),
+                )?;
                 inventory_deployments.push(DeploymentInventory {
                     id,
                     credential,
@@ -939,6 +968,8 @@ impl RawConfig {
                     expires_at,
                     priority_boost: deployment.priority_boost,
                     priority_boost_until,
+                    free_until,
+                    free_until_source,
                     billing: deployment.billing,
                 });
             }
@@ -1701,6 +1732,8 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) =
+                    free_until_pair(&id, dep.free_until, dep.free_until_source.clone())?;
                 if dep.priority_boost.is_some() && priority_boost_until.is_none() {
                     return Err(invalid(&format!(
                         "deployment {id} priority_boost requires priority_boost_until"
@@ -1727,6 +1760,8 @@ impl RawConfig {
                     max_context: dep.max_context.or(model.capabilities.max_context),
                     nonstream_max_output_tokens: dep.nonstream_max_output_tokens,
                     expires_at,
+                    free_until,
+                    free_until_source,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
                     billing: dep.billing,
@@ -1901,6 +1936,11 @@ impl RawConfig {
                 request_body_memory_bytes,
                 request_body_spool_dir: server.request_body_spool_dir,
                 leg_state_path: server.leg_state_path,
+                ledger_recheck: Duration::from_secs(
+                    server
+                        .ledger_recheck_secs
+                        .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
+                ),
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),
@@ -2235,6 +2275,35 @@ fn expiry(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, 
 
 fn boost_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, ConfigError> {
     rfc3339(deployment, "priority_boost_until", stamp)
+}
+
+fn free_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, ConfigError> {
+    rfc3339(deployment, "free_until", stamp)
+}
+
+/// A free end date and the source that announced it, parsed as one unit
+/// because each is meaningless without the other: a date with no source
+/// cannot be traced, and a source with no date describes nothing.
+fn free_until_pair(
+    deployment: &str,
+    stamp: Option<toml::value::Datetime>,
+    source: Option<String>,
+) -> Result<(Option<SystemTime>, Option<Arc<str>>), ConfigError> {
+    match (stamp, source) {
+        (Some(stamp), Some(source)) if !source.trim().is_empty() => {
+            Ok((Some(free_until(deployment, stamp)?), Some(source.into())))
+        }
+        (Some(_), Some(_)) => Err(invalid(&format!(
+            "deployment {deployment} free_until_source must be nonempty"
+        ))),
+        (Some(_), None) => Err(invalid(&format!(
+            "deployment {deployment} free_until requires free_until_source"
+        ))),
+        (None, Some(_)) => Err(invalid(&format!(
+            "deployment {deployment} free_until_source requires free_until"
+        ))),
+        (None, None) => Ok((None, None)),
+    }
 }
 
 /// Fixed quota windows must meter a positive amount over a positive span; a
@@ -2925,6 +2994,76 @@ billing = "billed"
             assert!(
                 RuntimeConfig::parse(&base.replace("upstream_model = \"upstream\"", bad)).is_err(),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_until_and_its_source_are_required_together() {
+        let base = config(REQUIRED);
+        let with = |fields: &str| {
+            RuntimeConfig::parse(&base.replace(
+                "upstream_model = \"upstream\"",
+                &format!("{fields}\nupstream_model = \"upstream\""),
+            ))
+        };
+        let both =
+            with("free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"")
+                .expect("date and source together");
+        assert_eq!(
+            both.deployments[0].free_until_source.as_deref(),
+            Some("kilo:expiration_date")
+        );
+        for (fields, why) in [
+            (
+                "free_until = 2030-01-01T00:00:00Z",
+                "a date without a source",
+            ),
+            (
+                "free_until_source = \"kilo:expiration_date\"",
+                "a source without a date",
+            ),
+            (
+                "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \" \"",
+                "a blank source",
+            ),
+        ] {
+            assert!(with(fields).is_err(), "{why} must be rejected");
+        }
+    }
+
+    #[test]
+    fn free_until_parses_as_metadata_and_bad_timestamps_are_rejected() {
+        let base = config(REQUIRED);
+        let parsed = RuntimeConfig::parse(&base.replace(
+            "upstream_model = \"upstream\"",
+            "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\"",
+        ))
+        .expect("RFC 3339 free_until");
+        let free_until = parsed.deployments[0].free_until.expect("free_until is set");
+        assert_eq!(
+            free_until
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_893_456_000
+        );
+        assert!(
+            RuntimeConfig::parse(&base).unwrap().deployments[0]
+                .free_until
+                .is_none(),
+            "an omitted free_until is unknown, never a default date"
+        );
+        for value in ["\"soon\"", "2030-01-01", "\"2030-01-01 00:00:00\""] {
+            assert!(
+                RuntimeConfig::parse(&base.replace(
+                    "upstream_model = \"upstream\"",
+                    &format!(
+                        "free_until = {value}\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\""
+                    ),
+                ))
+                .is_err(),
+                "accepted free_until = {value}"
             );
         }
     }

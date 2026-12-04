@@ -293,6 +293,8 @@ async fn fixture_full(
             expires_at: expiry[i as usize],
             priority_boost: boost[i as usize].map(|(priority, _)| priority),
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         })
         .collect();
@@ -320,6 +322,7 @@ async fn fixture_full(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -1443,6 +1446,138 @@ async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
     assert!(retry_after.is_some_and(|wait| wait > Duration::from_secs(2)));
 }
 
+/// Response → outcome → park → recovery, one row per upstream answer.
+///
+/// | # | Upstream answer | Core outcome | Parked after the answer | Scope | Served next request | Served once the park ends |
+/// |---|-----------------|--------------|-------------------------|-------|---------------------|---------------------------|
+/// | 1 | Runcrate 529 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 2 | OrcaRouter 429 with window end `QuotaExhausted` | `QuotaExhausted` | `dep0`+`dep1`, until the reset | credential | `dep2` | `dep0` |
+/// | 3 | OrcaRouter 429 without window end `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+/// | 4 | Google 503 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 5 | Google 40s `Timeout` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 6 | freemodel 200 `overloaded_error` → `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+///
+/// `dep0` and `dep1` are one upstream route (same provider, credential, base
+/// URL, model and quota), so they share one `DeploymentLimits`; whatever
+/// parks one parks both, and `dep2` (another credential) serves meanwhile.
+/// The scope column is what `cooldown_scope` reports for the route.
+///
+/// Rows 1, 4 and 5 are the control: an answer that parks nothing keeps the
+/// same leg selected, so the table shows the fix is row 6's park and not an
+/// accident of the fixture.
+#[tokio::test]
+async fn response_outcome_recovery_table() {
+    let cooldown = |executor: &Executor, idx: usize| {
+        let now = Instant::now();
+        executor.bindings[idx]
+            .limits
+            .cooldown_until(now)
+            .map(|end| end - now)
+    };
+    let served = |adapter: &Adapter| call_order(adapter).pop().unwrap();
+    let elapse = |duration: Duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    };
+    let reset_in = |seconds: u64| SystemTime::now() + Duration::from_secs(seconds);
+    let server = |status: u16| {
+        vec![UpstreamError::Server {
+            status: StatusCode::from_u16(status).unwrap(),
+            body: Bytes::new(),
+        }]
+    };
+    let limited = || vec![UpstreamError::RateLimited { retry_after: None }];
+    let rows: [Vec<UpstreamError>; 6] = [
+        server(529), // 1
+        vec![UpstreamError::QuotaExhausted {
+            reset_at: Some(reset_in(4)),
+        }], // 2
+        limited(),   // 3
+        server(503), // 4
+        vec![UpstreamError::Timeout], // 5
+        limited(),   // 6
+    ];
+    // What each row parks: the longest cooldown on the dep0+dep1 route after
+    // the first request, and the scope `cooldown_scope` reports for it.
+    let parked: [Option<(Duration, &'static str)>; 6] = [
+        None,
+        Some((Duration::from_secs(4), "credential")),
+        Some((Duration::from_secs(1), "deployment")),
+        None,
+        None,
+        Some((Duration::from_secs(1), "deployment")),
+    ];
+    for (row, errors) in rows.into_iter().enumerate() {
+        // `_server` must stay bound for the row's scope: dropping the fixture
+        // aborts its loopback server and every leg then fails with `Connect`.
+        let (executor, adapter, _, _server) = fixture(errors, false).await;
+        let parked = parked[row];
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} first request: {err:?}", row + 1));
+        let after_first = match parked {
+            Some((wait, scope)) => {
+                for idx in [0, 1] {
+                    let parked = cooldown(&executor, idx)
+                        .unwrap_or_else(|| panic!("row {} parks dep{idx}", row + 1));
+                    assert!(
+                        parked <= wait && parked > Duration::ZERO,
+                        "row {} parks dep{idx} for {parked:?}, at most {wait:?}",
+                        row + 1
+                    );
+                    assert_eq!(
+                        executor.bindings[idx].limits.cooldown_scope(Instant::now()),
+                        Some(scope),
+                        "row {} dep{idx} scope",
+                        row + 1
+                    );
+                }
+                assert!(
+                    cooldown(&executor, 2).is_none(),
+                    "row {} leaves dep2 alone",
+                    row + 1
+                );
+                cooldown(&executor, 0).unwrap()
+            }
+            None => {
+                for idx in [0, 1, 2] {
+                    assert!(
+                        executor.bindings[idx]
+                            .limits
+                            .cooldown_until(Instant::now())
+                            .is_none(),
+                        "row {} parks nothing (dep{idx})",
+                        row + 1
+                    );
+                }
+                Duration::ZERO
+            }
+        };
+        // The next request: a parked route is skipped as a whole, so the
+        // other credential's leg answers. An unparked dep0 is simply retried.
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} next request: {err:?}", row + 1));
+        assert_eq!(
+            served(&adapter),
+            if parked.is_some() { "dep2" } else { "dep0" },
+            "row {} next request",
+            row + 1
+        );
+        // Once the park ends the same leg is selected again, with no operator
+        // and no config change.
+        elapse(after_first + Duration::from_millis(100)).await;
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} recovery request: {err:?}", row + 1));
+        assert_eq!(served(&adapter), "dep0", "row {} recovery", row + 1);
+    }
+}
+
 #[tokio::test]
 async fn repeated_rate_limits_lengthen_cooldown_until_a_success() {
     let limited = || UpstreamError::RateLimited { retry_after: None };
@@ -1628,6 +1763,8 @@ async fn fixture_shared_group(
                 expires_at: None,
                 priority_boost: None,
                 priority_boost_until: None,
+                free_until: None,
+                free_until_source: None,
                 billing: Billing::Billed,
             }
         })
@@ -1656,6 +1793,7 @@ async fn fixture_shared_group(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -2439,6 +2577,8 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
         expires_at: None,
         priority_boost: None,
         priority_boost_until: None,
+        free_until: None,
+        free_until_source: None,
         billing: Billing::Billed,
     }
 }
@@ -4982,6 +5122,97 @@ async fn a_candidate_marker_never_parks_in_any_build() {
         None
     );
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_types::LegStateFile {
+    llmux_types::LegStateFile {
+        leg: Vec::new(),
+        ledger: vec![llmux_types::LedgerRow {
+            id: "first".into(),
+            ledger: llmux_types::FreeQuotaLedger {
+                cap,
+                unit,
+                reset: llmux_types::LedgerReset::DailyUtc,
+                free_until: None,
+            },
+            used,
+            window_start: None,
+        }],
+    }
+}
+
+/// A ledger file whose `used` was counted in a window that started at
+/// `window_start`.
+fn ledger_file_from(used: u64, window_start: SystemTime) -> llmux_types::LegStateFile {
+    let mut file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, used);
+    file.ledger[0].window_start = Some(
+        window_start
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs()),
+    );
+    file
+}
+
+fn usage_body(input: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"usage":{{"prompt_tokens":{input},"completion_tokens":0}}}}"#
+    ))
+}
+
+#[tokio::test]
+async fn ledger_parks_the_credential_legs_at_ninety_percent_and_recovers_at_reset() {
+    // A token ledger of 1,000 on credential "first" (dep0 and dep1), 80%
+    // used. The next request's usage takes it to 80.1%: still serving.
+    let (executor, adapter, _server) = fixture_with_leg_state(
+        ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 800),
+        &[],
+    )
+    .await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "below 90% the leg serves"
+    );
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 801);
+    assert_eq!(executor.ledger_park_reason("dep0"), None);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // 99 more tokens reach exactly 90%: both legs on the credential park,
+    // because they draw on one ledger.
+    assert!(executor.charge_ledger("dep0", 99));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 900);
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    // The leg on "second" has no ledger and is untouched.
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    assert!(executor.ledger_of("dep2").is_none());
+    // The park is timed to the ledger's next reset, so it recovers then.
+    let until = executor
+        .budget_parked_until("dep0", SystemTime::now())
+        .expect("parked");
+    let reset = llmux_types::LedgerReset::DailyUtc
+        .next_reset(SystemTime::now())
+        .unwrap();
+    assert_eq!(until, reset);
+    // Routing skips the parked legs and lands on dep2.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    // The reset instant starts a new window: usage is zero and the legs
+    // are eligible again.
+    assert_eq!(executor.ledger_tick(reset), 1);
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        None,
+        "a lapsed park carries no reason"
+    );
+
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep0");
 }
@@ -5011,6 +5242,336 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
     let routed = executor.execute(request()).await.unwrap();
     assert_ne!(routed.deployment.as_ref(), "dep0");
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn a_ledger_past_ninety_percent_stays_parked_across_a_restart() {
+    // The state file records the day's usage; a restart must not forget the
+    // park and send traffic into a spent free quota.
+    let built = SystemTime::now();
+    let file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    // The row has no `window_start`: the window is taken as still open, so
+    // the park lasts until the next reset, not one re-check interval.
+    let now = SystemTime::now();
+    let reset = llmux_types::LedgerReset::DailyUtc
+        .next_reset(now)
+        .expect("a daily ledger always has a next reset");
+    if llmux_types::LedgerReset::DailyUtc.next_reset(built) == Some(reset) {
+        let parked = executor
+            .budget_parked_until("dep0", now)
+            .expect("parked at startup");
+        assert!(
+            within_a_second(parked, reset),
+            "parked until {parked:?}, expected the reset at {reset:?}"
+        );
+    }
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+}
+
+#[tokio::test]
+async fn a_restart_after_the_reset_does_not_park_on_yesterdays_usage() {
+    // The file's usage belongs to a window that is over: the server came up
+    // after the reset (say at 00:01). The first tick starts a new window,
+    // and the legs must be free to serve it.
+    let now = SystemTime::now();
+    let file = ledger_file_from(950, now - Duration::from_secs(25 * 3600));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.ledger_tick(now), 1);
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(executor.ledger_park_reason("dep0"), None);
+}
+
+#[tokio::test]
+async fn a_restart_after_the_reset_parks_until_the_first_tick() {
+    // Rule 2: the file says the window is over. The legs are parked from
+    // startup until the first tick starts the new window; a tick-less read
+    // must not find them free while the old usage is still on the ledger.
+    let now = SystemTime::now();
+    let file = ledger_file_from(950, now - Duration::from_secs(25 * 3600));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+}
+
+#[tokio::test]
+async fn a_restart_before_the_reset_keeps_the_park() {
+    // The usage belongs to the window that is still open: the park is
+    // re-seeded, and a tick in the same window changes nothing.
+    let now = SystemTime::now();
+    let file = ledger_file_from(950, now - Duration::from_secs(60));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.ledger_tick(now), 0);
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 950);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_restart_on_a_row_without_window_start_parks_until_the_next_reset() {
+    // A hand-written `[[ledger]]` row carries `used` but not when its
+    // window started. The window is then taken as still open: the legs stay
+    // parked until the next reset, so the cap holds. (A restart right after
+    // the reset costs availability, never an overage.)
+    let built = SystemTime::now();
+    let file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
+    assert_eq!(file.ledger[0].window_start, None);
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    let now = SystemTime::now();
+    let reset = llmux_types::LedgerReset::DailyUtc
+        .next_reset(now)
+        .expect("a daily ledger always has a next reset");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    if llmux_types::LedgerReset::DailyUtc.next_reset(built) == Some(reset) {
+        let parked = executor
+            .budget_parked_until("dep0", now)
+            .expect("parked at startup");
+        assert!(
+            within_a_second(parked, reset),
+            "parked until {parked:?}, expected the reset at {reset:?}"
+        );
+    }
+    // A tick before the reset is not a new window: the park stays.
+    let before_reset = reset - Duration::from_secs(1);
+    if now < before_reset {
+        assert_eq!(executor.ledger_tick(before_reset), 0);
+        assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    }
+}
+
+#[tokio::test]
+async fn a_restart_on_a_reset_free_row_without_window_start_parks_for_a_recheck() {
+    // No `window_start` and no reset: there is no reset to wait for, so the
+    // park lasts one re-check interval and the next charge parks again.
+    let now = SystemTime::now();
+    let mut file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
+    file.ledger[0].ledger.reset = llmux_types::LedgerReset::None;
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    let recheck = now + Duration::from_secs(6 * 3600);
+    let parked = executor
+        .budget_parked_until("dep0", now)
+        .expect("parked at startup");
+    assert!(
+        within_a_second(parked, recheck),
+        "parked until {parked:?}, expected the re-check at {recheck:?}"
+    );
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.ledger_tick(now), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+/// Whether two instants are at most a second apart.
+fn within_a_second(a: SystemTime, b: SystemTime) -> bool {
+    a.duration_since(b).unwrap_or_else(|err| err.duration()) <= Duration::from_secs(1)
+}
+
+#[tokio::test]
+async fn a_request_ledger_counts_requests_not_tokens() {
+    // CanTrust-style: 10 requests a day. Each completed request costs one,
+    // whatever its token count.
+    let (executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(10, llmux_types::LedgerUnit::Requests, 9), &[]).await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(500_000));
+    assert!(executor.charge_ledger("dep0", 500_000));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 10);
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+}
+
+#[tokio::test]
+async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
+    // The ledger row "first" is found by credential for dep0 and dep1. A
+    // leg with no credential is not metered by it, and a leg on another
+    // credential is metered only when it names the row as its shared family.
+    let state = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0);
+    let (mut executor, adapter, server) = fixture_with_leg_state(state.clone(), &[]).await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.deployments[1].credential = "".into();
+    cfg.deployments[2].shared_quota = Some("first".into());
+    cfg.shared_quotas
+        .insert(Arc::from("first"), llmux_types::QuotaSpec::default());
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+        (
+            Arc::from("first"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+            }) as Arc<dyn CredentialSource>,
+        ),
+        (
+            Arc::from("second"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+            }) as Arc<dyn CredentialSource>,
+        ),
+    ]);
+    let executor = Executor::with_leg_state(
+        cfg,
+        &registry,
+        &credentials,
+        None,
+        None,
+        Some(state.clone()),
+    )
+    .unwrap();
+    let _ = server;
+    assert!(executor.ledger_of("dep0").is_some());
+    // No credential and no family: nothing meters dep1.
+    assert!(executor.ledger_of("dep1").is_none());
+    assert!(!executor.charge_ledger("dep1", 10));
+    // dep2 is on "second" but draws on the "first" family's ledger.
+    assert_eq!(
+        executor
+            .ledger_of("dep2")
+            .map(|ledger| ledger.scope.as_str()),
+        Some("first")
+    );
+    // The charge lands on the family ledger (under the line: no park).
+    assert!(!executor.charge_ledger("dep2", 10));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 10);
+}
+
+#[tokio::test]
+async fn an_unknown_cap_is_not_enforced() {
+    // Google Free Tier: the cap is not public. Nothing is counted, nothing
+    // parks on an invented number.
+    let (executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(0, llmux_types::LedgerUnit::Requests, 0), &[]).await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    assert!(!executor.charge_ledger("dep0", 1_000_000));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
+    // A ledger on "first" (dep0 and dep1) records the park's reason; dep2
+    // rides on "second", which has none.
+    let (mut executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+        });
+    executor.ledger_recheck = Duration::from_millis(600);
+    let routed = executor.execute(request()).await.unwrap();
+    // The 402 fails the leg over to the next candidate, as a spent quota does.
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Balance402)
+    );
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    // Before the re-check the legs stay parked.
+    assert_eq!(executor.ledger_tick(SystemTime::now()), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The re-check instant releases them for one attempt: the park lapses.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        None,
+        "released: no reason in force"
+    );
+    // The next 402 parks them again.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+        });
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn subscription_only_402_is_never_revived_by_the_recheck() {
+    let (mut executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: true,
+        });
+    executor.ledger_recheck = Duration::from_millis(100);
+    executor.execute(request()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::SubscriptionOnly)
+    );
+    // Long past the re-check period the leg is still parked: only an
+    // operator revives a subscription-only park.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn the_ledger_never_enables_a_credential_a_human_switched_off() {
+    // "second" is `disabled = true` in config; dep2 rides on it.
+    let (mut executor, _adapter, _server) =
+        fixture_with_leg_state(llmux_types::LegStateFile::default(), &["second"]).await;
+    assert_eq!(executor.park_balance_spent("second", false), 1);
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
+    // A re-check (the timed park lapsing) clears the ledger's park slot,
+    // but config still wins: the leg is never selected.
+    executor.ledger_recheck = Duration::from_millis(100);
+    assert_eq!(executor.park_balance_spent("second", false), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "config `disabled = true` outlives the ledger park"
+    );
+    assert_eq!(executor.credential_disabled("second"), Some(true));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_ne!(routed.deployment.as_ref(), "dep2");
+    // A 90% park on a disabled leg does not enable it either.
+    assert!(!executor.charge_ledger("dep0", 0));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
 }
 
 #[tokio::test]
@@ -5089,5 +5650,94 @@ async fn request_log_names_every_candidate_skip_reason() {
             "free_only": false,
             "skip_reasons": {"expired": 1, "unsupported_conversion": 2},
         })
+    );
+}
+
+/// `free_until` is provenance only: the leg is still gated by one instant,
+/// the earlier of `free_until` and `expires_at`, so a leg whose free offer
+/// lapsed is never selected even though `expires_at` is unset or later.
+#[tokio::test]
+async fn free_until_in_the_past_is_never_selected() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+        cfg.deployments[1].billing = Billing::Free;
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep0",
+        "a lapsed free offer must be skipped"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// The earlier of the two dates wins: a `free_until` ahead of `expires_at`
+/// never extends the leg past `expires_at`, and vice versa.
+#[tokio::test]
+async fn effective_expiry_is_the_earlier_of_free_until_and_expires_at() {
+    let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        // dep0: free_until later than an already-past expires_at.
+        let past = SystemTime::now() - Duration::from_secs(60);
+        cfg.deployments[0].expires_at = Some(past);
+        cfg.deployments[0].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+        // dep1: expires_at later than an already-past free_until.
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        cfg.deployments[1].free_until = Some(past);
+        // dep2: both in the future, stays eligible.
+        cfg.deployments[2].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        cfg.deployments[2].free_until = Some(SystemTime::now() + Duration::from_secs(1800));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+}
+
+/// A near `free_until` promotes the leg through the existing boost fields
+/// and the promotion stops at the instant, when the leg also stops being
+/// eligible.
+#[tokio::test]
+async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant() {
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].free_until = Some(future);
+        cfg.deployments[1].priority_boost = Some(-1);
+        cfg.deployments[1].priority_boost_until = Some(future);
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "boosted before the instant"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let lapsed = SystemTime::now() - Duration::from_secs(1);
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].free_until = Some(lapsed);
+        cfg.deployments[1].priority_boost = Some(-1);
+        cfg.deployments[1].priority_boost_until = Some(lapsed);
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep1",
+        "lapsed free_until is parked"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
     );
 }
