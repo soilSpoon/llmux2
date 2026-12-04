@@ -273,6 +273,113 @@ pub struct AttemptLeg {
     /// broad for backward compatibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<&'static str>,
+    /// Structured summary of a non-2xx upstream body: status, the body's
+    /// `error.code`/`error.type`, and the first bytes of its message. Keys,
+    /// prompts and the full body are never kept; secret-looking fragments in
+    /// the message are masked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<UpstreamErrorSummary>,
+}
+
+/// Bounded, key-free summary of one upstream error body for the request log.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UpstreamErrorSummary {
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<Box<str>>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<Box<str>>,
+    /// First [`UPSTREAM_ERROR_BODY_HEAD_BYTES`] printable characters of the
+    /// body, with secret-looking fragments masked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_head: Option<Box<str>>,
+}
+
+pub const UPSTREAM_ERROR_BODY_HEAD_BYTES: usize = 200;
+
+impl UpstreamErrorSummary {
+    pub fn from_error(error: &UpstreamError) -> Option<Self> {
+        let (status, body) = match error {
+            UpstreamError::BadRequest { status, body }
+            | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
+            UpstreamError::RateLimited { .. }
+            | UpstreamError::QuotaExhausted { .. }
+            | UpstreamError::DeploymentQuotaExhausted { .. }
+            | UpstreamError::NotProvisioned
+            | UpstreamError::ClientVersion
+            | UpstreamError::Auth { .. }
+            | UpstreamError::ContextLength
+            | UpstreamError::Timeout
+            | UpstreamError::Connect
+            | UpstreamError::StreamBroken { .. } => return None,
+        };
+        let body = body.filter(|body| !body.is_empty())?;
+        let text = String::from_utf8_lossy(body);
+        // Only the provider's structured `error` object is read for code and
+        // type; a non-JSON body (an HTML block page) yields just the head.
+        let details = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .map(|value| {
+                value
+                    .get("error")
+                    .filter(|error| error.is_object())
+                    .cloned()
+                    .unwrap_or(value)
+            });
+        let field = |name: &str| {
+            details
+                .as_ref()
+                .and_then(|details| details.get(name))
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| mask_secret_fragments(value).into_boxed_str())
+        };
+        let head: String = mask_secret_fragments(&text)
+            .chars()
+            .take(UPSTREAM_ERROR_BODY_HEAD_BYTES)
+            .collect();
+        Some(Self {
+            status,
+            code: field("code"),
+            r#type: field("type"),
+            body_head: (!head.is_empty()).then(|| head.into_boxed_str()),
+        })
+    }
+}
+
+/// Replaces anything that looks like a credential or secret reference in
+/// log-bound text: `Bearer <token>`, `sk-…` keys, `file:`/`env:` references.
+/// Everything after the marker up to the first whitespace is replaced.
+pub fn mask_secret_fragments(text: &str) -> String {
+    const MARKERS: [(&str, usize); 4] = [("bearer ", 7), ("sk-", 3), ("file:", 5), ("env:", 4)];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest_start = 0;
+    let mut scan = 0;
+    while scan < text.len() {
+        let at = match lower[scan..].find(['b', 's', 'f', 'e']) {
+            Some(at) => scan + at,
+            None => break,
+        };
+        let Some((marker_len, token_start)) = MARKERS.iter().find_map(|(marker, len)| {
+            lower[at..].starts_with(marker).then_some((*len, at + len))
+        }) else {
+            scan = at + 1;
+            continue;
+        };
+        let token_len = text[token_start..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_graphic())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        out.push_str(&text[rest_start..token_start]);
+        out.push_str("<masked>");
+        rest_start = token_start + token_len;
+        scan = rest_start;
+    }
+    out.push_str(&text[rest_start..]);
+    out
 }
 
 #[derive(Default, Serialize)]
@@ -478,6 +585,10 @@ pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
         llmux_types::UpstreamError::ModelNotFound { .. } => Some("model_not_found"),
+        // The outcome kind is intentionally broad; the detail keeps the
+        // client-version refusal distinguishable from a plan without API
+        // access for nightly analysis.
+        llmux_types::UpstreamError::ClientVersion => Some("client_version"),
         _ => None,
     }
 }
@@ -487,6 +598,7 @@ pub fn upstream_error_kind(error: &llmux_types::UpstreamError) -> &'static str {
         ErrorKind::RateLimited => "rate_limited",
         ErrorKind::QuotaExhausted => "quota_exhausted",
         ErrorKind::NotProvisioned => "not_provisioned",
+        ErrorKind::ClientVersion => "not_provisioned",
         ErrorKind::Auth => "auth",
         ErrorKind::BadRequest => "bad_request",
         ErrorKind::ContextLength => "context_length",
@@ -601,6 +713,7 @@ mod tests {
                         outcome: "rate_limited",
                         status: None,
                         error_detail: None,
+                        error_summary: None,
                     },
                     AttemptLeg {
                         deployment: "dep".into(),
@@ -609,6 +722,7 @@ mod tests {
                         outcome: "routed",
                         status: None,
                         error_detail: None,
+                        error_summary: None,
                     },
                 ],
                 latency_ms: 42,

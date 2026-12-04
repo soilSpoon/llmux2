@@ -965,6 +965,10 @@ fn record_sent_attempt(
                 GatewayError::Client(error) => request_log::upstream_error_detail(error),
                 _ => None,
             }),
+            error_summary: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(error),
+                _ => None,
+            }),
         });
     }
 }

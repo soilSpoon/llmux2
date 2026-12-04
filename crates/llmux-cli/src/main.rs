@@ -11,6 +11,7 @@ use std::{
     process::ExitCode,
 };
 
+mod doctor;
 mod upstream_export;
 
 const USAGE: &str = "usage: llmux [--url URL] [--key KEY] <command>
@@ -19,6 +20,7 @@ Commands:
   status | deployments | credentials | models | reload
   enable <credential-id> | disable <credential-id>
   export-upstream-quota --config PATH [--request-log PATH] [--runtime-deployments PATH] [--traffic-classes PATH] [--now RFC3339] [--snapshot-at RFC3339] [--no-request-log]
+  doctor --config PATH [--request-log PATH] [--now RFC3339]
 
 Target: --url/--key or LLMUX_ADMIN_URL/LLMUX_ADMIN_KEY (default http://127.0.0.1:8080).";
 
@@ -82,9 +84,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(body) => {
+        Ok((body, code)) => {
             println!("{body}");
-            ExitCode::SUCCESS
+            ExitCode::from(code)
         }
         Err(err) => {
             eprintln!("llmux: {err}");
@@ -93,8 +95,37 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<String, String> {
+/// The report body and its exit code: 0 on success, 2 when `doctor` found
+/// supply that served no 200.
+async fn run() -> Result<(String, u8), String> {
     let args = parse(std::env::args().skip(1)).map_err(|err| format!("{err}\n{USAGE}"))?;
+    if args.command == "doctor" {
+        if args.arg.is_some() {
+            return Err(format!("doctor takes no positional argument\n{USAGE}"));
+        }
+        let mut options = args.options;
+        let config = options
+            .remove("--config")
+            .ok_or_else(|| format!("doctor needs --config PATH\n{USAGE}"))?;
+        if !args.flags.is_empty() || !options.is_empty() {
+            let unknown = options
+                .keys()
+                .cloned()
+                .chain(args.flags.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("unknown doctor flag(s): {unknown}\n{USAGE}"));
+        }
+        let report = doctor::run(&doctor::DoctorOptions {
+            config: PathBuf::from(config),
+            request_log: options.remove("--request-log").map(PathBuf::from),
+            now: options.remove("--now"),
+        })?;
+        let code = doctor::exit_code(&report);
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("serializing doctor report failed: {err}"))?;
+        return Ok((body, code));
+    }
     if args.command == "export-upstream-quota" {
         if args.arg.is_some() {
             return Err(format!(
@@ -117,7 +148,8 @@ async fn run() -> Result<String, String> {
             now: options.remove("--now"),
             snapshot_at: options.remove("--snapshot-at"),
             no_request_log,
-        });
+        })
+        .map(|body| (body, 0));
     }
     if !args.options.is_empty() || !args.flags.is_empty() {
         return Err(format!(
@@ -200,7 +232,7 @@ async fn run() -> Result<String, String> {
     }
     let pretty: serde_json::Value =
         serde_json::from_slice(&body).map_err(|err| format!("invalid JSON response: {err}"))?;
-    Ok(serde_json::to_string_pretty(&pretty).unwrap())
+    Ok((serde_json::to_string_pretty(&pretty).unwrap(), 0))
 }
 
 // 127.0.0.0/8 and ::1 are all loopback, not just 127.0.0.1.

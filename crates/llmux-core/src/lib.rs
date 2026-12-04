@@ -1567,6 +1567,9 @@ impl Executor {
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
+                                error_summary: request_log::UpstreamErrorSummary::from_error(
+                                    &error,
+                                ),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;

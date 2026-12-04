@@ -1,0 +1,275 @@
+//! `llmux doctor`: a serving-status report for configured supply, built
+//! from the config inventory (no secrets) and the gateway's request log.
+//! It never calls a model and never opens an upstream connection.
+//!
+//! One row per `[provider, credential_scope, billing_mode, model]` names the
+//! deployments that served it, how many 200-terminated legs it had in the
+//! last 24 hours, whether free-only traffic can reach it, the last error
+//! class seen, and a status:
+//!
+//! - `SERVING_200`: at least one 200 in the window.
+//! - `ZERO_200_BLOCKED_BILLED`: no 200, and a free-declared leg that
+//!   free-only traffic cannot reach structurally (fallback, catch-all,
+//!   disabled credential, expired) — supply that is connected but hidden.
+//! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
+//! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
+//!
+//! The exit code is 2 when any row is not `SERVING_200`, so a cron job can
+//! fail loudly; 0 when everything served, 1 for usage or input errors.
+
+use llmux_config::{ConfigInventory, DeploymentInventory};
+use llmux_types::Billing;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    time::SystemTime,
+};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+pub const EXIT_OK: u8 = 0;
+pub const EXIT_UNHEALTHY: u8 = 2;
+
+pub struct DoctorOptions {
+    pub config: PathBuf,
+    pub request_log: Option<PathBuf>,
+    pub now: Option<String>,
+}
+
+/// Exit code for the report: 0 when every row served a 200, else 2.
+pub fn exit_code(report: &Report) -> u8 {
+    if report.rows.iter().all(|row| row.status == Status::Serving200) {
+        EXIT_OK
+    } else {
+        EXIT_UNHEALTHY
+    }
+}
+
+pub fn run(options: &DoctorOptions) -> Result<Report, String> {
+    let inventory = ConfigInventory::load(&options.config)
+        .map_err(|err| format!("loading config inventory failed: {err}"))?;
+    let now = match options.now.as_deref() {
+        Some(text) => OffsetDateTime::parse(text, &Rfc3339)
+            .map_err(|err| format!("--now must be RFC 3339: {err}"))?,
+        None => OffsetDateTime::now_utc(),
+    };
+    let log_path = options
+        .request_log
+        .clone()
+        .or_else(|| inventory.request_log.clone());
+    let window = Window {
+        start_ms: now_ms(now).saturating_sub(86_400_000),
+        end_ms: now_ms(now),
+    };
+    let traffic = match log_path {
+        Some(path) => read_traffic(&path, &window)?,
+        None => Traffic::default(),
+    };
+    Ok(build_report(&inventory, &traffic))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub source: &'static str,
+    /// Rows whose status is not `SERVING_200`.
+    pub unhealthy: usize,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Status {
+    Serving200,
+    Zero200BlockedBilled,
+    Zero200Err,
+    Zero200Idle,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Row {
+    pub provider: String,
+    pub credential_scope: String,
+    pub billing_mode: &'static str,
+    pub model: String,
+    pub deployments: Vec<String>,
+    /// Legs in the window that ended in a 200 from upstream.
+    #[serde(rename = "24h_200_count")]
+    pub count_200_24h: u64,
+    /// Failed legs in the window.
+    #[serde(rename = "24h_error_count")]
+    pub error_count_24h: u64,
+    /// Whether free-only traffic can structurally reach this supply: a free
+    /// billing marker on a non-fallback, non-catch-all leg whose credential
+    /// is enabled and not expired.
+    pub free_only_eligible: bool,
+    /// Last error kind seen in the window, oldest to newest by log order.
+    pub last_error_class: Option<String>,
+    pub status: Status,
+}
+
+struct Window {
+    start_ms: u64,
+    end_ms: u64,
+}
+
+#[derive(Default)]
+struct Traffic {
+    // deployment id -> counts
+    served: HashMap<String, u64>,
+    errored: HashMap<String, u64>,
+    last_error: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct LogRecord {
+    ts_ms: u64,
+    #[serde(default)]
+    legs: Vec<LogLeg>,
+}
+
+#[derive(Deserialize)]
+struct LogLeg {
+    deployment: String,
+    outcome: String,
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    error_kind: Option<String>,
+    #[serde(default)]
+    error_detail: Option<String>,
+}
+
+fn read_traffic(path: &PathBuf, window: &Window) -> Result<Traffic, String> {
+    let file = File::open(path).map_err(|err| format!("opening request log failed: {err}"))?;
+    let mut traffic = Traffic::default();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|err| format!("reading request log failed: {err}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: LogRecord = serde_json::from_str(&line).map_err(|err| {
+            format!("request log line {} is not a record: {err}", index + 1)
+        })?;
+        if record.ts_ms < window.start_ms || record.ts_ms > window.end_ms {
+            continue;
+        }
+        for leg in record.legs {
+            if leg.outcome == "routed" && leg.status == Some(200) {
+                *traffic.served.entry(leg.deployment).or_default() += 1;
+            } else if leg.outcome != "routed" {
+                *traffic.errored.entry(leg.deployment).or_default() += 1;
+                let class = leg
+                    .error_detail
+                    .or(leg.error_kind)
+                    .unwrap_or_else(|| leg.outcome.clone());
+                traffic.last_error.insert(leg.deployment, class);
+            }
+        }
+    }
+    Ok(traffic)
+}
+
+fn build_report(inventory: &ConfigInventory, traffic: &Traffic) -> Report {
+    let mut groups: BTreeMap<(String, String, &'static str, String), Vec<&DeploymentInventory>> =
+        BTreeMap::new();
+    for model in &inventory.models {
+        for dep in &model.deployments {
+            let credential_scope = dep
+                .credential
+                .as_ref()
+                .map(|credential| credential.to_string())
+                .unwrap_or_else(|| "anonymous".to_owned());
+            groups
+                .entry((
+                    dep.provider.0.to_string(),
+                    credential_scope,
+                    billing_mode(dep.billing),
+                    model.name.to_string(),
+                ))
+                .or_default()
+                .push(dep);
+        }
+    }
+    let rows = groups
+        .into_iter()
+        .map(|((provider, credential_scope, billing_mode, model), deployments)| {
+            let ids: Vec<String> = deployments
+                .iter()
+                .map(|dep| dep.id.to_string())
+                .collect();
+            let count_200_24h: u64 = ids
+                .iter()
+                .map(|id| traffic.served.get(id).copied().unwrap_or_default())
+                .sum();
+            let error_count_24h: u64 = ids
+                .iter()
+                .map(|id| traffic.errored.get(id).copied().unwrap_or_default())
+                .sum();
+            let last_error_class = ids
+                .iter()
+                .rev()
+                .find_map(|id| traffic.last_error.get(id).cloned());
+            // A free marker only reaches free-only traffic from a regular
+            // leg whose credential is enabled and unexpired.
+            let free_only_eligible = deployments.iter().any(|dep| {
+                dep.billing == Billing::Free
+                    && dep.upstream_model.as_ref() != "*"
+                    && inventory
+                        .credentials
+                        .get(dep.credential.as_deref().unwrap_or_default())
+                        .is_none_or(|credential| !credential.disabled)
+                    && dep.expires_at.is_none_or(|end| end > SystemTime::now())
+            });
+            let free_marked = deployments
+                .iter()
+                .any(|dep| dep.billing == Billing::Free);
+            let status = if count_200_24h > 0 {
+                Status::Serving200
+            } else if free_marked && !free_only_eligible {
+                // Free supply that free-only traffic cannot reach is hidden
+                // whether or not it saw traffic; the traffic-only statuses
+                // would call it healthy-or-idle and hide the mislabel.
+                Status::Zero200BlockedBilled
+            } else if error_count_24h > 0 {
+                Status::Zero200Err
+            } else {
+                Status::Zero200Idle
+            };
+            Row {
+                provider,
+                credential_scope,
+                billing_mode,
+                model,
+                deployments: ids,
+                count_200_24h,
+                error_count_24h,
+                free_only_eligible,
+                last_error_class,
+                status,
+            }
+        })
+        .collect();
+    let unhealthy = rows.iter().filter(|row| row.status != Status::Serving200).count();
+    Report {
+        source: "llmux2",
+        unhealthy,
+        rows,
+    }
+}
+
+fn billing_mode(billing: Billing) -> &'static str {
+    match billing {
+        Billing::Free => "free",
+        Billing::Billed => "billed",
+        Billing::OwnedSubscription => "owned_subscription",
+    }
+}
+
+fn now_ms(time: OffsetDateTime) -> u64 {
+    u64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(u64::MAX)
+}
+

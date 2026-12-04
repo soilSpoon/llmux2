@@ -1764,7 +1764,13 @@ impl RawConfig {
                     free_until_source,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
-                    billing: dep.billing,
+                    billing: free_named_billing(
+                        dep.billing,
+                        provider.0.as_ref(),
+                        base_url,
+                        dep.upstream_model.as_str(),
+                        &id,
+                    )?,
                 });
             }
 
@@ -2413,6 +2419,51 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
         }
     }
     Err(invalid("base_url must be HTTPS (HTTP is allowed only for loopback) with no credentials, query or fragment"))
+}
+
+/// Morph upstream ids the Ultra plan includes without per-token billing.
+/// Every other Morph model on the same host is list-price billed, so a
+/// host-wide rule would wrongly refuse paid legs.
+const FREE_TIER_UPSTREAM_MODELS: [(&str, &[&str]); 1] = [(
+    "api.morphllm.com",
+    &[
+        "morph-kimik31",
+        "morph-dsv41flash",
+        "morph-dsv41flash-1017",
+        "morph-dsv41flash-abliterated",
+    ],
+)];
+
+/// Refuses a leg whose upstream model is free-tier supply while it is
+/// registered as `billed`. Only the declared marker is checked, so a paid
+/// leg on a shared host keeps its `billed` default.
+fn free_named_billing(
+    billing: Billing,
+    provider: &str,
+    base_url: &str,
+    upstream_model: &str,
+    id: &str,
+) -> Result<Billing, ConfigError> {
+    if billing != Billing::Billed {
+        return Ok(billing);
+    }
+    let host = base_url
+        .rsplit("://")
+        .next()
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .unwrap_or_default();
+    let free_upstream = FREE_TIER_UPSTREAM_MODELS
+        .iter()
+        .any(|(free_host, models)| {
+            host.eq_ignore_ascii_case(free_host)
+                && models.contains(&upstream_model)
+        });
+    if free_upstream || upstream_model.ends_with(":free") {
+        return Err(invalid(&format!(
+            "deployment {id} on free-tier supply ({provider}, {upstream_model}) must declare billing = \"free\"; a billed marker hides it from free-only traffic"
+        )));
+    }
+    Ok(billing)
 }
 
 fn deployment_headers(
@@ -4426,7 +4477,7 @@ external_models = ["DeepSeek V4.1 Flash"]
         // legs are only accepted when they declare `billing = "free"`.
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
-        let leg = |billing: &str| {
+        let leg = |model: &str, billing: &str| {
             format!(
                 r#"
 [server]
@@ -4439,25 +4490,35 @@ provider = "openai_compat"
 key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
 
 [[models]]
-name = "morph-ultra"
+name = "morph-kimik31"
 [[models.deployments]]
 id = "morph-leg"
 credential = "morph"
 provider = "openai_compat"
 base_url = "https://api.morphllm.com/v1"
-upstream_model = "morph-ultra"
+upstream_model = "{model}"
 billing = "{billing}"
 "#
             )
         };
-        let refused = match RuntimeConfig::parse(&leg("billed")) {
+        let refused = match RuntimeConfig::parse(&leg("morph-kimik31", "billed")) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("free-named leg marked billed must be refused"),
         };
         assert!(
-            refused.contains("free"),
+            refused.contains("billing = \"free\""),
             "free-named leg marked billed must be refused: {refused}"
         );
-        assert!(RuntimeConfig::parse(&leg("free")).is_ok());
+        assert!(RuntimeConfig::parse(&leg("morph-kimik31", "free")).is_ok());
+        // A `:free` upstream id is free supply wherever it is served.
+        assert!(RuntimeConfig::parse(&leg("deepseek-v4.1-flash:free", "billed")).is_err());
+        // Morph's list-price models stay billed on the same host: the rule
+        // is per upstream id, never per host.
+        assert!(RuntimeConfig::parse(&leg("morph-v3-large", "billed")).is_ok());
+        // An unmarked leg defaults to billed and must be refused too: the
+        // default is what hid the free legs from free-only traffic.
+        let unmarked = leg("morph-kimik31", "billed").replace("billing = \"billed\"\n", "");
+        assert!(RuntimeConfig::parse(&unmarked).is_err());
     }
 }
+
