@@ -925,6 +925,110 @@ async fn expired_and_parked_free_legs_leave_the_free_catalog() {
     );
 }
 
+/// `pool_budget` writes `budget_micros` into the `coding` pool when Some.
+fn free_only_pool_config(url: &str, dir: &std::path::Path, pool_budget: Option<u64>) -> String {
+    for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let dir = dir.display();
+    let budget = pool_budget.map_or(String::new(), |micros| format!("budget_micros = {micros}\n"));
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+free_only = true
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+{budget}reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "pool-backed-free"
+[[models.deployments]]
+id = "pool-backed-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-pool-backed-free"
+billing = "free"
+shared_quota = "coding"
+"#
+    )
+}
+
+/// A free leg bound to a credit pool with a budget states an allowance the
+/// same way at load, in `/v1/models` and at request time: a free-only key
+/// that names it reaches the upstream instead of a 404. Before the fix the
+/// catalog listed it (the core predicate saw the pool) while the request
+/// prefilter refused it (the config predicate did not).
+#[tokio::test]
+async fn free_only_key_reaches_a_free_leg_bound_to_a_pool_with_a_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_pool_config(&remote.url(), dir.path(), Some(10_000)))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(listed(&gateway, "ci-key").await, ["pool-backed-free"]);
+
+    let (status, _body) = chat(&gateway, "ci-key", "pool-backed-free").await;
+    assert_eq!(status, StatusCode::OK, "the pool's budget is the leg's allowance");
+    assert_eq!(seen_models(&seen), ["up-pool-backed-free"]);
+}
+
+/// Without a budget the pool states no allowance: the leg is hidden from
+/// the free-only catalog and a request naming it is unknown, with no
+/// upstream call. This is the control for the test above.
+#[tokio::test]
+async fn free_only_key_cannot_reach_a_free_leg_bound_to_a_pool_without_a_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_pool_config(&remote.url(), dir.path(), None)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    let empty: Vec<String> = Vec::new();
+    assert_eq!(listed(&gateway, "ci-key").await, empty);
+
+    let (status, _body) = chat(&gateway, "ci-key", "pool-backed-free").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+}
+
 fn free_only_token_window_config(url: &str, dir: &std::path::Path) -> String {
     for (file, value) in [
         ("owner", "owner-key"),

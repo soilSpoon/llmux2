@@ -4773,6 +4773,60 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
             .expect("the leg is in the inventory");
         assert!(inventory.free_leg_states_an_allowance(leg));
 
+        // A credit pool's budget counts the same way, at load time and in
+        // the doctor's inventory. The leg states nothing itself.
+        let pool = |budget: &str| {
+            free_leg_config("{}")
+                .replace(
+                    "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+                    &format!(
+                        "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[credit_pools]]\nname = \"coding\"\nreserve_micros_per_request = 1000\n{budget}reset_at = 2099-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\n"
+                    ),
+                )
+                .replace(
+                    "upstream_model = \"kimi-k2.7-code\"\n",
+                    "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"coding\"\n",
+                )
+        };
+        let find_leg = |inventory: &ConfigInventory| {
+            inventory
+                .models
+                .iter()
+                .flat_map(|model| model.deployments.iter())
+                .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
+                .expect("the leg is in the inventory")
+        };
+        let budgeted = pool("budget_micros = 10000\n");
+        let config =
+            RuntimeConfig::parse(&budgeted).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the pool's budget is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&budgeted).expect("the inventory loads");
+        assert!(
+            inventory.free_leg_states_an_allowance(find_leg(&inventory)),
+            "the doctor reads the pool's budget as the leg's allowance"
+        );
+
+        // Control: the same pool without a budget states nothing.
+        let unbudgeted = pool("");
+        let config = RuntimeConfig::parse(&unbudgeted)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let unknown: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            unknown,
+            ["dashscope-kimi-k27"],
+            "a pool without a budget states no allowance"
+        );
+        let inventory = ConfigInventory::parse(&unbudgeted).expect("the inventory loads");
+        assert!(!inventory.free_leg_states_an_allowance(find_leg(&inventory)));
+
         // A shared group's cap counts the same way. Its quota is flattened
         // into the table, so the fixed windows are written directly.
         let fixed = token_cap.trim_matches(|ch| ch == '{' || ch == '}').trim();
