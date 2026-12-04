@@ -850,9 +850,11 @@ impl Executor {
                 // subscription-only 402 is a plan problem, not a spent
                 // balance: it is not recorded.
                 if !subscription_only {
+                    // The model of the attempt, not the configured one: a
+                    // catch-all deployment names `*`, the adapter resolves it.
                     self.record_balance_spent(
                         &attempt.dep.id,
-                        &attempt.dep.upstream_model,
+                        &attempt_model,
                         Some(SystemTime::now() + self.ledger_recheck),
                     );
                 }

@@ -310,25 +310,129 @@ pub struct Executor {
     pub ledger_recheck: Duration,
 }
 
+/// Park rows one leg state file accepts while its writer is busy, before
+/// further answers are dropped with a stderr line. One file has one writer
+/// at a time, so this is the most that can wait for it.
+pub const BALANCE_SPENT_QUEUE: usize = 64;
+
+type ParkRow = (String, String, Option<SystemTime>);
+
+/// The spent-balance writers of the process, one lane per leg state file:
+/// a bounded queue and at most one blocking task draining it. Without it
+/// every concurrent 402 adds a blocking task polling the same file lock,
+/// with no bound on how many wait (AGENTS.md: no unbounded work). Process
+/// wide: a reload rebuilds the `Executor`, and two executors naming one
+/// file still share one lane.
+#[derive(Default)]
+struct ParkLanes {
+    lanes: Mutex<HashMap<std::path::PathBuf, Arc<ParkLane>>>,
+}
+
+static PARK_LANES: std::sync::OnceLock<Arc<ParkLanes>> = std::sync::OnceLock::new();
+
+fn park_lanes() -> Arc<ParkLanes> {
+    Arc::clone(PARK_LANES.get_or_init(|| Arc::new(ParkLanes::default())))
+}
+
+struct ParkLane {
+    sender: tokio::sync::mpsc::Sender<ParkRow>,
+    /// The receiving end, taken by the task that drains the lane.
+    receiver: Mutex<Option<tokio::sync::mpsc::Receiver<ParkRow>>>,
+    /// Set under the same lock as the final empty check, so a row queued
+    /// just before the task exits is never left for a task that never comes.
+    draining: Mutex<bool>,
+}
+
+impl ParkLanes {
+    fn lane(self: &Arc<Self>, path: &std::path::Path) -> Arc<ParkLane> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(lanes.entry(path.to_path_buf()).or_insert_with(|| {
+            let (sender, receiver) = tokio::sync::mpsc::channel(BALANCE_SPENT_QUEUE);
+            Arc::new(ParkLane {
+                sender,
+                receiver: Mutex::new(Some(receiver)),
+                draining: Mutex::new(false),
+            })
+        }))
+    }
+}
+
+impl ParkLane {
+    /// Queue the row and make sure one task drains the lane. Never blocks:
+    /// a full queue drops the row and says so on stderr, since the request
+    /// already has its answer and the next 402 for that leg records the
+    /// park again. Returns whether the row was queued.
+    fn submit(self: &Arc<Self>, path: &std::path::Path, row: ParkRow) -> bool {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(row)) = self.sender.try_send(row) {
+            eprintln!(
+                "llmux: leg state file {} has {BALANCE_SPENT_QUEUE} park rows waiting, row for {} dropped",
+                path.display(),
+                row.0
+            );
+            return false;
+        }
+        let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
+        if *draining {
+            return true;
+        }
+        let Some(receiver) = self
+            .receiver
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        else {
+            return true;
+        };
+        *draining = true;
+        let lane = Arc::clone(self);
+        tokio::task::spawn_blocking(move || lane.drain(path.to_path_buf(), receiver));
+        true
+    }
+
+    /// Write every queued row until the queue is empty, then let the lane
+    /// go idle. `draining` is held across the empty check and the hand-back
+    /// of the receiver: a `submit` in the meantime waits for that lock,
+    /// then sees the lane idle and starts its own task for its row.
+    fn drain(&self, path: std::path::PathBuf, mut receiver: tokio::sync::mpsc::Receiver<ParkRow>) {
+        let writer = BalanceSpentWriter {
+            path,
+            lanes: park_lanes(),
+        };
+        loop {
+            let Some((id, upstream_model, until)) = receiver.blocking_recv() else {
+                return;
+            };
+            writer.write(&id, &upstream_model, until);
+            let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
+            if receiver.is_empty() {
+                *self.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
+                *draining = false;
+                return;
+            }
+        }
+    }
+}
+
 /// Writes a spent-balance park row to one leg state file. Owned by a
 /// request's stream so the write needs no borrow of the executor.
 #[derive(Clone)]
 struct BalanceSpentWriter {
     path: std::path::PathBuf,
+    lanes: Arc<ParkLanes>,
 }
 
 impl BalanceSpentWriter {
-    /// Record the park without blocking the caller: the lock, the read
-    /// and the two fsyncs run on a blocking thread, so neither the routing
-    /// error path nor a committed stream's poll waits on the file. The
-    /// writer is cloned into that task; nothing is awaited here, so a
-    /// cancelled request does not cancel or stall the write, and a failure
-    /// is reported on stderr by the task itself.
+    /// Queue the park row for this leg state file. Never blocks and never
+    /// waits: the lock, the read and the two fsyncs run on the one blocking
+    /// task that drains the file's lane, so neither the routing error path
+    /// nor a committed stream's poll waits on the file, and a cancelled
+    /// request does not cancel or stall the write. A failure is reported
+    /// on stderr by that task.
     fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
-        let writer = self.clone();
-        let id = id.to_owned();
-        let upstream_model = upstream_model.to_owned();
-        tokio::task::spawn_blocking(move || writer.write(&id, &upstream_model, until));
+        self.lanes.lane(&self.path).submit(
+            &self.path,
+            (id.to_owned(), upstream_model.to_owned(), until),
+        );
     }
 
     /// The file work of [`record`](Self::record), on a blocking thread.
@@ -961,9 +1065,10 @@ impl Executor {
     /// The writer for a spent balance, owned by a stream that outlives the
     /// executor borrow; `None` when the build names no file.
     fn balance_spent_writer(&self) -> Option<BalanceSpentWriter> {
-        self.leg_state_path
-            .clone()
-            .map(|path| BalanceSpentWriter { path })
+        self.leg_state_path.clone().map(|path| BalanceSpentWriter {
+            path,
+            lanes: park_lanes(),
+        })
     }
 
     fn devin_upstream_missing(&self, dep: &Deployment) -> bool {
@@ -1698,7 +1803,16 @@ impl Executor {
                             .clone()
                             .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
                         self.balance_spent_writer(),
-                        (dep.id.clone(), dep.upstream_model.clone()),
+                        // The model of the attempt, not the configured one:
+                        // a catch-all deployment names `*`, the adapter
+                        // resolves it (the same value the request log records).
+                        (
+                            dep.id.clone(),
+                            trace
+                                .upstream_model
+                                .clone()
+                                .expect("attempt model before send"),
+                        ),
                         self.ledger_recheck,
                     )),
                     move |state| async move {
@@ -2515,7 +2629,13 @@ mod balance_spent_writer_tests {
 
     fn writer(dir: &tempfile::TempDir) -> (BalanceSpentWriter, std::path::PathBuf) {
         let path = dir.path().join("llmux-leg-state.toml");
-        (BalanceSpentWriter { path: path.clone() }, path)
+        (
+            BalanceSpentWriter {
+                path: path.clone(),
+                lanes: park_lanes(),
+            },
+            path,
+        )
     }
 
     /// Hold the writer lock of `path` from this thread, as a stuck writer
@@ -2580,6 +2700,74 @@ mod balance_spent_writer_tests {
                 .is_none(),
             "no row was written"
         );
+    }
+
+    /// The lane bounds the work per file: a burst of parks is written by
+    /// one task, and once `BALANCE_SPENT_QUEUE` rows wait, further rows are
+    /// dropped with a stderr line instead of piling up.
+    #[tokio::test]
+    async fn a_burst_of_parks_is_drained_by_one_task_and_bounded() {
+        use super::{park_lanes, BALANCE_SPENT_QUEUE};
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lanes = park_lanes();
+        let lane = lanes.lane(&path);
+        // Hold the lock so nothing can be written while the queue fills.
+        let _lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let rows = BALANCE_SPENT_QUEUE + 5;
+        let mut queued = 0;
+        for i in 0..rows {
+            let id = format!("leg-{i}");
+            if lane.submit(&path, (id, "model".into(), Some(until))) {
+                queued += 1;
+            }
+        }
+        assert_eq!(
+            queued, BALANCE_SPENT_QUEUE,
+            "rows past the bound are dropped, not queued"
+        );
+        // The drain task is running (it is waiting on the lock); exactly
+        // one lane exists for this file.
+        assert!(lane_is_draining(&lane));
+        drop(_lock);
+        // Every queued row lands, written one after the other.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(file) = LegStateFile::load(&path) {
+                if file.leg.len() == BALANCE_SPENT_QUEUE {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "not every queued row landed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The lane is idle again: the next row starts a new drain.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lane_is_draining(&lane) {
+            assert!(Instant::now() < deadline, "the lane never went idle");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        writer.record("late", "model", Some(until));
+        let file = wait_loaded(&path, "late").await;
+        assert!(file.leg("late").is_some());
+    }
+
+    fn lane_is_draining(lane: &super::ParkLane) -> bool {
+        *lane.draining.lock().unwrap()
+    }
+
+    async fn wait_loaded(path: &std::path::Path, id: &str) -> LegStateFile {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(file) = LegStateFile::load(path) {
+                if file.leg(id).is_some() {
+                    return file;
+                }
+            }
+            assert!(Instant::now() < deadline, "no row for {id}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
