@@ -3792,7 +3792,7 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
         })
         .await
         .expect("a capped free leg serves free-only traffic");
-    assert_eq!(response.deployment, "dep0");
+    assert_eq!(response.deployment.as_ref(), "dep0");
     assert_eq!(adapter.calls.lock().unwrap().len(), 1);
 }
 

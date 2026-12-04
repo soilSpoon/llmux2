@@ -1561,6 +1561,7 @@ mod tests {
                 price: None,
             }],
             park_at_percent: 90,
+            ..QuotaSpec::default()
         });
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         assert!(
@@ -1582,6 +1583,7 @@ mod tests {
                 price: None,
             }],
             park_at_percent: 100,
+            ..QuotaSpec::default()
         });
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &full));
         assert!(
@@ -1608,6 +1610,7 @@ mod tests {
                 price: Some(price),
             }],
             park_at_percent: 90,
+            ..QuotaSpec::default()
         });
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         // Admission charges every estimated token at the higher price ($2
@@ -1652,6 +1655,7 @@ mod tests {
                 price: None,
             }],
             park_at_percent: 90,
+            ..QuotaSpec::default()
         });
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         let _first = limits.admit(900).expect("the park level fits");
@@ -1741,6 +1745,7 @@ mod tests {
                 max,
                 span_secs,
                 anchor,
+                price: None,
             }],
             ..QuotaSpec::default()
         }
@@ -1885,6 +1890,7 @@ mod tests {
                 max: 100,
                 span_secs: 3_600,
                 anchor: SystemTime::now(),
+                price: None,
             }],
             ..QuotaSpec::default()
         };
