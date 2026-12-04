@@ -1,0 +1,269 @@
+//! Per-provider discovery adapters: one fixture per provider, the free set
+//! each provider's own signal yields, and `unknown` wherever the signal is
+//! missing or the response is not the shape the adapter knows.
+
+use llmux_import::discovery::{self, AdapterKind, CatalogVerdict, ProviderAdapter};
+use serde_json::{json, Value};
+
+const PROVIDERS: [&str; 11] = [
+    "openrouter",
+    "kilo",
+    "apinex",
+    "respan",
+    "orcarouter",
+    "iteracompute",
+    "cantrust",
+    "runcrate",
+    "numes",
+    "kenari",
+    "100milionseek",
+];
+
+fn catalog(provider: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/discovery/{provider}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+        .unwrap_or_else(|e| panic!("{path}: not JSON: {e}"))
+}
+
+fn adapter(provider: &str) -> discovery::ProviderAdapter {
+    discovery::provider_table()
+        .get(provider)
+        .cloned()
+        .unwrap_or_else(|| panic!("no adapter for {provider}"))
+}
+
+fn rows(provider: &str) -> Vec<discovery::CatalogRow> {
+    discovery::classify_catalog(&catalog(provider), &adapter(provider))
+}
+
+fn free_ids(provider: &str) -> Vec<String> {
+    rows(provider)
+        .into_iter()
+        .filter(|row| row.verdict == CatalogVerdict::Free)
+        .map(|row| row.id)
+        .collect()
+}
+
+fn id_list(ids: &[String]) -> Vec<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
+fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::CatalogRow {
+    rows.iter()
+        .find(|row| row.id == id)
+        .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
+}
+
+#[test]
+fn provider_table_covers_every_connected_provider() {
+    for provider in PROVIDERS {
+        adapter(provider);
+    }
+    // The quota multiplier discounts the free daily quota; it is not a
+    // per-model free signal, so metadata alone can never say `free`.
+    assert_eq!(adapter("100milionseek").kind, AdapterKind::NoSignal);
+}
+
+#[test]
+fn openrouter_free_ids_come_from_the_free_suffix_not_from_price() {
+    // `openrouter/free` is priced 0 but is not a `:free` model.
+    assert_eq!(
+        id_list(&free_ids("openrouter")),
+        ["google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"]
+    );
+}
+
+#[test]
+fn orcarouter_free_ids_require_the_free_suffix() {
+    // An embedding model and a zero-priced non-free row are not free chat.
+    assert_eq!(
+        id_list(&free_ids("orcarouter")),
+        [
+            "deepseek/deepseek-v4-flash-free",
+            "deepseek/deepseek-v4.1-flash-free",
+            "tencent/hy3-free"
+        ]
+    );
+}
+
+#[test]
+fn numes_uses_the_shared_openrouter_compatible_adapter() {
+    assert_eq!(id_list(&free_ids("numes")), ["ergo-1.0:free"]);
+}
+
+#[test]
+fn kilo_is_free_flag_yields_free_ids_and_keeps_expiry() {
+    assert_eq!(
+        id_list(&free_ids("kilo")),
+        [
+            "recursive/flint-v1.1:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "kilo-auto/free"
+        ]
+    );
+    let glm = row(&rows("kilo"), "z-ai/glm-4.5");
+    assert_eq!(glm.verdict, CatalogVerdict::Billed);
+    assert_eq!(glm.free_until.as_deref(), Some("2026-12-31"));
+}
+
+#[test]
+fn runcrate_free_tier_yields_free_ids_and_a_paused_allowance_does_not() {
+    assert_eq!(
+        id_list(&free_ids("runcrate")),
+        [
+            "zai-org/GLM-5.3",
+            "openai/gpt-oss-120b",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        ]
+    );
+    assert_eq!(
+        row(&rows("runcrate"), "zai-org/paused-example").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn respan_free_requires_both_costs_zero() {
+    assert_eq!(
+        id_list(&free_ids("respan")),
+        ["glm-4.7-flash", "gemma-4-31b-it", "span-01-free"]
+    );
+    // output_cost 0 with a positive input_cost is not free.
+    assert_eq!(
+        row(&rows("respan"), "gpt-6-luna-decisions").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn cantrust_tier_free_yields_text_free_ids_only() {
+    assert_eq!(
+        id_list(&free_ids("cantrust")),
+        ["deepseek/deepseek-v4.1-flash", "tencent/hy3"]
+    );
+}
+
+#[test]
+fn apinex_free_excludes_subscription_only_and_non_chat_rows() {
+    let free = free_ids("apinex");
+    assert_eq!(
+        id_list(&free),
+        [
+            "free/glm-5.3-flash",
+            "free/glm-5.3",
+            "free/deepseek-v4.1-flash",
+            "free/deepseek-v4-flash-0731",
+            "free/deepseek-v4-pro-0813",
+            "free/glm-5.3-flashx",
+            "free/gemini-4-hydrogen",
+            "free/qwen-3.8-max",
+            "free/minimax-m3.1-flash",
+            "free/gpt-6-luna",
+        ]
+    );
+    // `free/hy4-flash` is subscription-only (allowFree=false) and
+    // `free/drex-v2.0` is a Decision model that chat completions reject.
+    for not_free in ["free/hy4-flash", "free/drex-v2.0", "gemini-4-hydrogen"] {
+        assert!(!free.iter().any(|id| id == not_free), "{not_free} in {free:?}");
+    }
+}
+
+#[test]
+fn iteracompute_null_is_free_is_unknown_not_free() {
+    assert!(free_ids("iteracompute").is_empty());
+    assert_eq!(
+        row(&rows("iteracompute"), "minimax/MiniMax-H3-Max").verdict,
+        CatalogVerdict::Unknown
+    );
+}
+
+#[test]
+fn kenari_pricing_free_yields_free_ids() {
+    assert_eq!(
+        id_list(&free_ids("kenari")),
+        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
+    );
+}
+
+#[test]
+fn quota_multiplier_is_never_billed_and_never_free() {
+    let rows = rows("100milionseek");
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.verdict == CatalogVerdict::Unknown),
+        "got {rows:?}"
+    );
+}
+
+#[test]
+fn no_signal_provider_is_unknown_even_when_the_body_says_free() {
+    let no_signal = ProviderAdapter {
+        kind: AdapterKind::NoSignal,
+        ..adapter("100milionseek")
+    };
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "x", "isFree": true, "pricing": {"prompt": "0"}}]}),
+        &no_signal,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Unknown);
+}
+
+#[test]
+fn malformed_bodies_are_unknown_and_never_free() {
+    let bodies = [
+        json!({"data": "not-a-list"}),
+        json!({"models": [{"no_id": 1}]}),
+        json!({"data": [{"id": 7}]}),
+        json!({}),
+        json!([]),
+        json!({"data": [{"id": "a"}, {"id": "b", "free_tier": "true"}]}),
+    ];
+    for provider in PROVIDERS {
+        let adapter = adapter(provider);
+        for body in &bodies {
+            let rows = discovery::classify_catalog(body, &adapter);
+            assert!(
+                rows.iter()
+                    .all(|row| row.verdict == CatalogVerdict::Unknown),
+                "{provider}: {body} must be unknown, got {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_shape_log_line_names_provider_host_and_keys_but_not_the_body() {
+    let line = discovery::unknown_shape_note("kenari", "https://kenari.example/v1/models", &json!({
+        "unexpected": {"key": "value-that-must-not-appear"},
+        "second": 1
+    }));
+    assert!(line.contains("kenari"));
+    assert!(line.contains("kenari.example"));
+    assert!(line.contains("unexpected"));
+    assert!(line.contains("second"));
+    assert!(!line.contains("value-that-must-not-appear"));
+}
+
+#[test]
+fn unknown_shape_log_line_never_echoes_a_key_in_the_url() {
+    let line = discovery::unknown_shape_note(
+        "numes",
+        "https://api.numes.ai/api/v1/models?api_key=sk-secret-value",
+        &json!({"data": []}),
+    );
+    assert!(!line.contains("sk-secret-value"), "key leaked: {line}");
+}
+
+#[test]
+fn provider_error_lists_supported_providers() {
+    let error = discovery::unsupported_provider_error("packetrouter");
+    for provider in PROVIDERS {
+        assert!(error.contains(provider), "missing {provider} in: {error}");
+    }
+    assert!(error.contains("packetrouter"));
+}
