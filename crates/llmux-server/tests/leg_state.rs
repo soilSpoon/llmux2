@@ -407,6 +407,54 @@ async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_mod
 }
 
 #[tokio::test]
+async fn a_balance_402_row_with_upstream_model_raises_no_unknown_key_warning() {
+    env();
+    let (a, _calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    // A spent-balance 402 writes the park row, with `upstream_model` on it.
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let text = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
+    assert!(text.contains("upstream_model"), "{text}");
+
+    // A restart reads the file the way startup does: the row the gateway
+    // itself wrote is not reported as an unknown key.
+    let (_, startup_warnings) =
+        llmux_types::LegStateFile::read_strict(&state_path).expect("the file it wrote loads");
+    assert!(
+        startup_warnings.is_empty(),
+        "startup would warn: {startup_warnings:?}"
+    );
+
+    // A reload reads the same file and reports no unknown key either.
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let warnings = body["warnings"].as_array().expect("reload lists warnings");
+    assert!(
+        warnings.is_empty(),
+        "reload warned: {}",
+        serde_json::to_string(warnings).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn a_402_that_mentions_a_subscription_writes_no_balance_402_row() {
     env();
     let a = TestServer::start(Router::new().route(
