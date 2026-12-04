@@ -36,12 +36,13 @@ use llmux_config::{model_identity_conflict, snapshot_retarget};
 /// every `[[model_upgrades]]` pair the result cannot serve. Configuration
 /// validation rejects both; dropping them here lets the rest of the import
 /// through and tells the site which routes it lost.
-fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
-    let dropped = {
+fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
+    let (dropped, emptied) = {
         let Some(models) = config["models"].as_array_mut() else {
-            return;
+            return Vec::new();
         };
         let mut dropped = Vec::new();
+        let mut emptied = Vec::new();
         for model in models.iter_mut() {
             let name = string(model, "name").to_owned();
             let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut)
@@ -61,12 +62,30 @@ fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
                 ));
                 false
             });
+            if deployments.is_empty() {
+                emptied.push(name);
+            }
         }
-        dropped
+        (dropped, emptied)
     };
     if !dropped.is_empty() {
         warnings.extend(dropped);
     }
+    if !emptied.is_empty() {
+        warnings.push(format!(
+            "models left without a leg, not advertised: {}",
+            emptied.join(", ")
+        ));
+    }
+    drop_unserving_upgrades(config, warnings);
+    emptied
+}
+
+/// Leaves out an overlay `[[model_upgrades]]` pair whose request or supply
+/// model, or whose named supply leg, is not in the result, and says so. A
+/// pair whose models both exist stays, so configuration validation keeps
+/// rejecting a reverse or cross-family substitution.
+fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
     let names: HashSet<String> = array(config, "models")
         .iter()
         .map(|model| string(model, "name").to_owned())
@@ -2623,7 +2642,38 @@ pub fn import_with_options(
     {
         return Err(no_importable_models_error(&warnings));
     }
-    drop_unserving_parts(&mut config, &mut warnings);
+    let emptied = drop_unserving_parts(&mut config, &mut warnings);
+    if !emptied.is_empty() {
+        // A model without a leg fails validation; the same cleanup that
+        // handles user-approved drops removes it everywhere.
+        if let Some(models) = config["models"].as_array_mut() {
+            models.retain(|model| !emptied.contains(&string(model, "name").to_owned()));
+        }
+        for spelling in &emptied {
+            dead.insert(spelling.clone());
+        }
+        if let Some(models) = config["models"].as_array_mut() {
+            for model in models.iter_mut() {
+                if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
+                    aliases.retain(|alias| !dead.contains(alias.as_str().unwrap_or("")));
+                }
+                if model["name"].as_str() == Some("*") {
+                    if model.get("exclude").is_none() {
+                        if let Some(object) = model.as_object_mut() {
+                            object.insert("exclude".to_owned(), json!([]));
+                        }
+                    }
+                    if let Some(exclude) = model.get_mut("exclude").and_then(Value::as_array_mut) {
+                        for name in &emptied {
+                            if !exclude.iter().any(|e| e.as_str() == Some(name)) {
+                                exclude.push(json!(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     validation::validate(&config, &dir)?;
     if let Some(path) = options.canonical_map {
         write_canonical_map(path, &config, &dropped_suffixed, &dead)?;
