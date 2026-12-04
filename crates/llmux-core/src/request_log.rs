@@ -349,7 +349,7 @@ pub fn mask_secret_fragments(text: &str) -> String {
             Some(at) => scan + at,
             None => break,
         };
-        let Some((marker_len, token_start)) = MARKERS
+        let Some((_, token_start)) = MARKERS
             .iter()
             .find_map(|(marker, len)| lower[at..].starts_with(marker).then_some((*len, at + len)))
         else {
@@ -620,8 +620,8 @@ mod tests {
             status: http::StatusCode::UNAUTHORIZED,
             body: bytes::Bytes::from(body.clone()),
         };
-        let summary = UpstreamErrorSummary::from_error(&error);
-        assert_eq!(summary.status, Some(401));
+        let summary = UpstreamErrorSummary::from_error(&error).expect("a body-bearing error yields a summary");
+        assert_eq!(summary.status, 401);
         assert_eq!(summary.code.as_deref(), Some("invalid_api_key"));
         assert_eq!(summary.r#type.as_deref(), Some("invalid_request_error"));
         assert!(
