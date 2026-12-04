@@ -40,7 +40,7 @@ impl FeedSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedVersion {
     /// The value adapters send.
-    pub value: Arc<str>,
+    pub value: String,
     /// Where the value came from the last time it was read.
     pub source: String,
     /// Unix epoch milliseconds of the last successful read.
@@ -65,7 +65,7 @@ impl FileClientVersionTracker {
         let current = std::fs::read(&state_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TrackedVersion>(&bytes).ok())
-            .map(|tracked| tracked.value);
+            .map(|tracked| tracked.value.into());
         Self {
             header,
             state_path,
@@ -129,7 +129,7 @@ impl FileClientVersionTracker {
         let value = std::fs::read(&self.state_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TrackedVersion>(&bytes).ok())
-            .map(|tracked| tracked.value);
+            .map(|tracked| tracked.value.into());
         if let Some(value) = &value {
             *self.current.write().unwrap() = Some(value.clone());
         }
@@ -178,7 +178,7 @@ impl ClientVersionTracker for FileClientVersionTracker {
             serde_json::from_slice(&body).map_err(|_| TrackerError::Unavailable)?;
         let value = Self::parse_feed(&document, &self.feed)?;
         let tracked = TrackedVersion {
-            value: value.clone().into(),
+            value: value.clone(),
             source: url,
             observed_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -191,8 +191,9 @@ impl ClientVersionTracker for FileClientVersionTracker {
         let persisted = tokio::task::spawn_blocking(move || Self::persist(&path, &tracked)).await;
         match persisted {
             Ok(Ok(())) => {
-                *self.current.write().unwrap() = Some(tracked.value.clone());
-                Ok(Some(tracked.value))
+                let value: Arc<str> = tracked.value.clone().into();
+                *self.current.write().unwrap() = Some(value.clone());
+                Ok(Some(value))
             }
             _ => Err(TrackerError::Unavailable),
         }
@@ -279,7 +280,7 @@ mod tests {
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
         assert_eq!(tracker.current().as_deref(), Some("9"));
         let on_disk: TrackedVersion = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk.value.as_ref(), "9");
+        assert_eq!(on_disk.value, "9");
         assert_eq!(on_disk.source, format!("{}/feed", server.url()));
         assert!(on_disk.observed_at_ms > 0);
     }
