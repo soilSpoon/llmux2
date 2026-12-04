@@ -359,12 +359,18 @@ THEN `step` returns `StopGroups` from `Refresh` instead of `Build` or
 ### Requirement: Request-log error summaries are key-free
 
 The request log's summary of an upstream error body SHALL mask every secret
-value of the leg's credential. A header credential sent as
-`<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
+value of the credential the request was sent with. A header credential sent
+as `<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
 both the whole header value and the bare token treated as secrets, so an
 upstream that echoes the key without its scheme in a 400 or 500 body does
 not place it in the log in plain text. A body carrying no secret SHALL be
 summarised unchanged.
+
+The redaction SHALL use the credential material the gateway built the sent
+request with, kept with the attempt until its leg is recorded, and SHALL NOT
+re-read the credential source when the summary is written. A credential
+that expires or rotates between the send and the response must not change
+what is masked.
 
 #### Scenario: Bare key echoed without its scheme
 
@@ -372,3 +378,12 @@ WHEN a leg's credential is a preformatted `Bearer <key>` header and the
 upstream's error body contains only `<key>`
 THEN the logged `body_head` and `error.code`/`error.type` contain
 `<masked>` in its place and no copy of the key.
+
+#### Scenario: Credential rotates or expires after the send
+
+WHEN a request is sent with a credential and that credential then rotates
+to a new token or becomes unreadable before the upstream's error body is
+summarised
+THEN the logged `error_summary` masks the token that was sent, exactly as
+it would have at the moment of the send, and the same holds for the leg
+recorded when a rejected send is repaired and resent.

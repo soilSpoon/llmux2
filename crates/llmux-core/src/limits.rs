@@ -303,6 +303,29 @@ impl DeploymentLimits {
         Self::with_gate(spec, &[], None)
     }
 
+    /// A leg's limits with its own windows built as `Window::for_leg` does
+    /// for a free or a billed leg.
+    #[cfg(test)]
+    pub fn for_leg(spec: QuotaSpec, free: bool) -> Self {
+        Self::with_windows(Window::for_leg(spec.clone(), free).into(), spec.concurrent)
+    }
+
+    fn with_windows(windows: Box<[Arc<Window>]>, concurrent: Option<u32>) -> Self {
+        Self {
+            baseline: Instant::now(),
+            deployment_cooldown_until_ns: AtomicU64::new(0),
+            credential_cooldown_until_ns: AtomicU64::new(0),
+            admission: Mutex::new(0),
+            not_provisioned: AtomicBool::new(false),
+            concurrent,
+            inflight: AtomicU32::new(0),
+            gate: None,
+            windows,
+            strike_expires_ns: AtomicU64::new(0),
+            probe: AtomicBool::new(false),
+        }
+    }
+
     #[cfg(test)]
     pub fn with_shared(spec: QuotaSpec, shared: &[Arc<Window>]) -> Self {
         Self::with_gate(spec, shared, None)
@@ -312,22 +335,14 @@ impl DeploymentLimits {
     /// deployment; an owned subscription's `gate` caps its account-wide
     /// concurrency.
     pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
-        Self {
-            baseline: Instant::now(),
-            deployment_cooldown_until_ns: AtomicU64::new(0),
-            credential_cooldown_until_ns: AtomicU64::new(0),
-            admission: Mutex::new(0),
-            not_provisioned: AtomicBool::new(false),
-            concurrent: spec.concurrent,
-            inflight: AtomicU32::new(0),
-            gate,
-            windows: Window::for_quota(spec)
-                .into_iter()
-                .chain(shared.iter().cloned())
-                .collect(),
-            strike_expires_ns: AtomicU64::new(0),
-            probe: AtomicBool::new(false),
-        }
+        let concurrent = spec.concurrent;
+        let windows: Box<[_]> = Window::for_quota(spec)
+            .into_iter()
+            .chain(shared.iter().cloned())
+            .collect();
+        let mut limits = Self::with_windows(windows, concurrent);
+        limits.gate = gate;
+        limits
     }
 
     /// Cools down after a 429. Without a provider hint, each consecutive limit doubles the wait;
@@ -836,6 +851,15 @@ impl Window {
         Self::windows(spec, true)
     }
 
+    /// A single leg's own windows. On a free leg the fixed token windows are
+    /// ceilings: free supply is an allowance the provider cuts off, so a
+    /// request that needs more than the whole allowance never reaches the
+    /// upstream, even when the window is empty. A billed leg's token window
+    /// stays soft, so an undersized cap cannot idle a paid leg.
+    pub fn for_leg(spec: QuotaSpec, free: bool) -> Vec<Arc<Self>> {
+        Self::windows_for_leg(spec, false, free)
+    }
+
     /// An owned subscription's per-minute, per-hour and per-day request
     /// ceilings: hard, sliding, and shared by every leg on the account.
     pub fn for_subscription_guard(guard: &SubscriptionGuard) -> Vec<Arc<Self>> {
@@ -855,6 +879,13 @@ impl Window {
     }
 
     fn windows(spec: QuotaSpec, hard: bool) -> Vec<Arc<Self>> {
+        Self::windows_for_leg(spec, hard, false)
+    }
+
+    /// `free_token_ceiling` makes a fixed TOKEN window hard: a free leg's
+    /// token allowance is a cutoff the provider enforces, so a request larger
+    /// than the whole allowance is refused on an empty window as well.
+    fn windows_for_leg(spec: QuotaSpec, hard: bool, free_token_ceiling: bool) -> Vec<Arc<Self>> {
         // One park rule for every reader of the percentage, so a window of
         // one cent at 90 percent parks at one cent here too.
         let park_at = |max: u32| spec.park_at(max);
@@ -895,7 +926,9 @@ impl Window {
             // credential or on a single leg, a request that costs more
             // than the whole allowance is never admitted, not even to an
             // idle leg.
-            let hard = hard || matches!(unit, Unit::UsdCents(_));
+            let hard = hard
+                || matches!(unit, Unit::UsdCents(_))
+                || (free_token_ceiling && matches!(window.unit, FixedUnit::Tokens));
             // Spend windows are configured in cents and metered in
             // micro-cents.
             let scale = if matches!(unit, Unit::UsdCents(_)) {
@@ -2157,11 +2190,7 @@ mod tests {
             }],
             ..QuotaSpec::default()
         };
-        // Built as the executor builds a leg's own windows today.
-        let free = Arc::new(DeploymentLimits::with_shared(
-            spec.clone(),
-            &Window::for_quota(spec.clone()),
-        ));
+        let free = Arc::new(DeploymentLimits::for_leg(spec.clone(), true));
         assert!(
             free.admit(2_000).is_none(),
             "an oversized request is refused on an empty free window"
@@ -2169,10 +2198,7 @@ mod tests {
         assert!(free.admit(600).is_some());
         assert!(free.admit(600).is_none(), "600 + 600 exceeds the window");
         assert!(free.admit(400).is_some());
-        let billed = Arc::new(DeploymentLimits::with_shared(
-            spec.clone(),
-            &Window::for_quota(spec),
-        ));
+        let billed = Arc::new(DeploymentLimits::for_leg(spec, false));
         assert!(
             billed.admit(2_000).is_some(),
             "a billed leg's token window is still soft when idle"

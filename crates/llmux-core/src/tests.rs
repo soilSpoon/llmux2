@@ -136,7 +136,7 @@ impl ProviderAdapter for Adapter {
         &self,
         req: &GatewayRequest,
         _: &Deployment,
-        response: Response<Incoming>,
+        _: Response<Incoming>,
     ) -> Result<GatewayResponse, UpstreamError> {
         if let Some(hook) = self.on_parse.lock().unwrap().take() {
             hook();

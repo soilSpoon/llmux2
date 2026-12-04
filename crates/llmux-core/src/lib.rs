@@ -427,7 +427,9 @@ impl Executor {
         {
             Some((_, windows)) => windows.clone(),
             None => {
-                let windows = Window::for_quota(dep.quota.clone());
+                // A free leg's fixed token windows are ceilings; see
+                // `Window::for_leg`.
+                let windows = Window::for_leg(dep.quota.clone(), dep.billing == Billing::Free);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -1504,17 +1506,22 @@ impl Executor {
         })
     }
 
+    /// Builds the upstream request and returns it with the credential it
+    /// was built with. The caller keeps that material for the request log's
+    /// redaction: an error body is masked with the secrets that were sent,
+    /// not with whatever the credential source answers later.
     async fn build_request(
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-    ) -> Result<Request<Bytes>, BuildError> {
+    ) -> Result<(Request<Bytes>, AuthMaterial), BuildError> {
         let auth = binding
             .auth
             .as_ref()
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
-        binding.adapter.build_request(req, dep, &auth).await
+        let request = binding.adapter.build_request(req, dep, &auth).await?;
+        Ok((request, auth))
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1544,6 +1551,7 @@ impl Executor {
         binding: &Binding,
         upstream: Request<Bytes>,
         needed: u64,
+        sent_auth: &AuthMaterial,
         trace: &mut RouteTrace,
     ) -> Result<GatewayResponse, GatewayError> {
         trace.upstream_request_id = None;
@@ -1609,13 +1617,7 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
-                                    &request_log::auth_secrets(
-                                        &binding
-                                            .auth
-                                            .as_ref()
-                                            .and_then(|auth| auth.current().ok())
-                                            .unwrap_or(AuthMaterial::None),
-                                    ),
+                                    &request_log::auth_secrets(sent_auth),
                                 ),
                             });
                             upstream = Request::from_parts(parts, repaired);

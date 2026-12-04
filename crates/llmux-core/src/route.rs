@@ -154,6 +154,11 @@ struct Attempt<'a> {
     /// apart from a request the gateway could not build at all.
     built: Option<Result<Result<Request<Bytes>, BuildError>, tokio::time::error::Elapsed>>,
     attempt_request: Option<GatewayRequest>,
+    /// The credential the request was built with, i.e. the one sent. Kept
+    /// so the request log masks an error body with the secrets that were
+    /// actually on the wire, even if the credential expires or rotates
+    /// before the answer is summarised.
+    sent_auth: AuthMaterial,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
 }
@@ -461,6 +466,7 @@ impl Executor {
             permit: None,
             built: None,
             attempt_request: None,
+            sent_auth: AuthMaterial::None,
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
         };
@@ -634,13 +640,17 @@ impl Executor {
         }
         let request = attempt.attempt_request.as_ref().expect("attempt request");
         attempt.attempt_deadline = plan.deadline.min(Instant::now() + attempt.dep.timeout);
-        attempt.built = Some(
-            timeout_at(
-                attempt.attempt_deadline,
-                Self::build_request(request, attempt.dep, attempt.binding),
-            )
-            .await,
-        );
+        let built = timeout_at(
+            attempt.attempt_deadline,
+            Self::build_request(request, attempt.dep, attempt.binding),
+        )
+        .await;
+        // The credential the request was built with is the one on the wire;
+        // keep it for the log's redaction even when the build failed.
+        if let Ok(Ok((_, auth))) = &built {
+            attempt.sent_auth = auth.clone();
+        }
+        attempt.built = Some(built.map(|result| result.map(|(request, _)| request)));
         Ok(Event::Built(match &attempt.built {
             Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
             // No usable credential material: a request built on it can never
@@ -730,6 +740,7 @@ impl Executor {
                     attempt.binding,
                     upstream,
                     plan.needed,
+                    &attempt.sent_auth,
                     trace,
                 ),
             )
@@ -1012,7 +1023,7 @@ fn record_sent_attempt(
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
                 GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
                     error,
-                    &request_log::auth_secrets(&attempt_secrets(attempt)),
+                    &request_log::auth_secrets(attempt_secrets(attempt)),
                 ),
                 _ => None,
             }),
@@ -1020,16 +1031,12 @@ fn record_sent_attempt(
     }
 }
 
-/// The secret values of the attempt's credential, for redaction from the
-/// request log. A credential that cannot be read right now redacts nothing
-/// extra; the prefix markers still apply.
-fn attempt_secrets(attempt: &Attempt<'_>) -> AuthMaterial {
-    attempt
-        .binding
-        .auth
-        .as_ref()
-        .and_then(|source| source.current().ok())
-        .unwrap_or(AuthMaterial::None)
+/// The secret values of the credential the attempt was sent with, for
+/// redaction from the request log. It is the material the request was
+/// built with, never a fresh read: a credential that expired or rotated
+/// since the send must not let the sent token through unmasked.
+fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> &'a AuthMaterial {
+    &attempt.sent_auth
 }
 
 impl Executor {
