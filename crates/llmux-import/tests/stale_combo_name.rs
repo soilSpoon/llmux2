@@ -64,7 +64,7 @@ fn a_leg_named_for_another_model_is_dropped_not_kept() {
 
     let kept = leg_ids(&text, "gemini-3.8-flash");
     assert_eq!(
-        kept.iter().map(|leg| leg.id.as_str()).collect::<Vec<_>>(),
+        kept.iter().map(String::as_str).collect::<Vec<_>>(),
         ["gemini-3.8-flash-0"],
         "a leg that matches its model name is kept"
     );
