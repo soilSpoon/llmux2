@@ -601,11 +601,15 @@ impl Executor {
     ) -> Result<Self, InitError> {
         // Reading from `leg_state_path` refuses what the server refuses: a
         // malformed file is an error, never a silent "no park". A missing
-        // file is still no park.
+        // file is still no park. Unknown keys are tolerated; the server
+        // reads the file itself first and reports them, so this path has
+        // no one to report them to and drops them.
         let leg_state_file = match leg_state {
             Some(file) => file,
             None => match cfg.server.leg_state_path.as_deref() {
-                Some(path) => LegStateFile::read_strict(path).map_err(InitError::LegState)?,
+                Some(path) => LegStateFile::read_strict(path)
+                    .map(|(file, _)| file)
+                    .map_err(InitError::LegState)?,
                 None => LegStateFile::default(),
             },
         };
