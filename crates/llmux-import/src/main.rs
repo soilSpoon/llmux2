@@ -1,5 +1,5 @@
 use llmux_import::verify_free::{rfc3339, FreeStatus};
-use std::{env, fs, path::PathBuf, time::SystemTime};
+use std::{env, fs, path::PathBuf};
 
 fn run() -> Result<(), String> {
     let mut input = None;
