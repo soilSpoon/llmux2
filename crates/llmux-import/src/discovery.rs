@@ -461,19 +461,21 @@ pub fn free_until_from_metadata(entry: &Value) -> Option<FreeUntil> {
             })
     });
     direct.or_else(|| {
-        entry.get("pricing").and_then(|pricing| {
-            FREE_UNTIL_FIELDS.iter().find_map(|field| {
-                pricing
-                    .get(field)
-                    .and_then(parse_provider_date)
-                    .map(|free_until| FreeUntil {
-                        free_until,
-                        source: match *field {
-                            "expiration_date" => "pricing.expiration_date",
-                            "retires_on" => "pricing.retires_on",
-                            _ => "pricing.promo_ends_at",
-                        },
-                    })
+        entry
+            .get("pricing")
+            .and_then(|pricing| {
+                FREE_UNTIL_FIELDS.iter().find_map(|field| {
+                    pricing
+                        .get(field)
+                        .and_then(parse_provider_date)
+                        .map(|free_until| FreeUntil {
+                            free_until,
+                            source: match *field {
+                                "expiration_date" => "pricing.expiration_date",
+                                "retires_on" => "pricing.retires_on",
+                                _ => "pricing.promo_ends_at",
+                            },
+                        })
                 })
             })
     })

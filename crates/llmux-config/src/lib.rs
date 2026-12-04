@@ -874,12 +874,11 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
-                let (free_until, free_until_source) =
-                    free_until_pair(
-                        &id,
-                        &deployment.free_until,
-                        deployment.free_until_source.clone(),
-                    )?;
+                let (free_until, free_until_source) = free_until_pair(
+                    &id,
+                    deployment.free_until,
+                    deployment.free_until_source.clone(),
+                )?;
                 inventory_deployments.push(DeploymentInventory {
                     id,
                     credential,
@@ -1597,8 +1596,11 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
-                let (free_until, free_until_source) =
-                    free_until_pair(&id, &dep.free_until, dep.free_until_source.clone())?;
+                let (free_until, free_until_source) = free_until_pair(
+                    &id,
+                    dep.free_until.clone(),
+                    dep.free_until_source.clone(),
+                )?;
                 if dep.priority_boost.is_some() && priority_boost_until.is_none() {
                     return Err(invalid(&format!(
                         "deployment {id} priority_boost requires priority_boost_until"
@@ -2148,10 +2150,9 @@ fn free_until_pair(
     source: Option<String>,
 ) -> Result<(Option<SystemTime>, Option<Arc<str>>), ConfigError> {
     match (stamp, source) {
-        (Some(stamp), Some(source)) if !source.trim().is_empty() => Ok((
-            Some(free_until(deployment, stamp)?),
-            Some(source.into()),
-        )),
+        (Some(stamp), Some(source)) if !source.trim().is_empty() => {
+            Ok((Some(free_until(deployment, stamp)?), Some(source.into())))
+        }
         (Some(_), Some(_)) => Err(invalid(&format!(
             "deployment {deployment} free_until_source must be nonempty"
         ))),
