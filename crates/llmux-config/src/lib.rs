@@ -2444,7 +2444,11 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
         !dep.credential.is_empty() && ultra_included_model(&dep.base_url, &dep.upstream_model)
     };
     let mut declared_free: HashMap<&str, &Deployment> = HashMap::new();
-    for dep in deployments.iter().filter(included).filter(|dep| dep.billing == Billing::Free) {
+    for dep in deployments
+        .iter()
+        .filter(included)
+        .filter(|dep| dep.billing == Billing::Free)
+    {
         declared_free.entry(dep.credential.as_ref()).or_insert(dep);
     }
     for dep in deployments
