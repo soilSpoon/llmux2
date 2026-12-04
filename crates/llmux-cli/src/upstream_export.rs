@@ -195,6 +195,8 @@ struct QuotaWindowOut {
     scope: String,
     scope_id: String,
     anchor: Option<String>,
+    /// Cents per million input and output tokens, for a `usd_cents` window.
+    price: Option<PriceOut>,
     reset_at: Option<String>,
     used_units: Option<u64>,
     remaining_units: Option<u64>,
@@ -1147,6 +1149,14 @@ struct WindowKey {
     scope: String,
     scope_id: String,
     anchor: Option<SystemTime>,
+    price: Option<PriceOut>,
+}
+
+/// USD per million tokens, as a plain number, for a `usd_cents` window.
+#[derive(Clone, Copy, serde::Serialize)]
+struct PriceOut {
+    input: u32,
+    output: u32,
 }
 
 fn effective_windows(
@@ -1225,6 +1235,7 @@ fn push_spec_windows(
                 scope: scope.to_string(),
                 scope_id: scope_id.clone(),
                 anchor: None,
+                price: None,
             }));
         }
     }
@@ -1233,6 +1244,7 @@ fn push_spec_windows(
             unit: match fixed.unit {
                 FixedUnit::Requests => "requests",
                 FixedUnit::Tokens => "tokens",
+                FixedUnit::UsdCents => "usd_cents",
             },
             max: u64::from(fixed.max),
             span_secs: u64::from(fixed.span_secs),
@@ -1240,6 +1252,10 @@ fn push_spec_windows(
             scope: scope.to_string(),
             scope_id: scope_id.clone(),
             anchor: Some(fixed.anchor),
+            price: fixed.price.map(|price| PriceOut {
+                input: price.input,
+                output: price.output,
+            }),
         }));
     }
 }
@@ -1253,6 +1269,7 @@ fn window_out(key: WindowKey) -> QuotaWindowOut {
         scope: key.scope,
         scope_id: key.scope_id,
         anchor: key.anchor.map(format_time),
+        price: key.price,
         reset_at: None,
         used_units: None,
         remaining_units: None,
