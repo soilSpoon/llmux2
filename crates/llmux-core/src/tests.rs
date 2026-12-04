@@ -4444,7 +4444,10 @@ async fn closed_until_read_park_is_replaced_only_by_a_successful_read() {
         )
         .is_some());
     // ... and only a successful read opens them.
-    assert_eq!(executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH), 2);
+    assert_eq!(
+        executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH),
+        2
+    );
     assert_eq!(executor.budget_parked_until("dep2", now), None);
     assert_eq!(executor.budget_parked_until("dep0", now), None);
 
@@ -4452,7 +4455,10 @@ async fn closed_until_read_park_is_replaced_only_by_a_successful_read() {
     // legs, outlives a read that would open them sooner.
     let later = SystemTime::now() + Duration::from_secs(600);
     executor.park_budget_guard(&budget_guard("other", &["dep0"]), later);
-    assert_eq!(executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH), 0);
+    assert_eq!(
+        executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH),
+        0
+    );
     assert_eq!(executor.budget_parked_until("dep0", now), Some(later));
 }
 

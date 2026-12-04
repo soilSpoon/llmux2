@@ -146,7 +146,9 @@ pub(crate) async fn tick(
         // it says: open (above the reserve) or parked until the reset.
         let parked_deployments = match &verdict {
             Verdict::AllowanceWithin { .. } => {
-                active.executor.release_budget_guard(guard, SystemTime::UNIX_EPOCH);
+                active
+                    .executor
+                    .release_budget_guard(guard, SystemTime::UNIX_EPOCH);
                 0
             }
             // A park until the reset replaces the closed state on every
