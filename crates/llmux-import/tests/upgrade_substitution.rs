@@ -110,8 +110,11 @@ fn blocks(text: &str) -> Vec<String> {
                 blocks.push(block);
             }
         } else if let Some(block) = current.as_mut() {
-            block.push_str(line.trim());
-            block.push('\n');
+            let line = line.trim();
+            if !line.is_empty() {
+                block.push_str(line);
+                block.push('\n');
+            }
         }
     }
     blocks.extend(current);
