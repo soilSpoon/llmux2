@@ -284,6 +284,9 @@ pub struct DeploymentInventory {
     pub free_until: Option<SystemTime>,
     pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
+    /// A fallback leg serves only when no regular leg can; it is hidden
+    /// supply for a plain lookup.
+    pub fallback: bool,
 }
 
 impl ConfigInventory {
@@ -975,6 +978,7 @@ impl RawConfig {
                     free_until,
                     free_until_source,
                     billing: deployment.billing,
+                    fallback: deployment.fallback,
                 });
             }
             inventory_models.push(ModelInventory {

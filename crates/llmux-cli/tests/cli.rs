@@ -7,6 +7,7 @@ use axum::{
 };
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -1573,7 +1574,8 @@ billing = "billed"
     assert_eq!(ok["status"], "SERVING_200");
     let err = row("err-leg");
     assert_eq!(err["24h_200_count"], 0);
-    assert_eq!(err["last_error_class"], "auth");
+    // The leg's detail narrows its class.
+    assert_eq!(err["last_error_class"], "invalid_auth");
     assert_eq!(err["status"], "ZERO_200_ERR");
     let morph = row("morph-leg");
     assert_eq!(morph["billing_mode"], "billed");
@@ -1585,6 +1587,132 @@ billing = "billed"
     // A billed leg with zero 200s is not free supply, so it must not be
     // reported as a free-only contradiction.
     assert_eq!(morph["status"], "ZERO_200_ERR");
-    // A Morph free-named leg marked billed is a contradiction.
-    let _ = body["billed_contradictions"];
+}
+
+/// One config with a free leg whose credential expires at a known instant,
+/// and a request log with two deployments whose errors arrive out of config
+/// order.
+fn doctor_expiry_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let config = dir.join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[credentials]]
+id = "exp-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_EXP"
+
+[[models]]
+name = "exp-model"
+
+[[models.deployments]]
+id = "exp-leg"
+credential = "exp-cred"
+base_url = "https://example.com/v1"
+upstream_model = "exp-upstream"
+billing = "free"
+expires_at = "2027-01-10T00:00:00Z"
+
+[[models]]
+name = "pair-model"
+
+[[models.deployments]]
+id = "pair-a"
+credential = "exp-cred"
+base_url = "https://example.com/v1"
+upstream_model = "pair-upstream"
+billing = "billed"
+
+[[models.deployments]]
+id = "pair-b"
+credential = "exp-cred"
+base_url = "https://example.com/v1"
+upstream_model = "pair-upstream"
+billing = "billed"
+"#,
+    )
+    .unwrap();
+    let base = 1_800_000_000_000u64; // 2027-01-15T08:00:00Z
+    let log = dir.join("requests.jsonl");
+    std::fs::write(
+        &log,
+        format!(
+            concat!(
+                "{{\"ts_ms\":{newer},\"request_id\":\"p1\",\"model\":\"pair-model\",\"legs\":[{{\"deployment\":\"pair-a\",\"outcome\":\"server\",\"status\":500}}],\"outcome\":\"error\"}}\n",
+                "{{\"ts_ms\":{older},\"request_id\":\"p2\",\"model\":\"pair-model\",\"legs\":[{{\"deployment\":\"pair-b\",\"outcome\":\"auth\",\"status\":401}}],\"outcome\":\"error\"}}\n"
+            ),
+            newer = base - 1_000,
+            older = base - 60_000
+        ),
+    )
+    .unwrap();
+    (config, log)
+}
+
+#[test]
+fn doctor_evaluates_expiry_and_newest_error_at_the_requested_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, log) = doctor_expiry_fixture(dir.path());
+    let out = run(&[
+        "doctor",
+        "--config",
+        config.to_str().unwrap(),
+        "--request-log",
+        log.to_str().unwrap(),
+        "--now",
+        "2027-01-15T08:00:00Z",
+    ]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let rows = body["rows"].as_array().unwrap();
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| {
+                row["deployments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == id)
+            })
+            .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
+    };
+    // 2027-01-10 is before the requested now: the leg is hidden supply.
+    let exp = row("exp-leg");
+    assert_eq!(exp["free_only_eligible"], false, "{exp}");
+    assert_eq!(exp["status"], "ZERO_200_BLOCKED_BILLED", "{exp}");
+    // The newer error wins regardless of config order.
+    assert_eq!(row("pair-a")["last_error_class"], "server");
+
+    // The same config before the expiry is eligible.
+    let out = run(&[
+        "doctor",
+        "--config",
+        config.to_str().unwrap(),
+        "--request-log",
+        log.to_str().unwrap(),
+        "--now",
+        "2027-01-05T08:00:00Z",
+    ]);
+    let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let rows = body["rows"].as_array().unwrap();
+    let exp = rows
+        .iter()
+        .find(|row| {
+            row["deployments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "exp-leg")
+        })
+        .unwrap();
+    assert_eq!(exp["free_only_eligible"], true, "{exp}");
+    assert_eq!(exp["status"], "ZERO_200_IDLE", "{exp}");
 }

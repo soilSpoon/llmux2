@@ -25,7 +25,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::PathBuf,
-    time::SystemTime,
+    time::UNIX_EPOCH,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -71,7 +71,7 @@ pub fn run(options: &DoctorOptions) -> Result<Report, String> {
         Some(path) => read_traffic(&path, &window)?,
         None => Traffic::default(),
     };
-    Ok(build_report(&inventory, &traffic))
+    Ok(build_report(&inventory, &traffic, now))
 }
 
 #[derive(Debug, Serialize)]
@@ -128,7 +128,14 @@ struct Traffic {
     // deployment id -> counts
     served: HashMap<String, u64>,
     errored: HashMap<String, u64>,
-    last_error: HashMap<String, String>,
+    // Each deployment's newest error in the window with the record's time,
+    // so a row reports the newest error across its deployments.
+    last_error: HashMap<String, LastError>,
+}
+
+struct LastError {
+    class: String,
+    ts_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -177,19 +184,22 @@ fn read_traffic(path: &PathBuf, window: &Window) -> Result<Traffic, String> {
             }
             *traffic.errored.entry(deployment.clone()).or_default() += 1;
             // `outcome` is the error class the runtime assigned; the detail
-            // only narrows it (invalid_auth under auth, client_version under
-            // not_provisioned) and replaces a generic class such as `error`.
-            let class = match error_detail {
-                Some(detail) if outcome == "error" => detail,
-                _ => outcome,
-            };
-            traffic.last_error.insert(deployment, class);
+            // narrows it (invalid_auth under auth, client_version under
+            // not_provisioned) wherever one is present.
+            let class = error_detail.unwrap_or(outcome);
+            traffic.last_error.insert(
+                deployment,
+                LastError {
+                    class,
+                    ts_ms: record.ts_ms,
+                },
+            );
         }
     }
     Ok(traffic)
 }
 
-fn build_report(inventory: &ConfigInventory, traffic: &Traffic) -> Report {
+fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateTime) -> Report {
     let mut groups: BTreeMap<(String, String, &'static str, String), Vec<&DeploymentInventory>> =
         BTreeMap::new();
     for model in &inventory.models {
@@ -223,20 +233,28 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic) -> Report {
                     .iter()
                     .map(|id| traffic.errored.get(id).copied().unwrap_or_default())
                     .sum();
+                // The newest error across the row's deployments, by log time.
                 let last_error_class = ids
                     .iter()
-                    .rev()
-                    .find_map(|id| traffic.last_error.get(id).cloned());
+                    .filter_map(|id| traffic.last_error.get(id))
+                    .max_by_key(|error| error.ts_ms)
+                    .map(|error| error.class.clone());
                 // A free marker only reaches free-only traffic from a regular
-                // leg whose credential is enabled and unexpired.
+                // leg whose credential is enabled and unexpired at the
+                // report's reference time.
+                let reference = now.unix_timestamp_nanos();
                 let free_only_eligible = deployments.iter().any(|dep| {
                     dep.billing == Billing::Free
+                        && !dep.fallback
                         && dep.upstream_model.as_ref() != "*"
                         && inventory
                             .credentials
                             .get(dep.credential.as_deref().unwrap_or_default())
                             .is_none_or(|credential| !credential.disabled)
-                        && dep.expires_at.is_none_or(|end| end > SystemTime::now())
+                        && dep.expires_at.is_none_or(|end| {
+                            end.duration_since(UNIX_EPOCH)
+                                .map_or(false, |age| i128::from(age.as_nanos()) > reference)
+                        })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);
                 let status = if count_200_24h > 0 {
