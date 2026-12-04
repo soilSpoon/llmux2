@@ -1068,8 +1068,8 @@ pub async fn scan_catalog(
     url: &str,
     key: Option<&str>,
     known: &[String],
-    /// `Some(answers)` when the operator gave a leg state file (possibly
-    /// holding no balance park); `None` when no file was given.
+    // `Some(answers)` when the operator gave a leg state file (possibly
+    // holding no balance park); `None` when no file was given.
     balance_402: Option<&[Balance402Answer]>,
 ) -> Result<Vec<ScanRow>, String> {
     if key.is_none() && !adapter.public {
