@@ -2100,7 +2100,7 @@ mod tests {
     /// standing in for the state file a feed-backed tracker re-reads.
     struct StaticTracker {
         header: &'static str,
-        value: Mutex<Option<Arc<str>>>,
+        value: std::sync::Mutex<Option<Arc<str>>>,
     }
 
     #[async_trait]
