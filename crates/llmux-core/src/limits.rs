@@ -1742,24 +1742,18 @@ mod tests {
             ..QuotaSpec::default()
         });
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
-        // 200 tokens at the higher price ($2 per million) is 0.04 cents:
-        // nothing to whole-cent accounting, a 25th of the cent here.
-        for i in 0..25 {
-            let permit = limits.admit_with_reason(200).unwrap_or_else(|denial| {
-                panic!(
-                    "request {i} of 25 fits the one-cent allowance, got {denial:?}; \
-                         window max {} park_at {} used {}",
-                    window[0].max,
-                    window[0].park_at,
-                    window[0].lock_for_admission(Instant::now()).total()
-                )
-            });
-            drop(permit);
+        // Admission charges the higher of the two prices: 200 tokens at
+        // 1,000 cents a million is 0.2 cents, nothing to whole-cent
+        // accounting and a fifth of the cent here.
+        for _ in 0..5 {
+            limits
+                .admit(200)
+                .expect("a sub-cent request fits the one-cent allowance");
         }
         assert_eq!(
             limits.admit_with_reason(200).err(),
             Some(AdmissionDenial::FixedTokens),
-            "25 sub-cent requests add up to the cent"
+            "5 sub-cent requests add up to the cent"
         );
     }
 
