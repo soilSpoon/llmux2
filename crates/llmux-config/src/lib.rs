@@ -1670,7 +1670,9 @@ impl RawConfig {
                     .base_url
                     .as_deref()
                     .is_some_and(|base_url| free_marked(base_url, &dep.upstream_model));
-                if dep.billing == Billing::Billed && free_marked {
+                // A free-marked upstream model is free for everyone, so a
+                // plan marker on it would hide the cheaper classification.
+                if matches!(dep.billing, Billing::Billed | Billing::Included) && free_marked {
                     return Err(invalid(&format!(
                         "deployment {id} upstream_model '{}' is a free-marked upstream model; register it with billing = \"free\" or drop the marker",
                         dep.upstream_model
@@ -2988,7 +2990,18 @@ billing = "billed"
         )
         .unwrap();
         assert_eq!(free.deployments[0].billing, Billing::Free);
-        for invalid in ["billing = \"paid\"", "billing = \"none\""] {
+        let included = RuntimeConfig::parse(
+            &base.replace("upstream_model =", "billing = \"included\"\nupstream_model ="),
+        )
+        .unwrap();
+        assert_eq!(included.deployments[0].billing, Billing::Included);
+        // Included capacity is still the operator's account: it keeps the
+        // credential and expiry rules a billed leg follows.
+        assert_eq!(
+            included.deployments[0].credential,
+            parsed.deployments[0].credential
+        );
+        for invalid in ["billing = \"paid\"", "billing = \"none\"", "billing = \"metered\""] {
             assert!(RuntimeConfig::parse(
                 &base.replace("upstream_model =", &format!("{invalid}\nupstream_model ="))
             )

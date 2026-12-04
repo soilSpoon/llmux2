@@ -264,6 +264,28 @@ alias, Morph's machine-readable catalog identifies it as `moonshotai/Kimi-K3`
 rather than `moonshotai/Kimi-K3.1-Pro`; exact whitelisting SHALL prefer the
 canonical `morph-kimik31` id over that ambiguous alias.
 
+### Requirement: Included capacity is open to free-only paths
+
+A deployment SHALL carry one of three billing classes. `free` is no-cost for
+everyone. `included` is flat-rate capacity already paid for — a plan, a
+subscription, or a benefit allowance — where one more request adds no cost
+while the plan's own limits and expiry still apply. `billed` is metered
+spend and keeps every rule it had under `x-llmux-free-only`. A free-only
+request SHALL use free and included legs and never a billed one; it SHALL NOT
+need a per-key opt-in for included legs. An included leg SHALL still follow
+credential expiry, budget guards, and quota parking exactly as a billed leg
+does, and after the plan parks it the request SHALL move on to its next
+candidate as after any other quota park.
+
+#### Scenario: Morph Ultra included models
+
+WHEN the importer runs with the Morph Ultra opt-in on a keyed official Morph
+connection
+THEN it marks the legs for `morph-kimik31`, `morph-dsv41flash`, and
+`morph-dsv41flash-1017` `billing = "included"`, keeps the metered
+`morph-dsv41flash-abliterated` leg `billing = "billed"`, and orders the
+included legs with the free ones ahead of billed legs.
+
 ### Requirement: Account guard for owned subscriptions
 
 Every credential that an `owned_subscription` deployment uses SHALL have a
