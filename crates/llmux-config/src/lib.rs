@@ -396,6 +396,23 @@ impl RuntimeConfig {
     /// counting when the request's key opted into them. Keeps an owned-only
     /// model reachable for an opted-in free-only key while an unoffered name
     /// stays unknown instead of a retryable 429.
+    /// Whether a free leg states the allowance free-only traffic relies on:
+    /// a token or priced spend cap on the leg, its credential, or its shared
+    /// group, and no expiry already passed.
+    pub fn free_allowance_stated(&self, dep: &Deployment, now: SystemTime) -> bool {
+        llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+            && (llmux_types::quota_states_an_allowance(&dep.quota)
+                || self
+                    .credential_quotas
+                    .get(dep.credential.as_ref())
+                    .is_some_and(llmux_types::quota_states_an_allowance)
+                || dep
+                    .shared_quota
+                    .as_ref()
+                    .and_then(|group| self.shared_quotas.get(group))
+                    .is_some_and(llmux_types::quota_states_an_allowance))
+    }
+
     pub fn has_structural_offered_leg(
         &self,
         name: &str,
@@ -422,6 +439,7 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+                    && (dep.billing != Billing::Free || self.free_allowance_stated(dep, now)) (fix(route): count credential and shared allowances in free-leg eligibility)
             })
         })
     }

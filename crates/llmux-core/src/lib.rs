@@ -908,6 +908,29 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
+    /// Whether a free leg's allowance is stated well enough to advertise it
+    /// to free-only traffic: a token or priced spend cap counted on the leg,
+    /// its credential, or its shared group, and no expiry already passed.
+    pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
+        let idx = index(idx);
+        let dep = &self.cfg.deployments[idx];
+        dep.billing == Billing::Free && self.free_allowance_stated_for(dep, now)
+    }
+
+    fn free_allowance_stated_for(&self, dep: &Deployment, now: SystemTime) -> bool {
+        llmux_types::quota_states_an_allowance(&dep.quota)
+            || self
+                .cfg
+                .credential_quotas
+                .get(dep.credential.as_ref())
+                .is_some_and(llmux_types::quota_states_an_allowance)
+            || dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.cfg.shared_quotas.get(group))
+                .is_some_and(llmux_types::quota_states_an_allowance)
+    }
+
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
     /// format gates routing applies before `Send`. The probe is read-only: it
     /// charges no quota, reserves no credit, and takes no concurrency permit.

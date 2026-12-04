@@ -109,12 +109,18 @@ pub fn free_allowance_known(
     expires_at: Option<SystemTime>,
     now: SystemTime,
 ) -> bool {
-    expires_at.is_none_or(|end| now < end)
-        && quota.fixed.iter().any(|window| match window.unit {
-            FixedUnit::Requests => false,
-            FixedUnit::Tokens => true,
-            FixedUnit::UsdCents => window.price.is_some(),
-        })
+    expires_at.is_none_or(|end| now < end) && quota_states_an_allowance(quota)
+}
+
+/// Whether a quota states an allowance a free-only request can rely on: a
+/// token cap or a priced spend cap, counted on the leg, its credential or
+/// its shared group.
+pub fn quota_states_an_allowance(quota: &QuotaSpec) -> bool {
+    quota.fixed.iter().any(|window| match window.unit {
+        FixedUnit::Requests => false,
+        FixedUnit::Tokens => true,
+        FixedUnit::UsdCents => window.price.is_some(),
+    })
 }
 
 fn parse_rfc3339<'de, D>(deserializer: D) -> Result<SystemTime, D::Error>

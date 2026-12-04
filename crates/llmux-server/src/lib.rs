@@ -693,6 +693,8 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
                 && dep.billing.eligible(true, owned_subscription)
+                && (dep.billing != Billing::Free
+                    || active.executor.free_allowance_known(idx, SystemTime::now()))
                 && active.executor.deployment_available(
                     idx,
                     InboundFormat::OpenAiChat,
