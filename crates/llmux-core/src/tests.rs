@@ -319,6 +319,7 @@ async fn fixture_full(
             end_user_from_body: false,
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
+            leg_state_path: None,
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -1654,6 +1655,7 @@ async fn fixture_shared_group(
             end_user_from_body: false,
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
+            leg_state_path: None,
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -4642,6 +4644,373 @@ async fn retry_hint_keeps_both_the_observed_budget_wait_and_the_park_clamp() {
         panic!("expected exhaustion with a retry hint")
     };
     assert!(wait > Duration::from_secs(3590), "{wait:?}");
+}
+
+fn leg_state_cfg() -> llmux_types::LegStateFile {
+    let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    llmux_types::LegStateFile {
+        leg: vec![
+            llmux_types::LegRow::parked("dep0", ParkReason::Gone, None, observed),
+            llmux_types::LegRow::candidate("dep1", ParkReason::CorrectionToFree, observed),
+            llmux_types::LegRow {
+                id: "dep2".into(),
+                state: LegState::Active,
+                reason: None,
+                parked_until: None,
+                free_until: None,
+                free_until_source: None,
+                observed_at: observed,
+            },
+        ],
+        ledger: Vec::new(),
+    }
+}
+
+async fn fixture_with_leg_state(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full(leg_state, credential_disabled, [None; 3]).await
+}
+
+/// The same fixture with the three legs' config `expires_at` set to `expiry`.
+async fn fixture_with_leg_state_full(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    expiry: [Option<SystemTime>; 3],
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        expiry,
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.credential_disabled = credential_disabled
+        .iter()
+        .map(|id| Arc::from(*id))
+        .collect();
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+        (
+            Arc::from("first"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+            }) as Arc<dyn CredentialSource>,
+        ),
+        (
+            Arc::from("second"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+            }),
+        ),
+    ]);
+    let executor =
+        Executor::with_leg_state(cfg, &registry, &credentials, None, None, Some(leg_state))
+            .unwrap();
+    (executor, adapter, server)
+}
+
+#[tokio::test]
+async fn leg_state_file_parks_a_leg_until_recovery_and_revives_it() {
+    let (executor, _adapter, _server) = fixture_with_leg_state(leg_state_cfg(), &[]).await;
+    // A parked leg is not selected: the request lands on an unparked leg
+    // (dep1 or dep2).
+    let routed = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the parked leg is never selected"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The candidate is not a park; the executor keeps its file row so G2-d
+    // can assert it. A candidate leg is a config leg that discovery has not
+    // adopted: it stays eligible exactly as the config says.
+    assert_eq!(
+        executor.leg_state_file.leg("dep1").unwrap().state,
+        LegState::Candidate
+    );
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    // until = None is a far-future park, so `deployment_available` and
+    // `budget_parked_until` agree with selection.
+    let now = SystemTime::now();
+    let until = executor.budget_parked_until("dep0", now).expect("parked");
+    assert!(
+        until > now + Duration::from_secs(9 * 365 * 86_400),
+        "until = None parks until a recovery signal, not for a timed span"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // Recovery clears the park on the same slot.
+    assert!(executor.recover_deployment("dep0"));
+    assert_eq!(executor.budget_parked_until("dep0", now), None);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(
+        !executor.recover_deployment("dep0"),
+        "nothing left to clear"
+    );
+    assert!(!executor.recover_deployment("unknown"));
+    // After recovery the leg is eligible again and wins on priority.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+}
+
+#[tokio::test]
+async fn park_deployment_shares_the_instant_with_the_budget_guard() {
+    let (executor, _adapter, _server) = fixture_with_leg_state(Default::default(), &[]).await;
+    let until = SystemTime::now() + Duration::from_secs(3600);
+    assert!(executor.park_deployment("dep1", ParkReason::Quota90, Some(until)));
+    // Same slot, same instant: budget_parked_until reports what the caller set.
+    assert_eq!(
+        executor.budget_parked_until("dep1", SystemTime::now()),
+        Some(until)
+    );
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    // A later park never shortens a longer one already in place.
+    let later = until + Duration::from_secs(3600);
+    executor.park_deployment("dep1", ParkReason::Manual, Some(later));
+    assert_eq!(
+        executor.budget_parked_until("dep1", SystemTime::now()),
+        Some(later)
+    );
+    let sooner = SystemTime::now() + Duration::from_secs(1);
+    executor.park_deployment("dep1", ParkReason::Manual, Some(sooner));
+    assert_eq!(
+        executor.budget_parked_until("dep1", SystemTime::now()),
+        Some(later),
+        "a shorter park never cuts a longer one"
+    );
+    assert!(!executor.park_deployment("unknown", ParkReason::Gone, None));
+    // until = None parks until the recovery signal (far future), and the
+    // real fact lives in the reason, which stays in the file.
+    assert!(executor.park_deployment("dep2", ParkReason::Gone, None));
+    let now = SystemTime::now();
+    let until = executor.budget_parked_until("dep2", now).expect("parked");
+    assert!(until > now + Duration::from_secs(9 * 365 * 86_400));
+}
+
+#[tokio::test]
+async fn recovering_a_config_disabled_leg_keeps_it_disabled() {
+    let (executor, _adapter, _server) =
+        fixture_with_leg_state(Default::default(), &["second"]).await;
+    // dep2 rides on "second", which the config disables; dep0/dep1 on "first".
+    assert!(executor.park_deployment("dep2", ParkReason::Manual, None));
+    assert!(executor.leg_state("dep2") == Some(LegState::Parked));
+    // Recovery clears the park slot, but config `disabled = true` is not a
+    // park and is never touched: the call reports that nothing revived, the
+    // leg stays closed for routing, and the state file can never enable
+    // what the config disables.
+    assert!(
+        !executor.recover_deployment("dep2"),
+        "a config-disabled leg is not revived"
+    );
+    assert_eq!(
+        executor.budget_parked_until("dep2", SystemTime::now()),
+        None
+    );
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "config still wins"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        routed.deployment.as_ref(),
+        "dep2",
+        "a config-disabled leg never serves"
+    );
+    assert!(executor.credential_disabled("second") == Some(true));
+}
+
+#[tokio::test]
+async fn leg_state_file_park_times_out_on_its_own_like_the_budget_guard() {
+    let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let until = SystemTime::now() + Duration::from_secs(1);
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Quota90,
+            Some(until),
+            observed,
+        )],
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(
+        executor.budget_parked_until("dep0", SystemTime::now()),
+        Some(until)
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        executor.budget_parked_until("dep0", SystemTime::now()),
+        None,
+        "a timed park lapses by itself once the wall clock passes it"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+#[tokio::test]
+async fn leg_state_file_candidates_are_not_parks() {
+    let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::candidate(
+            "dep0",
+            ParkReason::CorrectionToFree,
+            observed,
+        )],
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    // A candidate row is not a park: the leg is still eligible, the file
+    // only records that discovery saw it. Adoption is a reviewed decision
+    // made elsewhere (G2-d), never made by loading the file.
+    assert_eq!(
+        executor.budget_parked_until("dep0", SystemTime::now()),
+        None
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+/// A config and registry for building an executor from `leg_state_path`
+/// through `with_leg_state(.., None)`, the way `Executor::new` does.
+async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Executor, InitError> {
+    let (mut executor, adapter, _credential, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.server.leg_state_path = Some(path);
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter);
+    let credential = || {
+        Arc::new(Credential {
+            refreshes: AtomicUsize::new(0),
+            fail: false,
+            stale: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+        }) as Arc<dyn CredentialSource>
+    };
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+        (Arc::from("first"), credential()),
+        (Arc::from("second"), credential()),
+    ]);
+    Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
+}
+
+#[tokio::test]
+async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    // A typo in a key: the server refuses this file; the constructor that
+    // reads `leg_state_path` itself must refuse it too, instead of
+    // starting with every parked leg serving.
+    std::fs::write(
+        &path,
+        "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\nparked_untill = 2036-01-01T00:00:00Z\n",
+    )
+    .unwrap();
+    // `Executor` is not `Debug`, so the error is matched by hand rather
+    // than with `expect_err`.
+    let err = match executor_from_leg_state_path(path.clone()).await {
+        Err(err) => err,
+        Ok(_) => panic!("a malformed leg state file must not load as no park"),
+    };
+    assert!(
+        matches!(err, InitError::LegState(_)),
+        "an unknown key is a leg state error, got {err:?}"
+    );
+    assert!(err.to_string().contains("parked_untill"), "{err}");
+
+    // A missing file is still no park: nothing to read, nothing to refuse.
+    let missing = dir.path().join("absent.toml");
+    let executor = executor_from_leg_state_path(missing).await.unwrap();
+    assert_eq!(
+        executor.budget_parked_until("dep0", SystemTime::now()),
+        None
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+
+    // A well-formed park is honoured on the same path.
+    std::fs::write(
+        &path,
+        "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = 2026-12-04T00:00:00Z\n",
+    )
+    .unwrap();
+    let executor = executor_from_leg_state_path(path).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn a_candidate_marker_never_parks_in_any_build() {
+    let (executor, _adapter, _server) = fixture_with_leg_state(Default::default(), &[]).await;
+    // A candidate marker is not a park reason: the call refuses in every
+    // build, not only where `debug_assert` is active, and the slot stays
+    // clear so the leg keeps serving exactly as the config says.
+    for reason in [
+        ParkReason::CorrectionToFree,
+        ParkReason::OutOfSubstitutionRange,
+    ] {
+        assert!(
+            !executor.park_deployment("dep0", reason, None),
+            "{reason:?} must not park a leg"
+        );
+    }
+    assert_eq!(
+        executor.budget_parked_until("dep0", SystemTime::now()),
+        None
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+}
+
+#[tokio::test]
+async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
+    let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow {
+            id: "dep0".into(),
+            state: LegState::Active,
+            reason: None,
+            parked_until: None,
+            free_until: None,
+            free_until_source: None,
+            observed_at: observed,
+        }],
+        ledger: Vec::new(),
+    };
+    // dep0 expired by config and the file says "active"; dep1 has not.
+    let (executor, _adapter, _server) =
+        fixture_with_leg_state_full(file, &[], [Some(SystemTime::UNIX_EPOCH), None, None]).await;
+    // `leg_state`, `deployment_available` and selection agree: an expired
+    // leg is not Active, whatever the state file says about it.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_ne!(routed.deployment.as_ref(), "dep0");
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
 }
 
 #[tokio::test]

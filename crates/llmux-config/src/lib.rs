@@ -72,6 +72,9 @@ pub struct ServerConfig {
     pub remote_images: RemoteImages,
     /// Decoded byte cap for inline `data:` and Anthropic base64 images. `None` is unlimited.
     pub max_image_bytes: Option<u64>,
+    /// Where the runtime leg state file lives. `None` means
+    /// `llmux-leg-state.toml` next to the active config file.
+    pub leg_state_path: Option<PathBuf>,
 }
 
 /// Whether chat requests may carry an http(s) image URL.
@@ -516,6 +519,7 @@ struct RawServer {
     end_user_from_body: Option<bool>,
     remote_images: RemoteImages,
     max_image_bytes: Option<u64>,
+    leg_state_path: Option<PathBuf>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
 }
@@ -548,6 +552,7 @@ impl Default for RawServer {
             end_user_from_body: None,
             remote_images: RemoteImages::Allow,
             max_image_bytes: None,
+            leg_state_path: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
         }
@@ -1895,6 +1900,7 @@ impl RawConfig {
                 max_request_bytes,
                 request_body_memory_bytes,
                 request_body_spool_dir: server.request_body_spool_dir,
+                leg_state_path: server.leg_state_path,
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),

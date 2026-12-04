@@ -1,6 +1,6 @@
 //! Operator management surface: one core behind `/admin`, reused by CLI and MCP.
 
-use crate::{authorized, build, Active, AppState};
+use crate::{authorized, build, leg_state_path, Active, AppState};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -9,6 +9,7 @@ use axum::{
     Json, Router,
 };
 use http::{header, HeaderMap};
+use llmux_types::LegStateFile;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -191,7 +192,22 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     };
     let devin = llmux_providers::DevinAcpConfig::from_env();
     state.catalog.set_config(devin.clone());
-    match build(config, devin, state.catalog.live(), &state.credit_ledgers).await {
+    // The leg state file is re-read with the config, so a park, a recovery
+    // or a candidate written by discovery changes routing on this reload.
+    // A malformed file rejects the reload like a malformed config does: a
+    // typo must never silently un-park a leg.
+    let state_path = leg_state_path(&config, Some(path));
+    let leg_state = match LegStateFile::read_strict(&state_path) {
+        Ok(file) => file,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":format!("Reload rejected: leg state file: {err}"),"type":"invalid_request_error","param":null,"code":"invalid_leg_state"}})),
+            )
+                .into_response()
+        }
+    };
+    match build(config, devin, state.catalog.live(), &state.credit_ledgers, leg_state).await {
         Ok((config, executor, guard_auth)) => {
             state
                 .spool
