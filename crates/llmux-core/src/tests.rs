@@ -5733,6 +5733,12 @@ async fn request_log_names_every_candidate_skip_reason() {
     let path = dir.path().join("requests.jsonl");
     let (executor, adapter, _, _server) = fixture_full(
         Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
         Some(path.clone()),
         [
             None,
@@ -5931,6 +5937,11 @@ async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::ClientVersion],
         true,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
         None,
         [None; 3],
         [None; 3],
