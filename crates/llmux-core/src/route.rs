@@ -156,6 +156,9 @@ struct Attempt<'a> {
     attempt_request: Option<GatewayRequest>,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
+    /// When this leg's free offer ends, config or leg state row (see
+    /// `Executor::leg_expiry`); an expired leg never retries.
+    expiry: Option<SystemTime>,
 }
 
 /// Why a candidate ended. `Next` lets the route move on; the other two
@@ -454,6 +457,7 @@ impl Executor {
             attempt_request: None,
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
+            expiry: self.leg_expiry(dep),
         };
         loop {
             event = match state.machine.step(event) {
@@ -917,9 +921,7 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             Outcome::Refreshable {
                 can_refresh: attempt.binding.auth.is_some()
                     && *refreshable
-                    && self
-                        .leg_expiry(attempt.dep)
-                        .is_none_or(|end| SystemTime::now() < end),
+                    && attempt.expiry.is_none_or(|end| SystemTime::now() < end),
             }
         }
         Err(GatewayError::Client(UpstreamError::RateLimited { .. })) => Outcome::Limited {

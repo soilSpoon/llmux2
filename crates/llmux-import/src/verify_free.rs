@@ -14,8 +14,8 @@ use http::{Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::RuntimeConfig;
 use llmux_types::{
-    effective_expiry, is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx,
-    HttpClient, LedgerView, LegFact,
+    is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx, HttpClient,
+    LedgerView, LegFact,
 };
 use serde::Serialize;
 use serde_json::Value;
