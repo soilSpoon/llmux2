@@ -195,28 +195,36 @@ impl Ledger {
     }
 
     /// Re-seed the 90% park after a restart, for a ledger whose `used` is
-    /// past the line. The park lasts until the reset that ends the window
-    /// `used` belongs to — only when the file says when that window started
-    /// and that reset is still ahead. Any other window may already be over:
-    /// the first tick starts a new window and releases the park with the
-    /// usage, so the park is bounded by one re-check interval instead of a
-    /// whole day.
+    /// past the line, for one of three durations.
+    ///
+    /// - The file says when the window started (`window_start`) and the
+    ///   reset that ends it is still ahead: until that reset.
+    /// - `window_start` is present and that reset has passed: the window is
+    ///   over, so the park lasts one re-check interval and the first tick
+    ///   releases it with the usage it zeroes.
+    /// - No `window_start` (the usual hand-written row): the window is taken
+    ///   as still open, the side that keeps the cap. A ledger with a reset
+    ///   parks until the next reset; one without parks for one re-check
+    ///   interval.
     pub fn reseed_park(&self, now: SystemTime) {
-        let until = self
-            .window_start_known
-            .then(|| {
-                let started = SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(
-                        *self
-                            .window_start
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner()),
-                    );
-                self.reset.next_reset(started)
-            })
-            .flatten()
-            .filter(|reset| *reset > now)
-            .or_else(|| now.checked_add(self.recheck));
+        let reset = self.reset.next_reset(if self.window_start_known {
+            SystemTime::UNIX_EPOCH
+                + Duration::from_secs(
+                    *self
+                        .window_start
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()),
+                )
+        } else {
+            now
+        });
+        let until = match (self.window_start_known, reset) {
+            // A window that is known to be over cannot be waited for.
+            (true, Some(reset)) if reset > now => Some(reset),
+            (true, _) => now.checked_add(self.recheck),
+            // A window that may still be open: hold the cap until the reset.
+            (false, reset) => reset.or_else(|| now.checked_add(self.recheck)),
+        };
         self.park_all(ParkReason::Quota90, until);
     }
 
