@@ -364,7 +364,7 @@ fn a_source_step_reviewed_free_marker_does_not_make_a_billed_leg_free() {
         let dep = config
             .deployments
             .iter()
-            .find(|dep| dep.base_url.to_string() == "https://paid.example/v1")
+            .find(|dep| dep.base_url == "https://paid.example/v1")
             .expect("the source step's leg is imported");
         assert_eq!(
             dep.billing,
