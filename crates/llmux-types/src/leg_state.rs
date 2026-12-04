@@ -103,7 +103,6 @@ pub enum LedgerReset {
 /// A free limit attached to one leg or credential. G6 (the free-limit
 /// ledger) fills the behaviour; this PR fixes the shape.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct FreeQuotaLedger {
     pub cap: u64,
     pub unit: LedgerUnit,
@@ -199,7 +198,6 @@ impl ParkReason {
 
 /// One `[[leg]]` row.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct LegRow {
     pub id: String,
     pub state: LegState,
@@ -259,7 +257,6 @@ impl LegRow {
 
 /// The whole file.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct LegStateFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leg: Vec<LegRow>,
@@ -269,7 +266,6 @@ pub struct LegStateFile {
 
 /// One `[[ledger]]` row: a free limit G6/F4 enforce.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct LedgerRow {
     /// Deployment or credential id the limit belongs to.
     pub id: String,
@@ -285,36 +281,61 @@ pub struct LedgerRow {
 }
 
 impl LegStateFile {
-    /// Parse the file; unknown keys are an error so a typo cannot silently
-    /// un-park a leg.
-    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+    /// Parse the file and report its unknown keys. An unknown key is
+    /// ignored and named in one warning per row (`[[leg]]` and `[[ledger]]`
+    /// rows by id, a top-level key by file), so a file a newer or older
+    /// version wrote still loads and every known key keeps its value. A
+    /// syntax error, or a known key with a value that does not parse, is
+    /// still an error: a malformed file must never load as "no park".
+    pub fn parse(text: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        // Two reads of one text. The typed read is the one that decides what
+        // a known key means and refuses a value that does not parse; it goes
+        // through the string deserializer so a TOML datetime stays a
+        // datetime (a `toml::Value` hands a flattened row its datetimes as
+        // strings). The untyped read only lists the keys this version does
+        // not know.
+        let file: Self = toml::from_str(text)?;
+        let warnings = match toml::from_str::<toml::Value>(text)? {
+            toml::Value::Table(table) => unknown_keys(&table),
+            _ => Vec::new(),
+        };
+        Ok((file, warnings))
     }
 
     /// Read the file at `path`. A missing file is an empty state (no park,
     /// no ledger); any other read or parse error is returned so the caller
-    /// decides whether to refuse the load.
+    /// decides whether to refuse the load. The second item names the
+    /// unknown keys the file carried, one line per row (see [`Self::parse`]).
     ///
     /// Callers that build an executor want [`Self::read_strict`] instead:
     /// it names the file in the error and its `String` error cannot be
     /// dropped by `.ok()` without the result being `Option`, which is how
     /// a malformed file once became a silent "no park".
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        Self::load_with_warnings(path).map(|(file, _)| file)
+    }
+
+    /// [`Self::load`] with the unknown-key warnings kept for the caller.
+    pub fn load_with_warnings(path: &std::path::Path) -> std::io::Result<(Self, Vec<String>)> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text)
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Self::default(), Vec::new()))
+            }
             Err(err) => Err(err),
         }
     }
 
-    /// Parse and read a file, rejecting unknown keys. An unreadable or
-    /// malformed file is an error rather than a silent "no park": a typo
-    /// must not un-park a leg.
-    pub fn read_strict(path: &std::path::Path) -> Result<Self, String> {
+    /// Parse and read a file. An unreadable or malformed file is an error
+    /// rather than a silent "no park". Unknown keys are tolerated and
+    /// returned as warnings, one per row, for the caller to report.
+    pub fn read_strict(path: &std::path::Path) -> Result<(Self, Vec<String>), String> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|err| format!("{}: {err}", path.display())),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Self::default(), Vec::new()))
+            }
             Err(err) => Err(format!("{}: {err}", path.display())),
         }
     }
@@ -534,6 +555,68 @@ pub struct LedgerView {
     pub active_past_threshold: Vec<String>,
 }
 
+/// The keys of a `[[leg]]` row this version reads.
+const LEG_ROW_KEYS: &[&str] = &[
+    "id",
+    "state",
+    "reason",
+    "parked_until",
+    "free_until",
+    "free_until_source",
+    "observed_at",
+];
+/// The keys of a `[[ledger]]` row this version reads.
+const LEDGER_ROW_KEYS: &[&str] = &[
+    "id",
+    "cap",
+    "unit",
+    "reset",
+    "free_until",
+    "used",
+    "window_start",
+];
+/// The top-level keys of the file this version reads.
+const FILE_KEYS: &[&str] = &["leg", "ledger"];
+
+/// One warning per row that carries keys this version does not read. Keys
+/// are named in alphabetical order (a `toml::Table` is a map, not the
+/// file's order), so the warning text is stable. A row is named by its id;
+/// the file itself by nothing.
+fn unknown_keys(table: &toml::Table) -> Vec<String> {
+    fn extra(known: &[&str], row: &toml::Table) -> Vec<String> {
+        row.keys()
+            .filter(|key| !known.contains(&key.as_str()))
+            .cloned()
+            .collect()
+    }
+    let mut warnings = Vec::new();
+    for key in extra(FILE_KEYS, table) {
+        warnings.push(format!(
+            "leg state file: unknown top-level key {key} (ignored)"
+        ));
+    }
+    for (kind, known) in [("leg", LEG_ROW_KEYS), ("ledger", LEDGER_ROW_KEYS)] {
+        let Some(rows) = table.get(kind).and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for row in rows.iter().filter_map(toml::Value::as_table) {
+            let keys = extra(known, row);
+            if keys.is_empty() {
+                continue;
+            }
+            let id = row.get("id").and_then(toml::Value::as_str).unwrap_or("?");
+            let (plural, keys) = match keys.as_slice() {
+                [one] => ("key", one.clone()),
+                _ => ("keys", keys.join(", ")),
+            };
+            warnings.push(format!(
+                "leg state file: [[{kind}]] row \"{id}\" has unknown {plural} {keys} (ignored)"
+            ));
+        }
+    }
+    warnings
+}
+
 impl FreeQuotaLedger {
     /// The share of the cap `used` is, in whole percent; 0 for a cap of 0.
     pub fn percent(&self, used: u64) -> u64 {
@@ -716,16 +799,18 @@ mod tests {
         assert!(text.contains("state = \"candidate\""));
         assert!(text.contains("reason = \"correction_to_free\""));
         assert!(text.contains("unit = \"tokens\""));
-        assert_eq!(LegStateFile::parse(&text).unwrap(), file);
+        assert_eq!(LegStateFile::parse(&text).unwrap().0, file);
         assert_eq!(file.leg("morph-kimi").unwrap().parked_until, Some(until));
         assert_eq!(file.leg("kilo-beam").unwrap().parked_until, None);
         assert!(file.leg("unknown").is_none());
     }
 
     #[test]
-    fn unknown_keys_are_rejected_so_a_typo_cannot_unpark() {
-        // "parked_untill" is a typo: the file must fail to load, not load
-        // with the row read as a timed park or an active leg.
+    fn unknown_keys_are_tolerated_with_one_warning_per_row() {
+        // A typo in a key ("parked_untill") no longer refuses the file: a
+        // newer writer may add a key this binary does not know, and the
+        // file also holds operator rows that cannot be deleted. The known
+        // keys keep their value and meaning; the row warns once.
         let typo = r#"
 [[leg]]
 id = "kilo-beam"
@@ -734,8 +819,17 @@ reason = "gone"
 parked_untill = 2026-12-11T00:00:00Z
 observed_at = 2026-12-04T00:00:00Z
 "#;
-        let err = LegStateFile::parse(typo).unwrap_err();
-        assert!(format!("{err}").contains("parked_untill"), "{err}");
+        let (file, warnings) = LegStateFile::parse(typo).unwrap();
+        assert_eq!(
+            warnings,
+            [r#"leg state file: [[leg]] row "kilo-beam" has unknown key parked_untill (ignored)"#]
+        );
+        let row = file.leg("kilo-beam").unwrap();
+        // The row is the park it says it is: a timed park is not invented
+        // from the typo key.
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Gone));
+        assert_eq!(row.parked_until, None);
 
         let bad_state = r#"
 [[leg]]
@@ -745,7 +839,8 @@ observed_at = 2026-12-04T00:00:00Z
 "#;
         assert!(LegStateFile::parse(bad_state).is_err());
 
-        let bad_ledger = r#"
+        // A ledger row with an extra key parses and keeps its known fields.
+        let ledger = r#"
 [[ledger]]
 id = "x"
 cap = 1
@@ -754,12 +849,142 @@ reset = "daily_utc"
 used = 0
 capx = 2
 "#;
-        assert!(LegStateFile::parse(bad_ledger).is_err());
+        let (file, warnings) = LegStateFile::parse(ledger).unwrap();
+        assert_eq!(
+            warnings,
+            [r#"leg state file: [[ledger]] row "x" has unknown key capx (ignored)"#]
+        );
+        assert_eq!(file.ledger.len(), 1);
+        assert_eq!(file.ledger[0].id, "x");
+        assert_eq!(file.ledger[0].ledger.cap, 1);
+        assert_eq!(file.ledger[0].used, 0);
+
+        // A top-level unknown key parses and warns once, naming the file.
+        let top_level = r#"
+future_table = "something"
+[[leg]]
+id = "kilo-beam"
+state = "active"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let (file, warnings) = LegStateFile::parse(top_level).unwrap();
+        assert_eq!(
+            warnings,
+            ["leg state file: unknown top-level key future_table (ignored)"]
+        );
+        assert_eq!(file.leg("kilo-beam").unwrap().state, LegState::Active);
+
+        // Two unknown keys on one row give one warning naming both.
+        let two = r#"
+[[leg]]
+id = "kilo-beam"
+state = "active"
+upstream_model = "kilo-beam-v2"
+extra = 1
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let (_, warnings) = LegStateFile::parse(two).unwrap();
+        assert_eq!(
+            warnings,
+            [
+                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys extra, upstream_model (ignored)"#
+            ]
+        );
+
+        // No unknown key: no warning.
+        let clean = parked_file();
+        let (_, warnings) = LegStateFile::parse(&clean.to_toml()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_known_key_lists_match_the_row_fields() {
+        // Enforced, not documented: a field added to a row without its key
+        // here would make a real key warn as unknown. Each row is written
+        // with every optional field set and read back with no warning.
+        let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let mut leg = LegRow::parked("kilo-beam", ParkReason::Quota90, Some(observed), observed);
+        leg.free_until = Some(observed);
+        leg.free_until_source = Some("expiration_date".into());
+        let ledger = LedgerRow {
+            id: "kilo-beam".into(),
+            ledger: FreeQuotaLedger {
+                cap: 1,
+                unit: LedgerUnit::Tokens,
+                reset: LedgerReset::DailyUtc,
+                free_until: Some(observed),
+            },
+            used: 0,
+            window_start: Some(1),
+        };
+        let file = LegStateFile {
+            leg: vec![leg],
+            ledger: vec![ledger],
+        };
+        let (_, warnings) = LegStateFile::parse(&file.to_toml()).unwrap();
+        assert!(
+            warnings.is_empty(),
+            "a known key reported unknown: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_free_quota_ledger_with_an_extra_key_parses() {
+        let text = r#"
+cap = 5
+unit = "requests"
+reset = "daily_utc"
+spent_at = 2026-12-04T00:00:00Z
+"#;
+        let ledger: FreeQuotaLedger = toml::from_str(text).unwrap();
+        assert_eq!(ledger.cap, 5);
+        assert_eq!(ledger.unit, LedgerUnit::Requests);
+        assert_eq!(ledger.free_until, None);
+    }
+
+    #[test]
+    fn a_syntax_error_or_a_bad_value_for_a_known_key_is_still_refused() {
+        // Malformed TOML: refused exactly as before.
+        let syntax = "[[leg]\nid = \"kilo-beam\"\n";
+        assert!(LegStateFile::parse(syntax).is_err());
+
+        // A wrong value for a known key: refused. Only unknown keys changed.
+        let bad_value = r#"
+[[leg]]
+id = "kilo-beam"
+state = "parked"
+parked_until = "not-a-date"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = LegStateFile::parse(bad_value).unwrap_err();
+        assert!(format!("{err}").contains("parked_until"), "{err}");
+
+        let bad_state = r#"
+[[leg]]
+id = "kilo-beam"
+state = "park"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = LegStateFile::parse(bad_state).unwrap_err();
+        assert!(format!("{err}").contains("state"), "{err}");
+    }
+
+    fn parked_file() -> LegStateFile {
+        let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        LegStateFile {
+            leg: vec![LegRow::parked(
+                "kilo-beam",
+                ParkReason::Gone,
+                None,
+                observed,
+            )],
+            ledger: Vec::new(),
+        }
     }
 
     #[test]
     fn an_empty_or_missing_file_is_no_park() {
-        assert_eq!(LegStateFile::parse("").unwrap(), LegStateFile::default());
+        assert_eq!(LegStateFile::parse("").unwrap().0, LegStateFile::default());
     }
 
     #[test]
@@ -781,7 +1006,7 @@ capx = 2
                 window_start: None,
             }],
         };
-        assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap(), file);
+        assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap().0, file);
     }
 
     #[test]

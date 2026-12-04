@@ -5472,12 +5472,12 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
 async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
-    // A typo in a key: the server refuses this file; the constructor that
+    // Malformed TOML: the server refuses this file; the constructor that
     // reads `leg_state_path` itself must refuse it too, instead of
     // starting with every parked leg serving.
     std::fs::write(
         &path,
-        "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\nparked_untill = 2036-01-01T00:00:00Z\n",
+        "[[leg]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\n",
     )
     .unwrap();
     // `Executor` is not `Debug`, so the error is matched by hand rather
@@ -5488,9 +5488,20 @@ async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
     };
     assert!(
         matches!(err, InitError::LegState(_)),
-        "an unknown key is a leg state error, got {err:?}"
+        "malformed TOML is a leg state error, got {err:?}"
     );
-    assert!(err.to_string().contains("parked_untill"), "{err}");
+    assert!(err.to_string().contains("leg-state.toml"), "{err}");
+
+    // A file an older or newer version wrote: an unknown key is tolerated
+    // and the park in the same row still applies.
+    std::fs::write(
+        &path,
+        "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\nparked_untill = 2036-01-01T00:00:00Z\nobserved_at = 2026-12-04T00:00:00Z\n",
+    )
+    .unwrap();
+    let executor = executor_from_leg_state_path(path.clone()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
 
     // A missing file is still no park: nothing to read, nothing to refuse.
     let missing = dir.path().join("absent.toml");

@@ -659,6 +659,76 @@ async fn cooling_free_leg_leaves_and_returns_to_the_free_catalog() {
     assert_eq!(upstream_state.seen.lock().unwrap().len(), 2);
 }
 
+/// A free-marked leg whose provider answers 402 with a balance code: the
+/// provider still advertises the model as free, but this account cannot use
+/// it without paying. Body and code are the CanTrust `tencent/hy3` answer
+/// quoted in the 2026-12-05 work order.
+struct Balance402Upstream {
+    seen: Mutex<Vec<Value>>,
+}
+
+async fn balance_402_upstream(
+    State(state): State<Arc<Balance402Upstream>>,
+    Json(body): Json<Value>,
+) -> Response {
+    state.seen.lock().unwrap().push(body);
+    let message = "need 921.87, have 0";
+    (
+        StatusCode::PAYMENT_REQUIRED,
+        Json(json!({
+            "error": {"code": "insufficient_balance", "message": message}
+        })),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn free_marked_leg_answered_402_insufficient_balance_leaves_the_free_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream_state = Arc::new(Balance402Upstream {
+        seen: Mutex::new(Vec::new()),
+    });
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(balance_402_upstream))
+            .with_state(upstream_state.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_cooldown_config(&remote.url(), dir.path())).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    // Before any answer the leg is free and usable, so the free-only key
+    // is offered the model.
+    assert_eq!(listed(&gateway, "ci-key").await, ["cooling-free"]);
+    assert_eq!(listed(&gateway, "owner-key").await, ["cooling-free"]);
+
+    // The provider's 402: the leg is free-marked, but it is not usable for
+    // free. The chat gets the gateway's own "nothing free is left" answer.
+    let (status, body) = chat(&gateway, "ci-key", "cooling-free").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(upstream_state.seen.lock().unwrap().len(), 1);
+
+    // A model whose only free leg answered 402 has no free path left, so it
+    // is not advertised to a free-only key. The owner key still sees it:
+    // the model exists; only its free path is closed.
+    let empty: Vec<String> = Vec::new();
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        empty,
+        "a free-marked leg that answered 402 insufficient_balance still counted for the free catalog"
+    );
+    assert_eq!(listed(&gateway, "owner-key").await, ["cooling-free"]);
+}
+
 struct DelayState {
     entered: Notify,
     release: Notify,

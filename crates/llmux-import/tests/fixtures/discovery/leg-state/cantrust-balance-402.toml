@@ -1,0 +1,10 @@
+# Shape of the runtime leg state file (llmux-leg-state.toml, #292) for a
+# free-marked CanTrust leg parked as balance_402 after a 402
+# insufficient_balance answer. No code writes such a row yet. Invented rows;
+# no production file was read or copied.
+[[leg]]
+id = "tencent/hy3"
+state = "parked"
+reason = "balance_402"
+parked_until = 2026-12-12T00:00:00Z
+observed_at = 2026-12-05T00:00:00Z
