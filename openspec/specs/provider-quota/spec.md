@@ -502,8 +502,8 @@ THEN the next completed request parks its legs, whether that request used
 A 402 from an OpenAI-compatible upstream whose code, type or message says
 the balance is spent SHALL be classified as `BalanceSpent` and count as
 quota exhaustion for routing and logging. Any other 402 (a plan's quota, a
-free-usage or daily allowance, a spend limit) SHALL keep the quota cooldown
-with its reset hint.
+free-usage or daily allowance, a spend limit, a body that cannot be read)
+SHALL keep the quota cooldown with its reset hint.
 WHEN the 402 body contains the word `subscription` (any field, ignoring
 case) THEN the kind is subscription-only.
 A balance 402 SHALL park every leg on the credential with reason

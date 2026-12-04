@@ -2164,13 +2164,12 @@ mod tests {
                 classify(403, body),
                 UpstreamError::Auth { refreshable: false }
             ));
-            // A 402 with no readable body is a balance 402 (not
-            // subscription-only): the ledger re-checks it.
+            // A 402 with no readable body is not known to be a spent
+            // balance: it keeps the quota cooldown rather than parking the
+            // credential through the ledger (fail closed).
             assert!(matches!(
                 classify(402, body),
-                UpstreamError::BalanceSpent {
-                    subscription_only: false
-                }
+                UpstreamError::QuotaExhausted { .. }
             ));
             assert!(matches!(classify(408, body), UpstreamError::Timeout));
             assert!(matches!(
