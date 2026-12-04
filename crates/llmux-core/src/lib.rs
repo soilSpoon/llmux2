@@ -829,32 +829,6 @@ impl Executor {
         parked
     }
 
-    /// Lift the budget park on the guard's deployments when a fresh read
-    /// says they may serve: the allowance came back, or a remembered
-    /// fail-closed park was superseded. Only a park that ends no later than
-    /// `until` is lifted, so a longer park decided by another guard on the
-    /// same deployments stays in force. Returns how many deployments opened.
-    pub fn release_budget_guard(&self, guard: &BudgetGuard, until: SystemTime) -> usize {
-        let until = epoch_nanos(until);
-        let mut released = 0;
-        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
-            if dep.credential == guard.credential || guard.deployments.contains(&dep.id) {
-                let current = binding.budget_parked_until.load(Ordering::Relaxed);
-                let first_read = current == epoch_nanos(crate::budget_guard::until_first_read());
-                let liftable = first_read || (current > 0 && current <= until);
-                if liftable
-                    && binding
-                        .budget_parked_until
-                        .compare_exchange(current, 0, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    released += 1;
-                }
-            }
-        }
-        released
-    }
-
     /// When the deployment's budget park ends, if one is active at `now`.
     pub fn budget_parked_until(&self, deployment: &str, now: SystemTime) -> Option<SystemTime> {
         self.cfg

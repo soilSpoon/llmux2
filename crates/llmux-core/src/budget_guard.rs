@@ -124,33 +124,12 @@ pub enum Verdict {
 }
 
 /// Whether `verdict` says the guarded legs must not serve now.
-///
-/// A fail-closed park (`AllowanceUnknown`) lasts until the next 00:00 UTC
-/// and never less than `min_park`, so a poll that stays unknown cannot let
-/// the park lapse between two ticks (the caller passes at least its own poll
-/// interval). A park with a provider reset keeps that instant.
-pub fn parks_until(verdict: &Verdict, now: SystemTime, min_park: Duration) -> Option<SystemTime> {
+pub fn parks_until(verdict: &Verdict, now: SystemTime) -> Option<SystemTime> {
     match verdict {
         Verdict::Park { until, .. } | Verdict::AllowancePark { until, .. } => Some(*until),
-        Verdict::AllowanceUnknown(_) => Some(next_utc_midnight(now).max(now + min_park)),
+        Verdict::AllowanceUnknown(_) => Some(next_utc_midnight(now)),
         Verdict::Within { .. } | Verdict::AllowanceWithin { .. } | Verdict::Unknown(_) => None,
     }
-}
-
-/// When an allowance guard's legs park before the first read: fail-closed
-/// from the moment routing state is published, until the first tick can
-/// replace it with what the source says. The park has no expiry of its own
-/// (`until_first_read`), so it cannot lapse between startup and the first
-/// poll, whatever the clock says.
-pub fn initial_allowance_park(guard: &BudgetGuard) -> Option<SystemTime> {
-    matches!(guard.usage_format, UsageFormat::MorphUltraAllowance).then(until_first_read)
-}
-
-/// The instant a pre-read park carries: the latest instant the executor's
-/// nanosecond clock can name (year 2554), so later than any real reset and
-/// never reached by a tick's clock. The first read replaces it.
-pub fn until_first_read() -> SystemTime {
-    UNIX_EPOCH + Duration::from_nanos(u64::MAX)
 }
 
 /// `YYYY-MM-DD` of `now` in UTC.
@@ -276,8 +255,6 @@ mod tests {
 
     /// 2026-11-29T12:00:00Z
     const NOON: u64 = 1_795_953_600;
-    /// Any poll interval; the park must not depend on it.
-    const MIN_PARK: Duration = Duration::from_secs(600);
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -557,7 +534,7 @@ mod tests {
             Verdict::AllowanceUnknown(NoAllowance::Stale)
         );
         assert!(
-            parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON), MIN_PARK).is_some(),
+            parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON)).is_some(),
             "a stale row parks"
         );
         assert_eq!(NoAllowance::Stale.log_key(), "usage_allowance_stale");
@@ -577,7 +554,7 @@ mod tests {
         ] {
             // One second before midnight the park still reaches past
             // midnight: it waits for a successful read, not the day's end.
-            let park = parks_until(&verdict, at(1_795_996_799), MIN_PARK).unwrap();
+            let park = parks_until(&verdict, at(1_795_996_799)).unwrap();
             assert!(
                 park > at(1_795_996_800),
                 "an unknown allowance stays parked across midnight: {verdict:?}"

@@ -61,21 +61,6 @@ pub(crate) struct Parks {
     until: Mutex<HashMap<Arc<str>, (String, SystemTime)>>,
 }
 
-/// Close the legs of every allowance guard before routing state is
-/// published, so no free Morph leg serves between startup (or a reload)
-/// and the first usage read. The first tick replaces this with what the
-/// source says: a park at the reset, or a lift.
-pub(crate) fn close_allowance_guards(
-    config: &llmux_config::RuntimeConfig,
-    executor: &llmux_core::Executor,
-) {
-    for guard in config.budget_guards.iter() {
-        if let Some(end) = llmux_core::budget_guard::initial_allowance_park(guard) {
-            executor.park_budget_guard(guard, end);
-        }
-    }
-}
-
 /// The account a guard measures: its credential and usage endpoint.
 fn account(guard: &BudgetGuard) -> String {
     format!("{}\n{}", guard.credential, guard.usage_url)
@@ -108,8 +93,6 @@ pub(crate) async fn tick(
             .and_then(|source| source.current().ok());
         let usage = source.fetch(guard, auth, &date).await;
         let verdict = evaluate(guard, now, usage.as_ref().map_err(String::as_str));
-        // A fail-closed park outlives the poll interval, so the executor's
-        // park cannot lapse between two unknown ticks.
         let parked_until = {
             let mut until = parks.until.lock().expect("budget parks");
             let account = account(guard);
@@ -119,9 +102,7 @@ pub(crate) async fn tick(
             {
                 until.remove(&guard.id);
             }
-            if let Some(end) =
-                llmux_core::budget_guard::parks_until(&verdict, now, guard.poll_interval)
-            {
+            if let Some(end) = llmux_core::budget_guard::parks_until(&verdict, now) {
                 let entry = until
                     .entry(guard.id.clone())
                     .or_insert_with(|| (account, end));
@@ -134,16 +115,8 @@ pub(crate) async fn tick(
             until.retain(|_, (_, end)| *end > now);
             until.get(&guard.id).map(|(_, end)| *end)
         };
-        // A lifted park (a fresh allowance, or nothing to park) may open
-        // legs an earlier fail-closed tick closed; the lift only reaches a
-        // park that a fail-closed tick could have installed.
-        let parked_deployments = match parked_until {
-            Some(end) => active.executor.park_budget_guard(guard, end),
-            None => active.executor.release_budget_guard(
-                guard,
-                llmux_core::budget_guard::next_utc_midnight(now) + guard.poll_interval,
-            ),
-        };
+        let parked_deployments =
+            parked_until.map_or(0, |end| active.executor.park_budget_guard(guard, end));
         reports.push(TickReport {
             guard: guard.id.clone(),
             verdict,

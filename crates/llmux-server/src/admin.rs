@@ -226,9 +226,6 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                     format!("server.{field} changes apply on restart only")
                 })
                 .collect();
-            // Close the allowance guards before the new routing state is
-            // published, so no free leg serves before the first usage read.
-            crate::budget_guard::close_allowance_guards(&config, &executor);
             state.active.store(Arc::new(Active {
                 config,
                 executor: Arc::new(executor),
