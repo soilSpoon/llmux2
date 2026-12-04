@@ -4998,8 +4998,21 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 free_until: None,
             },
             used,
+            window_start: None,
         }],
     }
+}
+
+/// A ledger file whose `used` was counted in a window that started at
+/// `window_start`.
+fn ledger_file_from(used: u64, window_start: SystemTime) -> llmux_types::LegStateFile {
+    let mut file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, used);
+    file.ledger[0].window_start = Some(
+        window_start
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs()),
+    );
+    file
 }
 
 fn usage_body(input: u64) -> Bytes {
@@ -5104,6 +5117,38 @@ async fn a_ledger_past_ninety_percent_stays_parked_across_a_restart() {
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
+}
+
+#[tokio::test]
+async fn a_restart_after_the_reset_does_not_park_on_yesterdays_usage() {
+    // The file's usage belongs to a window that is over: the server came up
+    // after the reset (say at 00:01). The first tick starts a new window,
+    // and the legs must be free to serve it.
+    let now = SystemTime::now();
+    let file = ledger_file_from(950, now - Duration::from_secs(25 * 3600));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.ledger_tick(now), 1);
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(executor.ledger_park_reason("dep0"), None);
+}
+
+#[tokio::test]
+async fn a_restart_before_the_reset_keeps_the_park() {
+    // The usage belongs to the window that is still open: the park is
+    // re-seeded, and a tick in the same window changes nothing.
+    let now = SystemTime::now();
+    let file = ledger_file_from(950, now - Duration::from_secs(60));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.ledger_tick(now), 0);
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 950);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
 }
 
 #[tokio::test]

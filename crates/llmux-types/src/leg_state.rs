@@ -277,6 +277,11 @@ pub struct LedgerRow {
     pub ledger: FreeQuotaLedger,
     /// What has been consumed of `cap` so far.
     pub used: u64,
+    /// When the window that `used` belongs to started, as epoch seconds.
+    /// Absent or in the past relative to a reset that has since passed
+    /// means the usage is from a window that is over.
+    #[serde(default)]
+    pub window_start: Option<u64>,
 }
 
 impl LegStateFile {
@@ -702,6 +707,7 @@ mod tests {
                     free_until: Some(free_until),
                 },
                 used: 12_000,
+                window_start: None,
             }],
         };
         let text = file.to_toml();
@@ -772,6 +778,7 @@ capx = 2
                     free_until: None,
                 },
                 used: 0,
+                window_start: None,
             }],
         };
         assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap(), file);
@@ -964,6 +971,7 @@ capx = 2
                 free_until: None,
             },
             used: 950,
+            window_start: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views.len(), 1);
@@ -982,6 +990,7 @@ capx = 2
             id: "key".into(),
             ledger: rows[0].ledger.clone(),
             used: 500,
+            window_start: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert!(!views[0].past_threshold);
@@ -993,6 +1002,7 @@ capx = 2
             id: "pool".into(),
             ledger: rows[0].ledger.clone(),
             used: 0,
+            window_start: None,
         }];
         let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views[0].legs, ["leg-fam"]);

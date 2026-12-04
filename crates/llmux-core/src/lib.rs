@@ -769,6 +769,7 @@ impl Executor {
                     &row.ledger,
                     row.used,
                     cfg.server.ledger_recheck,
+                    row.window_start,
                     SystemTime::now(),
                 ))
             })

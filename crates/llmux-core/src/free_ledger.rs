@@ -70,20 +70,23 @@ impl Ledger {
         used: u64,
         recheck: Duration,
     ) -> Self {
-        Self::at(scope, ledger, used, recheck, SystemTime::now())
+        Self::at(scope, ledger, used, recheck, None, SystemTime::now())
     }
 
-    /// `window_start` is `now`: the caller's clock decides the window.
+    /// `window_start` is when the window that `used` belongs to started;
+    /// `None` means it is not known and `now` is taken.
     pub fn at(
         scope: impl Into<String>,
         ledger: &llmux_types::FreeQuotaLedger,
         used: u64,
         recheck: Duration,
+        window_start: Option<u64>,
         now: SystemTime,
     ) -> Self {
-        let secs = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
+        let secs = window_start.unwrap_or_else(|| {
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs())
+        });
         Self {
             scope: scope.into(),
             cap: ledger.cap,
@@ -399,6 +402,7 @@ mod tests {
             ),
             0,
             RECHECK,
+            None,
             dec(10),
         );
         let row = once.row(dec(10));
@@ -465,6 +469,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
+            None,
             dec(10),
         );
         tokens.charge(LedgerUnit::Tokens, 95);
@@ -486,6 +491,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
+            None,
             dec(10),
         );
         tokens.charge(LedgerUnit::Tokens, 95);
@@ -573,6 +579,7 @@ mod tests {
             &spec(100, LedgerUnit::Requests, LedgerReset::None),
             0,
             RECHECK,
+            None,
             now,
         );
         fixed.charge(LedgerUnit::Requests, 100);
