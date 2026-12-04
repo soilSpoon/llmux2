@@ -100,6 +100,26 @@ pub struct RoutedResponse {
     pub settle: Option<limits::SettleHook>,
 }
 
+impl std::fmt::Debug for RoutedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutedResponse")
+            .field("deployment", &self.deployment)
+            .field("attempts", &self.attempts)
+            .field("settle", &self.settle.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RoutedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutedResponse")
+            .field("deployment", &self.deployment)
+            .field("attempts", &self.attempts)
+            .field("settle", &self.settle.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct RoutedError {
     pub deployment: Option<Arc<str>>,

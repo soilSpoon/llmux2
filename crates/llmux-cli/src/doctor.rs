@@ -253,7 +253,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                             .is_none_or(|credential| !credential.disabled)
                         && dep.expires_at.is_none_or(|end| {
                             end.duration_since(UNIX_EPOCH)
-                                .map_or(false, |age| age.as_nanos() > reference)
+                                .is_some_and(|age| age.as_nanos() > reference)
                         })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);
