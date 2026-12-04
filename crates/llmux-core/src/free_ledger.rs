@@ -111,12 +111,21 @@ impl Ledger {
         }
     }
 
-    /// The start of the current window, as epoch seconds.
-    fn window_started(&self) -> u64 {
-        *self
-            .window_start
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
+    /// The start of the window an instant belongs to, as epoch seconds:
+    /// the newest reset at or before it, or the ledger's window start when
+    /// there is none (a ledger without a reset has one endless window).
+    fn window_of(&self, now: SystemTime, window_started: u64) -> u64 {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(window_started);
+        let mut begin = started;
+        while let Some(next) = self.reset.next_reset(begin) {
+            if next > now {
+                break;
+            }
+            begin = next;
+        }
+        begin
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
     }
 
     /// Register `slot` as the park slot of leg `id`, metered by this ledger.
@@ -194,10 +203,13 @@ impl Ledger {
     }
 
     /// Record `reason` as the park in force on the metered leg `id`, set
-    /// through the leg's own slot (a 402 park) in the current window. No-op
-    /// for a leg this ledger does not meter.
-    pub fn set_reason(&self, id: &str, reason: ParkReason) {
-        let window_started = self.window_started();
+    /// at `now` through the leg's own slot (a 402 park), in the window `now`
+    /// belongs to. No-op for a leg this ledger does not meter.
+    pub fn set_reason(&self, id: &str, reason: ParkReason, now: SystemTime) {
+        let window_started = *self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
         let mut parked_window = self
@@ -206,7 +218,7 @@ impl Ledger {
             .unwrap_or_else(|err| err.into_inner());
         if let Some(position) = covered.iter().position(|(_, other)| other == id) {
             reasons[position] = Some(reason);
-            parked_window[position] = Some(window_started);
+            parked_window[position] = Some(self.window_of(now, window_started));
         }
     }
 
@@ -225,7 +237,6 @@ impl Ledger {
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let window_started = *window;
         if !matches!(self.charge(self.unit, amount), Charge::Charged) {
             return false;
         }
@@ -240,7 +251,12 @@ impl Ledger {
             .reset
             .next_reset(now)
             .or_else(|| now.checked_add(self.recheck));
-        self.park_all(ParkReason::Quota90, until, window_started);
+        // The window this charge belongs to. Before the first tick after a
+        // reset the ledger still points at the window that is over, while a
+        // request completing now belongs to the new one: its park is that
+        // window's and outlives the tick.
+        let set_in = self.window_of(now, *window);
+        self.park_all(ParkReason::Quota90, until, set_in);
         true
     }
 
