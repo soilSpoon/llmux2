@@ -1,0 +1,13 @@
+[Unit]
+Description=Discover llmux2 free-model changes every 6 hours
+
+[Timer]
+# Wall-clock + jitter: enabling the timer never fires a scan immediately,
+# and Persistent runs a scan missed while the host was down at boot.
+OnCalendar=*-*-* 00/6:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=llmux2-discovery.service
+
+[Install]
+WantedBy=timers.target
