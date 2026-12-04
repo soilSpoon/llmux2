@@ -150,10 +150,18 @@ struct MessageUsage {
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<Value>,
+    /// Whether any usage object was seen. An upstream that omits usage must
+    /// not be reported as a zero-cost request: spend settlement would then
+    /// refund the admission estimate that the output really consumed.
+    reported: bool,
 }
 
 impl MessageUsage {
     fn merge(&mut self, value: &Value) {
+        if !value.is_object() {
+            return;
+        }
+        self.reported = true;
         let native_read = value["cache_read_input_tokens"].as_u64();
         let native_write = value["cache_creation_input_tokens"].as_u64();
         let detail_read = value["prompt_tokens_details"]["cached_tokens"]
@@ -195,6 +203,9 @@ impl MessageUsage {
     }
 
     fn to_delta_json(&self) -> Value {
+        if !self.reported {
+            return Value::Null;
+        }
         let input_tokens = match self.input_kind {
             Some(InputKind::Total) => self
                 .input_tokens
@@ -428,6 +439,39 @@ mod tests {
             .await;
             assert_eq!(events[events.len() - 2]["usage"], expected, "SSE usage");
         }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_omits_usage_is_not_reported_as_a_zero_cost_request() {
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}]});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            Value::Null,
+            "JSON usage"
+        );
+        let input = [
+        json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+        "[DONE]".to_owned(),
+    ];
+        let events: Vec<_> = super::stream(Box::pin(stream::iter(
+            input
+                .into_iter()
+                .map(|data| Ok(SseEvent { event: None, data })),
+        )))
+        .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+        .collect()
+        .await;
+        assert_eq!(
+            events[0]["message"]["usage"],
+            Value::Null,
+            "message_start usage"
+        );
+        assert_eq!(
+            events[events.len() - 2]["usage"],
+            Value::Null,
+            "final usage"
+        );
     }
 
     #[tokio::test]

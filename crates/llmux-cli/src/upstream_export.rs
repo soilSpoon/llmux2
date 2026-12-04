@@ -1291,6 +1291,14 @@ fn fill_window_usage(window: &mut QuotaWindowOut, log: Option<&LogData>, now: Of
                 .into();
         return;
     }
+    // The plan counts request sends only. A spend window sharing a request
+    // window's scope and bounds would read that counter as cents spent.
+    if window.unit != "requests" {
+        window.confidence =
+            "configured_limit; spend usage cannot be reconstructed from the request-log contract"
+                .into();
+        return;
+    }
     let Some(log) = log else {
         window.confidence = "configured_limit; request_log not provided".into();
         return;

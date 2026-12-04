@@ -1487,6 +1487,19 @@ impl Executor {
                 });
             }
         }
+        // With logging off the stream still settles its admission estimate
+        // against the usage it reports; nothing else consumes the hook.
+        if let Ok(RoutedResponse {
+            response: GatewayResponse::Stream(events),
+            settle,
+            ..
+        }) = &mut result
+        {
+            if let Some(settle) = settle.take() {
+                let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                *events = Box::pin(request_log::SettleStream::new(inner, Some(settle)));
+            }
+        }
         result.map_err(|error| RoutedError {
             deployment: trace
                 .last_attempted

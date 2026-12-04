@@ -1023,6 +1023,47 @@ fn export_upstream_quota_rejects_unusable_inputs() {
 }
 
 #[test]
+fn export_upstream_quota_does_not_report_requests_as_spend() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "spend-model"
+
+[[models.deployments]]
+id = "spend-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "spend-upstream"
+quota = {{ fixed = [
+  {{ unit = "requests", max = 100, span_secs = 86400, anchor = "2026-11-25T00:00:00Z" }},
+  {{ unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-11-25T00:00:00Z", price = {{ input = 1000, output = 2000 }} }},
+] }}
+"#
+    );
+    let log = [leg_send(1_795_694_280_000, "spend-model", "spend-leg")].concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let row = row(&rows, "spend-model");
+    let requests = row["quotaWindows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["unit"] == "requests")
+        .unwrap();
+    let spend = row["quotaWindows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["unit"] == "usd_cents")
+        .unwrap();
+    assert_eq!(requests["usedUnits"], 1);
+    // Request sends are not cents: spend stays unknown rather than reading
+    // the request window's counter.
+    assert_eq!(spend["usedUnits"], Value::Null);
+    assert_eq!(spend["remainingUnits"], Value::Null);
+    assert_eq!(spend["usageSource"], Value::Null);
+}
+
+#[test]
 fn export_upstream_quota_charges_sends_at_admission_not_completion() {
     let config = format!(
         r#"{EXPORT_CREDENTIAL}

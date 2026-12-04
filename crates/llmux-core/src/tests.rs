@@ -4153,6 +4153,37 @@ async fn request_log_merges_split_anthropic_stream_usage() {
 }
 
 #[tokio::test]
+async fn a_stream_settles_its_spend_estimate_with_logging_off() {
+    use std::sync::{Arc, Mutex};
+    let settled: Arc<Mutex<Vec<crate::request_log::TokenUsage>>> = Arc::default();
+    let sink = Arc::clone(&settled);
+    let settle: crate::limits::SettleHook =
+        Box::new(move |usage: &crate::request_log::TokenUsage| {
+            sink.lock().unwrap().push(usage.clone());
+        });
+    let mut step = 0usize;
+    let inner: llmux_types::BoxStream<'static, Result<SseEvent, UpstreamError>> =
+        Box::pin(futures_util::stream::poll_fn(move |_cx| {
+            step += 1;
+            match step {
+                1 => std::task::Poll::Ready(Some(Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[],"usage":{"prompt_tokens":31,"completion_tokens":8}}"#
+                        .into(),
+                }))),
+                _ => std::task::Poll::Ready(None),
+            }
+        }));
+    let mut events = crate::request_log::SettleStream::new(inner, Some(settle));
+    assert!(events.next().await.unwrap().is_ok());
+    assert!(events.next().await.is_none());
+    // The hook is consumed once, with the usage the stream reported.
+    assert_eq!(settled.lock().unwrap().len(), 1);
+    assert_eq!(settled.lock().unwrap()[0].input_tokens, Some(31));
+    assert_eq!(settled.lock().unwrap()[0].output_tokens, Some(8));
+}
+
+#[tokio::test]
 async fn request_log_writes_stream_record_on_first_upstream_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");

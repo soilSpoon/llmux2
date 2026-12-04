@@ -262,6 +262,65 @@ impl Drop for UsageCaptureStream {
     }
 }
 
+/// Pass-through stream that only settles the serving leg's spend ledger
+/// once the stream's usage is known. Installed when request logging is
+/// off, so a stream still replaces its admission estimate with the usage
+/// the upstream reported.
+pub struct SettleStream {
+    inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    settle: Option<crate::limits::SettleHook>,
+    usage: Option<TokenUsage>,
+}
+
+impl SettleStream {
+    pub fn new(
+        inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+        settle: Option<crate::limits::SettleHook>,
+    ) -> Self {
+        Self {
+            inner,
+            settle,
+            usage: None,
+        }
+    }
+
+    fn finish(&mut self) {
+        if let (Some(settle), Some(usage)) = (self.settle.take(), self.usage.as_ref()) {
+            settle(usage);
+        }
+    }
+}
+
+impl Stream for SettleStream {
+    type Item = Result<SseEvent, UpstreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(event))) => {
+                if event.data.contains("\"usage\"") {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) {
+                        if let Some(usage) = usage_from_json(&value) {
+                            self.usage
+                                .get_or_insert_with(TokenUsage::default)
+                                .merge(usage);
+                        }
+                    }
+                }
+            }
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => self.finish(),
+            Poll::Pending => {}
+        }
+        poll
+    }
+}
+
+impl Drop for SettleStream {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// One upstream send: the deployment and provider it hit, and `routed` when it
 /// served the response or the failure kind when it did not.
 #[derive(Serialize)]
