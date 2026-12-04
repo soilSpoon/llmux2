@@ -1388,12 +1388,18 @@ fn embedded_error(
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
+            // No explicit status in the body: a limit marker makes this a
+            // 429 so the leg cools down and recovers, instead of a 400 that
+            // leaves it selected. An explicit 5xx `overloaded_error` (Anthropic
+            // 529) keeps its server-error meaning: it is upstream capacity,
+            // not a limit on this leg.
             if [code, kind].iter().any(|v| {
                 v.contains("quota")
                     || v.contains("rate_limit")
                     || v.contains("billing")
                     || v.contains("balance")
                     || v.contains("credits")
+                    || v.to_ascii_lowercase().contains("overload")
             }) {
                 StatusCode::TOO_MANY_REQUESTS
             } else {
