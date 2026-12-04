@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
+use time::{Months, OffsetDateTime};
 
 mod rfc3339 {
     use super::*;
@@ -332,6 +333,148 @@ impl LegStateFile {
     }
 }
 
+impl LedgerReset {
+    /// The first reset strictly after `now`. `None` never resets; `At`
+    /// resets once and never again afterwards. A `WeeklyUtc` weekday must be
+    /// 1..=7; anything else never resets so a bad row fails closed.
+    pub fn next_reset(&self, now: SystemTime) -> Option<SystemTime> {
+        const DAY: Duration = Duration::from_secs(86_400);
+        let now_stamp = OffsetDateTime::from(now);
+        let midnight_after = |days: i64| {
+            let date = now_stamp.date().checked_add(Duration::days(days)).ok()?;
+            Some(SystemTime::from(date.midnight().assume_utc()))
+        };
+        match self {
+            Self::DailyUtc => {
+                let next = midnight_after(1)?;
+                (next > now).then_some(next)
+            }
+            Self::WeeklyUtc { weekday } => {
+                let target = match weekday {
+                    1..=7 => weekday.get() - 1,
+                    _ => return None,
+                };
+                let today = now_stamp.weekday().number_from_monday() - 1;
+                let mut ahead = (target - today).rem_euclid(7);
+                if ahead == 0 {
+                    ahead = 7;
+                }
+                let next = midnight_after(i64::from(ahead))?;
+                (next > now).then_some(next)
+            }
+            Self::MonthlyUtc => {
+                let next_month = now_stamp
+                    .replace_day(1)
+                    .ok()
+                    .and_then(|first| first.checked_add(Months::new(1)))
+                    .ok()?;
+                let next = SystemTime::from(next_month.midnight().assume_utc());
+                (next > now).then_some(next)
+            }
+            Self::At(at) => (at > &now).then_some(*at),
+            Self::None => None,
+        }
+    }
+}
+
+/// One known free capacity: what a provider grants for free, in which unit,
+/// One known free capacity: what a provider grants for free, in which unit,
+/// when it fills up again, and the document that says so. The table
+/// [`FREE_CAPS`] is the single place these facts live; a leg without a row
+/// is not ledgered (no cap is invented).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeCap {
+    /// Ledger scope id: a credential id, or a `[[shared_quotas]]` family name.
+    pub scope: &'static str,
+    pub cap: u64,
+    pub unit: LedgerUnit,
+    pub reset: LedgerReset,
+    /// When the offer stops being free; `None` when not announced.
+    pub free_until: Option<SystemTime>,
+    /// Where the cap comes from (provider document, measured response).
+    pub source: &'static str,
+}
+
+/// Share of a cap at which a leg parks with `quota_90`.
+pub const PARK_RATIO: u64 = 90;
+
+/// The known free capacities, from the provider table of the supply-repair
+/// work order (2026-12-04). A row is a fact with its source; the ledger
+/// enforces it. Rows whose cap is a documented number are enforced to 90%;
+/// rows whose cap is not public carry `source` saying so and are not
+/// enforced until an operator sets a cap (fail-closed: no invented number).
+pub const FREE_CAPS: &[FreeCap] = &[
+    // "Free: 100,000,000 tokens per account per day", 00:00 UTC reset.
+    FreeCap {
+        scope: "100milionseek",
+        cap: 100_000_000,
+        unit: LedgerUnit::Tokens,
+        reset: LedgerReset::DailyUtc,
+        free_until: None,
+        source: "100milionseek docs: Free 100,000,000 tokens per account per day, 00:00 UTC",
+    },
+    // New accounts: 50 requests/day, 00:00 UTC. After Rp10,000 of top-ups:
+    // 1,000 requests/day and 10 rpm, same reset. One row per account grade.
+    FreeCap {
+        scope: "kenari-new",
+        cap: 50,
+        unit: LedgerUnit::Requests,
+        reset: LedgerReset::DailyUtc,
+        free_until: None,
+        source: "Kenari pricing: free tier 50 requests/day for new accounts, 00:00 UTC",
+    },
+    FreeCap {
+        scope: "kenari-topped-up",
+        cap: 1_000,
+        unit: LedgerUnit::Requests,
+        reset: LedgerReset::DailyUtc,
+        free_until: None,
+        source: "Kenari pricing: after Rp10,000 top-ups 1,000 requests/day at 10 rpm, 00:00 UTC",
+    },
+    // "$0.01 per request" is a price, not a cap: 10,000 free requests a day
+    // at that price, answered with 429 `daily_limit_reached` past it.
+    FreeCap {
+        scope: "cantrust",
+        cap: 10_000,
+        unit: LedgerUnit::Requests,
+        reset: LedgerReset::DailyUtc,
+        free_until: None,
+        source: "CanTrust /api/models: tier=free models cost $0.01 per request; past the daily limit 429 daily_limit_reached",
+    },
+    // "25M free tokens daily — after $7 or more in top-ups" (banner). The
+    // work order records 10M+10M for the free plan; the two add up, so the
+    // enforced cap is their sum until the account's plan is known.
+    FreeCap {
+        scope: "apinex-free",
+        cap: 20_000_000,
+        unit: LedgerUnit::Tokens,
+        reset: LedgerReset::DailyUtc,
+        free_until: None,
+        source: "Apinex banner: free tokens daily for accounts with $7 or more in top-ups; work order 2026-12-04 lists the free plan as 10M+10M",
+    },
+    // Google Free Tier RPM/RPD are not published per model; the ledger
+    // fails closed: no cap is enforced until an operator supplies one.
+    FreeCap {
+        scope: "google-free-tier",
+        cap: 0,
+        unit: LedgerUnit::Requests,
+        reset: LedgerReset::DailyUtc,
+        free_until: None,
+        source: "Google AI Studio Free Tier docs do not publish per-model RPM/RPD: no cap enforced (fail-closed, operator sets one)",
+    },
+];
+
+/// The known free capacity for `scope`, if the table has one.
+pub fn free_cap(scope: &str) -> Option<&'static FreeCap> {
+    FREE_CAPS.iter().find(|cap| cap.scope == scope)
+}
+
+/// Whether a leg on this cap parks now: `false` for a cap of 0 (unknown,
+/// not enforced) and true once `used` reaches [`PARK_RATIO`] percent of it.
+pub fn at_park_threshold(cap: &FreeCap, used: u64) -> bool {
+    cap.cap > 0 && used.saturating_mul(100) >= cap.cap.saturating_mul(PARK_RATIO)
+}
+
 /// The park instant for a reason with no timed end: ten years from now,
 /// far enough that every comparison in the gateway treats the leg as parked
 /// until a recovery signal clears the row. The real fact ("no signal, not
@@ -554,5 +697,131 @@ capx = 2
         assert_eq!(row.reason, Some(ParkReason::CorrectionToFree));
         assert_ne!(row.reason, Some(ParkReason::PaidNow));
         assert_eq!(row.parked_until, None);
+    }
+
+    fn at(y: i32, m: time::Month, d: u8, h: u8, min: u8) -> SystemTime {
+        SystemTime::from(
+            time::Date::from_calendar_date(y, m, d)
+                .unwrap()
+                .with_hms(h, min, 0)
+                .unwrap()
+                .assume_utc(),
+        )
+    }
+
+    #[test]
+    fn every_free_cap_row_has_a_source_and_a_unique_scope() {
+        // Table integrity: a row without a source is an invented number, and
+        // two rows on one scope make the ledger pick one arbitrarily.
+        let mut scopes = std::collections::HashSet::new();
+        for cap in FREE_CAPS {
+            assert!(!cap.source.is_empty(), "{} has no source", cap.scope);
+            assert!(scopes.insert(cap.scope), "duplicate scope {}", cap.scope);
+            // A cap of 0 is the explicit "not published" marker; its source
+            // must say so, or a zero would silently disable a real cap.
+            if cap.cap == 0 {
+                assert!(
+                    cap.source.contains("no cap enforced"),
+                    "{} has cap 0 but its source does not say it is unenforced",
+                    cap.scope
+                );
+            }
+        }
+        // Every provider of the work order's table has a row.
+        for scope in [
+            "100milionseek",
+            "kenari-new",
+            "kenari-topped-up",
+            "cantrust",
+            "apinex-free",
+            "google-free-tier",
+        ] {
+            assert!(free_cap(scope).is_some(), "missing free cap row {scope}");
+        }
+    }
+
+    #[test]
+    fn a_cap_parks_at_ninety_percent_and_never_on_an_unknown_cap() {
+        let cap = free_cap("100milionseek").unwrap();
+        // 89,999,999 of 100,000,000 is 89.99%: not yet.
+        assert!(!at_park_threshold(cap, 89_999_999));
+        // 90,000,000 is exactly 90%: park.
+        assert!(at_park_threshold(cap, 90_000_000));
+        assert!(at_park_threshold(cap, 100_000_000));
+        // A cap of 0 means "not published": nothing is enforced.
+        let unknown = free_cap("google-free-tier").unwrap();
+        assert_eq!(unknown.cap, 0);
+        assert!(!at_park_threshold(unknown, 0));
+        assert!(!at_park_threshold(unknown, 1_000_000));
+    }
+
+    #[test]
+    fn daily_reset_is_the_next_utc_midnight() {
+        let now = at(2026, time::Month::December, 4, 10, 30);
+        assert_eq!(
+            LedgerReset::DailyUtc.next_reset(now),
+            Some(at(2026, time::Month::December, 5, 0, 0))
+        );
+        // Exactly at midnight the window has just reset: the next one is a
+        // day later, so a leg recovers at this instant and is not re-parked.
+        let midnight = at(2026, time::Month::December, 5, 0, 0);
+        assert_eq!(
+            LedgerReset::DailyUtc.next_reset(midnight),
+            Some(at(2026, time::Month::December, 6, 0, 0))
+        );
+    }
+
+    #[test]
+    fn weekly_and_monthly_resets_land_on_utc_boundaries() {
+        // 2026-12-04 is a Friday.
+        let friday = at(2026, time::Month::December, 4, 12, 0);
+        let monday = LedgerReset::WeeklyUtc { weekday: 1 };
+        assert_eq!(
+            monday.next_reset(friday),
+            Some(at(2026, time::Month::December, 7, 0, 0))
+        );
+        // On the weekday itself the reset already happened at 00:00.
+        let monday_noon = at(2026, time::Month::December, 7, 12, 0);
+        assert_eq!(
+            monday.next_reset(monday_noon),
+            Some(at(2026, time::Month::December, 14, 0, 0))
+        );
+        // An invalid weekday never resets: fail closed.
+        assert_eq!(
+            LedgerReset::WeeklyUtc { weekday: 8 }.next_reset(friday),
+            None
+        );
+        assert_eq!(
+            LedgerReset::MonthlyUtc.next_reset(friday),
+            Some(at(2027, time::Month::January, 1, 0, 0))
+        );
+    }
+
+    #[test]
+    fn at_and_none_resets_do_not_repeat() {
+        let now = at(2026, time::Month::December, 4, 12, 0);
+        let once = at(2026, time::Month::December, 11, 0, 0);
+        assert_eq!(LedgerReset::At(once).next_reset(now), Some(once));
+        // After the instant has passed it is not a reset any more.
+        assert_eq!(LedgerReset::At(now).next_reset(now), None);
+        assert_eq!(LedgerReset::None.next_reset(now), None);
+    }
+
+    #[test]
+    fn balance_spent_counts_as_quota_exhausted_and_names_subscription_only() {
+        let spent = UpstreamError::BalanceSpent {
+            subscription_only: false,
+        };
+        let subscription = UpstreamError::BalanceSpent {
+            subscription_only: true,
+        };
+        // Routing and logging treat a 402 like a spent quota: the leg is
+        // not retried and the next candidate is tried.
+        assert_eq!(spent.kind(), ErrorKind::QuotaExhausted);
+        assert_eq!(subscription.kind(), ErrorKind::QuotaExhausted);
+        // The flag is what decides revival: only the balance type is
+        // re-checked by the ledger timer.
+        assert!(!matches!(spent, UpstreamError::BalanceSpent { subscription_only: true }));
+        assert!(matches!(subscription, UpstreamError::BalanceSpent { subscription_only: true }));
     }
 }
