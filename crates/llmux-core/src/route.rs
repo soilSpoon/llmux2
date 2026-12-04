@@ -1,0 +1,1093 @@
+//! One request's route: resolve the model, pick the candidates, then drive
+//! each through the attempt state machine in `machine.rs` until one responds.
+//!
+//! `route` is the workflow and reads top to bottom. Every effect the state
+//! machine emits is run by one step function that takes its inputs and
+//! returns the `Event` the machine gets next; nothing here advances the
+//! machine any other way. Mutable state lives in two structs: `RouteState`
+//! for what one request accumulates across candidates, `Attempt` for one.
+
+use super::{
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_priority,
+    fits_context, fits_output, hold_permit, index, materialize_attempt_request, rate_limited,
+    skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+};
+use crate::limits::{CreditLedger, Permit};
+use crate::machine::{Built, Effect, Event, Outcome, State};
+use crate::request_log;
+use crate::stats::SkipReason;
+use crate::GatewayError;
+use bytes::Bytes;
+use http::Request;
+use llmux_types::{
+    Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
+    GatewayResponse, SpooledBody, Support, UpstreamError,
+};
+use std::{
+    collections::HashSet,
+    ops::Range,
+    sync::{atomic::Ordering, Arc},
+    time::SystemTime,
+};
+use tokio::time::{timeout_at, Instant};
+
+/// What one request accumulates across candidates.
+struct RouteState {
+    machine: State,
+    /// Account scopes whose credit pool refused this request.
+    credit_blocked: HashSet<String>,
+    /// Credit denials seen this request, by ledger. They decide the honest
+    /// Retry-After when every candidate is refused for credit.
+    credit_denied: Vec<Arc<CreditLedger>>,
+    /// Credit-backed routes limited by their upstream this request, by
+    /// ledger. The limit is the upstream's cooldown, not a credit denial:
+    /// the route itself stays a recovery instant for the hint.
+    credit_limited: Vec<Arc<CreditLedger>>,
+    /// Cooldown a non-fallback paid leg's quota error left, so later paid
+    /// and fallback legs stay blocked behind it.
+    terminal_quota_until: Option<Instant>,
+    last_transient: Option<UpstreamError>,
+    incompatible: Vec<usize>,
+    unavailable: bool,
+}
+
+impl RouteState {
+    fn new(max_attempts: u32) -> Self {
+        Self {
+            machine: State::new(max_attempts),
+            credit_blocked: HashSet::new(),
+            credit_denied: Vec::new(),
+            credit_limited: Vec::new(),
+            terminal_quota_until: None,
+            last_transient: None,
+            incompatible: Vec::new(),
+            unavailable: false,
+        }
+    }
+
+    /// The machine refused for credit: block the scope and remember the
+    /// ledger for the Retry-After hint.
+    fn credit_denied(&mut self, dep: &Deployment, binding: &Binding) {
+        self.credit_blocked.insert(Executor::credit_scope(dep));
+        self.credit_denied.extend(binding.credit.clone());
+    }
+
+    /// The machine saw an upstream limit on a credit-backed route: block the
+    /// scope, and remember the ledger as limited, not denied.
+    fn credit_limited(&mut self, dep: &Deployment, binding: &Binding) {
+        self.credit_blocked.insert(Executor::credit_scope(dep));
+        self.credit_limited.extend(binding.credit.clone());
+    }
+}
+
+/// Everything fixed for the duration of one request.
+struct Plan<'a> {
+    model_idx: usize,
+    req: &'a GatewayRequest,
+    replay: Option<&'a Arc<SpooledBody>>,
+    billed_allowed: bool,
+    /// Input plus requested output tokens, for context and admission checks.
+    needed: u64,
+    /// Whether the request is long enough that any candidate's context limit
+    /// can reject it.
+    check_context: bool,
+    deadline: Instant,
+}
+
+impl Plan<'_> {
+    fn fits(&self, dep: &Deployment) -> bool {
+        !self.check_context || fits_context(dep, self.needed)
+    }
+
+    fn output_fits(&self, dep: &Deployment) -> bool {
+        fits_output(dep, self.req.stream, self.req.max_output_tokens)
+    }
+
+    fn billing_eligible(&self, billing: Billing) -> bool {
+        (billing == Billing::Billed && self.billed_allowed)
+            || billing.eligible(self.req.free_only, self.req.owned_subscription)
+    }
+
+    /// Cooldown a non-fallback leg's quota error left on its credential.
+    fn terminal_quota_cooldown(&self, binding: &Binding, now: Instant) -> Option<Instant> {
+        (!binding.adapter.fallback_on_quota_exhausted())
+            .then(|| binding.limits.quota_cooldown_until(now))
+            .flatten()
+    }
+}
+
+/// Why a candidate was skipped: the stats counter and the request-log key.
+#[derive(Clone, Copy)]
+struct Skip {
+    reason: Option<SkipReason>,
+    log_key: &'static str,
+}
+
+impl Skip {
+    /// An admission refusal the machine has not attributed yet.
+    const ADMISSION: Self = Self {
+        reason: None,
+        log_key: "admission_limited",
+    };
+
+    fn new(reason: SkipReason) -> Self {
+        Self {
+            reason: Some(reason),
+            log_key: skip_reason_log_key(reason),
+        }
+    }
+
+    fn set(&mut self, reason: SkipReason) {
+        *self = Self::new(reason);
+    }
+}
+
+/// One candidate's try: the state the machine's effects share.
+struct Attempt<'a> {
+    idx: usize,
+    dep: &'a Deployment,
+    binding: &'a Binding,
+    support: Support,
+    skip: Skip,
+    permit: Option<Permit>,
+    /// The build result, kept until the send so a late failure can be told
+    /// apart from a request the gateway could not build at all.
+    built: Option<Result<Result<Request<Bytes>, BuildError>, tokio::time::error::Elapsed>>,
+    attempt_request: Option<GatewayRequest>,
+    attempt_deadline: Instant,
+    result: Result<GatewayResponse, GatewayError>,
+}
+
+/// Why a candidate ended. `Next` lets the route move on; the other two
+/// end the whole loop.
+enum Flow {
+    Next,
+    StopGroups,
+    Return(Result<RoutedResponse, GatewayError>),
+}
+
+/// What a step returns: the next event, or a request-level error the
+/// machine has no effect for.
+type Step = Result<Event, GatewayError>;
+impl Executor {
+    /// Resolves the requested model: by exact name, else the catch-all
+    /// unless the name is excluded by pattern.
+    fn resolve_model(&self, req: &GatewayRequest) -> Result<usize, GatewayError> {
+        self.cfg
+            .model_names
+            .get(req.model.as_ref())
+            .copied()
+            .or_else(|| {
+                let catch_all = self.cfg.catch_all?;
+                if req.model.as_ref() == "*" {
+                    return None;
+                }
+                let requested = req.model.to_ascii_lowercase();
+                let excluded = self.cfg.catch_all_exclude.iter().any(|pattern| {
+                    pattern.strip_suffix('*').map_or_else(
+                        || requested == *pattern,
+                        |prefix| requested.starts_with(prefix),
+                    )
+                });
+                (!excluded).then_some(catch_all)
+            })
+            .ok_or(GatewayError::UnknownModel)
+    }
+
+    /// The context limit to report when the request is too long for every
+    /// leg that could otherwise serve it; `None` when any leg fits.
+    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>) -> Option<u32> {
+        if !plan.check_context {
+            return None;
+        }
+        let mut limit = None;
+        for idx in self.cfg.deployment_candidates(model_idx) {
+            let dep = &self.cfg.deployments[index(idx)];
+            let binding = &self.bindings[index(idx)];
+            // Legs routing can never use for this request do not define
+            // its context limit: a parked leg, or a billed leg under
+            // free-only (truncating would not make either usable).
+            if binding.closed()
+                || binding.budget_parked_until(SystemTime::now()).is_some()
+                || !plan.billing_eligible(dep.billing)
+                || binding.limits.not_provisioned()
+                || binding.adapter.supports(plan.req.format) == Support::No
+                || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
+            {
+                continue;
+            }
+            if plan.fits(dep) {
+                return None;
+            }
+            limit = limit.max(dep.max_context);
+        }
+        limit
+    }
+
+    /// Records, for the dashboard, why each leg of an over-long request
+    /// could not take it.
+    fn record_context_skips(&self, model_idx: usize, plan: &Plan<'_>) {
+        for idx in self.cfg.deployment_candidates(model_idx) {
+            let binding = &self.bindings[index(idx)];
+            let dep = &self.cfg.deployments[index(idx)];
+            let support = binding.adapter.supports(plan.req.format);
+            if let Some(reason) = binding.skip_reason(
+                support,
+                plan.fits(dep),
+                plan.output_fits(dep),
+                dep.expires_at,
+            ) {
+                binding.record_skip(reason);
+            }
+        }
+    }
+
+    /// The candidates to try and the priority groups they fall in. Only
+    /// requests that can see a reordered leg pay for the ordering.
+    fn candidate_order(
+        &self,
+        model_idx: usize,
+        plan: &Plan<'_>,
+    ) -> (Vec<DeploymentIdx>, Vec<Range<usize>>) {
+        let model = &self.cfg.models[model_idx];
+        let order = &self.orders[model_idx];
+        // A leg whose quota dies at a deadline promotes itself until then:
+        // `priority_boost_until` reprioritizes per request, so regrouping is
+        // recomputed only for models that carry one.
+        let upgrade_deployments = self
+            .cfg
+            .model_upgrade_deployments
+            .get(&model_idx)
+            .map(|deployments| &deployments[..])
+            .unwrap_or(&[]);
+        let has_upgrades = !upgrade_deployments.is_empty();
+        let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
+            self.cfg.deployments[index(idx)]
+                .priority_boost_until
+                .is_some()
+        });
+        let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) =
+            if boosted || plan.billed_allowed || has_upgrades {
+                let now = SystemTime::now();
+                let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+                legs.extend(upgrade_deployments.iter().copied());
+                let exact = &model.deployments;
+                let rank = |idx: DeploymentIdx| {
+                    let dep = &self.cfg.deployments[index(idx)];
+                    // An ordinary upgrade pair ranks the four candidate classes
+                    // as free exact, free upgrade, billed exact, billed upgrade.
+                    // An explicitly configured approved-shape exception instead
+                    // keeps every exact candidate ahead of upgrade supply, with
+                    // the same free/owned/billed order inside each exactness.
+                    // Without an upgrade pair the previous ordering is kept
+                    // exactly: billed is the free-only `billed_allow`
+                    // exception and the exact flag is constant.
+                    if has_upgrades {
+                        if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
+                            (
+                                !exact.contains(&idx),
+                                dep.billing != Billing::Free,
+                                dep.billing == Billing::Billed,
+                                effective_priority(dep, now),
+                            )
+                        } else {
+                            (
+                                dep.billing != Billing::Free,
+                                !exact.contains(&idx),
+                                dep.billing == Billing::Billed,
+                                effective_priority(dep, now),
+                            )
+                        }
+                    } else {
+                        let billed = plan.billed_allowed && dep.billing == Billing::Billed;
+                        (billed, false, billed, effective_priority(dep, now))
+                    }
+                };
+                legs.sort_by_key(|idx| rank(*idx));
+                let mut start = 0;
+                let groups: Vec<Range<usize>> = legs
+                    .chunk_by(|a, b| rank(*a) == rank(*b))
+                    .map(|group| {
+                        let end = start + group.len();
+                        let range = start..end;
+                        start = end;
+                        range
+                    })
+                    .collect();
+                (legs, groups)
+            } else {
+                (model.deployments.to_vec(), order.groups.to_vec())
+            };
+        (deployments, groups)
+    }
+}
+
+/// A candidate the route rejects before the machine sees it, with the
+/// request-log key to record.
+struct Prefiltered(&'static str);
+
+impl Executor {
+    pub(super) async fn route(
+        &self,
+        req: GatewayRequest,
+        replay: Option<Arc<SpooledBody>>,
+        billed_allowed: bool,
+        trace: &mut RouteTrace,
+    ) -> Result<RoutedResponse, GatewayError> {
+        let model_idx = self.resolve_model(&req)?;
+        let model = &self.cfg.models[model_idx];
+        if req.stream && !model.capabilities.stream {
+            return Err(GatewayError::UnsupportedStream);
+        }
+        let order = &self.orders[model_idx];
+        let needed =
+            u64::from(req.est_input_tokens) + u64::from(req.max_output_tokens.unwrap_or(0));
+        let check_context = needed > u64::from(order.min_context);
+        let plan = Plan {
+            model_idx,
+            req: &req,
+            replay: replay.as_ref(),
+            billed_allowed,
+            needed,
+            check_context,
+            deadline: Instant::now() + self.cfg.server.request_timeout,
+        };
+        if let Some(limit) = self.context_limit(model_idx, &plan) {
+            if self.cfg.server.dashboard_key.is_some() {
+                self.record_context_skips(model_idx, &plan);
+            }
+            return Err(GatewayError::ContextLengthExceeded {
+                limit,
+                prompt_tokens: req.est_input_tokens,
+                max_output_tokens: req.max_output_tokens,
+                middle_out: req.context_overflow.unwrap_or(model.context_overflow)
+                    == ContextOverflow::MiddleOut,
+            });
+        }
+        let (deployments, groups) = self.candidate_order(model_idx, &plan);
+        trace.candidates_total = Some(deployments.len());
+        let sequence = if groups.iter().any(|group| group.len() > 1) {
+            cache_seed_for_request(&req, replay.as_ref(), plan.deadline)
+                .await?
+                .unwrap_or_else(|| order.next.fetch_add(1, Ordering::Relaxed))
+        } else {
+            0
+        };
+        let mut state = RouteState::new(self.cfg.routing.max_attempts as u32);
+        'groups: for group in &groups {
+            let shift = sequence % group.len();
+            let (before, after) = deployments[group.clone()].split_at(shift);
+            for &idx in after.iter().chain(before) {
+                let idx = index(idx);
+                trace.candidates_considered += 1;
+                if let Some(prefiltered) = self.prefilter(idx, &plan, &mut state) {
+                    trace.record_candidate_skip(prefiltered.0);
+                    continue;
+                }
+                match self.run_candidate(idx, &plan, &mut state, trace).await? {
+                    Flow::Next => {}
+                    Flow::StopGroups => break 'groups,
+                    Flow::Return(result) => return result,
+                }
+            }
+        }
+        self.exhausted(&plan, &mut state, trace)
+    }
+
+    /// Why the route skips a candidate before the attempt machine sees it:
+    /// an isolated credit scope, a leg the key may not use, or a paid leg
+    /// behind another leg's terminal quota cooldown. Also keeps the
+    /// cooldown current for every candidate it sees.
+    fn prefilter(
+        &self,
+        idx: usize,
+        plan: &Plan<'_>,
+        state: &mut RouteState,
+    ) -> Option<Prefiltered> {
+        let dep = &self.cfg.deployments[idx];
+        let binding = &self.bindings[idx];
+        let now = Instant::now();
+        state.terminal_quota_until = state
+            .terminal_quota_until
+            .max(plan.terminal_quota_cooldown(binding, now));
+        if binding.credit.is_some() && state.credit_blocked.contains(&Self::credit_scope(dep)) {
+            state.unavailable = true;
+            return Some(Prefiltered("credit_pool_isolated"));
+        }
+        // Skipping a leg for billing is not dead evidence: only an
+        // upstream's own model-not-found counts.
+        if !plan.billing_eligible(dep.billing) {
+            return Some(Prefiltered("free_only_billed"));
+        }
+        if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
+            return Some(Prefiltered("terminal_quota_billed"));
+        }
+        None
+    }
+
+    /// Drives one candidate through the machine until it is skipped, lands
+    /// an outcome, or responds. `?` is only for the request-level errors
+    /// the machine has no effect for: a timeout while reading the body, a
+    /// refresh that ran out of time, an unbuildable request.
+    async fn run_candidate(
+        &self,
+        idx: usize,
+        plan: &Plan<'_>,
+        state: &mut RouteState,
+        trace: &mut RouteTrace,
+    ) -> Result<Flow, GatewayError> {
+        let dep = &self.cfg.deployments[idx];
+        let binding = &self.bindings[idx];
+        let support = binding.adapter.supports(plan.req.format);
+        let (mut event, skip) = self.select_event(dep, binding, support, plan);
+        state.machine.select();
+        let mut attempt = Attempt {
+            idx,
+            dep,
+            binding,
+            support,
+            skip,
+            permit: None,
+            built: None,
+            attempt_request: None,
+            attempt_deadline: plan.deadline,
+            result: Err(GatewayError::Internal),
+        };
+        loop {
+            event = match state.machine.step(event) {
+                Effect::StopGroups => return Ok(Flow::StopGroups),
+                Effect::Skip {
+                    unavailable: cooling,
+                } => {
+                    Self::record_skip(&attempt, cooling, state, trace);
+                    return Ok(Flow::Next);
+                }
+                Effect::FailTimeout => return Err(GatewayError::Client(UpstreamError::Timeout)),
+                Effect::Incompatible => {
+                    binding.record_skip(SkipReason::UnsupportedConversion);
+                    trace.record_candidate_skip("unsupported_conversion");
+                    state.incompatible.push(idx);
+                    return Ok(Flow::Next);
+                }
+                Effect::Admit => self.admit_step(plan, state, &mut attempt).await?,
+                Effect::Build => self.build_step(plan, &mut attempt).await?,
+                Effect::Gate => Self::gate_step(state, &mut attempt, plan.needed),
+                Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
+                Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
+                Effect::Respond => {
+                    // A catch-all response counts for the requested name.
+                    if self.cfg.catch_all == Some(plan.model_idx) {
+                        if let Some(stats) = &self.catch_all_stats {
+                            stats.lock().unwrap().record(&plan.req.model);
+                        }
+                    }
+                    return Ok(Flow::Return(Self::respond(state, &mut attempt)));
+                }
+                Effect::Abort => {
+                    // A request-level refusal can still carry an account
+                    // warning on an owned subscription.
+                    if let Some(trip) = &binding.trip {
+                        self.account_signal(trip, binding, dep, Outcome::Fatal, &attempt.result);
+                    }
+                    return Ok(Flow::Return(
+                        attempt
+                            .result
+                            .map(|_| unreachable!("abort follows an error")),
+                    ));
+                }
+                Effect::Apply {
+                    outcome,
+                    stop_groups,
+                } => {
+                    self.apply_step(plan, state, &mut attempt, outcome);
+                    return Ok(if stop_groups {
+                        Flow::StopGroups
+                    } else {
+                        Flow::Next
+                    });
+                }
+            };
+        }
+    }
+
+    /// The machine's first event for a candidate, and the skip to record
+    /// when it is refused.
+    fn select_event(
+        &self,
+        dep: &Deployment,
+        binding: &Binding,
+        support: Support,
+        plan: &Plan<'_>,
+    ) -> (Event, Skip) {
+        let now = Instant::now();
+        if let Some(reason) = binding.skip_reason(
+            support,
+            plan.fits(dep),
+            plan.output_fits(dep),
+            dep.expires_at,
+        ) {
+            return (Event::Ineligible, Skip::new(reason));
+        }
+        if support != Support::Convert && binding.limits.cooldown_until(now).is_some() {
+            return (Event::Cooling, Skip::new(SkipReason::Cooldown));
+        }
+        if support != Support::Convert && self.devin_upstream_missing(dep) {
+            return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+        }
+        if now >= plan.deadline {
+            return (Event::DeadlinePassed, Skip::ADMISSION);
+        }
+        (Event::Eligible, Skip::ADMISSION)
+    }
+
+    /// Records a skipped candidate and whether it leaves the request valid.
+    fn record_skip(
+        attempt: &Attempt<'_>,
+        cooling: bool,
+        state: &mut RouteState,
+        trace: &mut RouteTrace,
+    ) {
+        if let Some(reason) = attempt.skip.reason {
+            attempt.binding.record_skip(reason);
+        }
+        trace.record_candidate_skip(attempt.skip.log_key);
+        // An ineligible candidate that is closed, parked or expired is
+        // unavailable, not evidence that the request itself is invalid.
+        if cooling
+            || matches!(
+                attempt.skip.reason,
+                Some(
+                    SkipReason::Disabled
+                        | SkipReason::BudgetParked
+                        | SkipReason::NotProvisioned
+                        | SkipReason::Expired
+                )
+            )
+        {
+            state.unavailable = true;
+        }
+        if cooling {
+            state.last_transient = None;
+        }
+    }
+}
+
+/// Paid and fallback legs stay behind a terminal quota cooldown; free
+/// exact legs do not.
+fn blocked_by_terminal_quota(dep: &Deployment) -> bool {
+    dep.billing != Billing::Free || dep.fallback
+}
+
+/// The effects: one function per `Effect` variant. Each takes what it
+/// needs and returns the `Event` the machine gets next.
+impl Executor {
+    /// `Effect::Admit`: read the body if it was spooled and take a permit.
+    /// A converting deployment admits later, after its build.
+    async fn admit_step(
+        &self,
+        plan: &Plan<'_>,
+        state: &mut RouteState,
+        attempt: &mut Attempt<'_>,
+    ) -> Step {
+        if plan.replay.is_some() && attempt.attempt_request.is_none() {
+            attempt.attempt_request = Some({
+                let materialize = materialize_attempt_request(plan.req, plan.replay);
+                tokio::pin!(materialize);
+                let materialized = tokio::select! {
+                    biased;
+                    result = &mut materialize => Ok(result),
+                    _ = tokio::time::sleep_until(plan.deadline) => Err(()),
+                };
+                match materialized {
+                    Ok(Ok(request)) => request,
+                    Ok(Err(error)) => return Err(error),
+                    Err(()) => return Err(GatewayError::Client(UpstreamError::Timeout)),
+                }
+            });
+        }
+        if attempt.support != Support::Convert {
+            Self::admit(state, attempt, plan.needed);
+        }
+        Ok(Event::Admit {
+            permit: attempt.support == Support::Convert || attempt.permit.is_some(),
+        })
+    }
+
+    /// `Effect::Build`: build the upstream request within the attempt's
+    /// deadline; the result is kept until the send so a build failure can
+    /// be told from a request that never went out.
+    async fn build_step(&self, plan: &Plan<'_>, attempt: &mut Attempt<'_>) -> Step {
+        if attempt.attempt_request.is_none() {
+            attempt.attempt_request =
+                Some(materialize_attempt_request(plan.req, plan.replay).await?);
+        }
+        let request = attempt.attempt_request.as_ref().expect("attempt request");
+        attempt.attempt_deadline = plan.deadline.min(Instant::now() + attempt.dep.timeout);
+        attempt.built = Some(
+            timeout_at(
+                attempt.attempt_deadline,
+                Self::build_request(request, attempt.dep, attempt.binding),
+            )
+            .await,
+        );
+        Ok(Event::Built(match &attempt.built {
+            Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
+            // No usable credential material: a request built on it can never
+            // reach upstream, so try one refresh instead of aborting the
+            // whole request as `internal`.
+            Some(Ok(Err(BuildError::InvalidAuth))) => Built::Auth,
+            _ => Built::Other,
+        }))
+    }
+
+    /// `Effect::Gate`: a park or cooldown that landed while the body was
+    /// read or the request built recalls the permit; a converting
+    /// deployment takes its first permit here.
+    fn gate_step(state: &mut RouteState, attempt: &mut Attempt<'_>, needed: u64) -> Event {
+        if attempt
+            .binding
+            .budget_parked_until(SystemTime::now())
+            .is_some()
+        {
+            // A budget park that landed while the body was read or the
+            // request built also recalls the permit: a parked leg is never
+            // sent traffic.
+            attempt.permit = None;
+            attempt.skip.set(SkipReason::BudgetParked);
+        } else if attempt
+            .binding
+            .limits
+            .cooldown_until(Instant::now())
+            .is_some()
+        {
+            // A cooldown that landed during the build recalls even a permit
+            // granted before it, so a cooling deployment is never sent
+            // traffic.
+            attempt.permit = None;
+            attempt.skip.set(SkipReason::Cooldown);
+        } else if attempt.permit.is_none() {
+            // Convert deployments admit here, after a successful
+            // conversion build.
+            Self::admit(state, attempt, needed);
+        }
+        Event::Gate {
+            permit: attempt.permit.is_some(),
+        }
+    }
+
+    /// `Effect::Send`: send upstream, record the attempt, and classify the
+    /// result for the machine.
+    async fn send_step(
+        &self,
+        plan: &Plan<'_>,
+        state: &mut RouteState,
+        attempt: &mut Attempt<'_>,
+        trace: &mut RouteTrace,
+    ) -> Event {
+        let built = attempt.built.take().expect("built before send");
+        if matches!(
+            built,
+            Ok(Err(BuildError::InvalidBody
+                | BuildError::UnsupportedFormat
+                | BuildError::ProviderContractViolation))
+        ) {
+            attempt.result = Err(GatewayError::InvalidRequest);
+            return Event::Result(Outcome::Fatal);
+        }
+        let attempt_model = attempt.binding.adapter.upstream_model_for_attempt(
+            attempt.attempt_request.as_ref().expect("attempt request"),
+            attempt.dep,
+        );
+        trace.upstream_model = Some(attempt_model.clone());
+        trace.attempts = state.machine.attempts as _;
+        if let Some(prev) = trace.last_attempted.filter(|prev| *prev != attempt.idx) {
+            if let Some(stats) = &self.bindings[prev].stats {
+                stats.record_handoff();
+            }
+        }
+        trace.last_attempted = Some(attempt.idx);
+        let timed_out = Err(GatewayError::Client(UpstreamError::Timeout));
+        // A failed or timed-out build sent nothing upstream, so it leaves
+        // no leg.
+        let sent = matches!(built, Ok(Ok(_)));
+        attempt.result = match built {
+            Ok(Ok(upstream)) => timeout_at(
+                attempt.attempt_deadline,
+                self.attempt(
+                    attempt.attempt_request.as_ref().expect("attempt request"),
+                    attempt.dep,
+                    attempt.binding,
+                    upstream,
+                    plan.needed,
+                    trace,
+                ),
+            )
+            .await
+            .unwrap_or(timed_out),
+            Ok(Err(build_error)) => {
+                trace.build_error = Some(request_log::build_error_kind(&build_error));
+                Err(GatewayError::Internal)
+            }
+            Err(_) => timed_out,
+        };
+        record_sent_attempt(attempt, trace, sent, &attempt_model);
+        // A leg that answered, even with an error, is the request's own
+        // evidence; an earlier transient is no longer the last word.
+        state.last_transient = None;
+        Event::Result(outcome_of(&self.cfg.routing.fallback_on, attempt))
+    }
+
+    /// `Effect::Refresh`: refresh the credential. A send-phase refresh
+    /// retries a request upstream already saw, so its retry needs a fresh
+    /// admission; a build-time refresh happens before anything is sent and
+    /// keeps the original unsent admission so the same send is not charged
+    /// twice.
+    async fn refresh_step(
+        &self,
+        plan: &Plan<'_>,
+        state: &RouteState,
+        attempt: &mut Attempt<'_>,
+    ) -> Step {
+        if !state.machine.refresh_for_build {
+            drop(attempt.permit.take());
+        }
+        let refreshed = match attempt.binding.auth.as_ref() {
+            Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
+                Ok(result) => result.is_ok(),
+                // The request ran out of time, not the credential: a refresh
+                // cut off here may still finish (Dahl rotation runs detached),
+                // so do not latch the credential disabled.
+                Err(_) => {
+                    return Err(GatewayError::Client(UpstreamError::Timeout));
+                }
+            },
+            None => false,
+        };
+        Ok(Event::Refreshed(refreshed))
+    }
+
+    /// `Effect::Apply`: release the permit, record what the outcome means
+    /// for this leg and its credential, and keep the request-level facts
+    /// the final error needs.
+    fn apply_step(
+        &self,
+        plan: &Plan<'_>,
+        state: &mut RouteState,
+        attempt: &mut Attempt<'_>,
+        outcome: Outcome,
+    ) {
+        drop(attempt.permit.take());
+        if attempt.binding.credit.is_some()
+            && matches!(
+                outcome,
+                Outcome::Limited { .. } | Outcome::QuotaExhausted { .. }
+            )
+        {
+            state.credit_limited(attempt.dep, attempt.binding);
+        }
+        if let Some(trip) = &attempt.binding.trip {
+            self.account_signal(trip, attempt.binding, attempt.dep, outcome, &attempt.result);
+        }
+        let cooldowns = (
+            self.cfg.cooldown.default,
+            self.cfg.cooldown.max,
+            self.cfg.cooldown.quota_max,
+        );
+        // The outcome owns the result from here: nothing reads it again.
+        let result = std::mem::replace(&mut attempt.result, Err(GatewayError::Internal));
+        match (outcome, result) {
+            (Outcome::AuthFatal, _) => {
+                // An expired deployment must not poison the credential's
+                // shared disabled flag.
+                if attempt
+                    .dep
+                    .expires_at
+                    .is_none_or(|end| SystemTime::now() < end)
+                {
+                    attempt.binding.disabled.store(true, Ordering::Relaxed);
+                }
+                // A credential that cannot be built or refreshed makes the
+                // candidate unavailable, not the request invalid.
+                state.unavailable = true;
+            }
+            (_, Err(GatewayError::Client(UpstreamError::RateLimited { retry_after, .. }))) => {
+                rate_limited(
+                    attempt.dep.billing,
+                    &attempt.binding.limits,
+                    &attempt.binding.key_peers,
+                    retry_after,
+                    cooldowns,
+                )
+            }
+            (
+                _,
+                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted { reset_at })),
+            ) => cool_deployment(
+                &attempt.binding.limits,
+                reset_at,
+                self.cfg.cooldown.default,
+                self.cfg.cooldown.max,
+                self.cfg.cooldown.quota_max,
+            ),
+            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at }))) => {
+                cool_credential(
+                    &attempt.binding.limits,
+                    &attempt.binding.observed,
+                    &attempt.binding.key_peers,
+                    reset_at,
+                    self.cfg.cooldown.default,
+                    self.cfg.cooldown.max,
+                    self.cfg.cooldown.quota_max,
+                );
+                state.terminal_quota_until = state
+                    .terminal_quota_until
+                    .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
+            }
+            (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
+                // The credential itself works: only this leg is parked,
+                // until the config reloads.
+                attempt.binding.limits.mark_not_provisioned();
+                state.incompatible.push(attempt.idx);
+                state.last_transient = Some(err);
+            }
+            (Outcome::ModelNotFound, Err(GatewayError::Client(err))) => {
+                state.incompatible.push(attempt.idx);
+                state.last_transient = Some(err);
+            }
+            (_, Err(GatewayError::Client(err))) => state.last_transient = Some(err),
+            _ => {}
+        }
+    }
+
+    /// `Effect::Respond`: a complete response settles the leg's limits; a
+    /// stream keeps its permit until the stream ends.
+    fn respond(
+        state: &RouteState,
+        attempt: &mut Attempt<'_>,
+    ) -> Result<RoutedResponse, GatewayError> {
+        let Ok(response) = std::mem::replace(&mut attempt.result, Err(GatewayError::Internal))
+        else {
+            unreachable!("respond follows success")
+        };
+        if matches!(response, GatewayResponse::Complete { .. }) {
+            attempt.binding.limits.succeeded();
+        }
+        Ok(RoutedResponse {
+            deployment: attempt.dep.id.clone(),
+            attempts: state.machine.attempts as _,
+            response: match attempt.permit.take() {
+                Some(permit) => hold_permit(response, permit),
+                None => response,
+            },
+        })
+    }
+
+    /// Takes a permit. A refusal is the candidate's skip, with its own log
+    /// key; a credit refusal also blocks the scope and is remembered by
+    /// ledger for the Retry-After hint.
+    fn admit(state: &mut RouteState, attempt: &mut Attempt<'_>, needed: u64) {
+        match attempt.binding.admit(needed) {
+            Ok(permit) => attempt.permit = Some(permit),
+            Err(denial) => {
+                if denial.is_credit() {
+                    state.credit_denied(attempt.dep, attempt.binding);
+                }
+                attempt.skip = Skip {
+                    reason: Some(deny_reason(denial)),
+                    log_key: denial.log_key(),
+                };
+            }
+        }
+    }
+}
+
+/// What a sent attempt's result means to the machine.
+fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
+    match &attempt.result {
+        Ok(_) => Outcome::Success,
+        Err(GatewayError::Client(UpstreamError::Auth { refreshable })) => {
+            // Expired deployments never retry.
+            Outcome::Refreshable {
+                can_refresh: attempt.binding.auth.is_some()
+                    && *refreshable
+                    && attempt
+                        .dep
+                        .expires_at
+                        .is_none_or(|end| SystemTime::now() < end),
+            }
+        }
+        Err(GatewayError::Client(UpstreamError::RateLimited { .. })) => Outcome::Limited {
+            fallback: fallback_on.contains(&ErrorKind::RateLimited),
+        },
+        Err(GatewayError::Client(
+            UpstreamError::QuotaExhausted { .. } | UpstreamError::DeploymentQuotaExhausted { .. },
+        )) => Outcome::QuotaExhausted {
+            fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
+                && attempt.binding.adapter.fallback_on_quota_exhausted(),
+        },
+        Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
+        Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
+        Err(GatewayError::Client(
+            UpstreamError::Server { .. }
+            | UpstreamError::Timeout
+            | UpstreamError::Connect
+            | UpstreamError::StreamBroken { .. },
+        )) => Outcome::Transient,
+        Err(_) => Outcome::Fatal,
+    }
+}
+
+/// Records one upstream send in the stats and the request log.
+fn record_sent_attempt(
+    attempt: &Attempt<'_>,
+    trace: &mut RouteTrace,
+    sent: bool,
+    attempt_model: &Arc<str>,
+) {
+    if let Err(GatewayError::Client(error)) = &attempt.result {
+        trace.last_upstream_error_kind = Some(request_log::upstream_error_kind(error));
+    }
+    if let Some(stats) = &attempt.binding.stats {
+        stats.record_attempt(attempt.result.as_ref().err());
+    }
+    if sent {
+        trace.legs.push(request_log::AttemptLeg {
+            deployment: attempt.dep.id.as_ref().into(),
+            provider: attempt.dep.provider.0.as_ref().into(),
+            upstream_model: attempt_model.as_ref().into(),
+            outcome: attempt
+                .result
+                .as_ref()
+                .map_or_else(request_log::error_kind, |_| "routed"),
+            status: trace.current_leg_status,
+            error_detail: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => request_log::upstream_error_detail(error),
+                _ => None,
+            }),
+        });
+    }
+}
+
+impl Executor {
+    /// Every candidate was skipped or failed: the last upstream error, an
+    /// invalid-request verdict when nothing was ever sent, or the
+    /// exhausted aggregate with the soonest recovery as its hint.
+    fn exhausted(
+        &self,
+        plan: &Plan<'_>,
+        state: &mut RouteState,
+        trace: &mut RouteTrace,
+    ) -> Result<RoutedResponse, GatewayError> {
+        if let Some(err) = state.last_transient.take() {
+            return Err(GatewayError::Client(err));
+        }
+        if state.machine.attempts == 0 && !state.unavailable && !state.incompatible.is_empty() {
+            return Err(GatewayError::InvalidRequest);
+        }
+        // The next request can use any compatible deployment, subject to a
+        // terminal-quota cooldown that still blocks paid and fallback legs.
+        let now = Instant::now();
+        let earliest = self
+            .recovery_candidates(plan, state)
+            .filter_map(|(dep, binding)| self.recovery_instant(plan, dep, binding, state, now))
+            .min();
+        // The hint is the soonest recovery among the remaining candidates.
+        // A spent pool without a reset in its input contributes no instant,
+        // so a denial that is the only candidate leaves the header out
+        // rather than promising `0`.
+        let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
+        trace.candidate_retry_after = retry_after;
+        Err(GatewayError::AllCandidatesExhausted {
+            attempts: state.machine.attempts as _,
+            retry_after,
+        })
+    }
+
+    /// Candidates a later request could use, minus those this request
+    /// proved unusable.
+    fn recovery_candidates<'a>(
+        &'a self,
+        plan: &'a Plan<'_>,
+        state: &'a RouteState,
+    ) -> impl Iterator<Item = (&'a Deployment, &'a Binding)> + 'a {
+        self.cfg
+            .deployment_candidates(plan.model_idx)
+            .map(index)
+            .filter(|idx| !state.incompatible.contains(idx))
+            .filter(|idx| {
+                let dep = &self.cfg.deployments[*idx];
+                plan.billing_eligible(dep.billing)
+                    && plan.fits(dep)
+                    && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
+                    && !self.devin_upstream_missing(dep)
+            })
+            // A leg kept out by another pool's credit denial on the same
+            // account scope cannot serve this request; its own unused credit
+            // is not a recovery instant. The route that caused the block is
+            // not kept out: a denied one carries the reset the hint must
+            // name, and an upstream-limited one carries its cooldown.
+            .filter(|idx| {
+                let dep = &self.cfg.deployments[*idx];
+                let binding = &self.bindings[*idx];
+                let blocked_ledger = |ledgers: &[Arc<CreditLedger>]| {
+                    ledgers.iter().any(|ledger| {
+                        binding
+                            .credit
+                            .as_ref()
+                            .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
+                    })
+                };
+                let isolated = binding.credit.is_some()
+                    && state.credit_blocked.contains(&Self::credit_scope(dep))
+                    && !blocked_ledger(&state.credit_denied)
+                    && !blocked_ledger(&state.credit_limited);
+                !isolated
+            })
+            .map(|idx| (&self.cfg.deployments[idx], &self.bindings[idx]))
+            .filter(|(_, binding)| {
+                !binding.closed()
+                    && !binding.limits.not_provisioned()
+                    && binding.adapter.supports(plan.req.format) != Support::No
+            })
+    }
+
+    /// When a candidate can take the next request. A credit denial carries
+    /// its own honest wait, the pool's reset instant; a pool with no reset
+    /// in its input never admits again on its own, so it contributes no
+    /// instant (`now` here would tell the client to retry at once).
+    fn recovery_instant(
+        &self,
+        plan: &Plan<'_>,
+        dep: &Deployment,
+        binding: &Binding,
+        state: &RouteState,
+        now: Instant,
+    ) -> Option<Instant> {
+        // A credit denial carries its own honest wait: the pool's reset
+        // instant. A pool with no reset in its input never admits again on
+        // its own, so it contributes no instant; `now` here would tell the
+        // client to retry at once.
+        if state.credit_denied.iter().any(|ledger| {
+            binding
+                .credit
+                .as_ref()
+                .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
+        }) {
+            return binding
+                .credit
+                .as_ref()
+                .and_then(|credit| {
+                    credit
+                        .retry_at()
+                        .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
+                })
+                .map(|wait| now + wait);
+        }
+        let ready = binding.available_at(now, plan.needed);
+        Some(if blocked_by_terminal_quota(dep) {
+            ready.max(state.terminal_quota_until.unwrap_or(now))
+        } else {
+            ready
+        })
+    }
+}

@@ -2,6 +2,7 @@ use super::*;
 use async_trait::async_trait;
 use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
+use llmux_types::ErrorKind;
 use llmux_types::{
     AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities, ContextOverflow,
     InboundFormat, LimitObservation, ProviderKind, RequestId, SseEvent,
@@ -4597,5 +4598,62 @@ async fn refresh_cut_off_by_request_deadline_does_not_disable_credential() {
     assert!(
         !executor.bindings[0].disabled.load(Ordering::Relaxed),
         "a refresh still running when the request deadline passes is not proof the credential is dead"
+    );
+}
+
+#[tokio::test]
+async fn request_log_names_every_candidate_skip_reason() {
+    // Pins the request record's observability points across the route:
+    // each skipped candidate is counted under its own key, a request that
+    // sent nothing reports zero attempts, and an expired leg keeps the
+    // verdict at exhaustion rather than invalid input.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [
+            None,
+            Some(SystemTime::now() - Duration::from_secs(60)),
+            None,
+        ],
+        [None; 3],
+    )
+    .await;
+    for _ in 0..2 {
+        adapter
+            .build_errors
+            .lock()
+            .unwrap()
+            .push_back(BuildError::UnsupportedConversion);
+    }
+    assert!(matches!(
+        executor.execute(request()).await,
+        Err(GatewayError::AllCandidatesExhausted { attempts: 0, .. })
+    ));
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["error_kind"], "all_candidates_exhausted");
+    assert_eq!(
+        lines[0]["candidate_selection"],
+        serde_json::json!({
+            "total": 3,
+            "considered": 3,
+            "max_attempts": 4,
+            "free_only": false,
+            "skip_reasons": {"expired": 1, "unsupported_conversion": 2},
+        })
     );
 }
