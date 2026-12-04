@@ -2776,6 +2776,64 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
 }
 
 #[tokio::test]
+async fn committed_stream_client_version_parks_the_leg_without_replay() {
+    // A blocked client lane (DeepAI 426) after the response commits takes
+    // the same path as a missing plan: unreplayed, leg-only park, sibling
+    // on the same credential still eligible.
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("a", &[0, 2]), ("b", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::ClientVersion);
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(_), Err(UpstreamError::ClientVersion)]
+    ));
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1, "no stream replay");
+    assert!(executor.bindings[0].limits.not_provisioned());
+
+    let next = executor
+        .execute(GatewayRequest {
+            model: "b".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next.deployment.as_ref(),
+        "dep1",
+        "the parked leg is skipped; the sibling stays eligible"
+    );
+    assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     // The plan-missing error can arrive after the response commits: it must
     // reach the client unreplayed, park only that leg, and leave the sibling
@@ -3321,6 +3379,40 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
         .unwrap();
     assert_eq!(dep0["not_provisioned"], true);
     assert_eq!(dep0["skip_reasons"]["not_provisioned"], 1);
+}
+
+#[tokio::test]
+async fn a_client_version_deployment_is_skipped_until_reload() {
+    // A blocked client lane parks exactly like a missing plan: only the
+    // leg that answered, never the credential it shares with dep1.
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::ClientVersion],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert!(executor.bindings[0].limits.not_provisioned());
+    assert!(!executor.bindings[1].limits.not_provisioned());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(response.attempts, 1);
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(served, ["dep0", "dep1", "dep1"]);
 }
 
 #[tokio::test]
