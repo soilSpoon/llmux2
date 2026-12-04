@@ -127,7 +127,11 @@ fn the_unrelated_canonical_keeps_its_own_legs() {
 
 #[test]
 fn a_different_family_or_sku_is_still_rejected() {
-    for upstream in ["gemini/gemini-2.5-pro", "gemini/claude-sonnet-4-5"] {
+    for upstream in [
+        "gemini/gemini-2.5-pro",
+        "gemini/claude-sonnet-4-5",
+        "gemini/gemini-2.5-flash-1017",
+    ] {
         let mut root = fixture();
         root["combos"] = json!([{"name":"gemini-2.5-flash","models":[
             {"kind":"model","model":upstream,"providerId":"gemini","connectionId":"gemini-main"}

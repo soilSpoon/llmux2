@@ -4,7 +4,7 @@ mod model_identity;
 
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
-    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    same_model_other_release, snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
     UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
 };
 
@@ -1547,7 +1547,7 @@ impl RawConfig {
                             .expires_at
                             .and_then(|stamp| rfc3339(&id, "expires_at", stamp).ok())
                             .is_some_and(|end| end < SystemTime::now());
-                        if !(parked && conflict == IdentityConflict::Version) {
+                        if !(parked && same_model_other_release(&name, &dep.upstream_model)) {
                             return Err(invalid(&format!(
                                 "deployment {id} model identity mismatch: canonical model '{name}' conflicts with upstream_model '{}' ({})",
                                 dep.upstream_model,

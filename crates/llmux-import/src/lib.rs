@@ -35,7 +35,7 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
 /// leg is expired on every clock.
 const PARKED_EXPIRY: &str = "2000-01-01T00:00:00Z";
 
-use llmux_config::{model_identity_conflict, snapshot_retarget, IdentityConflict};
+use llmux_config::{same_model_other_release, snapshot_retarget};
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -2237,7 +2237,7 @@ pub fn import_with_options(
         // validation to reject.
         for dep in &mut deployments {
             let upstream = string(dep, "upstream_model").to_owned();
-            if model_identity_conflict(&name, &upstream) == Some(IdentityConflict::Version) {
+            if same_model_other_release(&name, &upstream) {
                 if dep.get("expires_at").is_none() {
                     dep["expires_at"] = PARKED_EXPIRY.into();
                 }

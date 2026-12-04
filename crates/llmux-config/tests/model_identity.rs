@@ -1,4 +1,6 @@
-use llmux_config::{model_identity_conflict, snapshot_retarget, RuntimeConfig};
+use llmux_config::{
+    model_identity_conflict, same_model_other_release, snapshot_retarget, RuntimeConfig,
+};
 
 fn parse_pair(canonical: &str, upstream: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
@@ -1067,6 +1069,33 @@ fn a_parked_leg_from_another_family_or_sku_is_rejected() {
         assert!(
             error.to_string().contains("model identity mismatch"),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn another_release_of_the_same_model_is_narrower_than_a_version_conflict() {
+    for (canonical, upstream) in [
+        ("gemini-2.5-flash", "gemini-3.8-flash"),
+        ("claude-opus-4.5", "claude-opus-4-6-thinking"),
+        ("claude-sonnet-5.5", "claude-sonnet-4-6"),
+    ] {
+        assert!(
+            same_model_other_release(canonical, upstream),
+            "{canonical} -> {upstream}"
+        );
+    }
+    for (canonical, upstream) in [
+        ("gemini-2.5-flash", "gemini-2.5-pro"),
+        ("gemini-2.5-flash", "claude-sonnet-4-5"),
+        ("gemini-2.5-flash", "claude-haiku-4-5"),
+        ("claude-haiku-4.5", "claude-sonnet-4-6"),
+        ("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017"),
+        ("gemini-2.5-flash", "gemini-2.5-flash"),
+    ] {
+        assert!(
+            !same_model_other_release(canonical, upstream),
+            "{canonical} -> {upstream}"
         );
     }
 }
