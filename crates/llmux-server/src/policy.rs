@@ -392,6 +392,7 @@ mod tests {
             end_user_from_body: from_body,
             remote_images: remote,
             max_image_bytes,
+            leg_state_path: None,
         }
     }
 
