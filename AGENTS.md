@@ -59,7 +59,7 @@ Each standard above pairs with the mechanism that makes it fail before merge. A 
 | PR template sections non-empty | `pr-policy` job | CI |
 | PR body has exactly one well-formed `Author-Session: <id>` line | `pr-policy` job; `merge-gate` re-checks at merge time | CI |
 | Workspace line coverage never drops | `coverage` job vs `.github/coverage-floor` | CI |
-| Required plugins pinned to full commit SHAs | `pr-policy` job reads `.devin/config.json` | CI |
+| Required plugins pinned to full commit SHAs | `required_plugins_are_pinned_to_commits` in `xtask/tests/repo_files.rs`, run by the `coverage` job | CI |
 | Review findings addressed | Devin Review on each PR | Review |
 | Spec changes ship with behavior changes (OpenSpec) | `openspec/` workflow | Review/docs |
 | Small, atomic PRs focused on one outcome | PR scope review | Review/docs |
