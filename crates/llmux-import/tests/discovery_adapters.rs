@@ -1235,3 +1235,28 @@ async fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(hy3.contains("verdict=free"), "{hy3}");
 }
+
+#[tokio::test]
+async fn a_leg_state_file_without_balance_rows_still_marks_free_rows() {
+    // A leg state file with an `active` row and no `balance_402` park: the
+    // free rows still carry no 402 evidence, and their lines say so.
+    let active_only =
+        "[[leg]]\nid = \"tencent/hy3\"\nstate = \"active\"\nobserved_at = 2026-12-05T00:00:00Z\n";
+    let out = scan_with_leg_state("cantrust", Some(active_only)).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "free");
+    assert!(
+        hy3.evidence.ends_with("no-402-evidence"),
+        "{}",
+        hy3.evidence
+    );
+    let flash = out
+        .iter()
+        .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
+        .unwrap();
+    assert!(
+        flash.evidence.ends_with("no-402-evidence"),
+        "{}",
+        flash.evidence
+    );
+}
