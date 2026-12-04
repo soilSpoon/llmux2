@@ -20,6 +20,13 @@ pub enum UpstreamError {
     /// plan changes, so the deployment is parked until a reload.
     #[error("deployment not provisioned")]
     NotProvisioned,
+    /// The upstream refuses this client's protocol or app version (HTTP 426
+    /// `lane_version_unsupported`). The credential is valid; the leg cannot
+    /// serve until the gateway sends the version the provider expects, so
+    /// the deployment is parked until a reload instead of being retried or
+    /// reported as an auth failure that would disable the key.
+    #[error("client version not supported upstream")]
+    ClientVersion,
     #[error("auth failed")]
     Auth { refreshable: bool },
     #[error("bad request")]
@@ -44,6 +51,9 @@ pub enum ErrorKind {
     RateLimited,
     QuotaExhausted,
     NotProvisioned,
+    /// The provider refused the client's protocol or app version. Like
+    /// `NotProvisioned`, the leg is parked rather than retried.
+    ClientVersion,
     Auth,
     BadRequest,
     ContextLength,
@@ -61,6 +71,7 @@ impl UpstreamError {
                 ErrorKind::QuotaExhausted
             }
             Self::NotProvisioned => ErrorKind::NotProvisioned,
+            Self::ClientVersion => ErrorKind::ClientVersion,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,
             Self::ContextLength => ErrorKind::ContextLength,

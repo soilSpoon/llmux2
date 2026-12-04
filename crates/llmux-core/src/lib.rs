@@ -1567,6 +1567,14 @@ impl Executor {
                                             _ => None,
                                         },
                                     ),
+                                    error_summary: result.as_ref().err().and_then(
+                                        |error| match error {
+                                            GatewayError::Client(error) => {
+                                                request_log::UpstreamErrorSummary::from_error(error)
+                                            }
+                                            _ => None,
+                                        },
+                                    ),
                                 });
                             }
                             last_transient = None;
@@ -1602,9 +1610,9 @@ impl Executor {
                                         .contains(&ErrorKind::QuotaExhausted)
                                         && binding.adapter.fallback_on_quota_exhausted(),
                                 },
-                                Err(GatewayError::Client(UpstreamError::NotProvisioned)) => {
-                                    Outcome::NotProvisioned
-                                }
+                                Err(GatewayError::Client(
+                                    UpstreamError::NotProvisioned | UpstreamError::ClientVersion,
+                                )) => Outcome::NotProvisioned,
                                 Err(GatewayError::Client(UpstreamError::ModelNotFound {
                                     ..
                                 })) => Outcome::ModelNotFound,
@@ -1974,6 +1982,9 @@ impl Executor {
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
+                                error_summary: request_log::UpstreamErrorSummary::from_error(
+                                    &error,
+                                ),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;
@@ -2074,7 +2085,7 @@ impl Executor {
                                     cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::NotProvisioned => {
+                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}

@@ -472,6 +472,7 @@ impl StaticKey {
 
     /// Sends `value` verbatim in `name`, e.g. Anthropic's `x-api-key`.
     pub fn header(name: HeaderName, value: &str) -> Result<Self, BuildError> {
+        reject_unresolved_secret_reference(value)?;
         let mut value = HeaderValue::from_str(value).map_err(|_| BuildError::InvalidAuth)?;
         value.set_sensitive(true);
         Ok(Self(AuthMaterial::Header { name, value }))
@@ -534,17 +535,40 @@ pub(crate) fn apply_auth(
 ) -> Result<(), BuildError> {
     match auth {
         AuthMaterial::Bearer(token) => {
+            reject_unresolved_secret_reference(token)?;
             let mut value = HeaderValue::from_str(&format!("{bearer_prefix}{token}"))
                 .map_err(|_| BuildError::InvalidAuth)?;
             value.set_sensitive(true);
             headers.insert(bearer_name, value);
         }
         AuthMaterial::Header { name, value } => {
+            if let Ok(text) = value.to_str() {
+                reject_unresolved_secret_reference(text)?;
+            }
             let mut value = value.clone();
             value.set_sensitive(true);
             headers.insert(name.clone(), value);
         }
         AuthMaterial::None => {}
+    }
+    Ok(())
+}
+
+/// Refuses a credential that still looks like a config secret reference
+/// (`file:/path`, `env:NAME`) instead of a resolved secret. The config
+/// loader resolves those references; a value that reaches an Authorization
+/// or api-key header unresolved is a configuration error, and sending it
+/// would surface upstream as a misleading 401. A `Bearer ` prefix is
+/// tolerated so the check also covers a pre-formatted header value.
+pub(crate) fn reject_unresolved_secret_reference(value: &str) -> Result<(), BuildError> {
+    let scheme = value
+        .trim_start()
+        .strip_prefix("Bearer ")
+        .or_else(|| value.trim_start().strip_prefix("bearer "))
+        .unwrap_or_else(|| value.trim_start());
+    let lower = scheme.to_ascii_lowercase();
+    if lower.starts_with("file:") || lower.starts_with("env:") {
+        return Err(BuildError::InvalidAuth);
     }
     Ok(())
 }
@@ -1032,6 +1056,12 @@ fn classify_error_details(
                 | "credits_exhausted"
         )
     });
+    // Alibaba Model Studio (DashScope) reports a prepaid account in arrears
+    // as a 400 whose code or message says `Arrearage`. It is account state,
+    // not a malformed request: the credential is parked until the balance is
+    // settled, which for a free-tier daily grant is 00:00 UTC.
+    let arrearage = [code, kind].iter().any(|marker| marker.eq_ignore_ascii_case("arrearage"))
+        || message.contains("arrearage");
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.
     let free_usage_limit = [code, kind, message.as_str()]
@@ -1170,6 +1200,14 @@ fn classify_error_details(
         {
             UpstreamError::Auth { refreshable: false }
         }
+        // Account arrears is quota state, not a malformed request.
+        400..=499 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw)
+                .or_else(|| Some(next_utc_midnight(now))),
+        },
+        // The provider refuses this client's protocol or app version; the
+        // credential is fine, so the leg is parked, not retried or disabled.
+        426 => UpstreamError::ClientVersion,
         400 | 413 | 422
             if code == "context_length_exceeded"
                 || kind == "context_length_exceeded"

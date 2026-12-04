@@ -69,7 +69,7 @@ fn failure_index(kind: ErrorKind) -> usize {
     match kind {
         ErrorKind::RateLimited => 0,
         ErrorKind::QuotaExhausted => 1,
-        ErrorKind::NotProvisioned => 2,
+        ErrorKind::NotProvisioned | ErrorKind::ClientVersion => 2,
         ErrorKind::Auth => 3,
         ErrorKind::BadRequest => 4,
         ErrorKind::ContextLength => 5,
