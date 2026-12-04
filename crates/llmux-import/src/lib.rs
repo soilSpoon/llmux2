@@ -37,34 +37,40 @@ use llmux_config::{model_identity_conflict, snapshot_retarget};
 /// validation rejects both; dropping them here lets the rest of the import
 /// through and tells the site which routes it lost.
 fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
-    let Some(models) = config["models"].as_array_mut() else {
-        return;
-    };
-    let mut dropped = Vec::new();
-    for model in models.iter_mut() {
-        let name = string(model, "name").to_owned();
-        let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut) else {
-            continue;
+    let dropped = {
+        let Some(models) = config["models"].as_array_mut() else {
+            return;
         };
-        deployments.retain(|deployment| {
-            let upstream = string(deployment, "upstream_model");
-            let Some(conflict) = model_identity_conflict(&name, upstream) else {
-                return true;
+        let mut dropped = Vec::new();
+        for model in models.iter_mut() {
+            let name = string(model, "name").to_owned();
+            let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut)
+            else {
+                continue;
             };
-            dropped.push(format!(
-                "model {name}: dropped leg {} (upstream {}, {})",
-                string(deployment, "id"),
-                upstream,
-                conflict.reason()
-            ));
-            false
-        });
-    }
+            deployments.retain(|deployment| {
+                let upstream = string(deployment, "upstream_model");
+                let Some(conflict) = model_identity_conflict(&name, upstream) else {
+                    return true;
+                };
+                dropped.push(format!(
+                    "model {name}: dropped leg {} (upstream {}, {})",
+                    string(deployment, "id"),
+                    upstream,
+                    conflict.reason()
+                ));
+                false
+            });
+        }
+        dropped
+    };
     if !dropped.is_empty() {
         warnings.extend(dropped);
     }
-    drop(models);
-    let Some(upgrades) = config["model_upgrades"].as_array_mut() else {
+    let Some(upgrades) = config
+        .get_mut("model_upgrades")
+        .and_then(Value::as_array_mut)
+    else {
         return;
     };
     let names: HashSet<String> = array(config, "models")
