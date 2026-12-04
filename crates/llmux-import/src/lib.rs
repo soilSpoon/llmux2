@@ -570,8 +570,8 @@ fn merge_relocated(
                 ));
                 continue;
             }
-            let no_cost = no_cost(string(&leg, "billing"));
-            let position = if no_cost {
+            let leg_is_no_cost = no_cost(string(&leg, "billing"));
+            let position = if leg_is_no_cost {
                 deployments
                     .iter()
                     .position(|existing| !no_cost(string(existing, "billing")))
