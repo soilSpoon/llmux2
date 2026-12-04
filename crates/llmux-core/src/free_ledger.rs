@@ -181,7 +181,7 @@ impl Ledger {
         // charge sets is either before the reset's release, when it is the
         // old window's and goes with its usage, or after it, when it is the
         // new window's and stays.
-        let start = self
+        let _window = self
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
