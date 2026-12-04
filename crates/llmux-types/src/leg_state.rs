@@ -654,6 +654,17 @@ mod tests {
     use super::*;
     use crate::{ErrorKind, UpstreamError};
 
+    // RED-COMMIT SHIM (removed in the green commit): the implementation
+    // still returns one value; this adapter gives the new shape so the
+    // tests below compile and fail on their assertions.
+    mod shim {
+        use super::super::LegStateFile;
+        pub fn parse(text: &str) -> Result<(LegStateFile, Vec<String>), toml::de::Error> {
+            LegStateFile::parse(text).map(|file| (file, Vec::new()))
+        }
+    }
+    use shim::parse as parse_shim;
+
     #[test]
     fn every_reason_has_a_recovery_signal() {
         // Table-driven: one expected signal per variant, so a new variant
@@ -716,16 +727,18 @@ mod tests {
         assert!(text.contains("state = \"candidate\""));
         assert!(text.contains("reason = \"correction_to_free\""));
         assert!(text.contains("unit = \"tokens\""));
-        assert_eq!(LegStateFile::parse(&text).unwrap(), file);
+        assert_eq!(parse_shim(&text).unwrap().0, file);
         assert_eq!(file.leg("morph-kimi").unwrap().parked_until, Some(until));
         assert_eq!(file.leg("kilo-beam").unwrap().parked_until, None);
         assert!(file.leg("unknown").is_none());
     }
 
     #[test]
-    fn unknown_keys_are_rejected_so_a_typo_cannot_unpark() {
-        // "parked_untill" is a typo: the file must fail to load, not load
-        // with the row read as a timed park or an active leg.
+    fn unknown_keys_are_tolerated_with_one_warning_per_row() {
+        // A typo in a key ("parked_untill") no longer refuses the file: a
+        // newer writer may add a key this binary does not know, and the
+        // file also holds operator rows that cannot be deleted. The known
+        // keys keep their value and meaning; the row warns once.
         let typo = r#"
 [[leg]]
 id = "kilo-beam"
@@ -734,8 +747,17 @@ reason = "gone"
 parked_untill = 2026-12-11T00:00:00Z
 observed_at = 2026-12-04T00:00:00Z
 "#;
-        let err = LegStateFile::parse(typo).unwrap_err();
-        assert!(format!("{err}").contains("parked_untill"), "{err}");
+        let (file, warnings) = parse_shim(typo).unwrap();
+        assert_eq!(
+            warnings,
+            [r#"leg state file: [[leg]] row "kilo-beam" has unknown key parked_untill (ignored)"#]
+        );
+        let row = file.leg("kilo-beam").unwrap();
+        // The row is the park it says it is: a timed park is not invented
+        // from the typo key.
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Gone));
+        assert_eq!(row.parked_until, None);
 
         let bad_state = r#"
 [[leg]]
@@ -743,9 +765,10 @@ id = "kilo-beam"
 state = "park"
 observed_at = 2026-12-04T00:00:00Z
 "#;
-        assert!(LegStateFile::parse(bad_state).is_err());
+        assert!(parse_shim(bad_state).is_err());
 
-        let bad_ledger = r#"
+        // A ledger row with an extra key parses and keeps its known fields.
+        let ledger = r#"
 [[ledger]]
 id = "x"
 cap = 1
@@ -754,12 +777,111 @@ reset = "daily_utc"
 used = 0
 capx = 2
 "#;
-        assert!(LegStateFile::parse(bad_ledger).is_err());
+        let (file, warnings) = parse_shim(ledger).unwrap();
+        assert_eq!(
+            warnings,
+            [r#"leg state file: [[ledger]] row "x" has unknown key capx (ignored)"#]
+        );
+        assert_eq!(file.ledger.len(), 1);
+        assert_eq!(file.ledger[0].id, "x");
+        assert_eq!(file.ledger[0].ledger.cap, 1);
+        assert_eq!(file.ledger[0].used, 0);
+
+        // A top-level unknown key parses and warns once, naming the file.
+        let top_level = r#"
+future_table = "something"
+[[leg]]
+id = "kilo-beam"
+state = "active"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let (file, warnings) = parse_shim(top_level).unwrap();
+        assert_eq!(
+            warnings,
+            ["leg state file: unknown top-level key future_table (ignored)"]
+        );
+        assert_eq!(file.leg("kilo-beam").unwrap().state, LegState::Active);
+
+        // Two unknown keys on one row give one warning naming both.
+        let two = r#"
+[[leg]]
+id = "kilo-beam"
+state = "active"
+upstream_model = "kilo-beam-v2"
+extra = 1
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let (_, warnings) = parse_shim(two).unwrap();
+        assert_eq!(
+            warnings,
+            [
+                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys upstream_model, extra (ignored)"#
+            ]
+        );
+
+        // No unknown key: no warning.
+        let clean = parked_file();
+        let (_, warnings) = parse_shim(&clean.to_toml()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_free_quota_ledger_with_an_extra_key_parses() {
+        let text = r#"
+cap = 5
+unit = "requests"
+reset = "daily_utc"
+spent_at = 2026-12-04T00:00:00Z
+"#;
+        let ledger: FreeQuotaLedger = toml::from_str(text).unwrap();
+        assert_eq!(ledger.cap, 5);
+        assert_eq!(ledger.unit, LedgerUnit::Requests);
+        assert_eq!(ledger.free_until, None);
+    }
+
+    #[test]
+    fn a_syntax_error_or_a_bad_value_for_a_known_key_is_still_refused() {
+        // Malformed TOML: refused exactly as before.
+        let syntax = "[[leg]\nid = \"kilo-beam\"\n";
+        assert!(parse_shim(syntax).is_err());
+
+        // A wrong value for a known key: refused. Only unknown keys changed.
+        let bad_value = r#"
+[[leg]]
+id = "kilo-beam"
+state = "parked"
+parked_until = "not-a-date"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = parse_shim(bad_value).unwrap_err();
+        assert!(format!("{err}").contains("parked_until"), "{err}");
+
+        let bad_state = r#"
+[[leg]]
+id = "kilo-beam"
+state = "park"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = parse_shim(bad_state).unwrap_err();
+        assert!(format!("{err}").contains("state"), "{err}");
+    }
+
+    fn parked_file() -> LegStateFile {
+        let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        LegStateFile {
+            leg: vec![LegRow::parked(
+                "kilo-beam",
+                ParkReason::Gone,
+                None,
+                observed,
+            )],
+            ledger: Vec::new(),
+        }
     }
 
     #[test]
     fn an_empty_or_missing_file_is_no_park() {
-        assert_eq!(LegStateFile::parse("").unwrap(), LegStateFile::default());
+        assert_eq!(parse_shim("").unwrap().0, LegStateFile::default());
     }
 
     #[test]
@@ -781,7 +903,7 @@ capx = 2
                 window_start: None,
             }],
         };
-        assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap(), file);
+        assert_eq!(parse_shim(&file.to_toml()).unwrap().0, file);
     }
 
     #[test]
