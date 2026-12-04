@@ -238,14 +238,15 @@ impl Ledger {
     ///   parks until the next reset; one without parks for one re-check
     ///   interval.
     pub fn reseed_park(&self, now: SystemTime) {
+        let window_started = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                *self
+                    .window_start
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()),
+            );
         let Some(reset) = self.reset.next_reset(if self.window_start_known {
-            SystemTime::UNIX_EPOCH
-                + Duration::from_secs(
-                    *self
-                        .window_start
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner()),
-                )
+            window_started
         } else {
             now
         }) else {
@@ -253,9 +254,9 @@ impl Ledger {
             self.park_all(ParkReason::Quota90, now.checked_add(self.recheck), now);
             return;
         };
-        // `(until, set_at)`: the second case is a park for a window that is
-        // over, so it is recorded as set at that window's reset, before the
-        // new window; the tick that finds the reset releases it.
+        // `(until, set_at)`. `set_at` is when the park was set, which the
+        // tick reads to tell a park of the window that is over from one of
+        // the new window.
         let (until, set_at) = if !self.window_start_known {
             // A window that may still be open: hold the cap until the reset.
             (Some(reset), now)
@@ -263,8 +264,10 @@ impl Ledger {
             // The reset that ends the window is still ahead.
             (Some(reset), now)
         } else {
-            // A window that is known to be over cannot be waited for.
-            (now.checked_add(self.recheck), reset)
+            // A window that is known to be over cannot be waited for. The
+            // park is for that window's usage, so it is recorded as set
+            // when that window started, and the first tick releases it.
+            (now.checked_add(self.recheck), window_started)
         };
         self.park_all(ParkReason::Quota90, until, set_at);
     }
@@ -333,7 +336,7 @@ impl Ledger {
             if until == 0 {
                 continue;
             }
-            let old_window = set_at.map_or(true, |set| set < window_started);
+            let old_window = set_at.is_none_or(|set| set < window_started);
             if until <= line || (*stored == Some(ParkReason::Quota90) && old_window) {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
