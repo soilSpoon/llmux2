@@ -4892,9 +4892,9 @@ async fn a_leg_state_free_until_that_has_passed_is_not_selected() {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, _)| id.as_str())
+            .map(|(id, _)| id.clone())
             .collect::<Vec<_>>(),
-        vec!["dep1"]
+        vec!["dep1".to_string()]
     );
 }
 

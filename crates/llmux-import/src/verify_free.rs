@@ -960,7 +960,7 @@ mod tests {
     /// a config `free_until`: the two readers use one rule.
     #[test]
     fn a_leg_state_free_until_is_shown_as_the_leg_free_until() {
-        let leg = leg(None, None);
+        let bare = leg(None, None);
         let row = llmux_types::LegRow {
             id: "leg".into(),
             state: llmux_types::LegState::Active,
@@ -970,7 +970,7 @@ mod tests {
             free_until_source: Some("expiration_date".into()),
             observed_at: now(),
         };
-        let effective = llmux_types::leg_free_until(&leg, Some(&row));
+        let effective = llmux_types::leg_free_until(&bare, Some(&row));
         assert_eq!(effective, row.free_until);
         // The config's own date still wins over the row's.
         let configured = leg(None, Some(now() + Duration::from_secs(3_600)));
