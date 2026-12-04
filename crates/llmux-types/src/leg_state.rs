@@ -370,7 +370,8 @@ impl LegStateFile {
     /// under one exclusive lock on `path.lock` (load, upsert, write), so
     /// neither write can replace the other's row.
     pub fn extend_park(path: &std::path::Path, row: LegRow) -> std::io::Result<()> {
-        let lock = park_lock(path)?;
+        // The lock lives as long as this binding, through the write.
+        let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
         Self::merge_park(&mut file, row);
         crate::persist::atomic_write(path, file.to_toml().as_bytes())
@@ -978,7 +979,8 @@ observed_at = 2026-12-04T00:00:00Z
             LegRow::parked("dep", ParkReason::Balance402, Some(t0), t0),
         )
         .unwrap();
-        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
         assert_eq!(row.state, LegState::Parked);
         assert_eq!(row.reason, Some(ParkReason::Balance402));
         assert_eq!(row.free_until, Some(free_until));
