@@ -807,15 +807,15 @@ impl Executor {
             }
         }
         // A leg parked at 90% whose ledger is still past the line stays
-        // parked across a restart: the park is re-seeded to the ledger's
-        // next reset, and usage before that reset is the file's `used`.
-        // A `[[leg]]` row parked for a longer time is kept.
+        // parked across a restart: the park is re-seeded to the reset that
+        // ends the window the file's `used` belongs to (`window_start`), and
+        // usage before that reset is the file's `used`. A window whose
+        // reset has passed is over: the park then lasts one re-check
+        // interval and the first tick releases it. A `[[leg]]` row parked
+        // for a longer time is kept.
         for ledger in ledgers.iter() {
             if ledger.at_park() {
-                ledger.park_all(
-                    ParkReason::Quota90,
-                    ledger.reset().next_reset(SystemTime::now()),
-                );
+                ledger.reseed_park(SystemTime::now());
             }
         }
         // A credential without deployments is still manageable: keep a

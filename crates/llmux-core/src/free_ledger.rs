@@ -189,6 +189,28 @@ impl Ledger {
         true
     }
 
+    /// Re-seed the 90% park after a restart, for a ledger whose `used` is
+    /// past the line. The park lasts until the reset that ends the window
+    /// `used` belongs to — but only if that reset is still ahead. A window
+    /// whose reset has already passed is over: the first tick starts a new
+    /// window and releases the park with the usage, so the park is bounded
+    /// by one re-check interval instead of a whole day.
+    pub fn reseed_park(&self, now: SystemTime) {
+        let started = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                *self
+                    .window_start
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()),
+            );
+        let until = self
+            .reset
+            .next_reset(started)
+            .filter(|reset| *reset > now)
+            .or_else(|| now.checked_add(self.recheck));
+        self.park_all(ParkReason::Quota90, until);
+    }
+
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
@@ -232,15 +254,16 @@ impl Ledger {
     }
 
     /// Clear the park of every covered leg that was parked until an instant
-    /// at or before `reset` (the 90% park ends at the ledger's reset). A
-    /// park set for later is kept, with its reason.
+    /// at or before `reset`, and every `quota_90` park: the 90% park
+    /// belongs to the window that just ended, so it goes with the usage.
+    /// A 402 park set for later is kept, with its reason.
     fn release_parks_passed(&self, reset: SystemTime) {
         let line = epoch_nanos(reset);
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
         for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
             let until = slot.load(Ordering::Relaxed);
-            if until > 0 && until <= line {
+            if until > 0 && (until <= line || *stored == Some(ParkReason::Quota90)) {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
             }
