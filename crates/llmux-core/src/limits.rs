@@ -1777,7 +1777,7 @@ mod tests {
         .unwrap();
         let limits = Arc::new(DeploymentLimits::with_shared(
             QuotaSpec::default(),
-            &[window],
+            std::slice::from_ref(&window),
         ));
         assert!(
             limits.admit(200_000_000).is_none(),
@@ -1844,7 +1844,7 @@ mod tests {
         .unwrap();
         let limits = Arc::new(DeploymentLimits::with_shared(
             QuotaSpec::default(),
-            &[window],
+            std::slice::from_ref(&window),
         ));
         let first = limits.admit(1_000_000).expect("one dollar fits");
         // Cross the two-second boundary.
