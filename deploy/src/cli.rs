@@ -455,8 +455,6 @@ fn execute(action: Action) -> Result<()> {
     let mut deployment = Deployment::new(root.clone(), Host::new(root.clone()));
     match action {
         Action::Guard => deployment.guard()?,
-        // Handled above, before the deploy lock.
-        Action::Alert { .. } | Action::Reload { .. } => {}
         Action::Status => println!("{}", serde_json::to_string_pretty(&deployment.status()?)?),
         Action::Deploy {
             binary,
@@ -481,7 +479,7 @@ fn execute(action: Action) -> Result<()> {
             )?;
             println!("active slot: {slot}");
         }
-        Action::Alert { .. } | Action::Help(_) => unreachable!(),
+        Action::Alert { .. } | Action::Reload { .. } | Action::Help(_) => unreachable!(),
     }
     drop(lock);
     Ok(())
