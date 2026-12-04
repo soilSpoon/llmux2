@@ -1111,10 +1111,16 @@ impl Expander<'_> {
                     continue;
                 }
                 let mut deployment = json!({"base_url":c.base_url,"upstream_model":model});
-                deployment["billing"] = if policy::billed(c, &model, self.policy) {
-                    "billed".into()
-                } else {
-                    "free".into()
+                // A reviewed secondary declares its own marker; its Morph
+                // ids are free supply and the generic billed heuristics
+                // would hide them from free-only traffic.
+                deployment["billing"] = match step.get("billing").and_then(Value::as_str) {
+                    Some("free") => "free".into(),
+                    _ => if policy::billed(c, &model, self.policy) {
+                        "billed".into()
+                    } else {
+                        "free".into()
+                    },
                 };
                 if bridge.is_some() {
                     deployment["_bridge_replacement"] = true.into();
