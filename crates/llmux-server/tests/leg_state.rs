@@ -131,15 +131,20 @@ fn parked(id: &str) -> String {
     format!("[[leg]]\nid = \"{id}\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n")
 }
 
-/// The leg state file at `path` once it holds a row for `id`. The gateway
-/// records a spent-balance park off the request's thread, so the row can
-/// land just after the response: wait for it, with a bound, instead of
-/// reading the file in the same instant.
+/// The leg state file at `path` once the row for `id` is parked as a spent
+/// balance. The gateway records that park off the request's thread, so the
+/// row can land just after the response: wait for it, with a bound,
+/// instead of reading the file in the same instant. The row may already
+/// exist as `active`, so its presence alone is not the signal.
 async fn park_row(path: &std::path::Path, id: &str) -> llmux_types::LegStateFile {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(state) = llmux_types::LegStateFile::load(path) {
-            if state.leg(id).is_some() {
+            let parked = state.leg(id).is_some_and(|row| {
+                row.state == llmux_types::LegState::Parked
+                    && row.reason == Some(llmux_types::ParkReason::Balance402)
+            });
+            if parked {
                 return state;
             }
         }
@@ -378,7 +383,6 @@ async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_mod
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one upstream call");
 
     let state = park_row(&state_path, "cantrust-tencent-hy3").await;
-    let file = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
     let row = state
         .leg("cantrust-tencent-hy3")
         .expect("a park row keyed by the deployment id");
