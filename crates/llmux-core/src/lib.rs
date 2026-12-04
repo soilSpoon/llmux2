@@ -27,7 +27,7 @@ use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
     provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
     FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, SseEvent, Support, TrackerError, UpstreamError,
+    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, SseEvent, Support, UpstreamError,
 };
 use machine::Outcome;
 pub use request_log::RequestLog;
