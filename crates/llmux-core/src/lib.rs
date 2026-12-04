@@ -2534,20 +2534,25 @@ mod balance_spent_writer_tests {
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        // `record` on its own thread: the assertion is that it returns at
-        // all within the bound, not that the test harness waited forever.
-        let started = Instant::now();
-        let recording = std::thread::spawn(move || {
-            let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
-            writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
-        });
-        let gave_up = recording.join().is_ok();
-        // Release the lock so a `record` that is still waiting ends.
+        // `record` on its own, detached thread: the assertion is that it
+        // gives up within the bound, not that the harness waits forever for
+        // a `record` that never returns.
+        let recording = {
+            let writer = writer.clone();
+            std::thread::spawn(move || {
+                let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+                writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+            })
+        };
+        // Far longer than the bound a request may wait for this lock.
+        std::thread::sleep(Duration::from_secs(6));
+        let gave_up = recording.is_finished();
+        // Release the lock so a `record` still waiting ends with the
+        // process.
         drop(lock);
-        let waited = started.elapsed();
         assert!(
-            gave_up && waited < Duration::from_secs(10),
-            "record waited {waited:?} on a lock another writer holds"
+            gave_up,
+            "record still waits on a lock another writer holds after 6s"
         );
         assert_eq!(
             std::fs::read(&path).unwrap(),
