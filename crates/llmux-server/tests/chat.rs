@@ -598,7 +598,7 @@ base_url = "{}/free/v1"
 upstream_model = "vendor-primary"
 priority = 0
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models.deployments]]
 id = "d-billed"
@@ -641,7 +641,7 @@ base_url = "{}/free/v1"
 upstream_model = "vendor-primary"
 priority = 0
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models.deployments]]
 id = "d2-fallback"

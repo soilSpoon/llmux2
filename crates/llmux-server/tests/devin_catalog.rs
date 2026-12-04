@@ -77,7 +77,7 @@ id = "retired-devin"
 auth = "none"
 provider = "devin_acp"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 upstream_model = "swe-2-retired"
 priority = 0
 
@@ -90,7 +90,7 @@ id = "swe-stale"
 auth = "none"
 provider = "devin_acp"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 upstream_model = "swe-2-retired"
 priority = 0
 
@@ -99,7 +99,7 @@ id = "swe-live"
 auth = "none"
 provider = "devin_acp"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 upstream_model = "swe-2-high"
 priority = 10
 
@@ -111,7 +111,7 @@ id = "combo-stale"
 auth = "none"
 provider = "devin_acp"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 upstream_model = "swe-2-retired"
 priority = 0
 
@@ -142,7 +142,7 @@ id = "gone-devin"
 auth = "none"
 provider = "devin_acp"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 upstream_model = "swe-2-retired"
 priority = 0
 "#,

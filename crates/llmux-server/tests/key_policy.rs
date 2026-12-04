@@ -306,7 +306,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "mixed"
 [[models.deployments]]
@@ -323,7 +323,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-mixed-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -604,7 +604,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-cooling-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -699,7 +699,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-busy-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 quota = {{ concurrent = 1 }}
 "#
     )
@@ -788,7 +788,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-expired-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 expires_at = 2000-01-01T00:00:00Z
 
 [[models]]
@@ -800,7 +800,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-parking-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -891,7 +891,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 quota = {{ tpm = 6 }}
 
 [[models]]
@@ -903,7 +903,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token-tight"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 quota = {{ tpm = 9 }}
 
 [[models]]
@@ -915,7 +915,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token-exact"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 quota = {{ tpm = 10 }}
 
 [[models]]
@@ -926,7 +926,7 @@ credential = "token-cred"
 base_url = "{url}/v1"
 upstream_model = "up-credential-token"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models]]
 name = "shared-token-starved"
@@ -937,7 +937,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-shared-token"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 shared_quota = "token-family"
 "#
     )
@@ -1069,7 +1069,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-tiny-context"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 max_context = 4
 "#
     )
@@ -1150,7 +1150,7 @@ credential = "token-cred"
 base_url = "{url}/v1"
 upstream_model = "up-token-floor"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -1233,7 +1233,7 @@ credential = "free-cred"
 base_url = "{url}/v1"
 upstream_model = "up-free-cred"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -1374,7 +1374,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "free-off-cred"
 [[models.deployments]]
@@ -1383,7 +1383,7 @@ credential = "off-cred"
 base_url = "{url}/flaky/v1"
 upstream_model = "up-free-off"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "free-expired"
 [[models.deployments]]
@@ -1393,7 +1393,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free-expired"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 expires_at = 2020-01-01T00:00:00Z
 [[models]]
 name = "free-parked"
@@ -1403,7 +1403,7 @@ credential = "park-cred"
 base_url = "{url}/v1"
 upstream_model = "up-free-parked"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "free-fallback-only"
 [[models.deployments]]
@@ -1413,7 +1413,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free-fallback"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 fallback = true
 [[models]]
 name = "vendor/blocked-free"
@@ -1424,7 +1424,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-blocked-free"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "*"
 [[models.deployments]]
