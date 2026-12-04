@@ -931,7 +931,9 @@ fn free_only_pool_config(url: &str, dir: &std::path::Path, pool_budget: Option<u
         std::fs::write(dir.join(file), value).unwrap();
     }
     let dir = dir.display();
-    let budget = pool_budget.map_or(String::new(), |micros| format!("budget_micros = {micros}\n"));
+    let budget = pool_budget.map_or(String::new(), |micros| {
+        format!("budget_micros = {micros}\n")
+    });
     format!(
         r#"
 [server]
@@ -979,8 +981,12 @@ async fn free_only_key_reaches_a_free_leg_bound_to_a_pool_with_a_budget() {
     .unwrap();
     let gateway = TestServer::start(
         llmux_server::app(
-            RuntimeConfig::parse(&free_only_pool_config(&remote.url(), dir.path(), Some(10_000)))
-                .unwrap(),
+            RuntimeConfig::parse(&free_only_pool_config(
+                &remote.url(),
+                dir.path(),
+                Some(10_000),
+            ))
+            .unwrap(),
         )
         .await
         .unwrap(),
@@ -992,7 +998,11 @@ async fn free_only_key_reaches_a_free_leg_bound_to_a_pool_with_a_budget() {
     assert_eq!(listed(&gateway, "ci-key").await, ["pool-backed-free"]);
 
     let (status, _body) = chat(&gateway, "ci-key", "pool-backed-free").await;
-    assert_eq!(status, StatusCode::OK, "the pool's budget is the leg's allowance");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the pool's budget is the leg's allowance"
+    );
     assert_eq!(seen_models(&seen), ["up-pool-backed-free"]);
 }
 

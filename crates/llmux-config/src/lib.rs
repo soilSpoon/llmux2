@@ -4788,14 +4788,14 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
                     "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"coding\"\n",
                 )
         };
-        let find_leg = |inventory: &ConfigInventory| {
+        fn find_leg(inventory: &ConfigInventory) -> &DeploymentInventory {
             inventory
                 .models
                 .iter()
                 .flat_map(|model| model.deployments.iter())
                 .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
                 .expect("the leg is in the inventory")
-        };
+        }
         let budgeted = pool("budget_micros = 10000\n");
         let config =
             RuntimeConfig::parse(&budgeted).unwrap_or_else(|error| panic!("the config loads: {error}"));
