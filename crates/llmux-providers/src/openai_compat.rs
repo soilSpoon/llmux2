@@ -1230,16 +1230,18 @@ fn classify_error_details(
             UpstreamError::NotProvisioned
         }
         429 => UpstreamError::RateLimited { retry_after: wait },
-        // DeepAI Code refuses an out-of-date client lane (426
-        // `lane_version_unsupported`). The key is valid and the lane header
-        // belongs to the deployment, so park the leg only; matching it on a
+        // The provider refuses this client's protocol or app version (426,
+        // DeepAI Code's `lane_version_unsupported`). The key is valid and the
+        // lane header belongs to the deployment, so this is never an auth
+        // failure: the executor refreshes the leg's version tracker once and
+        // parks the leg when the refusal persists. Matching the code on
         // 401/403 as well keeps a status change from disabling the key.
         status
             if status == StatusCode::UPGRADE_REQUIRED
                 || matches!(code, "lane_version_unsupported")
                 || matches!(kind, "lane_version_unsupported") =>
         {
-            UpstreamError::NotProvisioned
+            UpstreamError::ClientVersion
         }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -1297,9 +1299,6 @@ fn classify_error_details(
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
         },
-        // The provider refuses this client's protocol or app version; the
-        // credential is fine, so the leg is parked, not retried or disabled.
-        426 => UpstreamError::ClientVersion,
         400 | 413 | 422
             if code == "context_length_exceeded"
                 || kind == "context_length_exceeded"
@@ -2692,23 +2691,27 @@ mod tests {
     /// it as `auth:401` nine times in a row, every time for one free
     /// `claude-haiku-5.5` request, because the refusal landed on the generic
     /// client-error branch. It is not a key problem: the key is fine and the
-    /// lane header is a deployment header. Park the leg without disabling
-    /// the credential.
+    /// lane header is a deployment header. It is a client-version refusal:
+    /// the executor re-reads the leg's version tracker once and retries, and
+    /// parks the leg (never the credential) when the refusal persists.
     #[test]
     fn deepai_code_lane_version_refusal_parks_the_leg_not_the_key() {
         let now = SystemTime::UNIX_EPOCH;
         let body = Bytes::from_static(
             br#"{"error":{"code":"lane_version_unsupported","message":"This version of DeepAI Code is no longer supported. Please update the app."}}"#,
         );
-        // The observed status is 426; the code is also matched on 403 so a
-        // status change cannot turn it back into a credential failure.
-        for status in [StatusCode::UPGRADE_REQUIRED, StatusCode::FORBIDDEN] {
+        // The observed status is 426; the code is also matched on 401 and
+        // 403 so a status change cannot turn it back into a credential
+        // failure.
+        for status in [
+            StatusCode::UPGRADE_REQUIRED,
+            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
+        ] {
+            let error = classify_error(status, &HeaderMap::new(), body.clone(), now);
             assert!(
-                matches!(
-                    classify_error(status, &HeaderMap::new(), body.clone(), now),
-                    UpstreamError::NotProvisioned
-                ),
-                "{status}"
+                matches!(error, UpstreamError::ClientVersion),
+                "{status}: {error:?}"
             );
         }
         // A 426 without the code is still a client-version refusal.
@@ -2719,7 +2722,7 @@ mod tests {
                 Bytes::from_static(b"{\"error\":{\"message\":\"upgrade required\"}}"),
                 now
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::ClientVersion
         ));
         // The 401 the production log showed is not this refusal: a bare 401
         // stays a refreshable auth failure.
@@ -2727,10 +2730,10 @@ mod tests {
             classify_error(
                 StatusCode::UNAUTHORIZED,
                 &HeaderMap::new(),
-                Bytes::from_static(b"{\"error\":{\"code\":\"lane_version_unsupported\"}}"),
+                Bytes::from_static(b"{\"error\":{\"message\":\"invalid api key\"}}"),
                 now
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::Auth { refreshable: true }
         ));
     }
 
