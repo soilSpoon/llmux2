@@ -2836,7 +2836,7 @@ billing = "billed"
         let base = config(REQUIRED);
         let parsed = RuntimeConfig::parse(&base.replace(
             "upstream_model = \"upstream\"",
-            "free_until = 2030-01-01T00:00:00Z\nupstream_model = \"upstream\"",
+            "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\"",
         ))
         .expect("RFC 3339 free_until");
         let free_until = parsed.deployments[0].free_until.expect("free_until is set");
@@ -2857,7 +2857,9 @@ billing = "billed"
             assert!(
                 RuntimeConfig::parse(&base.replace(
                     "upstream_model = \"upstream\"",
-                    &format!("free_until = {value}\nupstream_model = \"upstream\""),
+                    &format!(
+                        "free_until = {value}\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\""
+                    ),
                 ))
                 .is_err(),
                 "accepted free_until = {value}"
