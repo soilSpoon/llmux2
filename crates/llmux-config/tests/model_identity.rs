@@ -1,5 +1,7 @@
 use llmux_config::{model_identity_conflict, snapshot_retarget, RuntimeConfig};
 
+// `billing = "free"` keeps the fixture independent of the free-tier lint:
+// some upstream ids end in `:free`, which a billed marker refuses.
 fn parse_pair(canonical: &str, upstream: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
     let input = format!(
@@ -13,6 +15,7 @@ auth = "none"
 provider = "openai_compat"
 base_url = "https://example.com/v1"
 upstream_model = "{upstream}"
+billing = "free"
 "#
     );
     RuntimeConfig::parse(&input)
