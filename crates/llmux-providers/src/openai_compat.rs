@@ -1083,6 +1083,7 @@ fn classify_error_details(
     // `error` object to read it from.
     let envelope_code = serde_json::from_slice::<serde_json::Value>(&body[..])
         .ok()
+        .filter(|_| details.is_null())
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
