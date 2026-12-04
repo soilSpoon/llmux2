@@ -943,7 +943,7 @@ fn verdict(row: &discovery::ScanRow) -> String {
 
 fn balance_answers(text: &str) -> Vec<discovery::Balance402Answer> {
     let file = llmux_types::LegStateFile::parse(text).unwrap();
-    discovery::balance_402_answers(&file)
+    discovery::balance_402_answers(&file, std::time::SystemTime::now())
 }
 
 #[test]

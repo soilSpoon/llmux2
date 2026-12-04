@@ -769,24 +769,6 @@ pub fn balance_402_answers(
         .collect()
 }
 
-pub fn balance_402_answers(leg_state: &llmux_types::LegStateFile) -> Vec<Balance402Answer> {
-    leg_state
-        .leg
-        .iter()
-        .filter(|row| {
-            row.state == llmux_types::LegState::Parked
-                && row.reason == Some(llmux_types::ParkReason::Balance402)
-        })
-        .map(|row| Balance402Answer {
-            id: row.id.clone(),
-            status: StatusCode::PAYMENT_REQUIRED,
-            // A body that `park_reason_for` reads as `Balance402`: the row
-            // holds the classification, not the provider's text.
-            body: br#"{"error":{"message":"insufficient balance"}}"#.to_vec(),
-        })
-        .collect()
-}
-
 /// Apply the account's 402 balance answers to the catalog verdicts. A row the
 /// provider marks free is only free if this account can use it for free: a
 /// 402 `insufficient_balance` answer on that id says it cannot, so the row is
