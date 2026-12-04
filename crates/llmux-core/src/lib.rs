@@ -914,10 +914,12 @@ impl Executor {
     pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
-        dep.billing == Billing::Free && self.free_allowance_stated_for(dep, now)
+        dep.billing == Billing::Free
+            && dep.expires_at.is_none_or(|end| now < end)
+            && self.free_allowance_stated_for(dep)
     }
 
-    fn free_allowance_stated_for(&self, dep: &Deployment, now: SystemTime) -> bool {
+    fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
         llmux_types::quota_states_an_allowance(&dep.quota)
             || self
                 .cfg

@@ -1119,7 +1119,7 @@ fn classify_error_details(
         .iter()
         .any(|marker| marker.eq_ignore_ascii_case("arrearage"))
         || message
-            .split(|ch: char| ch == ':' || ch == ' ' || ch == '"' || ch == '\'')
+            .split([':', ' ', '"', '\''])
             .any(|word| word.eq_ignore_ascii_case("arrearage"));
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.

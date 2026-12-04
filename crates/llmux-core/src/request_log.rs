@@ -362,7 +362,6 @@ impl UpstreamErrorSummary {
 /// marker up to the first whitespace is replaced. A marker only counts at a
 /// word boundary, so `profile:` or `task-` are left alone.
 pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
-    const MARKERS: [(&str, usize); 4] = [("bearer ", 7), ("sk-", 3), ("file:", 5), ("env:", 4)];
     let mut out = mask_markers(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         if !out.contains(secret) {
@@ -374,6 +373,7 @@ pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
 }
 
 fn mask_markers(text: &str) -> String {
+    const MARKERS: [(&str, usize); 4] = [("bearer ", 7), ("sk-", 3), ("file:", 5), ("env:", 4)];
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut rest_start = 0;

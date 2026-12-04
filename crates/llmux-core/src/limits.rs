@@ -515,7 +515,7 @@ impl DeploymentLimits {
         if self.cooldown_until(now).is_some() {
             return Err(AdmissionDenial::Cooldown);
         }
-        let mut probe = Permit(None, None, None, None, None);
+        let mut probe = Permit(None, None, None, None);
         if self.strikes_fresh(now) {
             if self
                 .probe
@@ -542,9 +542,9 @@ impl DeploymentLimits {
                     Err(actual) => inflight = actual,
                 }
             }
-            Permit(Some(self.clone()), None, None, None, None)
+            Permit(Some(self.clone()), None, None, None)
         } else {
-            Permit(None, None, None, None, None)
+            Permit(None, None, None, None)
         };
         if let Some(gate) = &self.gate {
             if !gate.acquire() {

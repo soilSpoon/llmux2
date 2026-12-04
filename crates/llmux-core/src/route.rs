@@ -424,7 +424,9 @@ impl Executor {
         // traffic: its free offer could end mid-request and bill the
         // account. The leg stays in the config and keeps serving billed
         // traffic.
-        if plan.req.free_only && !self.free_allowance_known(idx, SystemTime::now()) {
+        if plan.req.free_only
+            && !self.free_allowance_known(DeploymentIdx(idx as u32), SystemTime::now())
+        {
             return Some(Prefiltered("free_allowance_unknown"));
         }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
