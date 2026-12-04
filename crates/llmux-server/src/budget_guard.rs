@@ -827,7 +827,9 @@ mod tests {
             Err("timeout".into()),
             null(),
             Err("timeout".into()),
-            Ok(ultra("2026-11-30", 2_130)),
+            // The fresh row after the reset names the following midnight;
+            // a row whose reset already passed is stale and stays closed.
+            Ok(ultra_resetting_at("2026-11-30", 2_130, RESET + 86_400)),
         ]);
 
         let first = tick(&state, &parks, &clock, &source).await;
