@@ -735,6 +735,7 @@ fn row(
         expires_at: deployment.expires_at.map(rfc3339),
         free_until: deployment.free_until.map(rfc3339),
         free_until_source: deployment.free_until_source.as_deref().map(str::to_string),
+        free_status,
         reason: evidence.reason,
     }
 }
