@@ -193,11 +193,11 @@ credential plus its listed extra `deployments` SHALL be skipped with reason
 
 The guard SHALL fail closed. A `null` allowance (the key is not on the
 plan), a failed fetch, a body that does not parse, a row for another day, or
-a row whose reset instant has passed creates a park that lasts until a later
-poll reads a usable allowance, and never less than the guard's poll
-interval, so a poll that stays unknown cannot let the park lapse between two
-ticks. A fresh read above the reserve SHALL lift the park at once, including
-one installed by an earlier unknown on the same day.
+a row whose reset instant has passed keeps the guarded legs closed until a
+later poll reads a usable allowance. That park has no expiry of its own:
+midnight does not lift it, and time passing does not either. A successful
+read replaces it: an allowance above the reserve lifts the park at once, one
+at or below the reserve parks the legs until the provider's reset instant.
 
 Before the first read, routing state SHALL NOT offer the guarded legs: a
 startup or `/admin/reload` that publishes an allowance guard parks its legs
@@ -212,8 +212,9 @@ first poll after the reset with a fresh row leaves them serving.
 #### Scenario: Key not on the plan
 
 WHEN the usage body says `ultraDailyAllowance: null`
-THEN the Morph legs park, and a later body with an allowance above the
-reserve lifts the park without operator action.
+THEN the Morph legs park, and stay parked across 00:00 UTC while the reads
+keep failing, until a body with an allowance above the reserve lifts the
+park without operator action.
 
 #### Scenario: Restart before the first poll
 

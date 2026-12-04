@@ -1,11 +1,20 @@
 //! Polls each `[[budget_guards]]` account usage endpoint and parks the
-//! guarded legs once internal spend reaches the daily budget.
+//! guarded legs once the guarded budget is reached.
 //!
-//! Failure policy is fail-open: when usage cannot be read or priced, no new
-//! park is created. A park already decided for the current UTC day is kept and
-//! re-applied every tick (so it survives `/admin/reload`), and lapses by itself
-//! at the next 00:00 UTC. The provider's own exhaustion response still parks
-//! the credential reactively (`ultra_daily_budget_exceeded`).
+//! The two usage formats fail in opposite directions:
+//!
+//! - Token-priced guards (`morph` and the default) fail open: when usage
+//!   cannot be read or priced, no new park is created. A park already decided
+//!   for the current UTC day is kept and re-applied every tick (so it
+//!   survives `/admin/reload`), and lapses by itself at the next 00:00 UTC.
+//! - Allowance guards (`morph_ultra_allowance`) fail closed: their legs are
+//!   parked from the moment routing state is published, a failed or missing
+//!   read keeps them parked without expiry (not even midnight releases
+//!   them), and only a successful read opens them or parks them until the
+//!   provider's reset.
+//!
+//! The provider's own exhaustion response still parks the credential
+//! reactively (`ultra_daily_budget_exceeded`).
 
 use crate::AppState;
 use axum::body::Bytes;
@@ -108,8 +117,6 @@ pub(crate) async fn tick(
             .and_then(|source| source.current().ok());
         let usage = source.fetch(guard, auth, &date).await;
         let verdict = evaluate(guard, now, usage.as_ref().map_err(String::as_str));
-        // A fail-closed park outlives the poll interval, so the executor's
-        // park cannot lapse between two unknown ticks.
         let parked_until = {
             let mut until = parks.until.lock().expect("budget parks");
             let account = account(guard);
@@ -119,9 +126,7 @@ pub(crate) async fn tick(
             {
                 until.remove(&guard.id);
             }
-            if let Some(end) =
-                llmux_core::budget_guard::parks_until(&verdict, now, guard.poll_interval)
-            {
+            if let Some(end) = llmux_core::budget_guard::parks_until(&verdict, now) {
                 let entry = until
                     .entry(guard.id.clone())
                     .or_insert_with(|| (account, end));
@@ -134,15 +139,19 @@ pub(crate) async fn tick(
             until.retain(|_, (_, end)| *end > now);
             until.get(&guard.id).map(|(_, end)| *end)
         };
-        // A lifted park (a fresh allowance, or nothing to park) may open
-        // legs an earlier fail-closed tick closed; the lift only reaches a
-        // park that a fail-closed tick could have installed.
-        let parked_deployments = match parked_until {
-            Some(end) => active.executor.park_budget_guard(guard, end),
-            None => active.executor.release_budget_guard(
-                guard,
-                llmux_core::budget_guard::next_utc_midnight(now) + guard.poll_interval,
-            ),
+        // A failed or missing read keeps the legs closed until a read
+        // succeeds. A successful read replaces that closed state with what
+        // it says: open (above the reserve) or parked until the reset.
+        let parked_deployments = match &verdict {
+            Verdict::AllowanceWithin { .. } => {
+                active.executor.release_budget_guard(guard, SystemTime::UNIX_EPOCH)
+            }
+            Verdict::AllowancePark { until, .. } => {
+                let parked = active.executor.park_budget_guard(guard, *until);
+                active.executor.release_budget_guard(guard, *until);
+                parked
+            }
+            _ => parked_until.map_or(0, |end| active.executor.park_budget_guard(guard, end)),
         };
         reports.push(TickReport {
             guard: guard.id.clone(),
@@ -745,11 +754,7 @@ mod tests {
         // legs stay closed until a read succeeds, not only until the reset.
         clock.set(NOON + 1_200);
         let null = tick(&state, &parks, &clock, &source).await;
-        assert!(parked_at(
-            &state,
-            "morph-kimi",
-            SystemTime::now() + Duration::from_secs(86_400 * 400)
-        ));
+        assert_eq!(null[0].parked_until, Some(llmux_core::budget_guard::closed_until_read()));
         assert!(parked(&state, "morph-kimi", NOON + 1_200));
         assert!(describe(&null[0]).contains("fail-closed"));
 
@@ -759,7 +764,11 @@ mod tests {
         assert!(matches!(fresh[0].verdict, Verdict::AllowanceWithin { .. }));
         assert_eq!(fresh[0].parked_until, None);
         assert!(!parked(&state, "morph-kimi", RESET + 60));
-        assert!(!parked_at(&state, "morph-kimi", SystemTime::now() + Duration::from_secs(30)));
+        assert!(!parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(30)
+        ));
     }
 
     /// A failed read parks without expiry: the park is still in force after
@@ -791,13 +800,10 @@ mod tests {
         ]);
 
         let first = tick(&state, &parks, &clock, &source).await;
-        assert!(first[0].parked_until.is_some(), "a failed read parks");
-        assert!(
-            parked_at(
-                &state,
-                "morph-kimi",
-                SystemTime::now() + Duration::from_secs(86_400 * 400)
-            ),
+        let closed = llmux_core::budget_guard::closed_until_read();
+        assert_eq!(
+            first[0].parked_until,
+            Some(closed),
             "a failed read parks until a read succeeds, not until midnight"
         );
 
@@ -805,7 +811,11 @@ mod tests {
         clock.set(RESET + 60);
         let after_midnight = tick(&state, &parks, &clock, &source).await;
         assert!(parked(&state, "morph-kimi", RESET + 60));
-        assert!(parked_at(&state, "morph-kimi", SystemTime::now() + Duration::from_secs(86_400 * 400)));
+        assert!(parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ));
         assert_eq!(after_midnight[0].parked_until, first[0].parked_until);
 
         // Still failing half an hour later: still parked.
@@ -846,7 +856,10 @@ mod tests {
         ]);
 
         tick(&state, &parks, &clock, &source).await;
-        assert!(parked(&state, "morph-kimi", NOON), "a failed read closes the legs");
+        assert!(
+            parked(&state, "morph-kimi", NOON),
+            "a failed read closes the legs"
+        );
 
         // The source recovers within the day: the legs open now.
         clock.set(NOON + 600);
@@ -857,7 +870,11 @@ mod tests {
         ));
         assert_eq!(recovered[0].parked_deployments, 0);
         assert!(!parked(&state, "morph-kimi", NOON + 600));
-        assert!(!parked_at(&state, "morph-kimi", SystemTime::now() + Duration::from_secs(30)));
+        assert!(!parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(30)
+        ));
 
         // The source fails again: the legs close again, until the next read.
         clock.set(NOON + 1_200);
@@ -879,13 +896,14 @@ mod tests {
         .1;
         let parks = Parks::default();
         let clock = FixedClock::at(NOON);
-        let source = Scripted::new(vec![
-            Err("timeout".into()),
-            Ok(ultra("2026-11-29", 61_000)),
-        ]);
+        let source = Scripted::new(vec![Err("timeout".into()), Ok(ultra("2026-11-29", 61_000))]);
 
         tick(&state, &parks, &clock, &source).await;
-        assert!(parked_at(&state, "morph-kimi", SystemTime::now() + Duration::from_secs(86_400 * 400)));
+        assert!(parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ));
 
         let low = tick(&state, &parks, &clock, &source).await;
         let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
