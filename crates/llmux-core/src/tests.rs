@@ -3919,8 +3919,8 @@ async fn request_log_lists_every_attempt_leg() {
     assert_eq!(
         record["legs"],
         serde_json::json!([
-            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "rate_limited", "status": 200},
-            {"deployment": "dep2", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200},
+            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "rate_limited", "status": 200, "upstream_request_id": "req_fixture_1"},
+            {"deployment": "dep2", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200, "upstream_request_id": "req_fixture_1"},
         ])
     );
 }
@@ -4008,8 +4008,8 @@ async fn request_log_lists_repair_resends_for_one_attempt() {
     assert_eq!(
         lines[0]["legs"],
         serde_json::json!([
-            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "bad_request", "status": 200},
-            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200},
+            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "bad_request", "status": 200, "upstream_request_id": "req_fixture_1"},
+            {"deployment": "dep0", "provider": "test", "upstream_model": "upstream", "outcome": "routed", "status": 200, "upstream_request_id": "req_fixture_1"},
         ])
     );
 }

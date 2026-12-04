@@ -1567,6 +1567,18 @@ impl Executor {
                                             _ => None,
                                         },
                                     ),
+                                    upstream_request_id: trace
+                                        .upstream_request_id
+                                        .as_deref()
+                                        .map(Into::into),
+                                    provider_error_code: result.as_ref().err().and_then(|error| {
+                                        match error {
+                                            GatewayError::Client(error) => {
+                                                binding.adapter.provider_error_code(dep, error)
+                                            }
+                                            _ => None,
+                                        }
+                                    }),
                                 });
                             }
                             last_transient = None;
@@ -1974,6 +1986,13 @@ impl Executor {
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
+                                upstream_request_id: trace
+                                    .upstream_request_id
+                                    .as_deref()
+                                    .map(Into::into),
+                                provider_error_code: binding
+                                    .adapter
+                                    .provider_error_code(dep, &error),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;
