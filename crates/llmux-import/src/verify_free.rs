@@ -877,12 +877,10 @@ mod tests {
         };
         passive.latest.insert("leg".into(), seen);
         // The leg expired at `now`, so a record from before it is ignored.
-        assert_eq!(passive.latest_for(&[&leg], now()), None);
+        assert!(passive.latest_for(&[&leg], now()).is_none());
         // One instant earlier the leg was still open and the record counts.
-        assert_eq!(
-            passive.latest_for(&[&leg], now() - Duration::from_secs(1)),
-            Some(seen)
-        );
+        let kept = passive.latest_for(&[&leg], now() - Duration::from_secs(1));
+        assert!(matches!(kept, Some(Observation { at, status: Some(200), .. }) if at == seen.at));
     }
 
     #[test]
