@@ -113,15 +113,20 @@ fn prune_dropped_leg_references(
             continue;
         };
         let before = deployments.len();
+        let mut removed = Vec::new();
         deployments.retain(|deployment| {
-            !dropped_ids
-                .iter()
-                .any(|id| deployment.as_str() == Some(id.as_str()))
+            let id = deployment.as_str().unwrap_or("");
+            if dropped_ids.iter().any(|dropped| dropped == id) {
+                removed.push(id.to_owned());
+                false
+            } else {
+                true
+            }
         });
-        if deployments.len() != before {
+        if !removed.is_empty() {
             warnings.push(format!(
-                "budget guard {id}: dropped {} removed deployment reference(s)",
-                before - deployments.len()
+                "budget guard {id}: dropped removed deployment reference(s) {}",
+                removed.join(", ")
             ));
         }
     }
