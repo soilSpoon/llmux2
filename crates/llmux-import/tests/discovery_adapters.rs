@@ -897,3 +897,260 @@ fn a_non_402_answer_demotes_nothing() {
     );
     assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
 }
+
+fn leg_state_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/discovery/leg-state/{name}.toml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// A local catalog server answering with one provider's fixture.
+async fn catalog_server(provider: &str) -> (discovery::HttpClient, String) {
+    use axum::{response::Json, Router};
+    use llmux_testkit::TestServer;
+    let body = catalog(provider);
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { Json(body) }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    (
+        discovery::client().unwrap(),
+        format!("{}/api/v1/models", server.url()),
+    )
+}
+
+fn balance_answers(text: &str) -> Vec<discovery::Balance402Answer> {
+    let file = llmux_types::LegStateFile::parse(text).unwrap();
+    discovery::balance_402_answers(&file)
+}
+
+#[test]
+fn a_parked_balance_402_leg_row_is_a_402_answer_for_its_id() {
+    let answers = balance_answers(&leg_state_fixture("cantrust-balance-402"));
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, "tencent/hy3");
+    assert_eq!(
+        discovery::park_reason_for(answers[0].status, &answers[0].body),
+        Some(discovery::ParkReason::Balance402)
+    );
+}
+
+#[test]
+fn only_a_parked_balance_402_row_is_balance_evidence() {
+    let answers = balance_answers(&leg_state_fixture("cantrust-mixed"));
+    let ids: Vec<&str> = answers.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["tencent/hy3"],
+        "subscription_only, manual, active and candidate rows are not balance evidence"
+    );
+}
+
+#[test]
+fn a_leg_state_file_with_no_parked_row_changes_no_catalog_row() {
+    let text = r#"
+[[leg]]
+id = "tencent/hy3"
+state = "active"
+observed_at = 2026-12-05T00:00:00Z
+"#;
+    let before = rows("cantrust");
+    let after = discovery::with_balance_402(before.clone(), &balance_answers(text));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn an_empty_leg_state_file_changes_no_catalog_row() {
+    let before = rows("cantrust");
+    let after = discovery::with_balance_402(before.clone(), &balance_answers(""));
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn catalog_scan_with_a_balance_402_leg_state_row_reports_billed_with_the_park_reason() {
+    let (client, url) = catalog_server("cantrust").await;
+    let plan = discovery::ScanPlan::Catalog {
+        provider: "cantrust",
+        adapter: adapter("cantrust"),
+        url,
+    };
+    let out = plan
+        .with_leg_state(&leg_state_fixture("cantrust-balance-402"))
+        .run(&client, None, &[])
+        .await
+        .unwrap();
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(hy3.verdict, Some(discovery::ProbeVerdict::Billed));
+    assert_eq!(hy3.park_reason, Some(discovery::ParkReason::Balance402));
+    assert!(
+        hy3.evidence.contains("leg state: parked balance_402"),
+        "{}",
+        hy3.evidence
+    );
+    // A free row with no 402 answer is untouched and says it has none.
+    let flash = out
+        .iter()
+        .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
+        .unwrap();
+    assert_eq!(flash.verdict, Some(discovery::ProbeVerdict::Free));
+    assert!(
+        !flash.evidence.contains("no-402-evidence"),
+        "{}",
+        flash.evidence
+    );
+}
+
+#[tokio::test]
+async fn catalog_scan_without_leg_state_keeps_free_rows_and_marks_them_no_402_evidence() {
+    let (client, url) = catalog_server("cantrust").await;
+    let plan = discovery::ScanPlan::Catalog {
+        provider: "cantrust",
+        adapter: adapter("cantrust"),
+        url,
+    };
+    let out = plan.run(&client, None, &[]).await.unwrap();
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(hy3.verdict, Some(discovery::ProbeVerdict::Free));
+    assert_eq!(hy3.park_reason, None);
+    assert!(hy3.evidence.contains("no-402-evidence"), "{}", hy3.evidence);
+}
+
+#[test]
+fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() {
+    use llmux_testkit::TestServer;
+    let body = catalog("cantrust");
+    let router = axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = runtime.block_on(TestServer::start(router)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, leg_state_fixture("cantrust-balance-402")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "cantrust"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3	"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=billed"), "{hy3}");
+    assert!(hy3.contains("park=balance_402"), "{hy3}");
+    let flash = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate deepseek/deepseek-v4.1-flash	"))
+        .unwrap();
+    assert!(flash.contains("verdict=free"), "{flash}");
+    assert!(!flash.contains("no-402-evidence"), "{flash}");
+}
+
+#[test]
+fn scan_cli_without_leg_state_keeps_free_and_marks_no_402_evidence() {
+    use llmux_testkit::TestServer;
+    let body = catalog("cantrust");
+    let router = axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = runtime.block_on(TestServer::start(router)).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "cantrust"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3	"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=free"), "{hy3}");
+    assert!(hy3.contains("no-402-evidence"), "{hy3}");
+    assert!(!hy3.contains("park="), "{hy3}");
+}
+
+#[test]
+fn scan_cli_with_a_missing_leg_state_file_warns_and_scans_on() {
+    use llmux_testkit::TestServer;
+    let body = catalog("cantrust");
+    let router = axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = runtime.block_on(TestServer::start(router)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-leg-state.toml");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "cantrust"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "status {:?}; stderr {stderr}",
+        out.status
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("leg state"), "{stderr}");
+    assert!(
+        stderr.contains(missing.display().to_string().as_str()),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3	"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=free"), "{hy3}");
+    assert!(hy3.contains("no-402-evidence"), "{hy3}");
+}
