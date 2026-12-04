@@ -16,27 +16,46 @@ fn unit(name: &str) -> String {
         .unwrap_or_else(|error| panic!("missing unit {}: {error}", path.display()))
 }
 
-/// `ExecStart=`'s first word: the binary systemd will run.
-fn exec_start_binary(name: &str) -> String {
+/// The `ExecStart=` lines of a unit, without the key.
+fn exec_start_lines(name: &str) -> Vec<&str> {
     let text = unit(name);
-    let line = text
+    let lines: Vec<&str> = text
         .lines()
-        .find(|line| line.starts_with("ExecStart="))
-        .unwrap_or_else(|| panic!("{name} has no ExecStart="));
-    let words: Vec<&str> = line["ExecStart=".len()..].split_whitespace().collect();
-    assert!(
-        words.len() >= 2,
-        "{name} ExecStart passes no arguments: {line}"
-    );
-    words[0].to_string()
+        .filter_map(|line| line.strip_prefix("ExecStart="))
+        .collect();
+    assert!(!lines.is_empty(), "{name} has no ExecStart=");
+    lines
+}
+
+/// The command a service runs, with a `/bin/bash -c '<script>'` wrapper
+/// unwrapped so the test can see the binary and flags inside the script.
+fn exec_start_command(name: &str) -> String {
+    let line = exec_start_lines(name)[0];
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.first() == Some(&"/bin/bash") && words.get(1) == Some(&"-c") {
+        let script = line.split_once("-c ").map(|(_, rest)| rest).unwrap_or("");
+        return script.trim_matches('\'').replace("%h", "");
+    }
+    line.replace("%h", "")
+}
+
+/// The binary a service runs: the first word of its command, or the binary
+/// an `exec` inside a bash wrapper invokes.
+fn exec_start_binary(name: &str) -> String {
+    let command = exec_start_command(name);
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let exec_index = words.iter().position(|word| *word == "exec");
+    let index = exec_index.map_or(0, |i| i + 1);
+    words[index]
+        .strip_prefix("/llmux2/bin/")
+        .map(str::to_string)
+        .unwrap_or_else(|| words[index].to_string())
 }
 
 /// Every `ExecStart` flag of the form `--flag` that the binary must accept.
 fn exec_start_flags(name: &str) -> Vec<String> {
-    unit(name)
-        .lines()
-        .filter(|line| line.starts_with("ExecStart="))
-        .flat_map(|line| line["ExecStart=".len()..].split_whitespace())
+    exec_start_command(name)
+        .split_whitespace()
         .filter(|word| word.starts_with("--"))
         .map(str::to_string)
         .collect()
@@ -104,11 +123,21 @@ fn every_oneshot_service_runs_a_shipped_binary_as_the_user() {
             "{name} must run from %h/llmux2"
         );
         assert!(text.contains("UMask=0077"), "{name} must keep UMask=0077");
-        let binary = exec_start_binary(name);
+        // The command must start under the deploy tree, or be the bash
+        // wrapper the prune script and the discovery service use.
+        let raw = exec_start_lines(name)[0];
+        let first = raw.split_whitespace().next().unwrap();
         assert!(
-            binary.starts_with("%h/llmux2/bin/") || binary == "/bin/bash",
-            "{name} runs {binary}, which is not under %h/llmux2/bin"
+            first.starts_with("%h/llmux2/bin/") || first == "/bin/bash",
+            "{name} runs {first}, which is not under ~/llmux2/bin"
         );
+        if first == "/bin/bash" {
+            let binary = exec_start_binary(name);
+            assert!(
+                binary == "llmux-import" || name == "llmux2-prune.service",
+                "{name} bash wrapper must exec a shipped binary, found {binary}"
+            );
+        }
     }
 }
 
@@ -176,7 +205,7 @@ fn discovery_service_scans_every_provider_without_a_model_call_and_reloads() {
     let flags = exec_start_flags("llmux2-discovery.service");
     assert_eq!(
         exec_start_binary("llmux2-discovery.service"),
-        "%h/llmux2/bin/llmux-import"
+        "llmux-import"
     );
     assert!(
         flags.iter().any(|flag| flag == "--scan-free"),
@@ -217,9 +246,15 @@ fn discovery_service_scans_every_provider_without_a_model_call_and_reloads() {
         .lines()
         .find(|line| line.trim_start().starts_with("ExecStartPost="))
         .unwrap_or_else(|| panic!("discovery has no ExecStartPost reload"));
+    // The reload goes through llmux2-reload, whose own tests pin the
+    // POST /admin/reload request and bearer header.
     assert!(
-        reload.contains("/admin/reload"),
-        "the reload step must call /admin/reload: {reload}"
+        reload.contains("llmux2/bin/llmux2-reload"),
+        "the reload step must run llmux2-reload: {reload}"
+    );
+    assert!(
+        reload.contains("--key-file %h/llmux2/dashboard.key"),
+        "the reload must read the dashboard key from a file: {reload}"
     );
     // The leg state file is applied by the running server, so a state
     // written while the gateway is down must not be lost: write first,
