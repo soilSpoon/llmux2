@@ -702,8 +702,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-busy-free"
 billing = "free"
-quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
-quota = {{ concurrent = 1 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], concurrent = 1 }}
 "#
     )
 }
@@ -894,8 +893,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token"
 billing = "free"
-quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
-quota = {{ tpm = 6 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], tpm = 6 }}
 
 [[models]]
 name = "deployment-token-tight"
@@ -906,8 +904,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token-tight"
 billing = "free"
-quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
-quota = {{ tpm = 9 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], tpm = 9 }}
 
 [[models]]
 name = "deployment-token-exact"
@@ -918,8 +915,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token-exact"
 billing = "free"
-quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
-quota = {{ tpm = 10 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], tpm = 10 }}
 
 [[models]]
 name = "credential-token-starved"
