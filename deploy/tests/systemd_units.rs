@@ -51,7 +51,8 @@ fn section<'a>(text: &'a str, header: &str) -> &'a str {
 }
 
 fn timer_value(timer: &str, key: &str) -> String {
-    let text = section(&unit(timer), "[Timer]");
+    let unit = unit(timer);
+    let text = section(&unit, "[Timer]");
     let line = text
         .lines()
         .find(|line| line.starts_with(key))
@@ -139,8 +140,13 @@ fn every_timer_targets_its_service_and_catches_up_after_downtime() {
     }
     // Calendar timers fire at wall-clock times, so a machine that was off
     // at the scheduled moment must run the missed job at boot.
-    for timer in ["llmux2-sweep.timer", "llmux2-prune.timer", "llmux2-discovery.timer"] {
-        let text = section(&unit(timer), "[Timer]");
+    for timer in [
+        "llmux2-sweep.timer",
+        "llmux2-prune.timer",
+        "llmux2-discovery.timer",
+    ] {
+        let unit = unit(timer);
+        let text = section(&unit, "[Timer]");
         assert!(
             text.contains("OnCalendar="),
             "{timer} must use a wall-clock schedule"
@@ -154,8 +160,14 @@ fn every_timer_targets_its_service_and_catches_up_after_downtime() {
 
 #[test]
 fn discovery_timer_runs_every_six_hours_with_jitter() {
-    assert_eq!(timer_value("llmux2-discovery.timer", "OnCalendar"), "*-*-* 00/6:00");
-    assert_eq!(timer_value("llmux2-discovery.timer", "RandomizedDelaySec"), "15min");
+    assert_eq!(
+        timer_value("llmux2-discovery.timer", "OnCalendar"),
+        "*-*-* 00/6:00"
+    );
+    assert_eq!(
+        timer_value("llmux2-discovery.timer", "RandomizedDelaySec"),
+        "15min"
+    );
 }
 
 #[test]
@@ -200,7 +212,8 @@ fn discovery_service_scans_every_provider_without_a_model_call_and_reloads() {
         !text.contains("--scan-key-file"),
         "discovery reads keys only through the importer's file: references"
     );
-    let reload = section(&text, "[Service]")
+    let service = section(&text, "[Service]");
+    let reload = service
         .lines()
         .find(|line| line.trim_start().starts_with("ExecStartPost="))
         .unwrap_or_else(|| panic!("discovery has no ExecStartPost reload"));
@@ -227,7 +240,8 @@ fn discovery_service_scans_every_provider_without_a_model_call_and_reloads() {
 
 #[test]
 fn discovery_service_budgets_a_long_run() {
-    let text = section(&unit("llmux2-discovery.service"), "[Service]");
+    let unit = unit("llmux2-discovery.service");
+    let text = section(&unit, "[Service]");
     for key in ["TimeoutStartSec=", "MemoryMax="] {
         assert!(
             text.lines().any(|line| line.starts_with(key)),
