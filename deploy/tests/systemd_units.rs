@@ -17,11 +17,11 @@ fn unit(name: &str) -> String {
 }
 
 /// The `ExecStart=` lines of a unit, without the key.
-fn exec_start_lines(name: &str) -> Vec<&str> {
-    let text = unit(name);
-    let lines: Vec<&str> = text
+fn exec_start_lines(name: &str) -> Vec<String> {
+    let lines: Vec<String> = unit(name)
         .lines()
         .filter_map(|line| line.strip_prefix("ExecStart="))
+        .map(str::to_string)
         .collect();
     assert!(!lines.is_empty(), "{name} has no ExecStart=");
     lines
@@ -30,7 +30,7 @@ fn exec_start_lines(name: &str) -> Vec<&str> {
 /// The command a service runs, with a `/bin/bash -c '<script>'` wrapper
 /// unwrapped so the test can see the binary and flags inside the script.
 fn exec_start_command(name: &str) -> String {
-    let line = exec_start_lines(name)[0];
+    let line = &exec_start_lines(name)[0];
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.first() == Some(&"/bin/bash") && words.get(1) == Some(&"-c") {
         let script = line.split_once("-c ").map(|(_, rest)| rest).unwrap_or("");
@@ -125,8 +125,11 @@ fn every_oneshot_service_runs_a_shipped_binary_as_the_user() {
         assert!(text.contains("UMask=0077"), "{name} must keep UMask=0077");
         // The command must start under the deploy tree, or be the bash
         // wrapper the prune script and the discovery service use.
-        let raw = exec_start_lines(name)[0];
-        let first = raw.split_whitespace().next().unwrap();
+        let first = exec_start_lines(name)[0]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
         assert!(
             first.starts_with("%h/llmux2/bin/") || first == "/bin/bash",
             "{name} runs {first}, which is not under ~/llmux2/bin"
