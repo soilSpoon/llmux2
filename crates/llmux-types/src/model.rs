@@ -320,7 +320,8 @@ mod tests {
 
 #[cfg(test)]
 mod free_until_tests {
-    use super::{effective_expiry, Deployment};
+    use super::{effective_expiry, Deployment, DeploymentIdx, ProviderKind};
+    use std::time::SystemTime;
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
