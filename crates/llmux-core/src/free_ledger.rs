@@ -271,16 +271,17 @@ impl Ledger {
     }
 
     /// Clear the park of every covered leg that was parked until an instant
-    /// at or before `reset`, and every `quota_90` park: the 90% park
-    /// belongs to the window that just ended, so it goes with the usage.
-    /// A 402 park set for later is kept, with its reason.
+    /// at or before `reset`. Only the park's own end decides: a 90% park set
+    /// for that reset goes with the usage, a re-check park lapses on its own
+    /// when its time passes, and any park set for a later instant — 90% or
+    /// 402 — is kept, with its reason.
     fn release_parks_passed(&self, reset: SystemTime) {
         let line = epoch_nanos(reset);
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
         for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
             let until = slot.load(Ordering::Relaxed);
-            if until > 0 && (until <= line || *stored == Some(ParkReason::Quota90)) {
+            if until > 0 && until <= line {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
             }
