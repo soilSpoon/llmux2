@@ -419,6 +419,17 @@ impl Executor {
         if !plan.billing_eligible(dep.billing) {
             return Some(Prefiltered("free_only_billed"));
         }
+        // A free leg whose allowance is not stated — no token or spend cap,
+        // or an expiry already passed — is not advertised to free-only
+        // traffic: its free offer could end mid-request and bill the
+        // account. The leg stays in the config and keeps serving billed
+        // traffic.
+        if plan.req.free_only
+            && dep.billing == Billing::Free
+            && !llmux_types::free_allowance_known(&dep.quota, dep.expires_at, SystemTime::now())
+        {
+            return Some(Prefiltered("free_allowance_unknown"));
+        }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
             return Some(Prefiltered("terminal_quota_billed"));
         }
