@@ -3919,6 +3919,42 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 1);
 }
 
+/// A free-only request's `billed_allow` exception reaches the billed leg
+/// although the key is free-only and the billed leg states no allowance:
+/// the fail-closed rule keeps a free offer from being advertised, and a
+/// billed leg makes no free offer.
+#[tokio::test]
+async fn a_billed_allow_exception_reaches_the_billed_leg_of_a_free_only_request() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+    )
+    .await;
+    let response = executor
+        .execute_attributed_with_billing(
+            GatewayRequest {
+                free_only: true,
+                owned_subscription: false,
+                ..request()
+            },
+            None,
+            true,
+        )
+        .await
+        .expect("a billed_allow exception reaches the billed leg");
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn request_log_names_the_admission_window_that_zeroed_attempts() {
     let dir = tempfile::tempdir().unwrap();
