@@ -1122,7 +1122,7 @@ impl Expander<'_> {
                         } else {
                             "free".into()
                         }
-                    },
+                    }
                 };
                 if bridge.is_some() {
                     deployment["_bridge_replacement"] = true.into();
