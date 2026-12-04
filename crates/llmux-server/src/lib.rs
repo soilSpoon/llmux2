@@ -332,6 +332,7 @@ mod version_tracker {
     mod tests {
         use super::tick;
         use llmux_providers::version_tracker::{FeedSpec, FileClientVersionTracker};
+        use llmux_types::ClientVersionTracker as _;
 
         fn tracker(path: std::path::PathBuf, feed: FeedSpec) -> super::DeepAiCodeTracker {
             std::sync::Arc::new(FileClientVersionTracker::new(
