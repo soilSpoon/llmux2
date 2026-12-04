@@ -471,6 +471,7 @@ impl Executor {
                                 tpd: Some(0),
                                 concurrent: None,
                                 fixed: vec![],
+                                ..QuotaSpec::default()
                             })
                         }
                     };

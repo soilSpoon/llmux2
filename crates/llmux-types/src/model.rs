@@ -437,7 +437,7 @@ mod tests {
             !free_allowance_known(&request_cap, None, anchor),
             "a request cap says nothing about tokens or spend"
         );
-        let priced = llmux_types::PricePerMtok {
+        let priced = PricePerMtok {
             input: 1,
             output: 2,
         };

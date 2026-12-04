@@ -781,7 +781,7 @@ impl Window {
             (WindowKind::Sliding(_), Unit::Tokens, MINUTE) => AdmissionDenial::TokensPerMinute,
             (WindowKind::Sliding(_), Unit::Tokens, DAY) => AdmissionDenial::TokensPerDay,
             (_, Unit::Requests, _) => AdmissionDenial::FixedRequests,
-            (_, Unit::Tokens, _) => AdmissionDenial::FixedTokens,
+            (_, Unit::Tokens, _) | (_, Unit::UsdCents(_), _) => AdmissionDenial::FixedTokens,
         }
     }
 
@@ -812,6 +812,7 @@ impl Window {
                     span,
                     unit: Unit::Requests,
                     hard: true,
+                    park_at: u64::from(max),
                     kind: WindowKind::Sliding(Mutex::default()),
                 })
             })
