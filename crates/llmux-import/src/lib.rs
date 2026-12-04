@@ -2636,12 +2636,6 @@ pub fn import_with_options(
     if let Some(trusted) = &trusted {
         regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
     }
-    if config["models"]
-        .as_array()
-        .is_none_or(|models| models.is_empty())
-    {
-        return Err(no_importable_models_error(&warnings));
-    }
     let emptied = drop_unserving_parts(&mut config, &mut warnings);
     if !emptied.is_empty() {
         // A model without a leg fails validation; the same cleanup that
@@ -2673,6 +2667,12 @@ pub fn import_with_options(
                 }
             }
         }
+    }
+    if config["models"]
+        .as_array()
+        .is_none_or(|models| models.is_empty())
+    {
+        return Err(no_importable_models_error(&warnings));
     }
     validation::validate(&config, &dir)?;
     if let Some(path) = options.canonical_map {
