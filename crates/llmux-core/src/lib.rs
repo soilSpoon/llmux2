@@ -23,7 +23,7 @@ use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
     DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, UpstreamError,
+    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, TrackerError, UpstreamError,
 };
 use machine::{Built, Effect, Event, Outcome, Phase, State};
 pub use request_log::RequestLog;
@@ -1677,7 +1677,8 @@ impl Executor {
                                     Some(tracker) => {
                                         match timeout_at(deadline, tracker.refresh()).await {
                                             Ok(Ok(_)) => true,
-                                            Ok(Err(_)) => false,
+                                            Ok(Err(TrackerError::Unconfigured))
+                                            | Ok(Err(TrackerError::Unavailable)) => false,
                                             Err(_) => {
                                                 return Err(GatewayError::Client(
                                                     UpstreamError::Timeout,
