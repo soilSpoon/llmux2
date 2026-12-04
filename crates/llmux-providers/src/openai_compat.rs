@@ -3139,6 +3139,172 @@ mod tests {
         assert_eq!(reset, SystemTime::from(tomorrow));
     }
 
+    /// A 200 whose body carries an error object is a failed response. When
+    /// that error says the upstream is overloaded (`type` or `code`), the leg
+    /// is briefly limited, not permanently broken: the classification must
+    /// come out as a transient limit so the core cools the leg down and
+    /// retries it later without anyone's hand.
+    #[test]
+    fn overloaded_error_in_a_200_body_is_a_transient_limit() {
+        let now = SystemTime::UNIX_EPOCH;
+        let headers = HeaderMap::new();
+        fn limited(error: &UpstreamError) -> bool {
+            matches!(error, UpstreamError::RateLimited { retry_after: None })
+        }
+        for (code, kind) in [
+            ("empty_answer", "overloaded_error"),
+            ("overloaded", "server_error"),
+            ("server_error", "OVERLOADED"),
+            ("Overloaded_Error", "unknown"),
+        ] {
+            let raw = format!(r#"{{"error":{{"code":"{code}","type":"{kind}"}}}}"#);
+            let body = Bytes::copy_from_slice(raw.as_bytes());
+            let error = embedded_error(&body, &headers, now, None).unwrap();
+            assert!(limited(&error), "{code}/{kind}: {error:?}");
+            let frame = stream_frame_error(&raw, &headers, now, Some(now)).unwrap();
+            assert!(limited(&frame), "{code}/{kind}: {frame:?}");
+        }
+        // The limit honors a `Retry-After` hint like any other 429.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+        let error = embedded_error(
+            &Bytes::from_static(br#"{"error":{"code":"empty_answer","type":"overloaded_error"}}"#),
+            &headers,
+            now,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            error,
+            UpstreamError::RateLimited { retry_after: Some(wait) } if wait == Duration::from_secs(3)
+        ));
+        // An explicit server status keeps its meaning: Anthropic's 529
+        // `overloaded_error` is upstream capacity, not a limit on this leg.
+        let mut status_529 = HeaderMap::new();
+        status_529.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+        assert!(matches!(
+            classify_error(
+                StatusCode::from_u16(529).unwrap(),
+                &status_529,
+                Bytes::from_static(br#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+                now,
+            ),
+            UpstreamError::Server { status, .. } if status.as_u16() == 529
+        ));
+        // Any other 200 error body keeps its meaning: a quota marker is a
+        // spent quota and an unknown error is a bad request.
+        assert!(matches!(
+            embedded_error(
+                &Bytes::from_static(br#"{"error":{"code":"insufficient_quota"}}"#),
+                &HeaderMap::new(),
+                now,
+                None
+            ),
+            Some(UpstreamError::QuotaExhausted { .. })
+        ));
+        assert!(matches!(
+            embedded_error(
+                &Bytes::from_static(br#"{"error":{"code":"weird","type":"thing"}}"#),
+                &HeaderMap::new(),
+                now,
+                None
+            ),
+            Some(UpstreamError::BadRequest { .. })
+        ));
+    }
+
+    /// Response → classification → hint, one row per upstream answer. The
+    /// core half of the table (outcome, park, recovery) is
+    /// `response_outcome_recovery_table` in `llmux-core`.
+    #[test]
+    fn response_classification_table() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let plain = HeaderMap::new();
+        let mut retry_after = HeaderMap::new();
+        retry_after.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+        let orca = |extra: &str| {
+            Bytes::from(format!(
+                r#"{{"error":{{"message":"free","type":"rate_limit_error","code":"free_rate_limited","metadata":{{"reason":"err_free_rate"{extra}}}}}}}"#
+            ))
+        };
+        let overloaded =
+            Bytes::from_static(br#"{"error":{"code":"empty_answer","type":"overloaded_error"}}"#);
+        let rows: [(&str, StatusCode, &HeaderMap, Bytes, fn(&UpstreamError) -> bool); 7] = [
+            (
+                "Runcrate 529 Free capacity is full right now",
+                StatusCode::from_u16(529).unwrap(),
+                &plain,
+                Bytes::from_static(br#"{"error":{"message":"Free capacity is full right now"}}"#),
+                |e| matches!(e, UpstreamError::Server { status, .. } if status.as_u16() == 529),
+            ),
+            (
+                "OrcaRouter 429 free_rate_limited/err_free_rate, retry_after_seconds 37",
+                StatusCode::TOO_MANY_REQUESTS,
+                &plain,
+                orca(r#","retry_after_seconds":37"#),
+                |e| matches!(e, UpstreamError::QuotaExhausted { reset_at: Some(reset) } if *reset == now + Duration::from_secs(37)),
+            ),
+            (
+                "OrcaRouter 429 free_rate_limited/err_free_rate, Retry-After 3",
+                StatusCode::TOO_MANY_REQUESTS,
+                &retry_after,
+                orca(""),
+                |e| matches!(e, UpstreamError::QuotaExhausted { reset_at: Some(reset) } if *reset == now + Duration::from_secs(3)),
+            ),
+            (
+                "OrcaRouter 429 free_rate_limited/err_free_rate, no window end",
+                StatusCode::TOO_MANY_REQUESTS,
+                &plain,
+                orca(""),
+                |e| matches!(e, UpstreamError::RateLimited { retry_after: None }),
+            ),
+            (
+                "Google 503 high demand",
+                StatusCode::SERVICE_UNAVAILABLE,
+                &plain,
+                Bytes::from_static(
+                    br#"[{"error":{"code":503,"message":"The model is overloaded. Please try again later.","status":"UNAVAILABLE"}}]"#,
+                ),
+                |e| matches!(e, UpstreamError::Server { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "freemodel 200 empty_answer/overloaded_error",
+                StatusCode::OK,
+                &plain,
+                overloaded.clone(),
+                |e| matches!(e, UpstreamError::RateLimited { retry_after: None }),
+            ),
+            (
+                "freemodel 200 empty_answer/overloaded_error with Retry-After 3",
+                StatusCode::OK,
+                &retry_after,
+                overloaded.clone(),
+                |e| matches!(e, UpstreamError::RateLimited { retry_after: Some(wait) } if wait == Duration::from_secs(3)),
+            ),
+        ];
+        for (name, status, headers, body, expected) in rows {
+            let error = if status == StatusCode::OK {
+                embedded_error(&body, headers, now, None).expect("a 200 error body")
+            } else {
+                classify_error(status, headers, body, now)
+            };
+            assert!(expected(&error), "{name}: {error:?}");
+            // The SSE frame form of the same answer classifies the same way.
+            if status == StatusCode::OK {
+                let frame = stream_frame_error(
+                    std::str::from_utf8(&body).unwrap(),
+                    headers,
+                    now,
+                    Some(now),
+                );
+                assert!(
+                    matches!(frame, Some(ref e) if expected(e)),
+                    "{name} stream: {frame:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn observations_include_resets_without_counts_and_ignore_bad_headers() {
         let adapter = OpenAiCompat::new("test");

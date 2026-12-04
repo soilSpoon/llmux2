@@ -1442,6 +1442,122 @@ async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
     assert!(retry_after.is_some_and(|wait| wait > Duration::from_secs(2)));
 }
 
+/// Response → outcome → park → recovery, one row per upstream answer.
+///
+/// | # | Upstream answer | Core outcome | Parked after the answer | Served next request | Served once the park ends |
+/// |---|-----------------|--------------|-------------------------|---------------------|---------------------------|
+/// | 1 | Runcrate 529 `Server` | `Transient` | nothing | `dep0` | `dep0` |
+/// | 2 | OrcaRouter 429 with window end `QuotaExhausted` | `QuotaExhausted` | `dep0`+`dep1` (one credential), until the reset | `dep2` | `dep0` |
+/// | 3 | OrcaRouter 429 without window end `RateLimited` | `Limited` | `dep0`, backoff | `dep1` | `dep0` |
+/// | 4 | Google 503 `Server` | `Transient` | nothing | `dep0` | `dep0` |
+/// | 5 | Google 40s `Timeout` | `Transient` | nothing | `dep0` | `dep0` |
+/// | 6 | freemodel 200 `overloaded_error` → `RateLimited` | `Limited` | `dep0`, backoff | `dep1` | `dep0` |
+///
+/// Rows 1, 4 and 5 are the control: an answer that parks nothing keeps the
+/// same leg selected, so the table shows the fix is row 6's park and not an
+/// accident of the fixture.
+#[tokio::test]
+async fn response_outcome_recovery_table() {
+    let cooldown = |executor: &Executor, idx: usize| {
+        let now = Instant::now();
+        executor.bindings[idx]
+            .limits
+            .cooldown_until(now)
+            .map(|end| end - now)
+    };
+    let served = |adapter: &Adapter| call_order(adapter).last().unwrap().clone();
+    let elapse = |duration: Duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    };
+    let reset_in = |seconds: u64| SystemTime::now() + Duration::from_secs(seconds);
+    let server = |status: u16| {
+        vec![UpstreamError::Server {
+            status: StatusCode::from_u16(status).unwrap(),
+            body: Bytes::new(),
+        }]
+    };
+    let limited = || vec![UpstreamError::RateLimited { retry_after: None }];
+    let rows: [Vec<UpstreamError>; 6] = [
+        server(529), // 1
+        vec![UpstreamError::QuotaExhausted {
+            reset_at: Some(reset_in(4)),
+        }], // 2
+        limited(),   // 3
+        server(503), // 4
+        vec![UpstreamError::Timeout], // 5
+        limited(),   // 6
+    ];
+    // What each row parks: the cooldown on dep0 after the first request, and
+    // whether dep1 (same credential "first") is parked with it.
+    let parked: [Option<(Duration, bool)>; 6] = [
+        None,
+        Some((Duration::from_secs(4), true)),
+        Some((Duration::from_secs(1), false)),
+        None,
+        None,
+        Some((Duration::from_secs(1), false)),
+    ];
+    for (row, errors) in rows.into_iter().enumerate() {
+        let (executor, adapter, _, _) = fixture(errors, false).await;
+        let parked = parked[row];
+        executor.execute(request()).await.unwrap();
+        let after_first = match parked {
+            Some((wait, credential)) => {
+                let dep0 = cooldown(&executor, 0).expect("row parks dep0");
+                assert!(
+                    dep0 <= wait && dep0 > Duration::ZERO,
+                    "row {} parks dep0 for {dep0:?}, at most {wait:?}",
+                    row + 1
+                );
+                assert_eq!(
+                    cooldown(&executor, 1).is_some(),
+                    credential,
+                    "row {} dep1 credential park",
+                    row + 1
+                );
+                dep0
+            }
+            None => {
+                assert!(
+                    executor.bindings[0]
+                        .limits
+                        .cooldown_until(Instant::now())
+                        .is_none(),
+                    "row {} parks nothing",
+                    row + 1
+                );
+                Duration::ZERO
+            }
+        };
+        // The next request: a parked dep0 is skipped; when the credential is
+        // parked with it, dep1 goes too. An unparked dep0 is simply retried.
+        executor.execute(request()).await.unwrap();
+        let next = match parked {
+            None => "dep0",
+            Some((_, false)) => "dep1",
+            Some((_, true)) => "dep2",
+        };
+        assert_eq!(
+            served(&adapter).as_ref(),
+            next,
+            "row {} next request",
+            row + 1
+        );
+        // Once the park ends the same leg is selected again, with no operator
+        // and no config change.
+        elapse(after_first + Duration::from_millis(100)).await;
+        executor.execute(request()).await.unwrap();
+        assert_eq!(
+            served(&adapter).as_ref(),
+            "dep0",
+            "row {} recovery",
+            row + 1
+        );
+    }
+}
+
 #[tokio::test]
 async fn repeated_rate_limits_lengthen_cooldown_until_a_success() {
     let limited = || UpstreamError::RateLimited { retry_after: None };
