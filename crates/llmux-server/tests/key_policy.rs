@@ -440,7 +440,8 @@ upstream_model = "*"
         ("listed-mixed", StatusCode::OK),
         ("listed-mixed", StatusCode::OK),
     ] {
-        assert_eq!(chat(&gateway, "ci-key", model).await.0, expected, "{model}");
+        let (status, body) = chat(&gateway, "ci-key", model).await;
+        assert_eq!(status, expected, "{model}: {body}");
     }
 
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
