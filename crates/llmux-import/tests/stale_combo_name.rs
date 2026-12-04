@@ -25,11 +25,9 @@ fn import(
     overlay: Option<&std::path::Path>,
 ) -> Result<(String, Vec<String>), String> {
     let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("export.json");
-    std::fs::write(&input, root.to_string()).unwrap();
     let output = dir.path().join("llmux.toml");
     let report = llmux_import::import_with_options(
-        input.to_str().unwrap(),
+        &root.to_string(),
         &output,
         None,
         &ImportOptions {
