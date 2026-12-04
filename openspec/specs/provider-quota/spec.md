@@ -473,12 +473,17 @@ SHALL be parked with reason `quota_90` until the ledger's next reset, in
 the same park slot the budget guard and the leg state file use.
 WHEN the ledger's reset instant passes THEN the ledger's usage SHALL start
 at zero and the `quota_90` park SHALL have lapsed with it.
-WHEN the gateway restarts with a `[[ledger]]` row past 90% whose window is
-still open (`window_start` is after the last reset) THEN the legs it meters
-SHALL be parked from startup until the row's next reset.
-WHEN the row's window is over (its reset has passed) THEN the park SHALL last
-at most one re-check interval and the first tick SHALL release it with the
-usage it zeroes.
+WHEN the gateway restarts with a `[[ledger]]` row past 90% THEN the legs it
+meters SHALL be parked from startup, for one of three durations:
+WHEN the row has `window_start` and the reset that ends that window is still
+ahead THEN the park SHALL last until that reset.
+WHEN the row has `window_start` and that reset has passed THEN the park SHALL
+last one re-check interval and the first tick SHALL release it with the usage
+it zeroes.
+WHEN the row has no `window_start` THEN the park SHALL last one re-check
+interval (`server.ledger_recheck_secs`), SHALL NOT be released by a tick, and
+SHALL be set again by the next charge while usage is at or past 90%; no park
+SHALL wait for a person.
 A leg the config disables SHALL never be enabled by the ledger: a park or
 a lapsed park changes only the park slot.
 

@@ -50,6 +50,9 @@ pub struct Ledger {
     /// How long a leg stays parked when the ledger has no reset to wait
     /// for (`server.ledger_recheck_secs`, 6h by default).
     recheck: Duration,
+    /// Whether the file said when the window started. Without it a restart
+    /// cannot tell a window that is still open from one that is over.
+    window_start_known: bool,
     /// The park slots of the legs this ledger meters, with their ids, as
     /// `(slot, id)`. The slot is the binding's own `budget_parked_until`, so
     /// a park from here is the same park routing, `deployment_available` and
@@ -83,6 +86,7 @@ impl Ledger {
         window_start: Option<u64>,
         now: SystemTime,
     ) -> Self {
+        let window_start_known = window_start.is_some();
         let secs = window_start.unwrap_or_else(|| {
             now.duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs())
@@ -96,6 +100,7 @@ impl Ledger {
             used: AtomicU64::new(used),
             window_start: Mutex::new(secs),
             recheck,
+            window_start_known,
             covered: Mutex::new(Vec::new()),
             reasons: Mutex::new(Vec::new()),
         }
@@ -191,21 +196,25 @@ impl Ledger {
 
     /// Re-seed the 90% park after a restart, for a ledger whose `used` is
     /// past the line. The park lasts until the reset that ends the window
-    /// `used` belongs to — but only if that reset is still ahead. A window
-    /// whose reset has already passed is over: the first tick starts a new
-    /// window and releases the park with the usage, so the park is bounded
-    /// by one re-check interval instead of a whole day.
+    /// `used` belongs to — only when the file says when that window started
+    /// and that reset is still ahead. Any other window may already be over:
+    /// the first tick starts a new window and releases the park with the
+    /// usage, so the park is bounded by one re-check interval instead of a
+    /// whole day.
     pub fn reseed_park(&self, now: SystemTime) {
-        let started = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(
-                *self
-                    .window_start
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner()),
-            );
         let until = self
-            .reset
-            .next_reset(started)
+            .window_start_known
+            .then(|| {
+                let started = SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(
+                        *self
+                            .window_start
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner()),
+                    );
+                self.reset.next_reset(started)
+            })
+            .flatten()
             .filter(|reset| *reset > now)
             .or_else(|| now.checked_add(self.recheck));
         self.park_all(ParkReason::Quota90, until);
