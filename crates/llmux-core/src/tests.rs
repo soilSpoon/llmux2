@@ -1241,7 +1241,7 @@ async fn a_503_from_the_first_leg_lets_the_same_request_finish_on_the_next_leg()
     )
     .await;
     let result = executor.execute(request()).await;
-    assert!(result.is_ok(), "{result:?}");
+    assert!(result.is_ok(), "{:?}", result.as_ref().err());
     let calls: Vec<_> = adapter
         .calls
         .lock()
@@ -2045,7 +2045,7 @@ async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
             ..request()
         })
         .await;
-    assert!(second.is_ok(), "{second:?}");
+    assert!(second.is_ok(), "{:?}", second.as_ref().err());
     let calls: Vec<_> = adapter
         .calls
         .lock()
@@ -2062,7 +2062,7 @@ async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
             ..request()
         })
         .await;
-    assert!(third.is_ok(), "{third:?}");
+    assert!(third.is_ok(), "{:?}", third.as_ref().err());
 }
 
 #[tokio::test]
