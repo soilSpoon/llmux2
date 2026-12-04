@@ -1014,7 +1014,7 @@ fn classify_error_details(
     let wait_raw = if free_allowance {
         free_allowance_reset
     } else if daily_quota {
-        retry_after_cap(headers, hint_now)
+        retry_after_cap(headers, hint_now).map(|wait| wait.saturating_sub(elapsed))
     } else {
         wait_raw
     };
@@ -3309,6 +3309,34 @@ mod tests {
         assert!(
             wait <= Duration::from_secs(31),
             "quota reset restarted the window: {wait:?} left"
+        );
+        assert!(wait >= Duration::from_secs(28), "reset too early: {wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_late_daily_quota_error_parks_only_for_the_rest_of_the_window() {
+        let now = SystemTime::now();
+        // The headers asked for 60 s and the `daily_quota_exceeded` frame
+        // arrives 30 s later: the credential may park only for the 30 s left,
+        // not a fresh 60 s from the frame.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        let error = late_error(
+            headers,
+            now - Duration::from_secs(30),
+            r#"{"choices":[],"error":{"code":"daily_quota_exceeded","message":"Daily quota exceeded.","type":"rate_limit_error"}}"#,
+        )
+        .await;
+        let UpstreamError::QuotaExhausted {
+            reset_at: Some(reset),
+        } = error
+        else {
+            panic!("expected a quota error with its reset, got {error:?}");
+        };
+        let wait = reset.duration_since(now).unwrap_or_default();
+        assert!(
+            wait <= Duration::from_secs(31),
+            "daily quota reset restarted the window: {wait:?} left"
         );
         assert!(wait >= Duration::from_secs(28), "reset too early: {wait:?}");
     }
