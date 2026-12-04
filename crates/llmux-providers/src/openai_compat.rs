@@ -1097,12 +1097,17 @@ fn classify_error_details(
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
-        // A 402 is the credential's balance, not a quota window. The body
-        // says which: "subscription" (case-insensitive, anywhere) means the
-        // model needs a subscription and no re-check will revive it; any
-        // other 402 means the balance ran out and the free-limit ledger
-        // re-checks the credential on a timer (G6). A reset hint, when the
-        // provider states one, still rides along as the cooldown.
+        // A 402 is usually the credential's balance, not a quota window,
+        // and the free-limit ledger parks it (G6): "subscription"
+        // (case-insensitive, anywhere in the body) means the model needs a
+        // subscription and no re-check will revive it; any other balance 402
+        // is re-checked after `server.ledger_recheck_secs`. A 402 that names
+        // a quota window rather than a balance (`insufficient_quota`, a
+        // spend or hard limit, or a quota message) is the plan's allowance
+        // and keeps the cooldown with its reset hint.
+        402 if quota_window_402(code, kind, &message) => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
+        },
         402 => UpstreamError::BalanceSpent {
             subscription_only: llmux_types::subscription_only_402(&body),
         },
@@ -1317,6 +1322,26 @@ fn cloudflare_error(body: &[u8]) -> Option<(i64, String)> {
 /// Provider-reported resets are authoritative and outrank generic retry hints:
 /// a daily quota resets at the next 00:00 UTC, a monthly quota on the first
 /// day of the next month at 00:00 UTC.
+/// Whether a 402 reports a quota window (the plan's allowance, which
+/// refills and keeps the cooldown) rather than a spent balance (which the
+/// free-limit ledger re-checks). The balance codes `insufficient_balance`,
+/// `credits_exhausted` and `credit_balance_too_low` are not windows.
+fn quota_window_402(code: &str, kind: &str, message: &str) -> bool {
+    const WINDOW_CODES: [&str; 7] = [
+        "insufficient_quota",
+        "quota_exceeded",
+        "quota_exhausted",
+        "spend_limit_exceeded",
+        "billing_hard_limit_reached",
+        "billing_not_active",
+        "usage_limit_reached",
+    ];
+    WINDOW_CODES.contains(&code)
+        || WINDOW_CODES.contains(&kind)
+        || message.contains("quota")
+        || message.contains("spend limit")
+}
+
 fn quota_reset(
     now: SystemTime,
     daily: bool,
@@ -2200,6 +2225,32 @@ mod tests {
                     }
                 ),
                 "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_402_that_names_a_quota_window_keeps_the_cooldown() {
+        // The plan's allowance (not a balance) refills on a window: the
+        // 402 stays a quota exhaustion with its reset hint.
+        let now = SystemTime::UNIX_EPOCH;
+        for body in [
+            r#"{"error":{"code":"insufficient_quota","message":"Monthly quota exceeded. Top up to continue."}}"#,
+            r#"{"error":{"code":"spend_limit_exceeded","message":"monthly spend limit reached"}}"#,
+            r#"{"error":{"message":"quota"}}"#,
+            r#"{"error":{"type":"insufficient_quota"}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(
+                        StatusCode::PAYMENT_REQUIRED,
+                        &HeaderMap::new(),
+                        Bytes::from_static(body.as_bytes()),
+                        now
+                    ),
+                    UpstreamError::QuotaExhausted { .. }
+                ),
+                "{body}"
             );
         }
     }

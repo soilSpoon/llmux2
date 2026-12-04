@@ -500,7 +500,10 @@ THEN the next completed request parks its legs, whether that request used
 ### Requirement: A 402 parks the credential by its kind
 
 A 402 from an OpenAI-compatible upstream SHALL be classified as
-`BalanceSpent` and count as quota exhaustion for routing and logging.
+`BalanceSpent` and count as quota exhaustion for routing and logging,
+unless its code, type or message names a quota window (`insufficient_quota`,
+a spend or hard limit, a quota message); such a 402 is the plan's allowance
+and SHALL keep the quota cooldown with its reset hint.
 WHEN the 402 body contains the word `subscription` (any field, ignoring
 case) THEN the kind is subscription-only.
 A balance 402 SHALL park every leg on the credential with reason
