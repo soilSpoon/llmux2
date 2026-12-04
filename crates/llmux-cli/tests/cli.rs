@@ -1558,7 +1558,7 @@ billing = "billed"
     let rows = body["rows"].as_array().unwrap();
     let row = |id: &str| {
         rows.iter()
-            .find(|row| row["deployment"] == id)
+            .find(|row| row["deployments"].as_array().is_some_and(|ids| ids.iter().any(|v| v == id)))
             .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
     };
     let ok = row("ok-leg");
