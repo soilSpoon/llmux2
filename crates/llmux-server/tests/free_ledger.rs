@@ -232,9 +232,9 @@ async fn a_request_ledger_counts_requests_not_tokens() {
     let a = upstream(StatusCode::OK, a).await;
     let b = upstream(StatusCode::OK, b).await;
     let c = upstream(StatusCode::OK, c).await;
-    // 10 requests a day, 9 used: one more request (whatever its tokens)
-    // reaches 90% and parks.
-    let state = "[[ledger]]\nid = \"key\"\ncap = 10\nunit = \"requests\"\nreset = \"daily_utc\"\nused = 9\n";
+    // 10 requests a day, 8 used: one more request (whatever its tokens)
+    // is 90% and parks the legs; the 9th would have been admitted.
+    let state = "[[ledger]]\nid = \"key\"\ncap = 10\nunit = \"requests\"\nreset = \"daily_utc\"\nused = 8\n";
     let f = start(&a, &b, &c, state, false).await;
     assert_eq!(
         chat(&f.client, &f.gateway).await,
