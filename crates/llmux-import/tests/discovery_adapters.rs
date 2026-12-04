@@ -810,3 +810,90 @@ async fn scan_output_reports_the_402_park_reason_on_the_candidate_line() {
     assert!(!subscription.contains("balance_402"), "{subscription}");
     assert!(!balance.contains("subscription_only"), "{balance}");
 }
+fn cantrust_402(id: &str) -> discovery::Balance402Answer {
+    discovery::Balance402Answer {
+        id: id.to_string(),
+        status: axum::http::StatusCode::PAYMENT_REQUIRED,
+        body: probe_fixture("cantrust-402-insufficient-balance"),
+    }
+}
+
+#[test]
+fn cantrust_402_fixture_is_the_work_order_answer() {
+    let body: Value =
+        serde_json::from_slice(&probe_fixture("cantrust-402-insufficient-balance")).unwrap();
+    assert_eq!(
+        (
+            body["error"]["code"].as_str(),
+            body["error"]["message"].as_str()
+        ),
+        (Some("insufficient_balance"), Some("need 921.87, have 0"))
+    );
+    assert_eq!(
+        discovery::park_reason_for(
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            &probe_fixture("cantrust-402-insufficient-balance")
+        ),
+        Some(discovery::ParkReason::Balance402)
+    );
+}
+
+#[test]
+fn a_free_row_with_a_402_balance_answer_for_its_id_is_billed() {
+    // The provider marks `tencent/hy3` free; this account's answer on that
+    // id is the work order's 402 `insufficient_balance`.
+    let free = rows("cantrust");
+    assert_eq!(row(&free, "tencent/hy3").verdict, CatalogVerdict::Free);
+    let applied = discovery::with_balance_402(free, &[cantrust_402("tencent/hy3")]);
+    assert_eq!(
+        row(&applied, "tencent/hy3").verdict,
+        CatalogVerdict::Billed,
+        "a free row whose own answer is 402 insufficient_balance must not be reported free"
+    );
+}
+
+#[test]
+fn a_402_answer_applies_to_its_id_only_and_leaves_other_free_rows_free() {
+    let applied = discovery::with_balance_402(rows("cantrust"), &[cantrust_402("tencent/hy3")]);
+    // The other free rows have no 402 answer: `tier: "free"` still means free.
+    assert_eq!(
+        row(&applied, "deepseek/deepseek-v4.1-flash").verdict,
+        CatalogVerdict::Free
+    );
+    assert_eq!(
+        row(&applied, "bytedance-seed/seedream-5-0-flash").verdict,
+        CatalogVerdict::Free
+    );
+    // A row that was never free is not made free, and stays billed.
+    assert_eq!(
+        row(&applied, "anthropic/claude-fable-5.1").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn a_402_subscription_answer_is_not_balance_evidence() {
+    // A subscription-only 402 is a different park reason; it is not balance
+    // evidence and this function must leave the verdict alone.
+    let applied = discovery::with_balance_402(
+        rows("cantrust"),
+        &[discovery::Balance402Answer {
+            id: "tencent/hy3".to_string(),
+            status: axum::http::StatusCode::PAYMENT_REQUIRED,
+            body: probe_fixture("apinex-402-subscription"),
+        }],
+    );
+    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
+}
+
+#[test]
+fn a_non_402_answer_demotes_nothing() {
+    let applied = discovery::with_balance_402(
+        rows("cantrust"),
+        &[discovery::Balance402Answer {
+            status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+            ..cantrust_402("tencent/hy3")
+        }],
+    );
+    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
+}
