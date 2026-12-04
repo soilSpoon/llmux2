@@ -2990,9 +2990,10 @@ billing = "billed"
         )
         .unwrap();
         assert_eq!(free.deployments[0].billing, Billing::Free);
-        let included = RuntimeConfig::parse(
-            &base.replace("upstream_model =", "billing = \"included\"\nupstream_model ="),
-        )
+        let included = RuntimeConfig::parse(&base.replace(
+            "upstream_model =",
+            "billing = \"included\"\nupstream_model =",
+        ))
         .unwrap();
         assert_eq!(included.deployments[0].billing, Billing::Included);
         // Included capacity is still the operator's account: it keeps the
@@ -3001,7 +3002,11 @@ billing = "billed"
             included.deployments[0].credential,
             parsed.deployments[0].credential
         );
-        for invalid in ["billing = \"paid\"", "billing = \"none\"", "billing = \"metered\""] {
+        for invalid in [
+            "billing = \"paid\"",
+            "billing = \"none\"",
+            "billing = \"metered\"",
+        ] {
             assert!(RuntimeConfig::parse(
                 &base.replace("upstream_model =", &format!("{invalid}\nupstream_model ="))
             )

@@ -22,17 +22,13 @@ pub(super) const ULTRA_MODELS: &[&str] = &[
 /// Ultra models the plan includes without a token meter ("No token meter",
 /// no monthly token cap). The abliterated DeepSeek row is metered: it is
 /// never list-price billed only while privileged access is approved.
-pub(super) const INCLUDED_MODELS: &[&str] = &[
-    "morph-kimik31",
-    "morph-dsv41flash",
-    "morph-dsv41flash-1017",
-];
+pub(super) const INCLUDED_MODELS: &[&str] =
+    &["morph-kimik31", "morph-dsv41flash", "morph-dsv41flash-1017"];
 
 /// Whether a leg is Ultra-plan included capacity: only on a keyed official
 /// Morph connection under the `morph_ultra` opt-in.
 pub(super) fn is_included(connection: &Connection, model: &str) -> bool {
-    connection.policy == crate::policy::ModelPolicy::MorphUltra
-        && INCLUDED_MODELS.contains(&model)
+    connection.policy == crate::policy::ModelPolicy::MorphUltra && INCLUDED_MODELS.contains(&model)
 }
 
 // OCI verified the existing Morph key lists morph-dsv41flash-1017 and returns logprobs:
