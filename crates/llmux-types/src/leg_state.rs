@@ -578,12 +578,12 @@ const FILE_KEYS: &[&str] = &["leg", "ledger"];
 /// One warning per row that carries keys this version does not read, in
 /// file order. A row is named by its id; the file itself by nothing.
 fn unknown_keys(table: &toml::Table) -> Vec<String> {
-    let extra = |known: &[&str], row: &toml::Table| -> Vec<&str> {
+    fn extra(known: &[&str], row: &toml::Table) -> Vec<String> {
         row.keys()
             .filter(|key| !known.contains(&key.as_str()))
-            .map(String::as_str)
+            .cloned()
             .collect()
-    };
+    }
     let mut warnings = Vec::new();
     for key in extra(FILE_KEYS, table) {
         warnings.push(format!(
@@ -601,7 +601,7 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
             }
             let id = row.get("id").and_then(toml::Value::as_str).unwrap_or("?");
             let (plural, keys) = match keys.as_slice() {
-                [one] => ("key", (*one).to_owned()),
+                [one] => ("key", one.clone()),
                 _ => ("keys", keys.join(", ")),
             };
             warnings.push(format!(
