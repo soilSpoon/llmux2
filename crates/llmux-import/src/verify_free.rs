@@ -765,7 +765,11 @@ mod tests {
         time::{Duration, SystemTime},
     };
 
-    const NOW: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    /// A fixed instant for the boundary tests. Not a `const`: `SystemTime +
+    /// Duration` is not a const operation.
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
 
     fn leg(expires_at: Option<SystemTime>, free_until: Option<SystemTime>) -> Deployment {
         Deployment {
@@ -801,8 +805,8 @@ mod tests {
             cost: Some(0.0),
             error_class: None,
             http_status: Some(200),
-            observed_at: Some(NOW),
-            probed_at: Some(NOW),
+            observed_at: Some(now()),
+            probed_at: Some(now()),
             reason: None,
         }
     }
@@ -812,8 +816,8 @@ mod tests {
     /// lapsed, not still open.
     #[test]
     fn free_until_equal_to_now_is_lapsed_like_the_gateway() {
-        let leg = leg(None, Some(NOW));
-        let row = row(&leg, "m".into(), still_free(), NOW);
+        let leg = leg(None, Some(now()));
+        let row = row(&leg, "m".into(), still_free(), now());
         assert_eq!(row.free_status, FreeStatus::FreeExpiredStillActive);
         assert_eq!(row.classification, Classification::PromoExtended);
     }
@@ -821,8 +825,8 @@ mod tests {
     /// One instant before the end the offer is still open, on both sides.
     #[test]
     fn free_until_one_instant_ahead_is_still_open() {
-        let leg = leg(None, Some(NOW + Duration::from_secs(1)));
-        let row = row(&leg, "m".into(), still_free(), NOW);
+        let leg = leg(None, Some(now() + Duration::from_secs(1)));
+        let row = row(&leg, "m".into(), still_free(), now());
         assert_eq!(row.free_status, FreeStatus::Ok);
         assert_eq!(row.classification, Classification::StillFree);
     }
@@ -832,8 +836,11 @@ mod tests {
     /// and must not raise `FREE_EXPIRED_STILL_ACTIVE`.
     #[test]
     fn free_until_lapsed_on_a_leg_closed_by_expires_at_is_not_still_active() {
-        let leg = leg(Some(NOW - Duration::from_secs(60)), Some(NOW - Duration::from_secs(60)));
-        let row = row(&leg, "m".into(), still_free(), NOW);
+        let leg = leg(
+            Some(now() - Duration::from_secs(60)),
+            Some(now() - Duration::from_secs(60)),
+        );
+        let row = row(&leg, "m".into(), still_free(), now());
         assert_eq!(row.free_status, FreeStatus::Ok, "{row:?}");
     }
 
@@ -842,8 +849,8 @@ mod tests {
     /// extension, not a clean `still_free`.
     #[test]
     fn expires_at_equal_to_now_is_expired_like_the_gateway() {
-        let leg = leg(Some(NOW), None);
-        let row = row(&leg, "m".into(), still_free(), NOW);
+        let leg = leg(Some(now()), None);
+        let row = row(&leg, "m".into(), still_free(), now());
         assert_eq!(row.classification, Classification::PromoExtended);
     }
 
