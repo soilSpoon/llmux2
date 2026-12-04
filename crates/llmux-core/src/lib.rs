@@ -2509,10 +2509,8 @@ mod balance_spent_writer_tests {
         let (writer, path) = writer(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
-        let row = LegStateFile::load(&path)
-            .unwrap()
-            .leg("cantrust-tencent-hy3")
-            .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("cantrust-tencent-hy3").unwrap();
         assert_eq!(row.reason, Some(ParkReason::Balance402));
         assert_eq!(row.parked_until, Some(until));
         assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
