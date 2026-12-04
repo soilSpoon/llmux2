@@ -57,6 +57,8 @@ pub enum InitError {
     MissingCredential,
     #[error("cannot open request log: {0}")]
     RequestLog(std::io::Error),
+    #[error("cannot read the leg state file: {0}")]
+    LegState(String),
 }
 
 #[derive(Debug, Error)]
