@@ -108,10 +108,8 @@ fn prune_dropped_leg_references(
         return;
     };
     for guard in guards.iter_mut() {
-        let Some(deployments) = guard
-            .get_mut("deployments")
-            .and_then(Value::as_array_mut)
-        else {
+        let id = string(guard, "id").to_owned();
+        let Some(deployments) = guard.get_mut("deployments").and_then(Value::as_array_mut) else {
             continue;
         };
         let before = deployments.len();
@@ -122,8 +120,7 @@ fn prune_dropped_leg_references(
         });
         if deployments.len() != before {
             warnings.push(format!(
-                "budget guard {}: dropped {} removed deployment reference(s)",
-                string(guard, "id"),
+                "budget guard {id}: dropped {} removed deployment reference(s)",
                 before - deployments.len()
             ));
         }
