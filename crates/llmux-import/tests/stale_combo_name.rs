@@ -15,20 +15,17 @@ use serde_json::{json, Value};
 fn fixture() -> Value {
     json!({
         "apiKeys":[{"key":"synthetic-client"}],
-        "providerNodes":[
-            {"id":"gemini-node","prefix":"gemini","type":"gemini","baseUrl":"https://generativelanguage.googleapis.com"}
-        ],
         "providerConnections":[
-            {"id":"gemini-main","provider":"gemini-node","authType":"apikey","apiKey":"synthetic-gemini-main"},
-            {"id":"gemini-main-2","provider":"gemini-node","authType":"apikey","apiKey":"synthetic-gemini-main-2"}
+            {"id":"gemini-main","provider":"gemini","authType":"apikey","apiKey":"synthetic-gemini-main"},
+            {"id":"gemini-main-2","provider":"gemini","authType":"apikey","apiKey":"synthetic-gemini-main-2"}
         ],
         "combos":[
             {"name":"gemini-2.5-flash","models":[
-                {"kind":"model","model":"gemini/gemini-3.8-flash","providerId":"gemini-node","connectionId":"gemini-main"},
-                {"kind":"model","model":"gemini/gemini-3.8-flash","providerId":"gemini-node","connectionId":"gemini-main-2"}
+                {"kind":"model","model":"gemini/gemini-3.8-flash","providerId":"gemini","connectionId":"gemini-main"},
+                {"kind":"model","model":"gemini/gemini-3.8-flash","providerId":"gemini","connectionId":"gemini-main-2"}
             ]},
             {"name":"gemini-3.8-flash","models":[
-                {"kind":"model","model":"gemini/gemini-3.8-flash","providerId":"gemini-node","connectionId":"gemini-main"}
+                {"kind":"model","model":"gemini/gemini-3.8-flash","providerId":"gemini","connectionId":"gemini-main"}
             ]}
         ],
         "modelComboMappings":[]
@@ -130,9 +127,11 @@ fn the_unrelated_canonical_keeps_its_own_legs() {
 
 #[test]
 fn a_different_family_or_sku_is_still_rejected() {
-    for upstream in ["anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"] {
+    for upstream in ["gemini/gemini-2.5-pro", "gemini/claude-sonnet-4-5"] {
         let mut root = fixture();
-        root["combos"] = json!([{"name":"gemini-2.5-flash","models":[upstream]}]);
+        root["combos"] = json!([{"name":"gemini-2.5-flash","models":[
+            {"kind":"model","model":upstream,"providerId":"gemini","connectionId":"gemini-main"}
+        ]}]);
 
         let error = match run(&root) {
             Err(error) => error,
