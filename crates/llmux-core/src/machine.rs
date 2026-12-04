@@ -48,10 +48,6 @@ pub(crate) enum Outcome {
     QuotaExhausted {
         fallback: bool,
     },
-    /// The upstream refused the client version (HTTP 426): the leg's tracker
-    /// is re-read once, then the request is sent again with the new value.
-    /// No tracker, a failed re-read or a second refusal parks the leg.
-    StaleClientVersion,
     /// The credential works but the provider does not provision this
     /// deployment: park it until reload and try the next candidate.
     NotProvisioned,
