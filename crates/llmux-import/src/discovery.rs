@@ -14,7 +14,7 @@ use http::{header, request::Builder, HeaderMap, HeaderValue, Request, StatusCode
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{http_client, is_https_or_loopback_http, HttpClient};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const EXPERLABS_PAGE: &str = "https://platform.experientiallabs.ai/models";
 pub const EXPERLABS_API: &str = "https://api.experientiallabs.ai/v1";
@@ -673,6 +673,23 @@ impl CatalogRow {
     }
 }
 
+/// Ids of the `balance_402` park rows in `leg_state` that match no catalog
+/// model id. Park rows are keyed by deployment id and the scan does not read
+/// the operator's config, so such a row changes no verdict; the operator
+/// maps it to a model id. A row whose park has expired is not listed: it is
+/// not evidence and needs no mapping.
+pub fn unmatched_balance_402_ids(
+    leg_state: &llmux_types::LegStateFile,
+    rows: &[ScanRow],
+    now: SystemTime,
+) -> Vec<String> {
+    balance_402_answers(leg_state, now)
+        .into_iter()
+        .map(|answer| answer.id)
+        .filter(|id| !rows.iter().any(|row| &row.id == id))
+        .collect()
+}
+
 /// Mark free rows the operator has not configured as adoption candidates.
 /// A free verdict alone is not a candidate once the id is configured;
 /// billed and unknown rows never are.
@@ -708,17 +725,50 @@ pub struct Balance402Answer {
 
 /// The 402 balance answers recorded in the runtime leg state file
 /// (`llmux-leg-state.toml`, #292): one answer per leg row that is `parked`
-/// with `reason = "balance_402"`. This reads such a row; nothing writes one
-/// yet. No code on `main` parks a leg as `balance_402` in that file: it is
-/// planned as a separate PR after #301. Until it lands, a real state file
-/// holds no `balance_402` row, so `--leg-state` changes no verdict. The scan
-/// still sends no probe and needs no new input format.
+/// with `reason = "balance_402"` and whose park is still on at `now`. This
+/// reads such a row; nothing writes one yet. No code on `main` parks a leg
+/// as `balance_402` in that file: it is planned as a separate PR after
+/// #301. Until it lands, a real state file holds no `balance_402` row, so
+/// `--leg-state` changes no verdict. The scan still sends no probe and
+/// needs no new input format.
+///
+/// A park ends like [`llmux_types::leg_state::park_until`]: a row with a
+/// `parked_until` is evidence until that instant and not after it; a row
+/// without one is parked until its recovery signal and is always evidence.
+///
+/// A park row is keyed by deployment id. The scan does not read the
+/// operator's config, so a row whose id is not a catalog model id matches
+/// nothing; the operator maps it. `--leg-state` names such rows on stderr.
 ///
 /// | Leg state row | Becomes a 402 answer |
 /// | --- | --- |
-/// | `state = "parked"`, `reason = "balance_402"` | yes, for its `id` |
+/// | `parked`, `balance_402`, no `parked_until` | yes, for its `id` |
+/// | `parked`, `balance_402`, `parked_until` in the future | yes, for its `id` |
+/// | `parked`, `balance_402`, `parked_until` already passed | no |
 /// | `parked` with any other reason (`subscription_only`, `manual`, ...) | no |
 /// | `active` or `candidate`, whatever the reason | no |
+pub fn balance_402_answers(
+    leg_state: &llmux_types::LegStateFile,
+    now: SystemTime,
+) -> Vec<Balance402Answer> {
+    leg_state
+        .leg
+        .iter()
+        .filter(|row| {
+            row.state == llmux_types::LegState::Parked
+                && row.reason == Some(llmux_types::ParkReason::Balance402)
+                && row.parked_until.is_none_or(|until| now < until)
+        })
+        .map(|row| Balance402Answer {
+            id: row.id.clone(),
+            status: StatusCode::PAYMENT_REQUIRED,
+            // A body that `park_reason_for` reads as `Balance402`: the row
+            // holds the classification, not the provider's text.
+            body: br#"{"error":{"message":"insufficient balance"}}"#.to_vec(),
+        })
+        .collect()
+}
+
 pub fn balance_402_answers(leg_state: &llmux_types::LegStateFile) -> Vec<Balance402Answer> {
     leg_state
         .leg
@@ -751,6 +801,9 @@ pub fn balance_402_answers(leg_state: &llmux_types::LegStateFile) -> Vec<Balance
 /// | Free | 402 mentioning "subscription" (`SubscriptionOnly`) | Free (unchanged) |
 /// | Free | any other status, or no answer | Free (unchanged) |
 /// | Billed or Unknown | any answer | unchanged |
+///
+/// A row turned `Billed` here loses its adoption-candidate mark: a billed
+/// row is never a candidate, whoever set the mark before.
 pub fn with_balance_402(rows: Vec<CatalogRow>, answers: &[Balance402Answer]) -> Vec<CatalogRow> {
     let balance_spent: Vec<&str> = answers
         .iter()
@@ -763,6 +816,8 @@ pub fn with_balance_402(rows: Vec<CatalogRow>, answers: &[Balance402Answer]) -> 
         .map(|mut row| {
             if row.verdict == CatalogVerdict::Free && balance_spent.contains(&row.id.as_str()) {
                 row.verdict = CatalogVerdict::Billed;
+                // A billed row is never an adoption candidate.
+                row.adoption_candidate = false;
             }
             row
         })
@@ -1045,7 +1100,7 @@ impl ScanPlan {
                 let answers = leg_state
                     .as_deref()
                     .and_then(|text| llmux_types::LegStateFile::parse(text).ok())
-                    .map(|file| balance_402_answers(&file));
+                    .map(|file| balance_402_answers(&file, SystemTime::now()));
                 scan_catalog(
                     client,
                     provider,

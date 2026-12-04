@@ -238,6 +238,9 @@ fn scan_free_candidates(
             )
         }
     };
+    // The leg state file when it was read and parsed; kept so the unmatched
+    // park rows can be named after the scan.
+    let mut leg_state: Option<llmux_types::LegStateFile> = None;
     let scan = match (&mut scan, leg_state_file.as_deref()) {
         (plan @ discovery::ScanPlan::Catalog { .. }, Some(path)) => {
             // A missing, unreadable or unparseable file is one warning line,
@@ -250,7 +253,10 @@ fn scan_free_candidates(
                         .map(|_| text)
                         .map_err(|e| e.to_string())
                 }) {
-                Ok(text) => plan.with_leg_state(&text),
+                Ok(text) => {
+                    leg_state = llmux_types::LegStateFile::parse(&text).ok();
+                    plan.with_leg_state(&text)
+                }
                 Err(err) => {
                     eprintln!(
                         "llmux-import: --leg-state {}: {err}; scanning without 402 evidence",
@@ -268,6 +274,15 @@ fn scan_free_candidates(
         .build()
         .map_err(|e| e.to_string())?;
     let rows = runtime.block_on(scan.run(&client, key.as_deref(), &known))?;
+    // A park row keyed by a deployment id changes no verdict; say so, once
+    // per row, so the operator can map it to the model id.
+    if let Some(file) = &leg_state {
+        for id in discovery::unmatched_balance_402_ids(file, &rows, std::time::SystemTime::now()) {
+            eprintln!(
+                "leg state: balance_402 row {id} matches no catalog model id; park rows are keyed by deployment id, pass the model id"
+            );
+        }
+    }
     for row in rows {
         let verdict = row
             .verdict
