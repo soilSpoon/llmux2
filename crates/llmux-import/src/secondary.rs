@@ -7,6 +7,10 @@ struct ReviewedSecondary {
     base_url: &'static str,
     models: &'static [&'static str],
     builtin: bool,
+    /// The reviewed billing marker; Morph's free ids are free supply and a
+    /// billed default would hide the leg from free-only traffic (and is
+    /// refused by the config loader).
+    billing: &'static str,
 }
 
 // OCI verified Responses JSON and SSE on the direct Respan route.
@@ -17,6 +21,7 @@ const ROUTES: &[ReviewedSecondary] = &[
         base_url: "https://api.respan.ai/api/v1",
         models: &["gpt-6-luna", "openai/gpt-6-luna", "perplexity/gpt-6-luna"],
         builtin: false,
+        billing: "billed",
     },
     // kimi-k3.1-pro's cfpd leg resolves to a pod-internal Cloudflare sidecar
     // the llmux2 host cannot reach (Workers policy also gates the model).
@@ -28,6 +33,7 @@ const ROUTES: &[ReviewedSecondary] = &[
         base_url: "https://api.morphllm.com/v1",
         models: &["morph-kimik31"],
         builtin: true,
+        billing: "free",
     },
 ];
 
@@ -102,6 +108,7 @@ pub(super) fn steps(
         .map(|model| {
             let mut step = connection.provider.step(model);
             step["connectionId"] = json!(connection.source_id);
+            step["billing"] = json!(route.billing);
             step
         })
         .collect();

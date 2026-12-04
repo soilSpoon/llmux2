@@ -1,4 +1,4 @@
-use llmux_config::RuntimeConfig;
+use llmux_config::{Billing, RuntimeConfig};
 use llmux_import::{ImportOptions, OmniRouteFallback};
 use serde_json::{json, Value};
 
@@ -417,12 +417,28 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
         .map(|i| &config.deployments[i.0 as usize])
         .collect();
     assert_eq!(deps.len(), 2);
-    // Free-first: declared numes leg stays primary; paid morph is the fallback.
-    assert_eq!(deps[0].upstream_model.as_ref(), "moonshotai/kimi-k3.1-pro");
-    assert_eq!(deps[0].base_url.host(), Some("api.numes.ai"));
-    assert_eq!(deps[1].upstream_model.as_ref(), "morph-kimik31");
-    assert_eq!(deps[1].base_url.host(), Some("api.morphllm.com"));
-    assert_eq!(deps[1].credential.as_ref(), "upstream-morph");
+    // morph-kimik31 is free supply: it must carry the free marker so
+    // free-only traffic can reach it, and free-first ordering puts it ahead
+    // of the billed numes leg.
+    let morph = deps
+        .iter()
+        .find(|dep| dep.upstream_model.as_ref() == "morph-kimik31")
+        .unwrap();
+    let numes = deps
+        .iter()
+        .find(|dep| dep.upstream_model.as_ref() == "moonshotai/kimi-k3.1-pro")
+        .unwrap();
+    assert_eq!(morph.billing, Billing::Free);
+    assert_eq!(morph.base_url.host(), Some("api.morphllm.com"));
+    assert_eq!(morph.credential.as_ref(), "upstream-morph");
+    assert_eq!(numes.base_url.host(), Some("api.numes.ai"));
+    assert_eq!(numes.billing, Billing::Billed);
+    let position = |upstream: &str| {
+        deps.iter()
+            .position(|dep| dep.upstream_model.as_ref() == upstream)
+            .unwrap()
+    };
+    assert!(position("morph-kimik31") < position("moonshotai/kimi-k3.1-pro"));
     // The unreachable cfpd leg emits nothing; no seeded cfpd models.
     assert!(!config
         .model_names
