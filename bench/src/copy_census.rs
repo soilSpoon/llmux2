@@ -370,6 +370,8 @@ fn deployment(upstream_model: &str) -> Deployment {
         max_context: None,
         nonstream_max_output_tokens: None,
         expires_at: None,
+        free_until: None,
+        free_until_source: None,
         priority_boost: None,
         priority_boost_until: None,
         billing: Billing::Billed,
