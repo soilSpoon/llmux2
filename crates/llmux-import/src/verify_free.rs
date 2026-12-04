@@ -93,9 +93,11 @@ pub struct VerifyRow {
     /// it came from. `None` is unknown: the provider gave no date.
     pub free_until: Option<String>,
     pub free_until_source: Option<String>,
-    /// `ok` when the offer is open or its end is unknown; `free_expired_still_active`
-    /// when the leg's effective expiry is behind it and the config still
-    /// enables it, which fails the run.
+    /// `ok` when the offer is open; `unknown` when no end is recorded.
+    /// `free_expired_still_active` when the provider-announced `free_until`
+    /// has passed and the config still enables the leg, which fails the run.
+    /// A past configured `expires_at` alone is not this status: a leg still
+    /// serving free past it is the `promo_extended` case.
     pub free_status: FreeStatus,
     pub reason: Option<String>,
 }
@@ -711,7 +713,9 @@ fn row(
         Classification::StillFree if expired => Classification::PromoExtended,
         other => other,
     };
-    let free_status = if expired && deployment.billing == Billing::Free {
+    let free_status = if deployment.billing == Billing::Free
+        && deployment.free_until.is_some_and(|end| end < now)
+    {
         FreeStatus::FreeExpiredStillActive
     } else if deployment.free_until.is_none() && deployment.expires_at.is_none() {
         FreeStatus::Unknown

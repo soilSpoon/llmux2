@@ -265,6 +265,10 @@ fn verify_free_legs(
         .filter(|row| row.free_status == FreeStatus::FreeExpiredStillActive)
         .count();
     if lapsed > 0 {
+        // `main` exits with `process::exit`, which does not flush a piped
+        // stdout; the table is the evidence, so flush it before the error.
+        use std::io::Write as _;
+        std::io::stdout().flush().ok();
         return Err(format!(
             "FREE_EXPIRED_STILL_ACTIVE: {lapsed} free leg(s) are enabled after their free end"
         ));
