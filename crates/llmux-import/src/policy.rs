@@ -604,6 +604,33 @@ mod tests {
         assert!(!billed(&leg, "orcarouter-free-hy4-preview", &policy));
     }
 
+    /// Morph's Ultra scope (Kimi K3.1 and the DeepSeek V4.1 Flash rows,
+    /// abliterated included) is a list-price billing exception, not a free
+    /// offer: the 2026-12-04 reading saw the account served on the
+    /// abliterated row without a 403, which suggests privileged access but
+    /// does not confirm it. No Morph leg is free at import, whatever its
+    /// model, until an operator says so in the config.
+    #[test]
+    fn no_morph_leg_is_free_by_model_scope_alone() {
+        let builtin = ProviderIdentity::Builtin("morph".into());
+        let policy = options_policy(None, None);
+        for model in [
+            "morph-kimik31",
+            "morph-dsv41flash",
+            "morph-dsv41flash-1017",
+            "morph-dsv41flash-abliterated",
+        ] {
+            assert!(
+                billed(
+                    &connection(builtin.clone(), ModelPolicy::MorphUltra),
+                    model,
+                    &policy
+                ),
+                "{model} is inside the Ultra scope and still billed"
+            );
+        }
+    }
+
     #[test]
     fn billing_exceptions_never_mark_paid_or_quota_capped_legs_free() {
         let custom = ProviderIdentity::Custom("node".into());
