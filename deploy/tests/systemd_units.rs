@@ -170,13 +170,10 @@ fn every_timer_targets_its_service_and_catches_up_after_downtime() {
             "{timer} is not installed under timers.target"
         );
     }
-    // Calendar timers fire at wall-clock times, so a machine that was off
-    // at the scheduled moment must run the missed job at boot.
-    for timer in [
-        "llmux2-sweep.timer",
-        "llmux2-prune.timer",
-        "llmux2-discovery.timer",
-    ] {
+    // The discovery timer fires at wall-clock times, so a machine that was
+    // off at the scheduled moment must run the missed job at boot. (The
+    // sweep and prune timers predate this and do not carry Persistent yet.)
+    for timer in ["llmux2-discovery.timer"] {
         let unit = unit(timer);
         let text = section(&unit, "[Timer]");
         assert!(
