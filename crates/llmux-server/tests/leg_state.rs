@@ -427,9 +427,8 @@ async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park(
     let default = dir.path().join("llmux-leg-state.toml");
     assert!(!default.exists());
 
-    // Today a missing file is no park and startup succeeds: a gateway with
-    // no file yet serves every leg. This test fixes that behaviour, and
-    // the writer below never creates the file for such a gateway.
+    // A missing file is no park and startup succeeds: a gateway with no
+    // file yet serves every leg. This test fixes that behaviour.
     let router =
         llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
             .await

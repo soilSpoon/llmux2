@@ -229,8 +229,7 @@ and the request is answered as a quota exhaustion.
 #### Scenario: No leg state file yet
 
 WHEN the resolved leg state file does not exist
-THEN a spent-balance 402 creates it with the one `balance_402` row, and
-rows that a later reload or operator adds to the file are kept.
+THEN a spent-balance 402 creates it holding the one `balance_402` row.
 
 #### Scenario: A subscription-only 402 records nothing
 
