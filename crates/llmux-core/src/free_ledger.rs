@@ -1,7 +1,7 @@
 //! The free-limit ledger (G6): each known free capacity's cap, reset period
 //! and expiry are registered as data; usage is charged against the cap; a
 //! leg parks with `quota_90` at 90% of the cap and recovers at the ledger's
-//! reset. A 402 without a subscription marker parks with `balance_402` and
+//! reset, or after one re-check interval when the ledger has no reset. A 402 without a subscription marker parks with `balance_402` and
 //! is re-checked on a timer; a subscription-only 402 is never revived by it.
 //!
 //! Everything here is a table decision: [`LedgerReset::next_reset`] says when
@@ -174,7 +174,14 @@ impl Ledger {
         if !self.at_park() {
             return false;
         }
-        let until = self.reset.next_reset(now);
+        // With a reset the park lasts until it. A ledger without one has
+        // no instant to wait for, so the park lasts one re-check interval,
+        // like a balance 402: the legs are let out for an attempt and parked
+        // again by the next charge while usage is still at or past 90%.
+        let until = self
+            .reset
+            .next_reset(now)
+            .or_else(|| now.checked_add(self.recheck));
         self.park_all(ParkReason::Quota90, until);
         true
     }

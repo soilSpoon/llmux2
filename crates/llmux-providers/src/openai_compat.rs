@@ -1339,8 +1339,13 @@ fn spent_balance_402(code: &str, kind: &str, message: &str) -> bool {
         "insufficient_credits",
         "balance_depleted",
     ];
-    BALANCE_CODES.contains(&code)
-        || BALANCE_CODES.contains(&kind)
+    // Providers spell the same code in any letter case; the classifier
+    // lower-cases only the message, so compare folded copies here and leave
+    // the caller's `code` and `kind` as they are for the other branches.
+    let code = code.to_ascii_lowercase();
+    let kind = kind.to_ascii_lowercase();
+    BALANCE_CODES.contains(&code.as_str())
+        || BALANCE_CODES.contains(&kind.as_str())
         || message.contains("insufficient balance")
         || message.contains("not enough credits")
         || message.contains("balance is too low")
