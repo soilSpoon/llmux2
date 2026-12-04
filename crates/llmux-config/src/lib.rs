@@ -10,7 +10,7 @@ pub use model_identity::{
 
 use http::{HeaderName, Uri};
 use llmux_types::{
-    provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
+    provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
     ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
     ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
 };
@@ -187,6 +187,9 @@ pub struct RuntimeConfig {
     pub oauth: HashMap<Arc<str>, OAuthCredential>,
     pub nous: HashMap<Arc<str>, NousPortalCredential>,
     pub dahl: HashMap<Arc<str>, DahlCredential>,
+    /// AutoClaw signed-in accounts keyed by credential id; the `autoclaw`
+    /// adapter's `autoclaw_portal` source reads and rotates their state files.
+    pub autoclaw: HashMap<Arc<str>, AutoClawPortalCredential>,
     /// Agent-CLI process specs keyed by credential id; the `acp_agent` adapter
     /// spawns the declared child per credential.
     pub acp_agents: HashMap<Arc<str>, AcpAgentSpec>,
@@ -296,6 +299,17 @@ pub struct DahlCredential {
     pub state_path: PathBuf,
     pub allocation_tokens: Option<u64>,
     pub allocate_entire_pool: bool,
+    pub request_timeout: Duration,
+}
+
+/// A signed-in AutoClaw desktop account.
+pub struct AutoClawPortalCredential {
+    pub state_path: PathBuf,
+    /// Client identifier and key the desktop app signs requests with, from
+    /// `env:`/`file:` references.
+    pub app_id: Arc<str>,
+    pub app_key: Arc<str>,
+    pub refresh_skew: Duration,
     pub request_timeout: Duration,
 }
 
@@ -652,6 +666,28 @@ enum RawCredential {
         #[serde(default)]
         disabled: bool,
     },
+    /// A signed-in AutoClaw desktop account. The state file holds the tokens
+    /// and device id; the client `app_id`/`app_key` the app signs with are
+    /// secret references. `provider` must be `autoclaw`.
+    #[serde(rename = "autoclaw_portal")]
+    AutoClawPortal {
+        id: String,
+        provider: String,
+        state_file: String,
+        app_id: String,
+        app_key: String,
+        refresh_skew_ms: Option<u64>,
+        request_timeout_ms: Option<u64>,
+        /// Exact upstream model ids this credential's account covers. When set,
+        /// every deployment referencing the credential must name one of them.
+        allowed_upstream_models: Option<Vec<String>>,
+        #[serde(default)]
+        quota: QuotaSpec,
+        /// Start disabled: routing skips every deployment on this credential
+        /// until the admin API re-enables it or the config changes.
+        #[serde(default)]
+        disabled: bool,
+    },
     /// A locally spawned agent CLI the gateway manages as a child and speaks
     /// ACP JSON-RPC to. `provider` must be `acp_agent`.
     AcpAgent {
@@ -791,6 +827,13 @@ impl RawConfig {
                 // Secret references, state files and token material are never
                 // read here; only non-secret identity and limits are kept.
                 | RawCredential::Dahl {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
+                | RawCredential::AutoClawPortal {
                     id,
                     provider,
                     quota,
@@ -995,6 +1038,7 @@ impl RawConfig {
         let mut oauth = HashMap::new();
         let mut nous = HashMap::new();
         let mut dahl = HashMap::new();
+        let mut autoclaw = HashMap::new();
         let mut acp_agents = HashMap::new();
         let mut shared_quotas = HashMap::new();
         for group in raw_shared_quotas {
@@ -1089,6 +1133,14 @@ impl RawConfig {
                     allowed_upstream_models,
                     ..
                 }
+                | RawCredential::AutoClawPortal {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    allowed_upstream_models,
+                    ..
+                }
                 | RawCredential::AcpAgent {
                     id,
                     provider,
@@ -1147,7 +1199,9 @@ impl RawConfig {
                     provider: provider.clone(),
                     oauth: matches!(
                         credential,
-                        RawCredential::Oauth { .. } | RawCredential::NousPortal { .. }
+                        RawCredential::Oauth { .. }
+                            | RawCredential::NousPortal { .. }
+                            | RawCredential::AutoClawPortal { .. }
                     ),
                 },
             );
@@ -1318,6 +1372,42 @@ impl RawConfig {
                         id,
                         NousPortalCredential {
                             state_path,
+                            refresh_skew: Duration::from_millis(refresh_skew_ms),
+                            request_timeout: timeout(request_timeout_ms.unwrap_or(30_000))?,
+                        },
+                    );
+                }
+                RawCredential::AutoClawPortal {
+                    state_file,
+                    app_id,
+                    app_key,
+                    refresh_skew_ms,
+                    request_timeout_ms,
+                    ..
+                } => {
+                    let state_path = PathBuf::from(&state_file);
+                    if state_file.is_empty() || !state_path.is_absolute() {
+                        return Err(invalid(
+                            "autoclaw_portal state_file must be an absolute path",
+                        ));
+                    }
+                    if AutoClawState::load(&state_path).is_err() {
+                        return Err(invalid("autoclaw_portal state_file is missing or unreadable; it holds the signed-in account's tokens"));
+                    }
+                    let refresh_skew_ms = refresh_skew_ms.unwrap_or(300_000);
+                    if refresh_skew_ms > MAX_TIMEOUT_MS {
+                        return Err(invalid(
+                            "autoclaw_portal refresh_skew_ms must be at most 86400000",
+                        ));
+                    }
+                    let app_id = resolve_secret(&app_id)?;
+                    let app_key = resolve_secret(&app_key)?;
+                    autoclaw.insert(
+                        id,
+                        AutoClawPortalCredential {
+                            state_path,
+                            app_id,
+                            app_key,
                             refresh_skew: Duration::from_millis(refresh_skew_ms),
                             request_timeout: timeout(request_timeout_ms.unwrap_or(30_000))?,
                         },
@@ -1809,6 +1899,7 @@ impl RawConfig {
             oauth,
             nous,
             dahl,
+            autoclaw,
             acp_agents,
             credential_meta,
             model_names,
@@ -2241,7 +2332,8 @@ pub fn validate_deployment_header(
         && (name == http::header::AUTHORIZATION
             || (provider == provider::ANTHROPIC && name == provider::ANTHROPIC_KEY_HEADER)
             || ((provider == provider::DEEPAI || provider == provider::DEEPAI_CODE)
-                && name == provider::DEEPAI_KEY_HEADER)))
+                && name == provider::DEEPAI_KEY_HEADER)
+            || (provider == provider::AUTOCLAW && name == "x-authorization")))
     {
         return Err(invalid("forbidden deployment header"));
     }
@@ -3048,6 +3140,92 @@ upstream_model = "upstream"
     const REQUIRED: &str = r#"token_url = "https://example.com/token"
 client_id = "client"
 refresh_token = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET""#;
+
+    /// The `autoclaw_portal` kind loads by its documented name, resolves the
+    /// signing client values from references, and keeps the credential's own
+    /// `x-authorization` header out of the deployment's static headers.
+    #[test]
+    fn autoclaw_portal_credential_loads_and_guards_its_headers() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        // nextest runs each test in its own process, so set every variable
+        // this config reads here rather than relying on another test.
+        INIT.call_once(|| {
+            std::env::set_var("LLMUX_CONFIG_AUTOCLAW_TEST_SECRET", "synthetic-app-key");
+            std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret");
+        });
+        // No tempfile dev-dependency here: a private directory under the
+        // system temp dir, removed at the end of the test.
+        let dir = std::env::temp_dir().join(format!(
+            "llmux-config-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.json");
+        AutoClawState {
+            api_base_url: "https://autoglm-api.autoglm.ai".into(),
+            access_token: "h.e30.s".into(),
+            refresh_token: "r".into(),
+            device_id: "d".into(),
+        }
+        .save(&state)
+        .unwrap();
+        let app_id = dir.join("app-id");
+        std::fs::write(&app_id, "synthetic-app-id").unwrap();
+        let base = format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+[[credentials]]
+id = "autoclaw"
+kind = "autoclaw_portal"
+provider = "autoclaw"
+state_file = "{}"
+app_id = "file:{}"
+app_key = "env:LLMUX_CONFIG_AUTOCLAW_TEST_SECRET"
+[[models]]
+name = "model"
+[[models.deployments]]
+id = "d"
+credential = "autoclaw"
+base_url = "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw"
+upstream_model = "upstream"
+"#,
+            state.display(),
+            app_id.display()
+        );
+        let loaded = RuntimeConfig::parse(&base).unwrap();
+        let credential = &loaded.autoclaw["autoclaw"];
+        assert_eq!(credential.app_id.as_ref(), "synthetic-app-id");
+        assert_eq!(credential.app_key.as_ref(), "synthetic-app-key");
+        // The credential type carries no Debug, so the key cannot leak through
+        // a log line.
+        assert_eq!(credential.refresh_skew, Duration::from_millis(300_000));
+        // The token is the credential source's to send, never a static header.
+        assert!(RuntimeConfig::parse(&format!(
+            "{base}headers = {{ x-authorization = \"Bearer static\" }}\n"
+        ))
+        .is_err());
+        assert!(
+            RuntimeConfig::parse(&format!("{base}headers = {{ x-signature = \"public\" }}\n"))
+                .is_ok()
+        );
+        // Signing values must come from a reference, not the config file.
+        let literal_id = base.replace(
+            &format!("app_id = \"file:{}\"", app_id.display()),
+            "app_id = \"literal\"",
+        );
+        assert!(RuntimeConfig::parse(&literal_id).is_err(), "app_id");
+        let literal_key = base.replace(
+            "app_key = \"env:LLMUX_CONFIG_AUTOCLAW_TEST_SECRET\"",
+            "app_key = \"literal\"",
+        );
+        assert!(RuntimeConfig::parse(&literal_key).is_err(), "app_key");
+        // The state file must exist and be absolute.
+        let missing = base.replace(&state.display().to_string(), "/nonexistent/state.json");
+        assert!(RuntimeConfig::parse(&missing).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn catch_all_config_validation() {

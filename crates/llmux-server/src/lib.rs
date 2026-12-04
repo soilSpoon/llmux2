@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use llmux_config::{ApiKey, RuntimeConfig};
 use llmux_core::{Executor, GatewayError, InitError, LiveModels, RequestLog, RoutedError};
+use llmux_providers::autoclaw_portal::{AutoClawPortalConfig, AutoClawPortalSource};
 use llmux_providers::nous_portal::{NousPortalConfig, NousPortalSource};
 use llmux_providers::oauth::{OAuthConfig, OAuthCredentialSource};
 use llmux_providers::{
@@ -99,6 +100,7 @@ fn provider_registry(
         provider::OPENAI,
         provider::OPENAI_COMPAT,
         provider::DEEPAI_CODE,
+        provider::AUTOCLAW,
     ] {
         registry.register(Arc::new(OpenAiCompat::new(kind)));
     }
@@ -251,6 +253,7 @@ async fn build(
             .chain(config.oauth.keys())
             .chain(config.nous.keys())
             .chain(config.dahl.keys())
+            .chain(config.autoclaw.keys())
             .chain(config.acp_agents.keys())
             .cloned()
             .collect(),
@@ -316,6 +319,16 @@ async fn build(
                 .await?,
             ),
         );
+    }
+    for (id, credential) in std::mem::take(&mut config.autoclaw) {
+        let mut autoclaw = AutoClawPortalConfig::new(
+            credential.state_path,
+            credential.app_id.to_string(),
+            credential.app_key.to_string(),
+        );
+        autoclaw.refresh_skew = credential.refresh_skew;
+        autoclaw.request_timeout = credential.request_timeout;
+        sources.insert(id, Arc::new(AutoClawPortalSource::start(autoclaw).await?));
     }
     // acp_agent credentials name a local child process, not remote auth; the
     // executor still requires a source per referenced credential id.

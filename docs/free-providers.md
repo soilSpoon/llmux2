@@ -579,6 +579,77 @@ headers = { x-llm-model = "openai", x-keep-path = "true", x-forced-license-free 
 quota = { rpm = 20, concurrent = 3 }
 ```
 
+### AutoClaw managed gateway (desktop-app sign-in, unofficial path)
+
+AutoClaw 2.6.1's desktop app reaches an OpenAI-compatible managed gateway
+with a signed-in account. The route is reconstructed from the app bundle
+(spec: `Shared/free-prospecting/autoclaw-261-gateway-spec-2026-12-04.md`),
+not from a published API, and **third-party use of its refresh endpoint is
+not officially permitted as far as we know**. Treat the leg as free but
+fragile: the operator may change the signing scheme, codes or model list
+without notice. The 2026-12-04 account shows a 7-day credit grant that
+expires; nothing here is a standing capacity promise.
+
+What the gateway does per request: it sends the account's access token as
+`X-Authorization: Bearer <token>` (never `Authorization`), plus
+`X-Auth-TimeStamp` (unix seconds) and `X-Auth-Sign` = `md5("<appId>&<ts>&<appKey>")`
+in lowercase hex. The access token is a 24-hour JWT; llmux2 refreshes it 5
+minutes before its `exp` claim through `POST /userapi/v1/refresh` with the
+refresh token (30-day) and the device id, falling back once to
+`/userapi/v1/agent-refresh` when the first answers `400002`. The response's
+refresh token always replaces the stored one. Only `{"code":0}` is success;
+`400000`, `410004`/`410005` and anything else leave the leg to the existing
+background backoff and never prompt a re-login loop.
+
+Service codes arrive on a 403 with a top-level `{"code":N}` envelope:
+`810000` parks the leg as a spent quota (`QuotaExhausted`, no reset time is
+reported), `810001` is a rate limit that honors `retry-after-ms`, and
+`410004`/`410005` (banned/deleted account) park the leg without a refresh.
+A 402 keeps the generic points-insufficient handling. The other `8200xx`
+codes fall through as a plain 403.
+
+Preparing the tokens: sign in to the AutoClaw desktop app once, then stop
+the app (its own refresh may rotate the token out from under llmux2). The
+state file holds the signed-in account's `access_token`, `refresh_token`,
+`device_id` and `api_base_url`; a login helper that writes it is not part
+of this change. Create it with mode 0600 from the app's own account store
+or a one-time export, then point `state_file` at it. The signing client
+identifier and key (`app_id`, `app_key`) are the same for every install of
+the app; keep them in `env:`/`file:` references like any other secret
+rather than in the config file.
+
+```toml
+[server]
+client_keys = ["env:LLMUX_CLIENT_KEY"]
+
+[[credentials]]
+id = "autoclaw"
+kind = "autoclaw_portal"
+provider = "autoclaw"
+state_file = "/var/lib/llmux/autoclaw/state.json"
+app_id = "env:AUTOCLAW_APP_ID"
+app_key = "env:AUTOCLAW_APP_KEY"
+
+[[models]]
+name = "glm-5.3-flash"
+[[models.deployments]]
+id = "glm-5.3-flash-autoclaw"
+credential = "autoclaw"
+base_url = "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw"
+upstream_model = "zai_glm-5.3-flash"
+headers = { x-version = "2.6.1", x-tm = "mac", x-product = "autoclaw", x-auth-appid = "<same value as app_id>", x-lang = "zh-CN", x-channel = "official", x-client-type = "pc", x_trace_id = "autoclaw-desktop" }
+billing = "free"
+```
+
+`x-auth-appid` must hold the same value as `app_id`; nothing cross-checks
+the two, so copy the value from the same source. The static headers mirror
+what the desktop client sends; they are not secrets and live in the
+deployment's `headers` map. The model list is what the account's model-config endpoint
+returned on 2026-12-04 (`zai_glm-5.3-flash` at low credit consumption is the
+safest free choice; `zai_glm-5.4` and `zaicoding_glm-5.3` consume credits
+fast). `zai_auto` is not registerable: the server picks the model, which
+llmux2 cannot resolve to a canonical name.
+
 ### Kilo Gateway (official API key)
 
 ```toml

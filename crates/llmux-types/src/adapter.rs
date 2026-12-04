@@ -22,6 +22,10 @@ pub enum AuthMaterial {
         name: HeaderName,
         value: HeaderValue,
     },
+    /// Several headers one credential needs together, e.g. a token plus the
+    /// per-request signature computed over it. Applied in order; later
+    /// entries win on the same name.
+    Headers(Vec<(HeaderName, HeaderValue)>),
     None,
 }
 
