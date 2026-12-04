@@ -1289,6 +1289,10 @@ impl Executor {
         // Credit denials seen this request, by ledger. They decide the
         // honest Retry-After when every candidate is refused for credit.
         let mut credit_denied = Vec::<Arc<CreditLedger>>::new();
+        // Credit-backed routes limited by their upstream this request, by
+        // ledger. The limit is the upstream's cooldown, not a credit denial:
+        // the route itself stays a recovery instant for the hint.
+        let mut credit_limited = Vec::<Arc<CreditLedger>>::new();
         let terminal_quota_cooldown = |binding: &Binding, now| {
             (!binding.adapter.fallback_on_quota_exhausted())
                 .then(|| binding.limits.quota_cooldown_until(now))
@@ -1682,6 +1686,7 @@ impl Executor {
                                 )
                             {
                                 credit_blocked.insert(Self::credit_scope(dep));
+                                credit_limited.extend(binding.credit.clone());
                             }
                             if let Some(trip) = &binding.trip {
                                 self.account_signal(trip, binding, dep, outcome, &result);
@@ -1794,19 +1799,24 @@ impl Executor {
             })
             // A leg kept out by another pool's credit denial on the same
             // account scope cannot serve this request; its own unused credit
-            // is not a recovery instant. The denied leg itself is not kept
-            // out: it is the one carrying the reset the hint must name.
+            // is not a recovery instant. The route that caused the block is
+            // not kept out: a denied one carries the reset the hint must
+            // name, and an upstream-limited one carries its cooldown.
             .filter(|idx| {
                 let dep = &self.cfg.deployments[index(*idx)];
                 let binding = &self.bindings[index(*idx)];
-                let isolated = binding.credit.is_some()
-                    && credit_blocked.contains(&Self::credit_scope(dep))
-                    && !credit_denied.iter().any(|ledger| {
+                let blocked_ledger = |ledgers: &[Arc<CreditLedger>]| {
+                    ledgers.iter().any(|ledger| {
                         binding
                             .credit
                             .as_ref()
                             .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
-                    });
+                    })
+                };
+                let isolated = binding.credit.is_some()
+                    && credit_blocked.contains(&Self::credit_scope(dep))
+                    && !blocked_ledger(&credit_denied)
+                    && !blocked_ledger(&credit_limited);
                 !isolated
             })
             .map(|idx| {

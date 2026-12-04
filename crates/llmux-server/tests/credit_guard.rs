@@ -649,3 +649,27 @@ async fn isolated_pool_credit_is_not_reported_as_immediate_recovery() {
         "Retry-After must name the spent pool's reset, got {seconds}"
     );
 }
+
+/// A credit-backed route with budget left that meets an upstream 429 still
+/// names the upstream's wait: the limit came from upstream, not from a
+/// credit denial, so the route is not isolated from its own recovery.
+#[tokio::test]
+async fn upstream_limited_credit_route_keeps_its_retry_after() {
+    let state = Arc::new(Upstream {
+        statuses: Mutex::new(vec![StatusCode::TOO_MANY_REQUESTS]),
+        ..Default::default()
+    });
+    let pools = [valid("coding", 10_000)];
+    let (_dir, _remote, gateway) = start(state.clone(), &pools, &[(0, "coding")], false).await;
+    let (status, retry_after) = chat_with_retry_after(&gateway.url(), MODEL).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(state.hits.load(Ordering::Relaxed), 1);
+    let seconds: u64 = retry_after
+        .expect("an upstream-limited credit route must send Retry-After")
+        .parse()
+        .unwrap();
+    assert!(
+        seconds < 60,
+        "Retry-After must follow the upstream's wait, got {seconds}"
+    );
+}
