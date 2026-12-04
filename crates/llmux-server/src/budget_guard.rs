@@ -22,8 +22,7 @@ use http::{header, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::{BudgetGuard, UsageFormat};
 use llmux_core::budget_guard::{
-    closed_until_read, evaluate, parks_until, utc_date, Allowance, DailyUsage, ModelUsage,
-    NoAllowance, Verdict,
+    closed_until_read, evaluate, parks_until, utc_date, Allowance, DailyUsage, ModelUsage, Verdict,
 };
 use llmux_types::{AuthMaterial, HttpClient};
 use serde::Deserialize;
@@ -950,9 +949,9 @@ mod tests {
         assert!(
             matches!(
                 report[0].verdict,
-                Verdict::AllowanceUnknown(NoAllowance::Stale)
+                Verdict::AllowanceUnknown(llmux_core::budget_guard::NoAllowance::Missing)
             ),
-            "yesterday's row is stale once the fetch has crossed the reset"
+            "yesterday's row belongs to another day once the fetch crossed the reset"
         );
         assert_eq!(
             report[0].parked_until,
