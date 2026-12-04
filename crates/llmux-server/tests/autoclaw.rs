@@ -385,3 +385,25 @@ fn state_access_token(dir: &tempfile::TempDir) -> String {
             .unwrap();
     state["access_token"].as_str().unwrap().to_owned()
 }
+
+/// `llmux-server --check` validates a config before the gateway starts and
+/// must accept the same AutoClaw deployment the server does serve. The
+/// startup check only knows the credentials it collects itself, so an
+/// AutoClaw account left out of that set would fail every `--check` run on
+/// a correct config.
+#[test]
+fn startup_check_accepts_an_autoclaw_deployment() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    write_state(&state, "https://autoglm-api.autoglm.ai", 3600);
+    let config = RuntimeConfig::parse(&config(
+        dir.path(),
+        "https://autoglm-api.autoglm.ai",
+        &state,
+        false,
+    ))
+    .unwrap();
+
+    llmux_server::validate_startup(config)
+        .expect("an autoclaw deployment must pass the startup check");
+}
