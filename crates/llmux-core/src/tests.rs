@@ -4,8 +4,8 @@ use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
 use llmux_types::ErrorKind;
 use llmux_types::{
-    AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities, ContextOverflow,
-    InboundFormat, LimitObservation, ProviderKind, RequestId, SseEvent,
+    AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities, ClientVersionTracker,
+    ContextOverflow, InboundFormat, LimitObservation, ProviderKind, RequestId, SseEvent,
 };
 use std::{collections::VecDeque, sync::Mutex};
 
@@ -5756,7 +5756,7 @@ struct FakeTracker {
 }
 
 #[async_trait]
-impl llmux_types::ClientVersionTracker for FakeTracker {
+impl ClientVersionTracker for FakeTracker {
     fn header(&self) -> &'static str {
         self.header
     }
