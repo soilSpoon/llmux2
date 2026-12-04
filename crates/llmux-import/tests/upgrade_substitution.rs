@@ -144,8 +144,7 @@ fn a_pair_the_site_cannot_serve_is_rejected_not_dropped() {
 
     let missing_leg = SITE_PAIR.replace("deepseek-v4-flash-0731-0", "no-such-leg-0");
     let error = import_with_pair(&root, &missing_leg)
-        .err()
-        .expect("a pair naming a missing leg must fail the import");
+        .expect_err("a pair naming a missing leg must fail the import");
     assert!(error.contains("model upgrade"), "{error}");
 
     let reversed = r#"
@@ -154,8 +153,7 @@ request = "deepseek-v4-flash-0731"
 supply = "deepseek-v4-flash"
 "#;
     let error = import_with_pair(&root, reversed)
-        .err()
-        .expect("a reverse-direction pair must fail the import");
+        .expect_err("a reverse-direction pair must fail the import");
     assert!(error.contains("model upgrade"), "{error}");
 
     let other_family = r#"
@@ -164,7 +162,6 @@ request = "deepseek-v4-flash"
 supply = "no-such-model-xyz"
 "#;
     let error = import_with_pair(&root, other_family)
-        .err()
-        .expect("a pair naming a missing model must fail the import");
+        .expect_err("a pair naming a missing model must fail the import");
     assert!(error.contains("model upgrade"), "{error}");
 }
