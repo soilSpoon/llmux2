@@ -364,22 +364,65 @@ impl LegStateFile {
     /// `parked_until` never moves earlier than the one already in the file,
     /// so a longer park an operator or a provider reset hint set stays, and
     /// the file is not rewritten when nothing would change.
-    pub fn extend_park(path: &std::path::Path, mut row: LegRow) -> std::io::Result<()> {
+    ///
+    /// Two parks recorded at the same time for different legs (two
+    /// requests, each answered 402) each read the file and write it back:
+    /// under one exclusive lock on `path.lock` (load, upsert, write), so
+    /// neither write can replace the other's row.
+    pub fn extend_park(path: &std::path::Path, row: LegRow) -> std::io::Result<()> {
+        let lock = park_lock(path)?;
         let mut file = Self::load(path)?;
+        Self::merge_park(&mut file, row);
+        crate::persist::atomic_write(path, file.to_toml().as_bytes())
+    }
+
+    /// The merge `extend_park` performs, once the file is locked and read.
+    fn merge_park(file: &mut LegStateFile, mut row: LegRow) {
         if let Some(existing) = file.leg(&row.id) {
             if existing.state == row.state && existing.reason == row.reason {
                 row.parked_until = existing.parked_until.max(row.parked_until);
                 if existing.parked_until == row.parked_until
                     && existing.upstream_model == row.upstream_model
                 {
-                    return Ok(());
+                    return;
                 }
                 row.observed_at = existing.observed_at.max(row.observed_at);
+            } else if existing.free_until.is_some() || existing.free_until_source.is_some() {
+                // The free window is a fact about the leg, not about this
+                // park: a spent-balance park must not forget when the leg
+                // stops being free.
+                row.free_until = existing.free_until;
+                row.free_until_source = existing.free_until_source.clone();
             }
         }
         file.upsert_leg(row);
-        crate::persist::atomic_write(path, file.to_toml().as_bytes())
     }
+}
+
+/// Take the exclusive lock that serializes writers of the leg state file
+/// at `path`: `<path>.lock`, next to it, created when missing, held by the
+/// returned file for as long as it lives.
+fn park_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path(path))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 {
+        Ok(file)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Where the writer lock of the leg state file at `path` lives.
+fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    path.with_file_name(name)
 }
 
 impl LedgerReset {
@@ -861,6 +904,85 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: Vec::new(),
         };
         assert!(!plain.to_toml().contains("upstream_model"));
+    }
+
+    #[test]
+    fn two_parks_recorded_at_once_for_different_legs_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // Two requests, each answered a spent-balance 402 on its own leg,
+        // record their park at the same time. Without the lock one read
+        // would not see the other's row and the last write would drop it.
+        let rows = [
+            ("dep-a", "upstream-a"),
+            ("dep-b", "upstream-b"),
+            ("dep-c", "upstream-c"),
+            ("dep-d", "upstream-d"),
+        ];
+        let handles = rows
+            .iter()
+            .map(|(id, upstream)| {
+                let path = path.clone();
+                let id = (*id).to_owned();
+                let upstream = (*upstream).to_owned();
+                std::thread::spawn(move || {
+                    let mut row = LegRow::parked(id, ParkReason::Balance402, Some(t0), t0);
+                    row.upstream_model = Some(upstream);
+                    LegStateFile::extend_park(&path, row).unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let file = LegStateFile::load(&path).unwrap();
+        let mut ids = file
+            .leg
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, ["dep-a", "dep-b", "dep-c", "dep-d"]);
+        for (id, upstream) in rows {
+            assert_eq!(
+                file.leg(id).unwrap().upstream_model.as_deref(),
+                Some(upstream)
+            );
+        }
+        // The lock file is next to the state file, not inside it.
+        assert!(dir.path().join("llmux-leg-state.toml.lock").exists());
+    }
+
+    #[test]
+    fn a_spent_balance_park_keeps_when_the_leg_stops_being_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let free_until = t0 + Duration::from_secs(86_400);
+        // The leg was active, with a known end to its free window.
+        let mut active = LegRow::parked("dep", ParkReason::Balance402, None, t0);
+        active.state = LegState::Active;
+        active.reason = None;
+        active.free_until = Some(free_until);
+        active.free_until_source = Some("expiration_date".into());
+        let file = LegStateFile {
+            leg: vec![active],
+            ledger: Vec::new(),
+        };
+        std::fs::write(&path, file.to_toml()).unwrap();
+        // A spent-balance 402 parks it: the park changes, the free window
+        // is a fact about the leg and stays.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(t0), t0),
+        )
+        .unwrap();
+        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.free_until, Some(free_until));
+        assert_eq!(row.free_until_source.as_deref(), Some("expiration_date"));
     }
 
     #[test]
