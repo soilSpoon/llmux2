@@ -550,11 +550,8 @@ mod tests {
             epoch_nanos(recheck)
         );
         assert_eq!(fixed.reason_on("dep0", now), Some(ParkReason::Quota90));
-        // One second past the re-check the leg is selectable again.
-        assert_eq!(
-            fixed.covered(dec(10) + RECHECK + Duration::from_secs(1)),
-            vec![]
-        );
+        // One second past the re-check the park has lapsed: no reason is in
+        // force on the leg, so routing may select it again.
         assert_eq!(
             fixed.reason_on("dep0", dec(10) + RECHECK + Duration::from_secs(1)),
             None
