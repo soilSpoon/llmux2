@@ -461,19 +461,18 @@ pub fn free_until_from_metadata(entry: &Value) -> Option<FreeUntil> {
             })
     });
     direct.or_else(|| {
-        entry
-            .get("pricing")
-            .and_then(|pricing| {
-                FREE_UNTIL_FIELDS.iter().find_map(|field| {
-                    pricing.get(field).and_then(parse_provider_date).map(|free_until| {
-                        FreeUntil {
-                            free_until,
-                            source: match *field {
-                                "expiration_date" => "pricing.expiration_date",
-                                "retires_on" => "pricing.retires_on",
-                                _ => "pricing.promo_ends_at",
-                            },
-                        }
+        entry.get("pricing").and_then(|pricing| {
+            FREE_UNTIL_FIELDS.iter().find_map(|field| {
+                pricing
+                    .get(field)
+                    .and_then(parse_provider_date)
+                    .map(|free_until| FreeUntil {
+                        free_until,
+                        source: match *field {
+                            "expiration_date" => "pricing.expiration_date",
+                            "retires_on" => "pricing.retires_on",
+                            _ => "pricing.promo_ends_at",
+                        },
                     })
                 })
             })
@@ -485,17 +484,18 @@ pub fn free_until_from_metadata(entry: &Value) -> Option<FreeUntil> {
 /// Anything else is not a date this code can act on.
 fn parse_provider_date(value: &Value) -> Option<SystemTime> {
     if let Some(secs) = value.as_u64() {
-        return (secs <= i64::MAX as u64).then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        return (secs <= i64::MAX as u64)
+            .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
     }
     let text = value.as_str()?.trim();
     if text.is_empty() {
         return None;
     }
     let parsed = OffsetDateTime::parse(text, &Rfc3339).ok().or_else(|| {
-            text.parse::<time::Date>()
-                .ok()
-                .map(|date| date.midnight().assume_utc())
-        })?;
+        text.parse::<time::Date>()
+            .ok()
+            .map(|date| date.midnight().assume_utc())
+    })?;
     unix_time(parsed)
 }
 
@@ -511,14 +511,8 @@ fn unix_time(stamp: OffsetDateTime) -> Option<SystemTime> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeUntilChange {
     Added(SystemTime),
-    Extended {
-        from: SystemTime,
-        to: SystemTime,
-    },
-    Shortened {
-        from: SystemTime,
-        to: SystemTime,
-    },
+    Extended { from: SystemTime, to: SystemTime },
+    Shortened { from: SystemTime, to: SystemTime },
     Removed(SystemTime),
 }
 
@@ -605,9 +599,12 @@ pub async fn scan_experlabs(
     known: &[String],
 ) -> Result<Vec<ScanRow>, String> {
     let html = fetch_text(client, page_url).await?;
-    let catalog = fetch_json(client, &format!("{}/models", probe_base.trim_end_matches('/')))
-        .await
-        .ok();
+    let catalog = fetch_json(
+        client,
+        &format!("{}/models", probe_base.trim_end_matches('/')),
+    )
+    .await
+    .ok();
     let mut rows = Vec::new();
     for candidate in experlabs_promo_ids(&html) {
         let verdict = match key {

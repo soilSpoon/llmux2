@@ -367,8 +367,14 @@ mod free_until_tests {
             effective_expiry(&deployment(Some(at(10)), Some(at(50)))),
             Some(at(10))
         );
-        assert_eq!(effective_expiry(&deployment(Some(at(10)), None)), Some(at(10)));
-        assert_eq!(effective_expiry(&deployment(None, Some(at(20)))), Some(at(20)));
+        assert_eq!(
+            effective_expiry(&deployment(Some(at(10)), None)),
+            Some(at(10))
+        );
+        assert_eq!(
+            effective_expiry(&deployment(None, Some(at(20)))),
+            Some(at(20))
+        );
     }
 
     #[test]

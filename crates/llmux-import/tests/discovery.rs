@@ -321,7 +321,10 @@ async fn scan_rows_carry_free_until_or_unknown() {
     );
     assert_eq!(alpha.free_until_source.as_deref(), Some("expiration_date"));
     let unknown = by_id("deepseek-v4.1-flash");
-    assert_eq!(unknown.free_until, None, "no date in metadata means unknown");
+    assert_eq!(
+        unknown.free_until, None,
+        "no date in metadata means unknown"
+    );
     assert_eq!(unknown.free_until_source, None);
 }
 
@@ -331,7 +334,8 @@ async fn scan_rows_carry_free_until_or_unknown() {
 #[test]
 fn diff_free_until_reports_added_extended_shortened_and_removed() {
     use llmux_import::discovery::{diff_free_until, FreeUntilChange};
-    let day = |n: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * n);
+    let day =
+        |n: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * n);
     let case = |previous: Option<u64>, observed: Option<u64>| {
         diff_free_until(previous.map(day), observed.map(day))
     };
@@ -350,7 +354,10 @@ fn diff_free_until_reports_added_extended_shortened_and_removed() {
             to: day(10),
         }]
     );
-    assert_eq!(case(Some(10), None), vec![FreeUntilChange::Removed(day(10))]);
+    assert_eq!(
+        case(Some(10), None),
+        vec![FreeUntilChange::Removed(day(10))]
+    );
     assert!(case(Some(10), Some(10)).is_empty());
     assert!(case(None, None).is_empty());
 }

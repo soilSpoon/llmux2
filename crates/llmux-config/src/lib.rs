@@ -874,6 +874,12 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) =
+                    free_until_pair(
+                        &id,
+                        &deployment.free_until,
+                        deployment.free_until_source.clone(),
+                    )?;
                 inventory_deployments.push(DeploymentInventory {
                     id,
                     credential,
@@ -886,15 +892,8 @@ impl RawConfig {
                     expires_at,
                     priority_boost: deployment.priority_boost,
                     priority_boost_until,
-                    free_until: deployment
-                        .free_until
-                        .map(|stamp| free_until(&id, stamp))
-                        .transpose()?,
-                    free_until_source: free_until_source(
-                        &id,
-                        deployment.free_until_source.clone(),
-                        deployment.free_until.is_some(),
-                    )?,
+                    free_until,
+                    free_until_source,
                     billing: deployment.billing,
                 });
             }
@@ -1598,6 +1597,8 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) =
+                    free_until_pair(&id, &dep.free_until, dep.free_until_source.clone())?;
                 if dep.priority_boost.is_some() && priority_boost_until.is_none() {
                     return Err(invalid(&format!(
                         "deployment {id} priority_boost requires priority_boost_until"
@@ -1624,12 +1625,8 @@ impl RawConfig {
                     max_context: dep.max_context.or(model.capabilities.max_context),
                     nonstream_max_output_tokens: dep.nonstream_max_output_tokens,
                     expires_at,
-                    free_until: dep.free_until.map(|stamp| free_until(&id, stamp)).transpose()?,
-                    free_until_source: free_until_source(
-                        &id,
-                        dep.free_until_source.clone(),
-                        dep.free_until.is_some(),
-                    )?,
+                    free_until,
+                    free_until_source,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
                     billing: dep.billing,
@@ -2142,26 +2139,29 @@ fn free_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTi
     rfc3339(deployment, "free_until", stamp)
 }
 
-/// A free end date must name where it came from, and a source without a
-/// date is meaningless: both halves are required together so the pair
-/// cannot drift apart.
-fn free_until_source(
+/// A free end date and the source that announced it, parsed as one unit
+/// because each is meaningless without the other: a date with no source
+/// cannot be traced, and a source with no date describes nothing.
+fn free_until_pair(
     deployment: &str,
+    stamp: Option<toml::value::Datetime>,
     source: Option<String>,
-    has_date: bool,
-) -> Result<Option<Arc<str>>, ConfigError> {
-    match (source, has_date) {
-        (Some(source), true) if !source.trim().is_empty() => Ok(Some(source.into())),
-        (Some(_), true) => Err(invalid(&format!(
+) -> Result<(Option<SystemTime>, Option<Arc<str>>), ConfigError> {
+    match (stamp, source) {
+        (Some(stamp), Some(source)) if !source.trim().is_empty() => Ok((
+            Some(free_until(deployment, stamp)?),
+            Some(source.into()),
+        )),
+        (Some(_), Some(_)) => Err(invalid(&format!(
             "deployment {deployment} free_until_source must be nonempty"
         ))),
-        (None, true) => Err(invalid(&format!(
+        (Some(_), None) => Err(invalid(&format!(
             "deployment {deployment} free_until requires free_until_source"
         ))),
-        (Some(_), false) => Err(invalid(&format!(
+        (None, Some(_)) => Err(invalid(&format!(
             "deployment {deployment} free_until_source requires free_until"
         ))),
-        (None, false) => Ok(None),
+        (None, None) => Ok((None, None)),
     }
 }
 
@@ -2803,18 +2803,31 @@ billing = "billed"
     fn free_until_and_its_source_are_required_together() {
         let base = config(REQUIRED);
         let with = |fields: &str| {
-            RuntimeConfig::parse(&base.replace("upstream_model = \"upstream\"", &format!("{fields}\nupstream_model = \"upstream\"")))
+            RuntimeConfig::parse(&base.replace(
+                "upstream_model = \"upstream\"",
+                &format!("{fields}\nupstream_model = \"upstream\""),
+            ))
         };
-        let both = with("free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"")
-            .expect("date and source together");
+        let both =
+            with("free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"")
+                .expect("date and source together");
         assert_eq!(
             both.deployments[0].free_until_source.as_deref(),
             Some("kilo:expiration_date")
         );
         for (fields, why) in [
-            ("free_until = 2030-01-01T00:00:00Z", "a date without a source"),
-            ("free_until_source = \"kilo:expiration_date\"", "a source without a date"),
-            ("free_until = 2030-01-01T00:00:00Z\nfree_until_source = \" \"", "a blank source"),
+            (
+                "free_until = 2030-01-01T00:00:00Z",
+                "a date without a source",
+            ),
+            (
+                "free_until_source = \"kilo:expiration_date\"",
+                "a source without a date",
+            ),
+            (
+                "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \" \"",
+                "a blank source",
+            ),
         ] {
             assert!(with(fields).is_err(), "{why} must be rejected");
         }

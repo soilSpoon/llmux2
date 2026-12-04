@@ -214,8 +214,7 @@ impl AttemptStats {
             priority: dep.priority,
             disabled: state.disabled,
             not_provisioned: state.not_provisioned,
-            expired: effective_expiry(dep)
-                .is_some_and(|end| std::time::SystemTime::now() >= end),
+            expired: effective_expiry(dep).is_some_and(|end| std::time::SystemTime::now() >= end),
             expires_at_unix: effective_expiry(dep).and_then(|end| {
                 end.duration_since(std::time::UNIX_EPOCH)
                     .ok()

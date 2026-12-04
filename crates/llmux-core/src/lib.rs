@@ -21,10 +21,10 @@ use hyper_util::{
 use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
-    effective_expiry,
-    provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
-    DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, UpstreamError,
+    effective_expiry, provider, AuthMaterial, Billing, BuildError, ContextOverflow,
+    CredentialSource, Deployment, DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse,
+    InboundFormat, ProviderAdapter, ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment,
+    Support, UpstreamError,
 };
 use machine::{Built, Effect, Event, Outcome, Phase, State};
 pub use request_log::RequestLog;
@@ -1329,13 +1329,12 @@ impl Executor {
                     continue;
                 }
                 machine.select();
-                let mut skip_reason =
-                    binding.skip_reason(
-                        support,
-                        fits(dep),
-                        output_fits(dep),
-                        effective_expiry(dep),
-                    );
+                let mut skip_reason = binding.skip_reason(
+                    support,
+                    fits(dep),
+                    output_fits(dep),
+                    effective_expiry(dep),
+                );
                 let mut skip_log_key = skip_reason.map(skip_reason_log_key);
                 let mut event = if skip_reason.is_some() {
                     Event::Ineligible
@@ -1700,7 +1699,9 @@ impl Executor {
                                 (Outcome::AuthFatal, _) => {
                                     // An expired deployment must not poison the
                                     // credential's shared disabled flag.
-                                    if effective_expiry(dep).is_none_or(|end| SystemTime::now() < end) {
+                                    if effective_expiry(dep)
+                                        .is_none_or(|end| SystemTime::now() < end)
+                                    {
                                         binding.disabled.store(true, Ordering::Relaxed);
                                     }
                                     // A credential that cannot be built or

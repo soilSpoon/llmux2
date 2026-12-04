@@ -4618,8 +4618,15 @@ async fn free_until_in_the_past_is_never_selected() {
         cfg.deployments[1].billing = Billing::Free;
     }
     let response = executor.execute(request()).await.unwrap();
-    assert_ne!(response.deployment.as_ref(), "dep0", "a lapsed free offer must be skipped");
-    assert_eq!(*adapter.calls.lock().unwrap(), vec![("dep1".into(), "0".into())]);
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep0",
+        "a lapsed free offer must be skipped"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
 }
 
 /// The earlier of the two dates wins: a `free_until` ahead of `expires_at`
@@ -4658,8 +4665,15 @@ async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant(
         cfg.deployments[1].priority_boost_until = Some(future);
     }
     let response = executor.execute(request()).await.unwrap();
-    assert_eq!(response.deployment.as_ref(), "dep1", "boosted before the instant");
-    assert_eq!(*adapter.calls.lock().unwrap(), vec![("dep1".into(), "0".into())]);
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "boosted before the instant"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
 
     let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
     let lapsed = SystemTime::now() - Duration::from_secs(1);
@@ -4670,6 +4684,13 @@ async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant(
         cfg.deployments[1].priority_boost_until = Some(lapsed);
     }
     let response = executor.execute(request()).await.unwrap();
-    assert_ne!(response.deployment.as_ref(), "dep1", "lapsed free_until is parked");
-    assert_eq!(*adapter.calls.lock().unwrap(), vec![("dep0".into(), "0".into())]);
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep1",
+        "lapsed free_until is parked"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
+    );
 }

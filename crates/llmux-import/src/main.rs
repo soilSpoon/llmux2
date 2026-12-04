@@ -224,7 +224,13 @@ fn scan_free_candidates(
         // `unknown` when the provider gave none.
         let free_until = row
             .free_until
-            .map(|until| format!("{} ({})", rfc3339(until), row.free_until_source.unwrap_or("?")))
+            .map(|until| {
+                format!(
+                    "{} ({})",
+                    rfc3339(until),
+                    row.free_until_source.unwrap_or("?")
+                )
+            })
             .unwrap_or_else(|| "unknown".to_string());
         println!(
             "candidate {}\tlisted={}\tverdict={}\tfree_until={}\tevidence={}",
@@ -272,7 +278,11 @@ fn rfc3339(stamp: SystemTime) -> String {
         Err(error) => -(error.duration().as_nanos() as i128),
     };
     OffsetDateTime::from_unix_timestamp_nanos(nanos)
-        .map(|stamp| stamp.format(&Rfc3339).expect("RFC3339 formatting cannot fail"))
+        .map(|stamp| {
+            stamp
+                .format(&Rfc3339)
+                .expect("RFC3339 formatting cannot fail")
+        })
         .unwrap_or_default()
 }
 
