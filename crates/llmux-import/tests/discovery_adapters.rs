@@ -107,7 +107,8 @@ fn kilo_is_free_flag_yields_free_ids_and_keeps_expiry() {
             "kilo-auto/free"
         ]
     );
-    let glm = row(&rows("kilo"), "z-ai/glm-4.5");
+    let kilo_rows = rows("kilo");
+    let glm = row(&kilo_rows, "z-ai/glm-4.5");
     assert_eq!(glm.verdict, CatalogVerdict::Billed);
     assert_eq!(glm.free_until.as_deref(), Some("2026-12-31"));
 }
