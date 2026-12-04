@@ -17,6 +17,9 @@ struct Credential {
     stale: AtomicBool,
     /// `current()` fails even after a successful refresh (a dead credential).
     dead: AtomicBool,
+    /// Set by a test that wants the token to read like a key: the refresh
+    /// count is appended to it instead of being the whole token.
+    label: std::sync::OnceLock<&'static str>,
 }
 
 #[async_trait]
@@ -28,7 +31,12 @@ impl CredentialSource for Credential {
             return Err(AuthError::Unavailable);
         }
         Ok(AuthMaterial::Bearer(
-            self.refreshes.load(Ordering::Relaxed).to_string().into(),
+            format!(
+                "{}{}",
+                self.label.get().unwrap_or(&""),
+                self.refreshes.load(Ordering::Relaxed)
+            )
+            .into(),
         ))
     }
 
@@ -58,6 +66,12 @@ struct Adapter {
     wire_calls: Arc<AtomicUsize>,
     wire_model: Mutex<Option<Arc<str>>>,
     tracker: Mutex<Option<Arc<dyn llmux_types::ClientVersionTracker>>>,
+    /// When set, a non-2xx answer becomes a 400 whose body echoes the bearer
+    /// token the last build used, as an upstream that rejects a key does.
+    echo_auth_error: AtomicBool,
+    /// A test seam run when the upstream's answer is parsed, i.e. after the
+    /// request was sent and before its leg is summarised.
+    on_parse: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait]
@@ -122,10 +136,28 @@ impl ProviderAdapter for Adapter {
         &self,
         req: &GatewayRequest,
         _: &Deployment,
-        _: Response<Incoming>,
+        response: Response<Incoming>,
     ) -> Result<GatewayResponse, UpstreamError> {
+        if let Some(hook) = self.on_parse.lock().unwrap().take() {
+            hook();
+        }
         if let Some(error) = self.errors.lock().unwrap().pop_front() {
             return Err(error);
+        }
+        if self.echo_auth_error.load(Ordering::Relaxed) {
+            let token = self
+                .calls
+                .lock()
+                .unwrap()
+                .last()
+                .map(|(_, token)| token.to_string())
+                .unwrap_or_default();
+            return Err(UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                body: Bytes::from(format!(
+                    r#"{{"error":{{"message":"Incorrect API key: {token}"}}}}"#
+                )),
+            });
         }
         if req.stream {
             let mut events: Vec<_> = self
@@ -291,12 +323,15 @@ async fn fixture_full_billing(
         wire_calls,
         wire_model: Mutex::new(None),
         tracker: Mutex::new(None),
+        echo_auth_error: AtomicBool::new(false),
+        on_parse: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
         fail: refresh_fails,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        label: std::sync::OnceLock::new(),
     });
     let deployments = (0..3)
         .map(|i| Deployment {
@@ -418,6 +453,7 @@ async fn fixture_full_billing(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }),
         ),
     ]);
@@ -1821,12 +1857,15 @@ async fn fixture_shared_group(
         wire_calls,
         wire_model: Mutex::new(None),
         tracker: Mutex::new(None),
+        echo_auth_error: AtomicBool::new(false),
+        on_parse: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
         fail: false,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        label: std::sync::OnceLock::new(),
     });
     let deployments = (0..3)
         .map(|i| {
@@ -1945,6 +1984,7 @@ async fn fixture_shared_group(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }),
         ),
     ]);
@@ -4012,6 +4052,136 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 1);
 }
 
+/// The request log masks an upstream error body with the credential the
+/// request was sent with, not with whatever the credential source answers
+/// when the summary is written. A token that expired or was rotated between
+/// the send and the response must not let the sent token through in plain
+/// text.
+#[tokio::test]
+async fn an_error_summary_masks_the_token_the_request_was_sent_with() {
+    for swap in ["rotated", "expired"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        let (executor, adapter, credential, _server) = fixture_full_billing(
+            Vec::new(),
+            false,
+            [None; 3],
+            &[("model", &[0])],
+            Default::default(),
+            Default::default(),
+            false,
+            Some(path.clone()),
+            [None; 3],
+            [None; 3],
+            [Billing::Billed, Billing::Billed, Billing::Billed],
+        )
+        .await;
+        adapter.echo_auth_error.store(true, Ordering::Relaxed);
+        // The sent token is `live-SENT-KEY-0` (the label plus the refresh
+        // count), and the answer is parsed only after the swap below.
+        let _ = credential.label.set("live-SENT-KEY-");
+        assert_eq!(credential.refreshes.load(Ordering::Relaxed), 0);
+        let swapped = credential.clone();
+        *adapter.on_parse.lock().unwrap() = Some(Box::new(move || match swap {
+            "rotated" => {
+                swapped.refreshes.store(7, Ordering::Relaxed);
+            }
+            _ => swapped.dead.store(true, Ordering::Relaxed),
+        }));
+        let error = executor
+            .execute(request())
+            .await
+            .err()
+            .expect("an echoed-key 400 fails the request");
+        assert!(
+            matches!(
+                error,
+                GatewayError::Client(UpstreamError::BadRequest { .. })
+            ),
+            "{swap}: {error:?}"
+        );
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let summary = lines[0]["legs"][0]["error_summary"]
+            .as_object()
+            .expect("the failed leg carries an error summary");
+        let logged = serde_json::to_string(summary).unwrap();
+        let sent = adapter.calls.lock().unwrap()[0].1.to_string();
+        assert_eq!(
+            sent, "live-SENT-KEY-0",
+            "the request was sent with this token"
+        );
+        assert!(
+            !logged.contains(&sent),
+            "{swap}: the sent token must be masked in {logged}"
+        );
+        assert!(
+            logged.contains("Incorrect API key: <masked>"),
+            "{swap}: {logged}"
+        );
+        assert!(logged.contains("<masked>"), "{swap}: {logged}");
+    }
+}
+
+/// A free leg's fixed token window is a ceiling: a free-only request that
+/// needs more tokens than the leg's whole free allowance is refused before
+/// any upstream call, even when the window is empty.
+#[tokio::test]
+async fn a_free_only_request_larger_than_the_free_leg_token_cap_never_reaches_upstream() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        },
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+    )
+    .await;
+    let error = executor
+        .execute(GatewayRequest {
+            est_input_tokens: 2_000,
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a request twice the free allowance is refused");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        0,
+        "an oversized free request is refused before the upstream is called"
+    );
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "and before a request is even built on the free credential"
+    );
+}
+
 /// A free-only request's `billed_allow` exception reaches the billed leg
 /// although the key is free-only and the billed leg states no allowance:
 /// the fail-closed rule keeps a free offer from being advertised, and a
@@ -5351,6 +5521,7 @@ async fn fixture_with_leg_state_full(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
         (
@@ -5360,6 +5531,7 @@ async fn fixture_with_leg_state_full(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }),
         ),
     ]);
@@ -5552,6 +5724,7 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
             fail: false,
             stale: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            label: std::sync::OnceLock::new(),
         }) as Arc<dyn CredentialSource>
     };
     let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
@@ -5937,6 +6110,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
         (
@@ -5946,6 +6120,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
     ]);

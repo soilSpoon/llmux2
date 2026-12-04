@@ -2139,4 +2139,43 @@ mod tests {
             "a deployment-level fixed window still admits an oversized request when idle"
         );
     }
+
+    /// A leg-level fixed TOKEN window on a FREE leg is a ceiling like spend:
+    /// free supply is an allowance the provider cuts off, so a request larger
+    /// than the whole allowance is refused on an empty window too. The same
+    /// window on a billed leg stays soft: a paid leg's token cap rations a
+    /// budget rather than guarding a cutoff.
+    #[test]
+    fn a_fixed_token_window_on_a_free_leg_is_a_hard_ceiling() {
+        let spec = QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..QuotaSpec::default()
+        };
+        // Built as the executor builds a leg's own windows today.
+        let free = Arc::new(DeploymentLimits::with_shared(
+            spec.clone(),
+            &Window::for_quota(spec.clone()),
+        ));
+        assert!(
+            free.admit(2_000).is_none(),
+            "an oversized request is refused on an empty free window"
+        );
+        assert!(free.admit(600).is_some());
+        assert!(free.admit(600).is_none(), "600 + 600 exceeds the window");
+        assert!(free.admit(400).is_some());
+        let billed = Arc::new(DeploymentLimits::with_shared(
+            spec.clone(),
+            &Window::for_quota(spec),
+        ));
+        assert!(
+            billed.admit(2_000).is_some(),
+            "a billed leg's token window is still soft when idle"
+        );
+    }
 }
