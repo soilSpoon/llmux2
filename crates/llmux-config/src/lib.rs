@@ -4656,7 +4656,7 @@ credential = "dashscope"
 base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 upstream_model = "glm-5.3"
 billing = "free"
-expires_at = "2000-01-01T00:00:00Z"
+expires_at = 2000-01-01T00:00:00Z
 quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 
 [[models]]
