@@ -1,6 +1,7 @@
 //! Priority routing, deployment limits, and HTTP execution.
 
 pub mod budget_guard;
+mod free_ledger;
 mod limits;
 mod machine;
 mod request_log;
@@ -12,7 +13,7 @@ mod trip;
 mod tests;
 
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, Stream, StreamExt};
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::Full;
 use hyper_util::{
@@ -293,6 +294,15 @@ pub struct Executor {
     /// The runtime leg state file as last loaded; `[[leg]]` rows seeded the
     /// park slots of this build and `[[ledger]]` rows are read by G6/F4.
     leg_state_file: Arc<LegStateFile>,
+    /// Free-limit ledgers (G6), one per `[[ledger]]` row of the state file,
+    /// in file order. A deployment is covered by the row whose `id` is its
+    /// own id, else its `shared_quota` family, else its credential.
+    ledgers: Box<[Arc<free_ledger::Ledger>]>,
+    /// Per deployment: the index into `ledgers` that meters it, if any.
+    ledger_index: Box<[Option<usize>]>,
+    /// How long a `balance_402` park lasts before the legs are released for
+    /// one attempt (`server.ledger_recheck_secs`, 6h by default).
+    pub ledger_recheck: Duration,
 }
 
 /// Shared, process-lived reservation state for credit pools. A config
@@ -747,6 +757,65 @@ impl Executor {
                 }
             }
         }
+        // Free-limit ledgers (G6): one per `[[ledger]]` row. A deployment
+        // draws on the row naming it, else its `shared_quota` family (the
+        // existing grouping key: no second one), else its credential.
+        let ledgers: Box<[Arc<free_ledger::Ledger>]> = leg_state_file
+            .ledger
+            .iter()
+            .map(|row| {
+                Arc::new(free_ledger::Ledger::at(
+                    row.id.as_str(),
+                    &row.ledger,
+                    row.used,
+                    SystemTime::now(),
+                ))
+            })
+            .collect();
+        let ledger_of: Box<[Option<usize>]> = cfg
+            .deployments
+            .iter()
+            .map(|dep| {
+                ledgers
+                    .iter()
+                    .position(|ledger| ledger.scope.as_str() == dep.id.as_ref())
+                    .or_else(|| {
+                        dep.shared_quota.as_ref().and_then(|family| {
+                            ledgers
+                                .iter()
+                                .position(|ledger| family.as_ref() == ledger.scope)
+                        })
+                    })
+                    .or_else(|| {
+                        (!dep.credential.is_empty()).then(|| {
+                            ledgers
+                                .iter()
+                                .position(|ledger| dep.credential.as_ref() == ledger.scope)
+                        })?
+                    })
+            })
+            .collect();
+        // Each ledger parks its legs through their own park slots.
+        for (idx, meter) in ledger_of.iter().enumerate() {
+            if let Some(meter) = meter {
+                ledgers[*meter].cover(
+                    Arc::clone(&bindings[idx].budget_parked_until),
+                    &cfg.deployments[idx].id,
+                );
+            }
+        }
+        // A leg parked at 90% whose ledger is still past the line stays
+        // parked across a restart: the park is re-seeded to the ledger's
+        // next reset, and usage before that reset is the file's `used`.
+        // A `[[leg]]` row parked for a longer time is kept.
+        for ledger in ledgers.iter() {
+            if ledger.at_park() {
+                ledger.park_all(
+                    ParkReason::Quota90,
+                    ledger.reset().next_reset(SystemTime::now()),
+                );
+            }
+        }
         // A credential without deployments is still manageable: keep a
         // flag for every configured credential, not only deployed ones.
         for id in credentials.keys() {
@@ -807,6 +876,9 @@ impl Executor {
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(leg_state_file),
+            ledgers,
+            ledger_index: ledger_of,
+            ledger_recheck: cfg.server.ledger_recheck,
         })
     }
 
@@ -1000,6 +1072,109 @@ impl Executor {
             .map(|row| &row.ledger)
     }
 
+    /// The ledger that meters `id`, if any: its scope, used and cap.
+    pub fn ledger_of(&self, id: &str) -> Option<&free_ledger::Ledger> {
+        self.binding_index(id)
+            .and_then(|idx| self.ledger_index[idx])
+            .map(|ledger| self.ledgers[ledger].as_ref())
+    }
+
+    /// The ledger that meters `id`, shared, for a stream wrapper that must
+    /// outlive this borrow.
+    fn shared_ledger_of(&self, id: &str) -> Option<Arc<free_ledger::Ledger>> {
+        self.binding_index(id)
+            .and_then(|idx| self.ledger_index[idx])
+            .map(|ledger| Arc::clone(&self.ledgers[ledger]))
+    }
+
+    /// Why the free-limit ledger parks `id`, when it does: `quota_90`,
+    /// `balance_402` or `subscription_only`. `None` for a leg the ledger
+    /// did not park (active, or parked by the budget guard, config, trip or
+    /// the state file).
+    pub fn ledger_park_reason(&self, id: &str) -> Option<ParkReason> {
+        self.ledger_of(id)?.reason_on(id, SystemTime::now())
+    }
+
+    /// Charge one completed request of `tokens` tokens to `id`'s ledger and
+    /// park the ledger's legs at 90% of the cap with `quota_90`, until the
+    /// ledger's next reset. A request ledger charges one per request. A leg
+    /// the config disables gets the park slot but stays disabled: the ledger
+    /// never enables anything. Returns true when the legs are parked.
+    pub fn charge_ledger(&self, id: &str, tokens: u64) -> bool {
+        let Some(ledger) = self.ledger_of(id) else {
+            return false;
+        };
+        ledger.charge_and_park(
+            free_ledger::charge_amount(ledger.unit, tokens),
+            SystemTime::now(),
+        )
+    }
+
+    /// Park every leg on `credential` after a 402. Without a subscription
+    /// marker the legs park with `balance_402` for `ledger_recheck` (6h by
+    /// default): the park lapses by itself then, which releases the legs for
+    /// one attempt, and the next 402 parks them again. A subscription-only
+    /// 402 parks with `subscription_only` until an operator acts; the timer
+    /// never revives it. Legs on a ledger keep its reason record so the
+    /// doctor can show why. Returns how many legs the park covers.
+    pub fn park_balance_spent(&self, credential: &str, subscription_only: bool) -> usize {
+        let now = SystemTime::now();
+        let reason = if subscription_only {
+            ParkReason::SubscriptionOnly
+        } else {
+            ParkReason::Balance402
+        };
+        let until = (!subscription_only).then(|| now + self.ledger_recheck);
+        let mut parked = 0;
+        for (idx, dep) in self.cfg.deployments.iter().enumerate() {
+            if dep.credential.as_ref() != credential {
+                continue;
+            }
+            self.park_deployment(&dep.id, reason, until);
+            // The ledger's reason record is only for legs it meters; other
+            // legs carry the park without one.
+            if let Some(meter) = self.ledger_index[idx] {
+                self.ledgers[meter].set_reason(dep.id.as_ref(), reason);
+            }
+            parked += 1;
+        }
+        parked
+    }
+
+    /// The ledger's clock tick at `now`: each ledger whose reset instant has
+    /// passed starts a new window, so usage goes back to zero. A `quota_90`
+    /// park is timed to that same reset and lapses with it, which is the
+    /// leg's recovery. Returns how many ledgers started a new window.
+    pub fn ledger_tick(&self, now: SystemTime) -> usize {
+        self.ledgers
+            .iter()
+            .filter(|ledger| ledger.tick(now))
+            .count()
+    }
+
+    /// The free-limit ledgers as the doctor shows them: scope, unit, cap,
+    /// used, percent and next reset.
+    pub fn ledger_rows(&self, now: SystemTime) -> Vec<free_ledger::LedgerRow> {
+        self.ledgers.iter().map(|ledger| ledger.row(now)).collect()
+    }
+
+    /// The ledger scopes past 90% of their cap that still have an active
+    /// leg: the doctor's failure condition. Empty when every such leg is
+    /// parked (or disabled, which is not active either).
+    pub fn ledger_overruns(&self, now: SystemTime) -> Vec<String> {
+        self.ledgers
+            .iter()
+            .filter(|ledger| ledger.at_park())
+            .filter(|ledger| {
+                ledger
+                    .covered(now)
+                    .iter()
+                    .any(|(id, _)| self.leg_state(id) == Some(LegState::Active))
+            })
+            .map(|ledger| ledger.scope.clone())
+            .collect()
+    }
+
     /// Whether the credential is disabled in routing; `None` for unknown ids.
     pub fn credential_disabled(&self, id: &str) -> Option<bool> {
         self.credentials
@@ -1179,6 +1354,40 @@ impl Executor {
                 ..
             })
         );
+        // Free-limit ledger (G6): a completed request charges the ledger of
+        // the leg that served it. A complete response carries its usage in
+        // the body; a stream's arrives in its events, so the stream is
+        // wrapped to charge as the events flow.
+        if !preliminary {
+            match &mut result {
+                Ok(RoutedResponse {
+                    deployment,
+                    response: GatewayResponse::Complete { body, .. },
+                    ..
+                }) => {
+                    if let Some(tokens) =
+                        request_log::usage_from_body(body).and_then(|usage| usage.total_tokens())
+                    {
+                        self.charge_ledger(deployment, tokens);
+                    }
+                }
+                Ok(RoutedResponse {
+                    deployment,
+                    response: GatewayResponse::Stream(events),
+                    ..
+                }) => {
+                    if let Some(ledger) = self.shared_ledger_of(deployment) {
+                        let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                        *events = Box::pin(LedgerChargeStream {
+                            inner,
+                            ledger,
+                            charged: false,
+                        });
+                    }
+                }
+                Err(_) => {}
+            }
+        }
         if let Some(log) = self.request_log.as_ref().filter(|_| !preliminary) {
             let dep = trace.last_attempted.map(|idx| &self.cfg.deployments[idx]);
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -1505,6 +1714,45 @@ impl Executor {
             })),
         };
         response
+    }
+}
+
+/// A stream that charges the serving leg's free-limit ledger once its
+/// first usage-bearing event arrives. Events pass through unchanged; the
+/// charge is at most one per stream, from the first usage seen. It holds
+/// the ledger by `Arc`, so it needs no borrow of the executor.
+struct LedgerChargeStream {
+    inner: std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, UpstreamError>> + Send>>,
+    ledger: Arc<free_ledger::Ledger>,
+    charged: bool,
+}
+
+impl Stream for LedgerChargeStream {
+    type Item = Result<SseEvent, UpstreamError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let poll = this.inner.as_mut().poll_next(cx);
+        if let std::task::Poll::Ready(Some(Ok(event))) = &poll {
+            if !this.charged && event.data.contains("\"usage\"") {
+                if let Some(tokens) = serde_json::from_str::<serde_json::Value>(&event.data)
+                    .ok()
+                    .as_ref()
+                    .and_then(request_log::usage_from_json)
+                    .and_then(|usage| usage.total_tokens())
+                {
+                    this.charged = true;
+                    this.ledger.charge_and_park(
+                        free_ledger::charge_amount(this.ledger.unit, tokens),
+                        SystemTime::now(),
+                    );
+                }
+            }
+        }
+        poll
     }
 }
 

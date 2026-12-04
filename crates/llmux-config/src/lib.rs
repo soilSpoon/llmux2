@@ -332,6 +332,18 @@ pub struct AutoClawPortalCredential {
 }
 
 impl RuntimeConfig {
+    /// Where the runtime leg state file lives: `server.leg_state_path`, else
+    /// `llmux-leg-state.toml` next to the active config file, else that name
+    /// in the working directory. One rule for the server, `/admin/reload`
+    /// and the `--verify-free` doctor, so they never read different files.
+    pub fn leg_state_path(&self, config_path: Option<&std::path::Path>) -> std::path::PathBuf {
+        self.server
+            .leg_state_path
+            .clone()
+            .or_else(|| config_path.map(llmux_types::LegStateFile::default_path))
+            .unwrap_or_else(|| std::path::PathBuf::from("llmux-leg-state.toml"))
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
         Self::parse(&content)
@@ -1910,7 +1922,9 @@ impl RawConfig {
                 request_body_spool_dir: server.request_body_spool_dir,
                 leg_state_path: server.leg_state_path,
                 ledger_recheck: Duration::from_secs(
-                    server.ledger_recheck_secs.unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
+                    server
+                        .ledger_recheck_secs
+                        .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
                 ),
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,

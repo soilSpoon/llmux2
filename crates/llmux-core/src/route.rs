@@ -843,6 +843,12 @@ impl Executor {
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
             }
+            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { subscription_only }))) => {
+                // A 402 parks every leg on the credential through the
+                // ledger: `balance_402` for a re-check, `subscription_only`
+                // for good.
+                self.park_balance_spent(&attempt.dep.credential, subscription_only);
+            }
             (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                 // The credential itself works: only this leg is parked,
                 // until the config reloads.
@@ -920,7 +926,9 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             fallback: fallback_on.contains(&ErrorKind::RateLimited),
         },
         Err(GatewayError::Client(
-            UpstreamError::QuotaExhausted { .. } | UpstreamError::DeploymentQuotaExhausted { .. },
+            UpstreamError::QuotaExhausted { .. }
+            | UpstreamError::DeploymentQuotaExhausted { .. }
+            | UpstreamError::BalanceSpent { .. },
         )) => Outcome::QuotaExhausted {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),

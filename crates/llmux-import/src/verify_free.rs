@@ -15,6 +15,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::RuntimeConfig;
 use llmux_types::{
     is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx, HttpClient,
+    LedgerView, LegFact,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -125,6 +126,17 @@ impl Evidence {
 pub struct VerifyReport {
     pub generated_at: String,
     pub legs: Vec<VerifyRow>,
+    /// The free-limit ledger table (G6): one row per `[[ledger]]` row of the
+    /// leg state file, with the legs it meters and any leg past 90% of its
+    /// cap that is still active. `None` when the state file has no ledger
+    /// rows or cannot be read (the error is in `ledger_error`).
+    pub ledgers: Vec<LedgerView>,
+    /// Set when the ledger table could not be built; the report is still
+    /// printed so the free legs are checked.
+    pub ledger_error: Option<String>,
+    /// True when a ledger is past 90% of its cap and one of its legs is
+    /// still active: `--verify-free` exits non-zero.
+    pub ledger_overrun: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -312,6 +324,9 @@ pub async fn verify_runtime_config(
     VerifyReport {
         generated_at: rfc3339(now),
         legs,
+        ledgers: Vec::new(),
+        ledger_error: None,
+        ledger_overrun: false,
     }
 }
 
@@ -334,7 +349,65 @@ pub async fn verify_config(
         None => PassiveEvidence::default(),
     };
     let client = discovery::client()?;
-    Ok(verify_runtime_config(&config, &client, options, &passive).await)
+    let mut report = verify_runtime_config(&config, &client, options, &passive).await;
+    build_ledger_table(&mut report, &config, Some(path));
+    Ok(report)
+}
+
+/// Fill the report's free-limit ledger table from the leg state file: one
+/// view per `[[ledger]]` row. The legs' facts come from the config (which
+/// credential and `shared_quota` family each draws on, whether it is
+/// disabled) and from the file's `[[leg]]` rows (whether it is parked). A
+/// ledger past 90% with a still-active leg sets `ledger_overrun`, which
+/// makes `--verify-free` exit non-zero. An unreadable file is reported in
+/// `ledger_error`, never guessed around.
+pub(crate) fn build_ledger_table(
+    report: &mut VerifyReport,
+    config: &RuntimeConfig,
+    config_path: Option<&Path>,
+) {
+    let path = config.leg_state_path(config_path);
+    let state = match llmux_types::LegStateFile::read_strict(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            report.ledger_error = Some(error);
+            return;
+        }
+    };
+    if state.ledger.is_empty() {
+        return;
+    }
+    // One fact per deployment. Ids are leaked so the views can borrow them:
+    // the report lives as long as the process.
+    let facts: Vec<LegFact> = config
+        .deployments
+        .iter()
+        .map(|dep| {
+            let id: &'static str = Box::leak(dep.id.to_string().into_boxed_str());
+            let credential: Option<&'static str> =
+                Some(Box::leak(dep.credential.to_string().into_boxed_str()));
+            let shared_quota: Option<&'static str> = dep
+                .shared_quota
+                .as_ref()
+                .map(|family| Box::leak(family.to_string().into_boxed_str()) as &'static str);
+            let parked = state
+                .leg
+                .iter()
+                .any(|row| row.id == dep.id.as_ref() && row.state == llmux_types::LegState::Parked);
+            LegFact {
+                id,
+                credential,
+                shared_quota,
+                config_disabled: config.credential_disabled.contains(&dep.credential),
+                parked,
+            }
+        })
+        .collect();
+    report.ledgers = llmux_types::ledger_views(&state.ledger, &facts, SystemTime::now());
+    report.ledger_overrun = report
+        .ledgers
+        .iter()
+        .any(|view| !view.active_past_threshold.is_empty());
 }
 
 /// Capacity ref plus the base path and configured headers. A path can name

@@ -1097,8 +1097,14 @@ fn classify_error_details(
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
-        402 => UpstreamError::QuotaExhausted {
-            reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
+        // A 402 is the credential's balance, not a quota window. The body
+        // says which: "subscription" (case-insensitive, anywhere) means the
+        // model needs a subscription and no re-check will revive it; any
+        // other 402 means the balance ran out and the free-limit ledger
+        // re-checks the credential on a timer (G6). A reset hint, when the
+        // provider states one, still rides along as the cooldown.
+        402 => UpstreamError::BalanceSpent {
+            subscription_only: llmux_types::subscription_only_402(&body),
         },
         429 if quota
             || free_allowance
@@ -2129,9 +2135,13 @@ mod tests {
                 classify(403, body),
                 UpstreamError::Auth { refreshable: false }
             ));
+            // A 402 with no readable body is a balance 402 (not
+            // subscription-only): the ledger re-checks it.
             assert!(matches!(
                 classify(402, body),
-                UpstreamError::QuotaExhausted { reset_at: None }
+                UpstreamError::BalanceSpent {
+                    subscription_only: false
+                }
             ));
             assert!(matches!(classify(408, body), UpstreamError::Timeout));
             assert!(matches!(
@@ -2155,6 +2165,42 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn a_402_is_a_balance_park_unless_the_body_says_subscription() {
+        // The two 402 kinds decide revival: a balance 402 is re-checked by
+        // the free-limit ledger's timer, a subscription 402 never is.
+        let balance = classify(
+            402,
+            r#"{"error":{"code":"insufficient_balance","message":"Not enough credits"}}"#,
+        );
+        assert!(
+            matches!(
+                balance,
+                UpstreamError::BalanceSpent {
+                    subscription_only: false
+                }
+            ),
+            "{balance:?}"
+        );
+        for body in [
+            r#"{"error":{"code":"model_requires_subscription","message":"This model requires an active subscription"}}"#,
+            // Case-insensitive, and the word may sit anywhere in the message.
+            r#"{"error":{"message":"Subscribe to a plan to use this model (SUBSCRIPTION required)"}}"#,
+            r#"{"error":{"type":"subscription_required"}}"#,
+        ] {
+            let error = classify(402, body);
+            assert!(
+                matches!(
+                    error,
+                    UpstreamError::BalanceSpent {
+                        subscription_only: true
+                    }
+                ),
+                "{body} -> {error:?}"
+            );
         }
     }
 

@@ -320,6 +320,7 @@ async fn fixture_full(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -1656,6 +1657,7 @@ async fn fixture_shared_group(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -4982,6 +4984,84 @@ async fn a_candidate_marker_never_parks_in_any_build() {
         None
     );
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_types::LegStateFile {
+    llmux_types::LegStateFile {
+        leg: Vec::new(),
+        ledger: vec![llmux_types::LedgerRow {
+            id: "first".into(),
+            ledger: llmux_types::FreeQuotaLedger {
+                cap,
+                unit,
+                reset: llmux_types::LedgerReset::DailyUtc,
+                free_until: None,
+            },
+            used,
+        }],
+    }
+}
+
+fn usage_body(input: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"usage":{{"prompt_tokens":{input},"completion_tokens":0}}}}"#
+    ))
+}
+
+#[tokio::test]
+async fn ledger_parks_the_credential_legs_at_ninety_percent_and_recovers_at_reset() {
+    // A token ledger of 1,000 on credential "first" (dep0 and dep1), 80%
+    // used. The next request's usage takes it to 80.1%: still serving.
+    let (executor, adapter, _server) = fixture_with_leg_state(
+        ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 800),
+        &[],
+    )
+    .await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "below 90% the leg serves"
+    );
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 801);
+    assert_eq!(executor.ledger_park_reason("dep0"), None);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // 99 more tokens reach exactly 90%: both legs on the credential park,
+    // because they draw on one ledger.
+    assert!(executor.charge_ledger("dep0", 99));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 900);
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    // The leg on "second" has no ledger and is untouched.
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    assert_eq!(executor.ledger_of("dep2"), None);
+    // The park is timed to the ledger's next reset, so it recovers then.
+    let until = executor
+        .budget_parked_until("dep0", SystemTime::now())
+        .expect("parked");
+    let reset = llmux_types::LedgerReset::DailyUtc
+        .next_reset(SystemTime::now())
+        .unwrap();
+    assert_eq!(until, reset);
+    // Routing skips the parked legs and lands on dep2.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    // The reset instant starts a new window: usage is zero and the legs
+    // are eligible again.
+    assert_eq!(executor.ledger_tick(reset), 1);
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        None,
+        "a lapsed park carries no reason"
+    );
+
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep0");
 }
@@ -5011,6 +5091,146 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
     let routed = executor.execute(request()).await.unwrap();
     assert_ne!(routed.deployment.as_ref(), "dep0");
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn a_ledger_past_ninety_percent_stays_parked_across_a_restart() {
+    // The state file records the day's usage; a restart must not forget the
+    // park and send traffic into a spent free quota.
+    let file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+}
+
+#[tokio::test]
+async fn a_request_ledger_counts_requests_not_tokens() {
+    // CanTrust-style: 10 requests a day. Each completed request costs one,
+    // whatever its token count.
+    let (executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(10, llmux_types::LedgerUnit::Requests, 9), &[]).await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(500_000));
+    assert!(executor.charge_ledger("dep0", 500_000));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 10);
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_cap_is_not_enforced() {
+    // Google Free Tier: the cap is not public. Nothing is counted, nothing
+    // parks on an invented number.
+    let (executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(0, llmux_types::LedgerUnit::Requests, 0), &[]).await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    assert!(!executor.charge_ledger("dep0", 1_000_000));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
+    let (executor, adapter, _server) =
+        fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
+    // dep0 and dep1 ride on "first"; dep2 on "second".
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+        });
+    executor.ledger_recheck = Duration::from_millis(600);
+    let routed = executor.execute(request()).await.unwrap();
+    // The 402 fails the leg over to the next candidate, as a spent quota does.
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Balance402)
+    );
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    // Before the re-check the legs stay parked.
+    assert_eq!(executor.ledger_tick(SystemTime::now()), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The re-check instant releases them for one attempt: the park lapses.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        None,
+        "released: no reason in force"
+    );
+    // The next 402 parks them again.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+        });
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn subscription_only_402_is_never_revived_by_the_recheck() {
+    let (executor, adapter, _server) =
+        fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: true,
+        });
+    executor.ledger_recheck = Duration::from_millis(100);
+    executor.execute(request()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::SubscriptionOnly)
+    );
+    // Long past the re-check period the leg is still parked: only an
+    // operator revives a subscription-only park.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn the_ledger_never_enables_a_credential_a_human_switched_off() {
+    // "second" is `disabled = true` in config; dep2 rides on it.
+    let (executor, _adapter, _server) =
+        fixture_with_leg_state(llmux_types::LegStateFile::default(), &["second"]).await;
+    assert_eq!(executor.park_balance_spent("second", false), 1);
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
+    // A re-check (the timed park lapsing) clears the ledger's park slot,
+    // but config still wins: the leg is never selected.
+    executor.ledger_recheck = Duration::from_millis(100);
+    assert_eq!(executor.park_balance_spent("second", false), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "config `disabled = true` outlives the ledger park"
+    );
+    assert_eq!(executor.credential_disabled("second"), Some(true));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_ne!(routed.deployment.as_ref(), "dep2");
+    // A 90% park on a disabled leg does not enable it either.
+    assert!(executor.charge_ledger("dep0", 0) == false);
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
 }
 
 #[tokio::test]

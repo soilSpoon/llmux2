@@ -475,6 +475,121 @@ pub fn at_park_threshold(cap: &FreeCap, used: u64) -> bool {
     cap.cap > 0 && used.saturating_mul(100) >= cap.cap.saturating_mul(PARK_RATIO)
 }
 
+/// What the doctor knows about one leg, for the free-limit ledger table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegFact {
+    pub id: &'static str,
+    /// The credential the leg draws on, if any.
+    pub credential: Option<&'static str>,
+    /// The `[[shared_quotas]]` family the leg belongs to, if any.
+    pub shared_quota: Option<&'static str>,
+    /// `disabled = true` in config, for the leg or its credential.
+    pub config_disabled: bool,
+    /// Parked in the leg state file at `now`.
+    pub parked: bool,
+}
+
+/// One ledger as the doctor prints it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerView {
+    pub scope: String,
+    pub cap: u64,
+    pub unit: LedgerUnit,
+    pub used: u64,
+    /// Percent of the cap used; 0 for a cap of 0.
+    pub percent: u64,
+    pub reset: LedgerReset,
+    /// The next reset after `now`, when there is one.
+    pub next_reset: Option<SystemTime>,
+    pub free_until: Option<SystemTime>,
+    /// Whether the legs on this ledger must be parked now (past 90%).
+    pub past_threshold: bool,
+    /// The legs this ledger meters, by id.
+    pub legs: Vec<&'static str>,
+    /// Legs past the 90% line that are still active: neither parked in the
+    /// state file nor disabled in config. The doctor's failure condition.
+    pub active_past_threshold: Vec<&'static str>,
+}
+
+impl FreeQuotaLedger {
+    /// The share of the cap `used` is, in whole percent; 0 for a cap of 0.
+    pub fn percent(&self, used: u64) -> u64 {
+        if self.cap == 0 {
+            return 0;
+        }
+        (used.saturating_mul(100) / self.cap).min(100)
+    }
+
+    /// The legs of `facts` this ledger meters, in order: those whose
+    /// credential or `shared_quota` family is `scope`, or whose own id is.
+    /// This is the executor's rule too, so the doctor and routing agree.
+    pub fn meters<'a>(&self, scope: &str, facts: &'a [LegFact]) -> Vec<&'a str> {
+        facts
+            .iter()
+            .filter(|fact| {
+                fact.id == scope
+                    || fact.shared_quota == Some(scope)
+                    || fact.credential == Some(scope)
+            })
+            .map(|fact| fact.id)
+            .collect()
+    }
+}
+
+/// Build the doctor's ledger table: one view per `[[ledger]]` row, with the
+/// legs it meters and which of them are past the 90% line and still active.
+pub fn ledger_views(rows: &[LedgerRow], facts: &[LegFact], now: SystemTime) -> Vec<LedgerView> {
+    rows.iter()
+        .map(|row| {
+            let legs = row.ledger.meters(&row.id, facts);
+            let past_threshold = at_park_threshold(
+                &FreeCap {
+                    scope: "",
+                    cap: row.ledger.cap,
+                    unit: row.ledger.unit,
+                    reset: LedgerReset::None,
+                    free_until: None,
+                    source: "",
+                },
+                row.used,
+            );
+            let active_past_threshold = past_threshold
+                .then(|| {
+                    legs.iter()
+                        .copied()
+                        .filter(|id| {
+                            facts
+                                .iter()
+                                .any(|fact| fact.id == *id && !fact.parked && !fact.config_disabled)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            LedgerView {
+                scope: row.id.clone(),
+                cap: row.ledger.cap,
+                unit: row.ledger.unit,
+                used: row.used,
+                percent: row.ledger.percent(row.used),
+                reset: row.ledger.reset.clone(),
+                next_reset: row.ledger.reset.next_reset(now),
+                free_until: row.ledger.free_until,
+                past_threshold,
+                legs,
+                active_past_threshold,
+            }
+        })
+        .collect()
+}
+
+/// Whether a 402 body says the model needs a subscription rather than a
+/// balance top-up: the word "subscription" anywhere in it, ignoring case.
+/// A body without it is a balance 402.
+pub fn subscription_only_402(body: &[u8]) -> bool {
+    body.windows(b"subscription".len())
+        .any(|window| window.eq_ignore_ascii_case(b"subscription"))
+}
+
 /// The park instant for a reason with no timed end: ten years from now,
 /// far enough that every comparison in the gateway treats the leg as parked
 /// until a recovery signal clears the row. The real fact ("no signal, not
@@ -807,6 +922,82 @@ capx = 2
         assert_eq!(LedgerReset::None.next_reset(now), None);
     }
 
+    fn fact(id: &'static str, credential: Option<&'static str>) -> LegFact {
+        LegFact {
+            id,
+            credential,
+            shared_quota: None,
+            config_disabled: false,
+            parked: false,
+        }
+    }
+
+    #[test]
+    fn the_doctor_table_names_the_legs_a_ledger_meters_and_the_ones_past_the_line() {
+        // Credential "key" has two legs; "other" one; one leg on "key" is
+        // parked by the state file and one is disabled in config.
+        let mut parked = fact("leg-parked", Some("key"));
+        parked.parked = true;
+        let mut disabled = fact("leg-disabled", Some("key"));
+        disabled.config_disabled = true;
+        let facts = [
+            fact("leg-live", Some("key")),
+            parked,
+            disabled,
+            fact("leg-other", Some("other")),
+        ];
+        let rows = [LedgerRow {
+            id: "key".into(),
+            ledger: FreeQuotaLedger {
+                cap: 1_000,
+                unit: LedgerUnit::Tokens,
+                reset: LedgerReset::DailyUtc,
+                free_until: None,
+            },
+            used: 950,
+        }];
+        let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12));
+        assert_eq!(views.len(), 1);
+        let view = &views[0];
+        assert_eq!(view.percent, 95);
+        assert!(view.past_threshold);
+        assert_eq!(view.legs, ["leg-live", "leg-parked", "leg-disabled"]);
+        // Only the live leg is a failure: parked and disabled legs are off.
+        assert_eq!(view.active_past_threshold, ["leg-live"]);
+        assert_eq!(view.next_reset, Some(at(2026, time::Month::December, 5, 0)));
+        // At 50% nothing is past the line.
+        let rows = [LedgerRow {
+            id: "key".into(),
+            ledger: rows[0].ledger.clone(),
+            used: 500,
+        }];
+        let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12));
+        assert!(!views[0].past_threshold);
+        assert!(views[0].active_past_threshold.is_empty());
+        // A `shared_quota` family row meters the legs of that family.
+        let mut family = fact("leg-fam", Some("whoever"));
+        family.shared_quota = Some("pool");
+        let rows = [LedgerRow {
+            id: "pool".into(),
+            ledger: rows[0].ledger.clone(),
+            used: 0,
+        }];
+        let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12));
+        assert_eq!(views[0].legs, ["leg-fam"]);
+    }
+
+    #[test]
+    fn a_402_body_names_subscription_only_by_its_word_anywhere() {
+        assert!(subscription_only_402(
+            b"{\"error\":{\"type\":\"Subscription_Required\"}}"
+        ));
+        assert!(subscription_only_402(b"subscribe"));
+        assert!(!subscription_only_402(
+            br#"{"error":{"code":"insufficient_balance","message":"Not enough credits"}}"#
+        ));
+        assert!(!subscription_only_402(b""));
+    }
+
     #[test]
     fn balance_spent_counts_as_quota_exhausted_and_names_subscription_only() {
         let spent = UpstreamError::BalanceSpent {
@@ -821,7 +1012,17 @@ capx = 2
         assert_eq!(subscription.kind(), ErrorKind::QuotaExhausted);
         // The flag is what decides revival: only the balance type is
         // re-checked by the ledger timer.
-        assert!(!matches!(spent, UpstreamError::BalanceSpent { subscription_only: true }));
-        assert!(matches!(subscription, UpstreamError::BalanceSpent { subscription_only: true }));
+        assert!(!matches!(
+            spent,
+            UpstreamError::BalanceSpent {
+                subscription_only: true
+            }
+        ));
+        assert!(matches!(
+            subscription,
+            UpstreamError::BalanceSpent {
+                subscription_only: true
+            }
+        ));
     }
 }
