@@ -277,7 +277,13 @@ impl Ledger {
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let window_started = *window;
+        // The park is recorded in the window the file's usage belongs to:
+        // the start that window points at, or the start of the window `now`
+        // belongs to when the file has none. The park's end (`until`) is
+        // not what classifies it: that is the end of a wait, and the
+        // re-check park for an over window exists because of that window's
+        // usage.
+        let window_started = self.window_of(now, *window);
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(window_started);
         let Some(reset) = self.reset.next_reset(if self.window_start_known {
             started
@@ -292,11 +298,9 @@ impl Ledger {
             );
             return;
         };
-        // A park re-seeded at startup is set for the window the file's
-        // `used` belongs to, so it is recorded against that window's start
-        // (`window_started`, what the file says). When that window is over
-        // the park lasts one re-check interval and the first tick, finding
-        // the window's reset passed, releases it.
+        // When that window is over the park lasts one re-check interval,
+        // and the first tick, finding the window's reset passed, releases
+        // it because it is recorded in that window.
         let until = if !self.window_start_known {
             // A window that may still be open: hold the cap until the reset.
             Some(reset)
@@ -607,6 +611,11 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1796342400 + hours * 3600)
     }
 
+    fn epoch_secs(at: SystemTime) -> u64 {
+        at.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    }
+
     fn spec(cap: u64, unit: LedgerUnit, reset: LedgerReset) -> llmux_types::FreeQuotaLedger {
         llmux_types::FreeQuotaLedger {
             cap,
@@ -744,6 +753,59 @@ mod tests {
         assert_eq!(slot.load(Ordering::Relaxed), until);
         assert_eq!(tokens.reason_on("dep0", dec(30)), Some(ParkReason::Quota90));
         assert_eq!(tokens.used(), 95);
+    }
+
+    #[test]
+    fn a_new_window_park_survives_a_restart_and_the_first_tick() {
+        // The file's usage is past the line and its window is the current
+        // one. The re-seeded park is recorded in that window, so a tick in
+        // the same window leaves it, its reason and the usage alone.
+        let now = dec(1);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(epoch_secs(dec(0))),
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert_eq!(
+            tokens.reason_on("dep0", now + Duration::from_secs(60)),
+            Some(ParkReason::Quota90)
+        );
+        assert_eq!(tokens.used(), 95);
+    }
+
+    #[test]
+    fn a_reseed_without_a_window_start_is_recorded_in_the_window_of_now() {
+        // No window start in the file: the re-seeded park belongs to the
+        // window `now` is in, and a tick in that window leaves it alone.
+        let now = dec(30);
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            None,
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        tokens.reseed_park(now);
+        let until = slot.load(Ordering::Relaxed);
+        assert!(until > epoch_nanos(now));
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        assert_eq!(
+            tokens.reason_on("dep0", now + Duration::from_secs(60)),
+            Some(ParkReason::Quota90)
+        );
     }
 
     #[test]
