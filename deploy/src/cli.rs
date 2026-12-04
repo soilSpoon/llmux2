@@ -455,6 +455,8 @@ fn execute(action: Action) -> Result<()> {
     let mut deployment = Deployment::new(root.clone(), Host::new(root.clone()));
     match action {
         Action::Guard => deployment.guard()?,
+        // Handled above, before the deploy lock.
+        Action::Alert { .. } | Action::Reload { .. } => Ok(()),
         Action::Status => println!("{}", serde_json::to_string_pretty(&deployment.status()?)?),
         Action::Deploy {
             binary,
