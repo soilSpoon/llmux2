@@ -502,6 +502,30 @@ mod tests {
     use crate::upstream::ProviderIdentity;
     use serde_json::json;
 
+    /// Alibaba DashScope's free quota bills past the cap. The reviewed table
+    /// states no cap yet, so --free-providers evidence alone must not mark a
+    /// DashScope leg free: it stays billed until a reviewed allowance exists.
+    #[test]
+    fn dashscope_legs_stay_billed_until_their_allowance_is_reviewed() {
+        let custom = ProviderIdentity::Custom("dashscope".into());
+        let policy = options_policy(
+            None,
+            Some(HashMap::from([(
+                FreeEvidence::Node("dashscope-intl.aliyuncs.com".into()),
+                None,
+            )])),
+        );
+        let mut dashscope = connection(custom.clone(), ModelPolicy::Any);
+        dashscope.base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into();
+        assert!(
+            billed(&dashscope, "kimi-k2.7-code", &policy),
+            "evidence alone must not mark a DashScope leg free without a reviewed cap"
+        );
+        // Another host with the same evidence is free as before.
+        let other = connection(custom, ModelPolicy::Any);
+        assert!(!billed(&other, "m", &policy));
+    }
+
     fn connection(provider: ProviderIdentity, policy: ModelPolicy) -> crate::Connection {
         crate::Connection {
             headers: json!({}),
