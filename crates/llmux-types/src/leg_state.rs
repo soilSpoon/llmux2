@@ -609,7 +609,7 @@ observed_at = 2026-12-04T00:00:00Z
         let sooner = t0 + Duration::from_secs(60);
         std::fs::write(
             &path,
-            "[[leg]]\nid = \"other\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = \"2026-12-04T00:00:00Z\"\n\n[[ledger]]\nid = \"other\"\ncap = 1\nunit = \"requests\"\nreset = \"none\"\nused = 0\n",
+            "[[leg]]\nid = \"other\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = 2026-12-04T00:00:00Z\n\n[[ledger]]\nid = \"other\"\ncap = 1\nunit = \"requests\"\nreset = \"none\"\nused = 0\n",
         )
         .unwrap();
         // No row yet: the park is written with its end and upstream model.
