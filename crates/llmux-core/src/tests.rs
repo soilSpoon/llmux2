@@ -5122,6 +5122,64 @@ async fn a_request_ledger_counts_requests_not_tokens() {
 }
 
 #[tokio::test]
+async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
+    // The ledger row "first" is found by credential for dep0 and dep1. A
+    // leg with no credential is not metered by it, and a leg on another
+    // credential is metered only when it names the row as its shared family.
+    let (mut executor, adapter, server) =
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.deployments[1].credential = "".into();
+    cfg.deployments[2].shared_quota = Some("first".into());
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+        (
+            Arc::from("first"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+            }) as Arc<dyn CredentialSource>,
+        ),
+        (
+            Arc::from("second"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+            }) as Arc<dyn CredentialSource>,
+        ),
+    ]);
+    let executor = Executor::with_leg_state(
+        cfg,
+        &registry,
+        &credentials,
+        None,
+        None,
+        Some(Default::default()),
+    )
+    .unwrap();
+    let _ = server;
+    assert!(executor.ledger_of("dep0").is_some());
+    // No credential and no family: nothing meters dep1.
+    assert!(executor.ledger_of("dep1").is_none());
+    assert!(!executor.charge_ledger("dep1", 10));
+    // dep2 is on "second" but draws on the "first" family's ledger.
+    assert_eq!(
+        executor
+            .ledger_of("dep2")
+            .map(|ledger| ledger.scope.as_str()),
+        Some("first")
+    );
+    assert!(executor.charge_ledger("dep2", 10));
+    assert_eq!(executor.ledger_of("dep0").unwrap().used(), 10);
+}
+
+#[tokio::test]
 async fn an_unknown_cap_is_not_enforced() {
     // Google Free Tier: the cap is not public. Nothing is counted, nothing
     // parks on an invented number.

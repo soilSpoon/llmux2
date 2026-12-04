@@ -1154,29 +1154,6 @@ impl Executor {
             .count()
     }
 
-    /// The free-limit ledgers as the doctor shows them: scope, unit, cap,
-    /// used, percent and next reset.
-    pub fn ledger_rows(&self, now: SystemTime) -> Vec<free_ledger::LedgerRow> {
-        self.ledgers.iter().map(|ledger| ledger.row(now)).collect()
-    }
-
-    /// The ledger scopes past 90% of their cap that still have an active
-    /// leg: the doctor's failure condition. Empty when every such leg is
-    /// parked (or disabled, which is not active either).
-    pub fn ledger_overruns(&self, now: SystemTime) -> Vec<String> {
-        self.ledgers
-            .iter()
-            .filter(|ledger| ledger.at_park())
-            .filter(|ledger| {
-                ledger
-                    .covered(now)
-                    .iter()
-                    .any(|(id, _)| self.leg_state(id) == Some(LegState::Active))
-            })
-            .map(|ledger| ledger.scope.clone())
-            .collect()
-    }
-
     /// Whether the credential is disabled in routing; `None` for unknown ids.
     pub fn credential_disabled(&self, id: &str) -> Option<bool> {
         self.credentials

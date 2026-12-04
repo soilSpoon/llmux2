@@ -348,6 +348,41 @@ mod tests {
         assert_eq!(requests.used(), 1);
         assert_eq!(charge_amount(LedgerUnit::Requests, 9_999), 1);
         assert_eq!(charge_amount(LedgerUnit::Tokens, 9_999), 9_999);
+        assert_eq!(charge_amount(LedgerUnit::UsdMicros, 9_999), 9_999);
+        // `charge_and_park` charges in the ledger's own unit only: another
+        // unit or an unpublished cap changes nothing and parks nothing.
+        assert!(!requests.charge_and_park(10_000, dec(10)));
+        assert_eq!(requests.used(), 1);
+        let unknown = ledger(0, LedgerUnit::Requests, LedgerReset::DailyUtc);
+        assert!(!unknown.charge_and_park(1, dec(10)));
+        assert_eq!(unknown.used(), 0);
+    }
+
+    #[test]
+    fn a_row_reports_the_window_and_the_line() {
+        let tokens = ledger(1_000, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        tokens.charge(LedgerUnit::Tokens, 899);
+        let row = tokens.row(dec(10));
+        assert_eq!((row.cap, row.used, row.percent), (1_000, 899, 89));
+        assert!(!row.past_threshold);
+        assert_eq!(row.next_reset, Some(dec(24)));
+        assert_eq!(row.free_until, None);
+        // One more token is 90%: the row says so.
+        tokens.charge(LedgerUnit::Tokens, 1);
+        assert!(tokens.row(dec(10)).past_threshold);
+        let once = Ledger::at(
+            "once",
+            &spec(
+                1_000,
+                LedgerUnit::UsdMicros,
+                LedgerReset::At(dec(24) + Duration::from_secs(3600)),
+            ),
+            0,
+            dec(10),
+        );
+        let row = once.row(dec(10));
+        assert_eq!(row.next_reset, Some(dec(25)));
+        assert_eq!(row.percent, 0);
     }
 
     #[test]
