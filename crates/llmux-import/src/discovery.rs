@@ -990,7 +990,7 @@ pub async fn scan_catalog(
     if !status.is_success() {
         return Err(format!("GET {url}: {}", status.as_u16()));
     }
-    let body = serde_json::from_slice::<Value>(&bytes).ok_or_else(|| {
+    let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         format!(
             "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
             url_host(url),
