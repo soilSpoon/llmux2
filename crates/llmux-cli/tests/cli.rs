@@ -1537,6 +1537,7 @@ credential = "ok-cred"
 base_url = "https://example.com/v1"
 upstream_model = "ok-upstream"
 billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
 
 [[models]]
 name = "err-model"
@@ -1546,6 +1547,17 @@ id = "err-leg"
 credential = "err-cred"
 base_url = "https://example.com/v1"
 upstream_model = "err-upstream"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+
+[[models]]
+name = "uncapped-model"
+
+[[models.deployments]]
+id = "uncapped-leg"
+credential = "ok-cred"
+base_url = "https://example.com/v1"
+upstream_model = "uncapped-upstream"
 billing = "free"
 
 [[models]]
@@ -1628,6 +1640,12 @@ billing = "billed"
     // A billed leg with zero 200s is not free supply, so it must not be
     // reported as a free-only contradiction.
     assert_eq!(morph["status"], "ZERO_200_ERR");
+    // A free leg that states no allowance is hidden from free-only traffic
+    // by the gateway; the doctor says so instead of calling it idle.
+    let uncapped = row("uncapped-leg");
+    assert_eq!(uncapped["free_only_eligible"], false, "{uncapped}");
+    assert_eq!(uncapped["status"], "ZERO_200_BLOCKED_BILLED", "{uncapped}");
+    assert_eq!(ok["free_only_eligible"], true, "{ok}");
 }
 
 /// One config with a free leg whose credential expires at a known instant,
@@ -1656,6 +1674,7 @@ base_url = "https://example.com/v1"
 upstream_model = "exp-upstream"
 billing = "free"
 expires_at = "2027-01-10T00:00:00Z"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
 
 [[models]]
 name = "pair-model"

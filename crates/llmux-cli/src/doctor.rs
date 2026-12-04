@@ -248,8 +248,9 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                     .max_by_key(|error| error.ts_ms)
                     .map(|error| error.class.clone());
                 // A free marker only reaches free-only traffic from a regular
-                // leg whose credential is enabled and unexpired at the
-                // report's reference time.
+                // leg whose credential is enabled, that states an allowance
+                // the free-only prefilter accepts, and that is unexpired at
+                // the report's reference time.
                 let reference = now.unix_timestamp_nanos().unsigned_abs();
                 let free_only_eligible = deployments.iter().any(|dep| {
                     dep.billing == Billing::Free
@@ -259,6 +260,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                             .credentials
                             .get(dep.credential.as_deref().unwrap_or_default())
                             .is_none_or(|credential| !credential.disabled)
+                        && inventory.free_leg_states_an_allowance(dep)
                         && llmux_types::effective_expiry(dep).is_none_or(|end| {
                             end.duration_since(UNIX_EPOCH)
                                 .is_some_and(|age| age.as_nanos() > reference)

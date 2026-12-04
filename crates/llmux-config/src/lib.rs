@@ -289,6 +289,24 @@ pub struct DeploymentInventory {
 }
 
 impl ConfigInventory {
+    /// Whether a free leg states an allowance, read from the same three
+    /// places the router reads: the leg's quota, its credential's, or its
+    /// shared group's. A doctor row says a free leg is reachable by
+    /// free-only traffic only when this holds and the leg has not expired.
+    pub fn free_leg_states_an_allowance(&self, dep: &DeploymentInventory) -> bool {
+        llmux_types::quota_states_an_allowance(&dep.quota)
+            || dep
+                .credential
+                .as_ref()
+                .and_then(|credential| self.credentials.get(credential))
+                .is_some_and(|credential| llmux_types::quota_states_an_allowance(&credential.quota))
+            || dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.shared_quotas.get(group))
+                .is_some_and(llmux_types::quota_states_an_allowance)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
         Self::parse(&content)
@@ -4693,6 +4711,66 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
             3,
             "listing changes nothing: every model is still loaded"
         );
+    }
+
+    /// The allowance a free leg needs is read from the same three places
+    /// at load time, in the inventory the doctor reads, and in the router:
+    /// the leg's own quota, its credential's, or its shared group's. A cap
+    /// on any one of them keeps the leg off the unknown list and lets the
+    /// inventory call it reachable; the leg itself may state nothing.
+    #[test]
+    fn a_credential_or_shared_cap_counts_as_the_free_legs_allowance() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let token_cap = r#"{ fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#;
+        let base = free_leg_config("{}").replace(
+            "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n",
+            &format!("key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\nquota = {token_cap}\n"),
+        );
+        let config =
+            RuntimeConfig::parse(&base).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the credential's cap is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&base).expect("the inventory loads");
+        let (_, leg) = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter().map(move |d| (model, d)))
+            .find(|(_, leg)| leg.id.as_ref() == "dashscope-kimi-k27")
+            .expect("the leg is in the inventory");
+        assert!(inventory.free_leg_states_an_allowance(leg));
+
+        // A shared group's cap counts the same way. Its quota is flattened
+        // into the table, so the fixed windows are written directly.
+        let fixed = token_cap.trim_matches(|ch| ch == '{' || ch == '}').trim();
+        let shared = free_leg_config("{}").replace(
+            "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n",
+            &format!(
+                "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n\n[[shared_quotas]]\nname = \"pool\"\nfixed = {fixed}\n"
+            ),
+        )
+        .replace(
+            "upstream_model = \"kimi-k2.7-code\"\n",
+            "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"pool\"\n",
+        );
+        let config = RuntimeConfig::parse(&shared)
+            .unwrap_or_else(|error| panic!("the shared config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the shared group's cap is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&shared).expect("the inventory loads");
+        let leg = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
+            .expect("the leg is in the inventory");
+        assert!(inventory.free_leg_states_an_allowance(leg));
     }
 
     /// A spend window needs a price: without one the ledger cannot turn
