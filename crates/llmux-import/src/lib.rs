@@ -82,7 +82,7 @@ fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
         let supply = string(pair, "supply");
         let missing: Vec<String> = [request, supply]
             .into_iter()
-            .filter(|name| !names.contains(name))
+            .filter(|name| !names.contains(*name))
             .map(|name| format!("model {name}"))
             .collect();
         let missing_legs: Vec<String> = array(pair, "supply_deployments")
