@@ -72,8 +72,10 @@ deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
 "#;
     let (text, warnings) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
-    let value: toml::Value = text.parse().unwrap();
-    let guards = value["budget_guards"].as_array().expect("the guard is kept");
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    let guards = value["budget_guards"]
+        .as_array()
+        .expect("the guard is kept");
     assert_eq!(guards.len(), 1, "exactly one guard is kept: {text}");
     let kept: Vec<&str> = guards[0]["deployments"]
         .as_array()
@@ -133,7 +135,7 @@ name = "*"
 "#;
     let (text, _) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
-    let value: toml::Value = text.parse().unwrap();
+    let value: toml::Value = toml::from_str(&text).unwrap();
     let wildcard = value["models"]
         .as_array()
         .unwrap()
