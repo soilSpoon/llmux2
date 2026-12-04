@@ -30,7 +30,110 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
-use llmux_config::snapshot_retarget;
+use llmux_config::{model_identity_conflict, snapshot_retarget};
+
+/// Removes every leg whose upstream is not the model it is filed under, and
+/// every `[[model_upgrades]]` pair the result cannot serve. Configuration
+/// validation rejects both; dropping them here lets the rest of the import
+/// through and tells the site which routes it lost.
+fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
+    let (dropped, emptied) = {
+        let Some(models) = config["models"].as_array_mut() else {
+            return Vec::new();
+        };
+        let mut dropped = Vec::new();
+        let mut emptied = Vec::new();
+        for model in models.iter_mut() {
+            let name = string(model, "name").to_owned();
+            let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            deployments.retain(|deployment| {
+                let upstream = string(deployment, "upstream_model");
+                let Some(conflict) = model_identity_conflict(&name, upstream) else {
+                    return true;
+                };
+                dropped.push(format!(
+                    "model {name}: dropped leg {} (upstream {}, {})",
+                    string(deployment, "id"),
+                    upstream,
+                    conflict.reason()
+                ));
+                false
+            });
+            if deployments.is_empty() {
+                emptied.push(name);
+            }
+        }
+        (dropped, emptied)
+    };
+    if !dropped.is_empty() {
+        warnings.extend(dropped);
+    }
+    if !emptied.is_empty() {
+        warnings.push(format!(
+            "models left without a leg, not advertised: {}",
+            emptied.join(", ")
+        ));
+    }
+    drop_unserving_upgrades(config, warnings);
+    emptied
+}
+
+/// Leaves out an overlay `[[model_upgrades]]` pair whose request or supply
+/// model, or whose named supply leg, is not in the result, and says so. A
+/// pair whose models both exist stays, so configuration validation keeps
+/// rejecting a reverse or cross-family substitution.
+fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
+    let names: HashSet<String> = array(config, "models")
+        .iter()
+        .map(|model| string(model, "name").to_owned())
+        .collect();
+    let leg_ids: HashSet<String> = array(config, "models")
+        .iter()
+        .flat_map(|model| array(model, "deployments").iter())
+        .map(|deployment| string(deployment, "id").to_owned())
+        .collect();
+    let Some(upgrades) = config
+        .get_mut("model_upgrades")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut dropped = Vec::new();
+    upgrades.retain(|pair| {
+        let request = string(pair, "request");
+        let supply = string(pair, "supply");
+        let missing: Vec<String> = [request, supply]
+            .into_iter()
+            .filter(|name| !names.contains(*name))
+            .map(|name| format!("model {name}"))
+            .collect();
+        let missing_legs: Vec<String> = array(pair, "supply_deployments")
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !leg_ids.contains(*id))
+            .map(|id| format!("leg {id}"))
+            .collect();
+        if !missing.is_empty() || !missing_legs.is_empty() {
+            dropped.push(format!(
+                "model upgrade {request} -> {supply}: skipped, the result has no {}",
+                missing
+                    .into_iter()
+                    .chain(missing_legs)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            false
+        } else {
+            true
+        }
+    });
+    if !dropped.is_empty() {
+        warnings.extend(dropped);
+    }
+}
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -2532,6 +2635,38 @@ pub fn import_with_options(
     }
     if let Some(trusted) = &trusted {
         regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
+    }
+    let emptied = drop_unserving_parts(&mut config, &mut warnings);
+    if !emptied.is_empty() {
+        // A model without a leg fails validation; the same cleanup that
+        // handles user-approved drops removes it everywhere.
+        if let Some(models) = config["models"].as_array_mut() {
+            models.retain(|model| !emptied.contains(&string(model, "name").to_owned()));
+        }
+        for spelling in &emptied {
+            dead.insert(spelling.clone());
+        }
+        if let Some(models) = config["models"].as_array_mut() {
+            for model in models.iter_mut() {
+                if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
+                    aliases.retain(|alias| !dead.contains(alias.as_str().unwrap_or("")));
+                }
+                if model["name"].as_str() == Some("*") {
+                    if model.get("exclude").is_none() {
+                        if let Some(object) = model.as_object_mut() {
+                            object.insert("exclude".to_owned(), json!([]));
+                        }
+                    }
+                    if let Some(exclude) = model.get_mut("exclude").and_then(Value::as_array_mut) {
+                        for name in &emptied {
+                            if !exclude.iter().any(|e| e.as_str() == Some(name)) {
+                                exclude.push(json!(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if config["models"]
         .as_array()
