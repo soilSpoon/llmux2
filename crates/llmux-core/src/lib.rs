@@ -97,7 +97,7 @@ pub struct RoutedResponse {
     /// For a stream, settles the serving leg's spend ledger once the
     /// stream's usage is known. A complete response is settled before it
     /// leaves the route.
-    pub settle: Option<Box<dyn FnOnce(&request_log::TokenUsage) + Send>>,
+    pub settle: Option<limits::SettleHook>,
 }
 
 #[derive(Debug)]

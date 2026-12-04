@@ -755,16 +755,16 @@ impl WindowGuard<'_> {
             Self::Sliding(used) => {
                 let mut left = cost;
                 while left > 0 {
-                    let Some(last) = used.entries.back_mut() else {
+                    let Some(take) = used.entries.back_mut().map(|last| {
+                        let take = last.1.min(left);
+                        last.1 -= take;
+                        take
+                    }) else {
                         break;
                     };
-                    let take = last.1.min(left);
-                    last.1 -= take;
                     left -= take;
-                    let empty = last.1 == 0;
-                    drop(last);
                     used.total -= take;
-                    if empty {
+                    if used.entries.back().is_some_and(|last| last.1 == 0) {
                         used.entries.pop_back();
                     }
                 }
@@ -955,6 +955,10 @@ impl Window {
     }
 }
 
+/// Settles one admission's spend estimate against the usage the upstream
+/// reported, once that usage is known.
+pub(crate) type SettleHook = Box<dyn FnOnce(&TokenUsage) + Send>;
+
 pub(super) struct Permit(
     Option<Arc<DeploymentLimits>>,
     Option<Arc<DeploymentLimits>>,
@@ -967,18 +971,10 @@ pub(super) struct Permit(
 impl Permit {
     /// A `Send` closure that settles this admission against a reported
     /// usage, for a response whose usage arrives later (a stream).
-    pub fn settle_hook(&self) -> Option<Box<dyn FnOnce(&TokenUsage) + Send>> {
+    pub fn settle_hook(&self) -> Option<SettleHook> {
         self.3.clone().map(|(limits, tokens)| {
-            Box::new(move |usage: &TokenUsage| limits.settle(tokens, usage))
-                as Box<dyn FnOnce(&TokenUsage) + Send>
+            Box::new(move |usage: &TokenUsage| limits.settle(tokens, usage)) as SettleHook
         })
-    }
-
-    /// Replaces the admission estimate with the cents the upstream reported.
-    pub fn settle(&self, usage: &TokenUsage) {
-        if let Some((limits, tokens)) = &self.3 {
-            limits.settle(*tokens, usage);
-        }
     }
 }
 
@@ -1625,7 +1621,8 @@ mod tests {
             limits.admit(20_000_000).is_none(),
             "the unsettled estimate still meters the window"
         );
-        permit.settle(&TokenUsage {
+        let settle = permit.settle_hook().expect("a charged admission settles");
+        settle(&TokenUsage {
             input_tokens: Some(900_000),
             output_tokens: Some(100_000),
             ..TokenUsage::default()

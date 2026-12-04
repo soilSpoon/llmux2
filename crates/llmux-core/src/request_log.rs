@@ -173,7 +173,7 @@ pub struct PendingStreamRecord {
     /// Settles the serving leg's spend ledger against the stream's usage
     /// once it is known: replaces the admission estimate with the cents
     /// the upstream reported.
-    pub settle: Option<Box<dyn FnOnce(&TokenUsage) + Send>>,
+    pub settle: Option<crate::limits::SettleHook>,
 }
 
 impl PendingStreamRecord {
