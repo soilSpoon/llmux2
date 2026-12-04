@@ -283,7 +283,13 @@ impl Ledger {
         // not what classifies it: that is the end of a wait, and the
         // re-check park for an over window exists because of that window's
         // usage.
-        let window_started = self.window_of(now, *window);
+        let window_started = if self.window_start_known {
+            // The window the file's usage belongs to, over or not.
+            *window
+        } else {
+            // No window in the file: the window `now` is in.
+            self.window_of(now, *window)
+        };
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(window_started);
         let Some(reset) = self.reset.next_reset(if self.window_start_known {
             started
