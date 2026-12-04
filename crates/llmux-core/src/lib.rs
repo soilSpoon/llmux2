@@ -21,9 +21,11 @@ use hyper_util::{
 use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
+    leg_state::{park_until, LegStateFile, ParkReason},
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
-    DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, UpstreamError,
+    DeploymentIdx, ErrorKind, FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat,
+    LegState, ProviderAdapter, ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support,
+    UpstreamError,
 };
 use machine::{Built, Effect, Event, Outcome, Phase, State};
 pub use request_log::RequestLog;
@@ -286,6 +288,9 @@ pub struct Executor {
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
     request_log: Option<Arc<RequestLog>>,
+    /// The runtime leg state file as last loaded; `[[leg]]` rows seeded the
+    /// park slots of this build and `[[ledger]]` rows are read by G6/F4.
+    leg_state_file: Arc<LegStateFile>,
 }
 
 /// Shared, process-lived reservation state for credit pools. A config
@@ -564,6 +569,32 @@ impl Executor {
         request_log: Option<RequestLog>,
         ledgers: Option<&CreditLedgers>,
     ) -> Result<Self, InitError> {
+        Self::with_leg_state(cfg, registry, credentials, request_log, ledgers, None)
+    }
+
+    /// Like [`Executor::with_credit_ledgers`], but seeds each leg's park
+    /// from `leg_state`: a `[[leg]]` row with `state = "parked"` parks its
+    /// deployment until `parked_until`, or until its recovery signal when
+    /// omitted. `state = "candidate"` rows are not parks and never route.
+    /// `None` loads the file from the config's `leg_state_path` when one is
+    /// set; a missing file is no park.
+    pub fn with_leg_state(
+        cfg: Arc<RuntimeConfig>,
+        registry: &ProviderRegistry,
+        credentials: &HashMap<Arc<str>, Arc<dyn CredentialSource>>,
+        request_log: Option<RequestLog>,
+        ledgers: Option<&CreditLedgers>,
+        leg_state: Option<LegStateFile>,
+    ) -> Result<Self, InitError> {
+        let leg_state_file = match leg_state {
+            Some(file) => file,
+            None => cfg
+                .server
+                .leg_state_path
+                .as_deref()
+                .and_then(|path| LegStateFile::load(path).ok())
+                .unwrap_or_default(),
+        };
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
         // Deployments that reach the same upstream route draw on one provider limit.
@@ -702,6 +733,16 @@ impl Executor {
                     .cloned()
                     .collect();
             }
+            // One park representation: the state file's parked rows land in
+            // the same slot `park_budget_guard` and `budget_parked_until`
+            // use, so routing and `deployment_available` agree.
+            if let Some(row) = leg_state_file.leg(&dep.id) {
+                if row.state == LegState::Parked {
+                    binding
+                        .budget_parked_until
+                        .store(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+                }
+            }
         }
         // A credential without deployments is still manageable: keep a
         // flag for every configured credential, not only deployed ones.
@@ -762,6 +803,7 @@ impl Executor {
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
+            leg_state_file: Arc::new(leg_state_file),
         })
     }
 
@@ -836,6 +878,87 @@ impl Executor {
             .iter()
             .position(|dep| dep.id.as_ref() == deployment)
             .and_then(|idx| self.bindings[idx].budget_parked_until(now))
+    }
+
+    /// Park one deployment until `until`, or until its recovery signal when
+    /// `until` is `None`. This is the same park slot and the same instant
+    /// `budget_parked_until` reports: one park representation, shared with
+    /// the budget guard and seeded from the leg state file on every build.
+    /// A later call never shortens a park already set for longer. Returns
+    /// false for an unknown deployment id.
+    pub fn park_deployment(&self, id: &str, reason: ParkReason, until: Option<SystemTime>) -> bool {
+        debug_assert!(
+            !matches!(
+                reason,
+                ParkReason::CorrectionToFree | ParkReason::OutOfSubstitutionRange
+            ),
+            "a candidate marker is not a park reason"
+        );
+        let until = park_until(until);
+        match self.binding_index(id) {
+            Some(idx) => {
+                self.bindings[idx]
+                    .budget_parked_until
+                    .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Clear the park on a deployment: its recovery signal arrived, or an
+    /// operator revived it by hand. Config `disabled = true` is not a park
+    /// and is never touched, so the state file can never enable what the
+    /// config disables: on a config-disabled (or tripped, or expired) leg
+    /// the park slot is cleared but the call returns false, because nothing
+    /// revived. Returns false when the deployment is unknown or was not
+    /// parked.
+    pub fn recover_deployment(&self, id: &str) -> bool {
+        match self.binding_index(id) {
+            Some(idx) => {
+                let binding = &self.bindings[idx];
+                let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
+                was > 0 && !binding.closed()
+            }
+            None => false,
+        }
+    }
+
+    /// The leg's routing state: config-disabled and tripped legs are never
+    /// `Active` regardless of the state file.
+    pub fn leg_state(&self, id: &str) -> Option<LegState> {
+        match self.binding_index(id) {
+            Some(idx) => {
+                let binding = &self.bindings[idx];
+                // Closed by config or a trip, or parked (state file, budget
+                // guard or `park_deployment`): never selected either way.
+                let state = if binding.closed()
+                    || binding.budget_parked_until(SystemTime::now()).is_some()
+                {
+                    LegState::Parked
+                } else {
+                    LegState::Active
+                };
+                Some(state)
+            }
+            None => None,
+        }
+    }
+
+    fn binding_index(&self, id: &str) -> Option<usize> {
+        self.cfg
+            .deployments
+            .iter()
+            .position(|dep| dep.id.as_ref() == id)
+    }
+
+    /// Whether the state file's `[[ledger]]` rows name this deployment.
+    pub fn leg_ledger(&self, id: &str) -> Option<&FreeQuotaLedger> {
+        self.leg_state_file
+            .ledger
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| &row.ledger)
     }
 
     /// Whether the credential is disabled in routing; `None` for unknown ids.
