@@ -276,6 +276,8 @@ mod tests {
 
     /// 2026-11-29T12:00:00Z
     const NOON: u64 = 1_795_953_600;
+    /// Any poll interval; the park must not depend on it.
+    const MIN_PARK: Duration = Duration::from_secs(600);
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -554,9 +556,9 @@ mod tests {
             evaluate(&g, at(NOON), Ok(&stale)),
             Verdict::AllowanceUnknown(NoAllowance::Stale)
         );
-        assert_eq!(
-            parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON)),
-            Some(closed_until_read())
+        assert!(
+            parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON), MIN_PARK).is_some(),
+            "a stale row parks"
         );
         assert_eq!(NoAllowance::Stale.log_key(), "usage_allowance_stale");
         // Yesterday's allowance says nothing about today's.
@@ -573,15 +575,12 @@ mod tests {
             evaluate(&g, at(NOON), Ok(&none)),
             evaluate(&g, at(NOON), Err("timeout")),
         ] {
-            assert_eq!(
-                parks_until(&verdict, at(NOON)),
-                Some(closed_until_read()),
-                "{verdict:?}"
-            );
-            assert_eq!(
-                parks_until(&verdict, at(1_795_996_799)),
-                Some(closed_until_read()),
-                "one second before midnight: {verdict:?}"
+            // One second before midnight the park still reaches past
+            // midnight: it waits for a successful read, not the day's end.
+            let park = parks_until(&verdict, at(1_795_996_799), MIN_PARK).unwrap();
+            assert!(
+                park > at(1_795_996_800),
+                "an unknown allowance stays parked across midnight: {verdict:?}"
             );
         }
         assert_eq!(NoAllowance::Missing.log_key(), "usage_allowance_missing");

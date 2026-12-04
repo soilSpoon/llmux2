@@ -745,7 +745,11 @@ mod tests {
         // legs stay closed until a read succeeds, not only until the reset.
         clock.set(NOON + 1_200);
         let null = tick(&state, &parks, &clock, &source).await;
-        assert_eq!(null[0].parked_until, Some(llmux_core::budget_guard::closed_until_read()));
+        assert!(parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ));
         assert!(parked(&state, "morph-kimi", NOON + 1_200));
         assert!(describe(&null[0]).contains("fail-closed"));
 
@@ -756,6 +760,7 @@ mod tests {
         assert_eq!(fresh[0].parked_until, None);
         assert!(!parked(&state, "morph-kimi", RESET + 60));
         assert!(!parked_at(&state, "morph-kimi", SystemTime::now() + Duration::from_secs(30)));
+    }
 
     /// A failed read parks without expiry: the park is still in force after
     /// midnight, and after any number of later failed reads. Only a
@@ -786,10 +791,13 @@ mod tests {
         ]);
 
         let first = tick(&state, &parks, &clock, &source).await;
-        let closed = llmux_core::budget_guard::closed_until_read();
-        assert_eq!(
-            first[0].parked_until,
-            Some(closed),
+        assert!(first[0].parked_until.is_some(), "a failed read parks");
+        assert!(
+            parked_at(
+                &state,
+                "morph-kimi",
+                SystemTime::now() + Duration::from_secs(86_400 * 400)
+            ),
             "a failed read parks until a read succeeds, not until midnight"
         );
 
