@@ -36,7 +36,7 @@ fn fixture() -> Value {
 }
 
 fn run(root: &Value) -> Result<(RuntimeConfig, ImportReport), String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
     let output = dir.path().join("out.toml");
     let report = llmux_import::import_with_options(
         &root.to_string(),
@@ -53,6 +53,7 @@ fn run(root: &Value) -> Result<(RuntimeConfig, ImportReport), String> {
     ))
 }
 
+#[derive(Debug)]
 struct Leg {
     id: String,
     upstream: String,
@@ -154,7 +155,11 @@ fn a_parked_leg_keeps_its_own_credential() {
         .map(|index| config.deployments[index.0 as usize].credential.clone())
         .collect();
     assert_eq!(credentials.len(), 2, "{credentials:?}");
-    let mut names: Vec<_> = credentials.into_iter().flatten().collect();
+    let mut names: Vec<String> = credentials
+        .into_iter()
+        .flatten()
+        .map(|name| name.to_string())
+        .collect();
     names.sort();
     assert_eq!(names.len(), 2, "every parked leg keeps a credential");
     let seconds = names.iter().filter(|name| name.ends_with("main-2")).count();
