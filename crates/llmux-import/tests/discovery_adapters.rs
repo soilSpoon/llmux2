@@ -133,7 +133,10 @@ fn adapter_rows_read_free_until_through_the_one_parser() {
     // A billed row keeps its date too: the offer's end is metadata, not a
     // free verdict.
     let no_date = row(&kilo_rows, "recursive/flint-v1.1:free");
-    assert_eq!((no_date.free_until, no_date.free_until_source), (None, None));
+    assert_eq!(
+        (no_date.free_until, no_date.free_until_source),
+        (None, None)
+    );
     // A promo end under `pricing` is read on this path as well.
     let promo = discovery::classify_catalog(
         &json!({"data": [{"id": "m", "isFree": true, "pricing": {"promo_ends_at": "2026-12-11"}}]}),

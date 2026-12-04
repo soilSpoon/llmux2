@@ -881,6 +881,8 @@ pub fn unknown_shape_note(provider: &str, url: &str, body: &Value) -> String {
         url_host(url),
         keys.join(", ")
     )
+}
+
 /// Where a free offer's end date came from in provider metadata: the
 /// instant plus the field it was read from, so a report can say both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -324,7 +324,6 @@ fn verify_free_legs(
     Ok(())
 }
 
-
 fn main() {
     if let Err(error) = run() {
         eprintln!("llmux-import: {error}");
