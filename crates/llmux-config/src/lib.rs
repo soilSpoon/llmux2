@@ -166,6 +166,19 @@ pub struct BudgetGuard {
     pub poll_interval: Duration,
 }
 
+/// Synthetic trusted budget input for one named shared-credit pool. The
+/// optional fields are intentionally not filled in by the gateway: when an
+/// operator leaves one absent the pool is incomplete and admission must fail
+/// closed rather than infer a provider ledger shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreditPool {
+    pub name: Arc<str>,
+    pub budget_micros: Option<u64>,
+    pub reserve_micros_per_request: u64,
+    pub reset_at: Option<SystemTime>,
+    pub valid_until: Option<SystemTime>,
+}
+
 pub struct RuntimeConfig {
     pub server: ServerConfig,
     pub routing: RoutingConfig,
@@ -183,6 +196,9 @@ pub struct RuntimeConfig {
     /// one set of windows shared within its scope (credential, or provider
     /// plus base URL for anonymous legs).
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// Named synthetic shared-credit pools, bound by the same `shared_quota`
+    /// deployment field and scoped like a shared quota family.
+    pub credit_pools: HashMap<Arc<str>, CreditPool>,
     /// Account-wide guards for owned subscriptions, keyed by credential id.
     /// Every `owned_subscription` deployment's credential has one.
     pub subscription_guards: HashMap<Arc<str>, SubscriptionGuard>,
@@ -378,6 +394,9 @@ struct RawConfig {
     /// bind to with `shared_quota`.
     #[serde(default)]
     shared_quotas: Vec<RawSharedQuota>,
+    /// `[[credit_pools]]` — synthetic trusted inputs for shared-credit pools.
+    #[serde(default)]
+    credit_pools: Vec<RawCreditPool>,
     /// `[[subscription_guards]]` — the conservative account ceiling every
     /// `owned_subscription` leg's credential must declare.
     #[serde(default)]
@@ -442,6 +461,16 @@ struct RawSharedQuota {
     name: String,
     #[serde(flatten)]
     quota: QuotaSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCreditPool {
+    name: String,
+    budget_micros: Option<u64>,
+    reserve_micros_per_request: u64,
+    reset_at: Option<toml::value::Datetime>,
+    valid_until: Option<toml::value::Datetime>,
 }
 
 #[derive(Deserialize)]
@@ -730,6 +759,7 @@ impl RawConfig {
             server,
             credentials,
             shared_quotas: raw_shared_quotas,
+            credit_pools: raw_credit_pools,
             models,
             ..
         } = self;
@@ -791,6 +821,13 @@ impl RawConfig {
             .into_iter()
             .map(|group| (Arc::from(group.name.as_str()), group.quota))
             .collect();
+        // A credit pool binds through the same `shared_quota` field, so the
+        // inventory accepts its names too; its windows are not request-limit
+        // windows and are not exported.
+        let credit_pool_names: HashSet<Arc<str>> = raw_credit_pools
+            .into_iter()
+            .map(|pool| Arc::from(pool.name.as_str()))
+            .collect();
         let mut inventory_models = Vec::new();
         for model in models {
             let mut inventory_deployments = Vec::new();
@@ -820,11 +857,9 @@ impl RawConfig {
                     .ok_or_else(|| invalid("deployment requires base_url"))
                     .and_then(upstream_uri)?
                     .to_string();
-                if deployment
-                    .shared_quota
-                    .as_deref()
-                    .is_some_and(|name| !shared_quotas.contains_key(name))
-                {
+                if deployment.shared_quota.as_deref().is_some_and(|name| {
+                    !shared_quotas.contains_key(name) && !credit_pool_names.contains(name)
+                }) {
                     return Err(invalid("deployment references an unknown shared_quota"));
                 }
                 let expires_at = deployment
@@ -873,6 +908,7 @@ impl RawConfig {
             cooldown,
             credentials,
             shared_quotas: raw_shared_quotas,
+            credit_pools: raw_credit_pools,
             subscription_guards: raw_subscription_guards,
             models,
             model_upgrades: raw_model_upgrades,
@@ -980,6 +1016,41 @@ impl RawConfig {
             if name.is_empty() || shared_quotas.insert(name.clone(), group.quota).is_some() {
                 return Err(invalid("shared quota names must be nonempty and unique"));
             }
+        }
+        let mut credit_pools = HashMap::new();
+        for pool in raw_credit_pools {
+            let name: Arc<str> = pool.name.as_str().into();
+            if name.is_empty()
+                || credit_pools.contains_key(&name)
+                || shared_quotas.contains_key(&name)
+            {
+                return Err(invalid(
+                    "credit pool names must be nonempty, unique, and distinct from shared quotas",
+                ));
+            }
+            if pool.reserve_micros_per_request == 0 {
+                return Err(invalid(
+                    "credit pool reserve_micros_per_request must be positive",
+                ));
+            }
+            let reset_at = pool
+                .reset_at
+                .map(|stamp| rfc3339(&name, "reset_at", stamp))
+                .transpose()?;
+            let valid_until = pool
+                .valid_until
+                .map(|stamp| rfc3339(&name, "valid_until", stamp))
+                .transpose()?;
+            credit_pools.insert(
+                name.clone(),
+                CreditPool {
+                    name,
+                    budget_micros: pool.budget_micros,
+                    reserve_micros_per_request: pool.reserve_micros_per_request,
+                    reset_at,
+                    valid_until,
+                },
+            );
         }
         let mut credential_quotas = HashMap::new();
         let mut credential_disabled = HashSet::new();
@@ -1499,8 +1570,7 @@ impl RawConfig {
                     .shared_quota
                     .map(|name| {
                         let name: Arc<str> = name.as_str().into();
-                        shared_quotas
-                            .contains_key(&name)
+                        (shared_quotas.contains_key(&name) || credit_pools.contains_key(&name))
                             .then_some(name)
                             .ok_or_else(|| invalid("deployment references an unknown shared_quota"))
                     })
@@ -1701,6 +1771,7 @@ impl RawConfig {
         Ok(RuntimeConfig {
             budget_guards,
             shared_quotas,
+            credit_pools,
             subscription_guards,
             credential_quotas,
             credential_disabled,
@@ -2215,6 +2286,65 @@ fn resolve_reference(reference: &str) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inventory_accepts_credit_pool_bindings_like_the_runtime_loader() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let input = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+budget_micros = 1000000
+reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "claude-sonnet-5.5"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "claude-sonnet-5.5"
+shared_quota = "coding"
+priority = 0
+"#;
+        RuntimeConfig::parse(input).expect("the runtime loader accepts credit pools");
+        ConfigInventory::parse(input)
+            .expect("the inventory must accept a config the runtime loader accepts");
+    }
+
+    #[test]
+    fn inventory_still_rejects_an_unknown_shared_quota_name() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let input = r#"
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "synthetic-opendesign-key"
+
+[[models]]
+name = "claude-sonnet-5.5"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "claude-sonnet-5.5"
+shared_quota = "nowhere"
+priority = 0
+"#;
+        assert!(ConfigInventory::parse(input).is_err());
+    }
     #[test]
     fn structural_free_leg_ignores_billed_fallback_disabled_and_expired_legs() {
         static INIT: std::sync::Once = std::sync::Once::new();

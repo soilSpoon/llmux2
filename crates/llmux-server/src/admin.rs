@@ -191,7 +191,7 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     };
     let devin = llmux_providers::DevinAcpConfig::from_env();
     state.catalog.set_config(devin.clone());
-    match build(config, devin, state.catalog.live()).await {
+    match build(config, devin, state.catalog.live(), &state.credit_ledgers).await {
         Ok((config, executor, guard_auth)) => {
             state
                 .spool

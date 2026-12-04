@@ -18,7 +18,7 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
+use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
@@ -35,7 +35,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -142,6 +142,9 @@ struct Binding {
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
+    /// Synthetic shared-credit budget this leg draws on, scoped like its
+    /// shared-quota family.
+    credit: Option<Arc<CreditLedger>>,
     /// Other routes on the same credential, cooled together when its quota runs out.
     key_peers: Arc<[Arc<DeploymentLimits>]>,
     /// Account-safety trips when the credential is an owned subscription.
@@ -168,24 +171,33 @@ impl Binding {
     }
 
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
-        self.observed
-            .admit(|| self.limits.admit_with_reason(tokens))
+        let admit = || {
+            self.observed
+                .admit(|| self.limits.admit_with_reason(tokens))
+        };
+        match &self.credit {
+            Some(credit) => credit.admit(admit),
+            None => admit(),
+        }
     }
 
     /// A repaired resend is another upstream send on the route, so it passes
     /// the same budget-park check as a first send. Without it, a park that
     /// lands after the rejection still gets up to `MAX_REPAIRS` sends.
     fn admit_repair(&self, tokens: u64) -> bool {
+        let admit = || {
+            self.observed.admit(|| {
+                self.limits
+                    .admit_repair(tokens)
+                    .then_some(())
+                    .ok_or(limits::AdmissionDenial::Cooldown)
+            })
+        };
         self.budget_parked_until(SystemTime::now()).is_none()
-            && self
-                .observed
-                .admit(|| {
-                    self.limits
-                        .admit_repair(tokens)
-                        .then_some(())
-                        .ok_or(limits::AdmissionDenial::Cooldown)
-                })
-                .is_ok()
+            && match &self.credit {
+                Some(credit) => credit.admit(admit).is_ok(),
+                None => admit().is_ok(),
+            }
     }
 
     fn record_skip(&self, reason: SkipReason) {
@@ -276,8 +288,50 @@ pub struct Executor {
     request_log: Option<Arc<RequestLog>>,
 }
 
+/// Shared, process-lived reservation state for credit pools. A config
+/// reload rebuilds the `Executor`, but a pool whose trusted input did not
+/// change must keep its reservations: otherwise an unchanged `/admin/reload`
+/// would hand back a budget the account has already spent.
+#[derive(Default)]
+pub struct CreditLedgers {
+    pools: Mutex<CreditLedgerTable>,
+}
+
+/// Reservations by account scope and pool name.
+type CreditLedgerTable = HashMap<(String, Arc<str>), Arc<CreditLedger>>;
+
+impl CreditLedgers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The ledger for `dep`'s pool, carried over from the previous executor
+    /// when the pool's trusted input is unchanged. Changed input starts a
+    /// fresh ledger: a raised budget or a later reset is a new operator
+    /// statement, not a reservation to keep.
+    fn ledger(&self, scope: &str, pool: &llmux_config::CreditPool) -> Arc<CreditLedger> {
+        let mut pools = self.pools.lock().unwrap_or_else(|err| err.into_inner());
+        let key = (scope.to_owned(), pool.name.clone());
+        if let Some(ledger) = pools.get(&key) {
+            if ledger.pool() == pool {
+                return ledger.clone();
+            }
+        }
+        let ledger = Arc::new(CreditLedger::new(pool.clone()));
+        pools.insert(key, ledger.clone());
+        ledger
+    }
+}
+
 /// An owned subscription's shared request windows and concurrency gate.
 type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
+
+/// The named shared constraint tables deployments can bind with `shared_quota`.
+#[derive(Clone, Copy)]
+struct SharedQuotaGroups<'a> {
+    quotas: &'a HashMap<Arc<str>, QuotaSpec>,
+    credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
+}
 
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
     dep.max_context
@@ -315,7 +369,7 @@ impl Executor {
         shared: &mut Vec<(&'a Deployment, Arc<DeploymentLimits>)>,
         shared_caps: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
         local_windows: &mut Vec<(&'a Deployment, Vec<Arc<Window>>)>,
-        group_specs: &HashMap<Arc<str>, QuotaSpec>,
+        groups: SharedQuotaGroups<'_>,
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
@@ -382,8 +436,11 @@ impl Executor {
                     // Family caps are account-wide ceilings, so they use the
                     // hard credential variant — soft windows would admit one
                     // oversized request to an idle scope and blow the cap.
-                    let windows = match group_specs.get(group) {
+                    let windows = match groups.quotas.get(group) {
                         Some(spec) => Window::for_credential(spec.clone()),
+                        // A credit pool is the whole shared constraint for
+                        // its name: it has no request/token window to charge.
+                        None if groups.credits.contains_key(group) => Vec::new(),
                         None => {
                             debug_assert!(
                                 false,
@@ -432,6 +489,34 @@ impl Executor {
         limits
     }
 
+    fn credit_scope(dep: &Deployment) -> String {
+        if dep.credential.is_empty() {
+            format!("{}|{}", dep.provider.0, dep.base_url)
+        } else {
+            dep.credential.to_string()
+        }
+    }
+
+    fn credit_ledger<'a>(
+        ledgers: &mut Vec<(&'a Deployment, Arc<CreditLedger>)>,
+        shared: Option<&CreditLedgers>,
+        dep: &'a Deployment,
+        pool: llmux_config::CreditPool,
+    ) -> Arc<CreditLedger> {
+        if let Some((_, ledger)) = ledgers.iter().find(|(other, _)| {
+            other.shared_quota == dep.shared_quota
+                && Self::credit_scope(other) == Self::credit_scope(dep)
+        }) {
+            return ledger.clone();
+        }
+        let ledger = match shared {
+            Some(shared) => shared.ledger(&Self::credit_scope(dep), &pool),
+            None => Arc::new(CreditLedger::new(pool)),
+        };
+        ledgers.push((dep, ledger.clone()));
+        ledger
+    }
+
     /// The provider reports its budget per upstream account and model, so
     /// config variants of a route (quota, shared_quota) draw on one observed
     /// window. Static headers join the identity: they can select the account
@@ -466,6 +551,19 @@ impl Executor {
         credentials: &HashMap<Arc<str>, Arc<dyn CredentialSource>>,
         request_log: Option<RequestLog>,
     ) -> Result<Self, InitError> {
+        Self::with_credit_ledgers(cfg, registry, credentials, request_log, None)
+    }
+
+    /// Like [`Executor::new`], but credit reservations for pools whose input
+    /// did not change are carried over from `ledgers`. A server that rebuilds
+    /// the executor on reload passes the same `CreditLedgers` each time.
+    pub fn with_credit_ledgers(
+        cfg: Arc<RuntimeConfig>,
+        registry: &ProviderRegistry,
+        credentials: &HashMap<Arc<str>, Arc<dyn CredentialSource>>,
+        request_log: Option<RequestLog>,
+        ledgers: Option<&CreditLedgers>,
+    ) -> Result<Self, InitError> {
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
         // Deployments that reach the same upstream route draw on one provider limit.
@@ -475,6 +573,7 @@ impl Executor {
         // Route-local quota windows are shared across bindings on one route.
         let mut local_windows = Vec::<(&Deployment, Vec<Arc<Window>>)>::new();
         let mut observed_slots = Vec::new();
+        let mut credit_ledgers = Vec::new();
         // A credential's quota is one set of windows shared by all of its deployments.
         let key_windows: HashMap<Arc<str>, Vec<Arc<Window>>> = cfg
             .credential_quotas
@@ -566,12 +665,20 @@ impl Executor {
                         &mut shared_limits,
                         &mut shared_caps,
                         &mut local_windows,
-                        &cfg.shared_quotas,
+                        SharedQuotaGroups {
+                            quotas: &cfg.shared_quotas,
+                            credits: &cfg.credit_pools,
+                        },
                         &key_windows,
                         &guards,
                         dep,
                     ),
                     observed: Self::observed_slot(&mut observed_slots, dep),
+                    credit: dep.shared_quota.as_ref().and_then(|group| {
+                        cfg.credit_pools.get(group).cloned().map(|pool| {
+                            Self::credit_ledger(&mut credit_ledgers, ledgers, dep, pool)
+                        })
+                    }),
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
@@ -674,9 +781,9 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
-    /// stale-upstream, context-fit, cooldown, quota, concurrency, and format
-    /// gates routing applies before `Send`. The probe is read-only: it charges
-    /// no quota and takes no concurrency permit.
+    /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
+    /// format gates routing applies before `Send`. The probe is read-only: it
+    /// charges no quota, reserves no credit, and takes no concurrency permit.
     pub fn deployment_available(
         &self,
         idx: DeploymentIdx,
@@ -687,6 +794,10 @@ impl Executor {
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
         if binding.closed()
+            || binding
+                .credit
+                .as_ref()
+                .is_some_and(|credit| credit.denial().is_some())
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
@@ -1174,6 +1285,14 @@ impl Executor {
         let mut unavailable = false;
         let mut machine = State::new(self.cfg.routing.max_attempts as u32);
         let mut terminal_quota_until = None;
+        let mut credit_blocked = HashSet::<String>::new();
+        // Credit denials seen this request, by ledger. They decide the
+        // honest Retry-After when every candidate is refused for credit.
+        let mut credit_denied = Vec::<Arc<CreditLedger>>::new();
+        // Credit-backed routes limited by their upstream this request, by
+        // ledger. The limit is the upstream's cooldown, not a credit denial:
+        // the route itself stays a recovery instant for the hint.
+        let mut credit_limited = Vec::<Arc<CreditLedger>>::new();
         let terminal_quota_cooldown = |binding: &Binding, now| {
             (!binding.adapter.fallback_on_quota_exhausted())
                 .then(|| binding.limits.quota_cooldown_until(now))
@@ -1193,6 +1312,11 @@ impl Executor {
                 let now = Instant::now();
                 terminal_quota_until =
                     terminal_quota_until.max(terminal_quota_cooldown(binding, now));
+                if binding.credit.is_some() && credit_blocked.contains(&Self::credit_scope(dep)) {
+                    trace.record_candidate_skip("credit_pool_isolated");
+                    unavailable = true;
+                    continue;
+                }
                 // Skipping a leg for billing is not dead evidence: only an
                 // upstream's own model-not-found counts.
                 if !billing_eligible(dep.billing) {
@@ -1292,6 +1416,10 @@ impl Executor {
                                 match binding.admit(needed) {
                                     Ok(permit) => Some(permit),
                                     Err(denial) => {
+                                        if denial.is_credit() {
+                                            credit_blocked.insert(Self::credit_scope(dep));
+                                            credit_denied.extend(binding.credit.clone());
+                                        }
                                         skip_reason = Some(deny_reason(denial));
                                         skip_log_key = Some(denial.log_key());
                                         None
@@ -1352,6 +1480,10 @@ impl Executor {
                                 permit = match binding.admit(needed) {
                                     Ok(permit) => Some(permit),
                                     Err(denial) => {
+                                        if denial.is_credit() {
+                                            credit_blocked.insert(Self::credit_scope(dep));
+                                            credit_denied.extend(binding.credit.clone());
+                                        }
                                         skip_reason = Some(deny_reason(denial));
                                         skip_log_key = Some(denial.log_key());
                                         None
@@ -1547,6 +1679,15 @@ impl Executor {
                             stop_groups,
                         } => {
                             drop(permit.take());
+                            if binding.credit.is_some()
+                                && matches!(
+                                    outcome,
+                                    Outcome::Limited { .. } | Outcome::QuotaExhausted { .. }
+                                )
+                            {
+                                credit_blocked.insert(Self::credit_scope(dep));
+                                credit_limited.extend(binding.credit.clone());
+                            }
                             if let Some(trip) = &binding.trip {
                                 self.account_signal(trip, binding, dep, outcome, &result);
                             }
@@ -1656,6 +1797,28 @@ impl Executor {
                     && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
+            // A leg kept out by another pool's credit denial on the same
+            // account scope cannot serve this request; its own unused credit
+            // is not a recovery instant. The route that caused the block is
+            // not kept out: a denied one carries the reset the hint must
+            // name, and an upstream-limited one carries its cooldown.
+            .filter(|idx| {
+                let dep = &self.cfg.deployments[index(*idx)];
+                let binding = &self.bindings[index(*idx)];
+                let blocked_ledger = |ledgers: &[Arc<CreditLedger>]| {
+                    ledgers.iter().any(|ledger| {
+                        binding
+                            .credit
+                            .as_ref()
+                            .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
+                    })
+                };
+                let isolated = binding.credit.is_some()
+                    && credit_blocked.contains(&Self::credit_scope(dep))
+                    && !blocked_ledger(&credit_denied)
+                    && !blocked_ledger(&credit_limited);
+                !isolated
+            })
             .map(|idx| {
                 (
                     &self.cfg.deployments[index(idx)],
@@ -1667,15 +1830,39 @@ impl Executor {
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|(dep, binding)| {
+            .filter_map(|(dep, binding)| {
+                // A credit denial carries its own honest wait: the pool's
+                // reset instant. A pool with no reset in its input never
+                // admits again on its own, so it contributes no instant;
+                // `now` here would tell the client to retry at once.
+                if credit_denied.iter().any(|ledger| {
+                    binding
+                        .credit
+                        .as_ref()
+                        .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
+                }) {
+                    return binding
+                        .credit
+                        .as_ref()
+                        .and_then(|credit| {
+                            credit
+                                .retry_at()
+                                .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
+                        })
+                        .map(|wait| now + wait);
+                }
                 let ready = binding.available_at(now, needed);
-                if blocked_by_terminal_quota(dep) {
+                Some(if blocked_by_terminal_quota(dep) {
                     ready.max(terminal_quota_until.unwrap_or(now))
                 } else {
                     ready
-                }
+                })
             })
             .min();
+        // The hint is the soonest recovery among the remaining candidates.
+        // A spent pool without a reset in its input contributes no instant,
+        // so a denial that is the only candidate leaves the header out
+        // rather than promising `0`.
         let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;
         Err(GatewayError::AllCandidatesExhausted {

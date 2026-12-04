@@ -330,6 +330,7 @@ async fn fixture_full(
         },
         api_keys: HashMap::new(),
         shared_quotas: HashMap::new(),
+        credit_pools: HashMap::new(),
         subscription_guards: HashMap::new(),
         credential_quotas: HashMap::from([("second".into(), second_quota)]),
         credential_meta: HashMap::new(),
@@ -1666,6 +1667,7 @@ async fn fixture_shared_group(
             .iter()
             .map(|(name, spec)| (Arc::from(*name), spec.clone()))
             .collect(),
+        credit_pools: HashMap::new(),
         subscription_guards: HashMap::new(),
         credential_quotas: HashMap::new(),
         credential_meta: HashMap::new(),
@@ -2456,6 +2458,10 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
     ];
     let (mut shared, mut caps, mut local, mut slots) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let quota_groups = super::SharedQuotaGroups {
+        quotas: &HashMap::new(),
+        credits: &HashMap::new(),
+    };
     let limits: Vec<_> = deps
         .iter()
         .map(|dep| {
@@ -2463,7 +2469,7 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
                 &mut shared,
                 &mut caps,
                 &mut local,
-                &HashMap::new(),
+                quota_groups,
                 &HashMap::new(),
                 &HashMap::new(),
                 dep,

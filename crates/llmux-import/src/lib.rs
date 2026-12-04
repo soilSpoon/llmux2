@@ -1044,12 +1044,18 @@ fn overlay_value(value: toml::Value) -> Result<Value, String> {
 const TOML_DATETIME_KEYS: &[&str] = &["expires_at", "priority_boost_until"];
 
 fn restore_toml_datetimes(value: &mut toml::Value) {
-    // Restore only at the declared schema path — models[*].deployments[*].
-    // Same-named keys inside free-form maps (headers, credential env) are
-    // user strings: converting one breaks `HashMap<String, String>` on load.
+    // Restore only at the declared schema paths — models[*].deployments[*]
+    // and credit_pools[*]. Same-named keys inside free-form maps (headers,
+    // credential env) are user strings: converting one breaks
+    // `HashMap<String, String>` on load.
     let toml::Value::Table(root) = value else {
         return;
     };
+    if let Some(toml::Value::Array(pools)) = root.get_mut("credit_pools") {
+        for pool in pools {
+            restore_row_datetimes(pool, &["reset_at", "valid_until"]);
+        }
+    }
     let Some(toml::Value::Array(models)) = root.get_mut("models") else {
         return;
     };
@@ -1061,15 +1067,19 @@ fn restore_toml_datetimes(value: &mut toml::Value) {
             continue;
         };
         for deployment in deployments {
-            let toml::Value::Table(deployment) = deployment else {
-                continue;
-            };
-            for key in TOML_DATETIME_KEYS {
-                if let Some(toml::Value::String(stamp)) = deployment.get(*key).cloned() {
-                    if let Ok(at) = stamp.parse() {
-                        deployment.insert((*key).to_owned(), toml::Value::Datetime(at));
-                    }
-                }
+            restore_row_datetimes(deployment, TOML_DATETIME_KEYS);
+        }
+    }
+}
+
+fn restore_row_datetimes(row: &mut toml::Value, keys: &[&str]) {
+    let toml::Value::Table(row) = row else {
+        return;
+    };
+    for key in keys {
+        if let Some(toml::Value::String(stamp)) = row.get(*key).cloned() {
+            if let Ok(at) = stamp.parse() {
+                row.insert((*key).to_owned(), toml::Value::Datetime(at));
             }
         }
     }

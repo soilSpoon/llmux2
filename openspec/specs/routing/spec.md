@@ -435,6 +435,45 @@ family are never throttled by it, so a paid leg sharing the credential is
 unaffected. Cooldowns, inflight counts, and limit strikes stay per-deployment;
 only the quota windows are shared.
 
+An operator-supplied USD credit ceiling MAY instead be declared as a named
+`[[credit_pools]]` entry and bound with the same `shared_quota = "<name>"`
+field. Credit-pool names are distinct from shared-quota names. A pool is
+scoped like a shared-quota family — by credential, or by provider plus base
+URL for anonymous legs — and carries only trusted synthetic input:
+`budget_micros`, `reserve_micros_per_request`, `reset_at`, and `valid_until`.
+The gateway SHALL NOT infer a provider ledger shape or refresh the input from
+an undocumented upstream API. If any of budget, reset, or freshness input is
+absent, or the current time has reached `reset_at` or `valid_until`, admission
+SHALL fail closed before any upstream call. Otherwise the gateway SHALL
+reserve `reserve_micros_per_request` atomically with admission, so concurrent
+requests cannot reserve the same budget twice; reservations are a conservative
+upper bound until the operator supplies fresher input. A credit denial or a
+quota/credit-limit response on one pool SHALL stop that request from falling
+through into another credit pool in the same account scope, while an explicit
+request for a model bound only to the unaffected pool may still use it.
+Transient upstream failures keep the existing short failover behavior and do
+not by themselves poison another pool.
+
+#### Scenario: Missing credit input fails closed
+
+WHEN a deployment binds a credit pool whose trusted budget, reset, or
+freshness input is absent
+THEN the gateway rejects the request before any upstream call instead of
+inferring a provider ledger.
+
+#### Scenario: Concurrent credit admission is atomic
+
+WHEN two requests concurrently enter deployments bound to one credit pool
+whose remaining trusted budget admits only one reservation
+THEN at most one request reserves the budget and reaches upstream.
+
+#### Scenario: No credit-pool fallthrough
+
+WHEN one credit pool is exhausted or reports a quota/credit limit
+AND another deployment for the same requested model is bound to a different
+credit pool on the same account scope
+THEN that request does not reserve or spend the second pool as a fallback.
+
 #### Scenario: Shared free-tier cap across models
 
 WHEN two deployments on one credential serve different upstream models but
