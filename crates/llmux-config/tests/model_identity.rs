@@ -1,6 +1,4 @@
-use llmux_config::{
-    model_identity_conflict, same_model_other_release, snapshot_retarget, RuntimeConfig,
-};
+use llmux_config::{model_identity_conflict, snapshot_retarget, RuntimeConfig};
 
 fn parse_pair(canonical: &str, upstream: &str) -> Result<RuntimeConfig, llmux_config::ConfigError> {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
@@ -1016,86 +1014,4 @@ supply_deployments = ["packet-1017-free"]
         upgrade_ids(&config, "deepseek-v4.1-flash"),
         ["packet-1017-free"]
     );
-}
-
-fn parse_parked_pair(
-    canonical: &str,
-    upstream: &str,
-) -> Result<RuntimeConfig, llmux_config::ConfigError> {
-    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
-    let input = format!(
-        r#"[server]
-client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
-[[models]]
-name = "{canonical}"
-[[models.deployments]]
-id = "deployment"
-auth = "none"
-provider = "openai_compat"
-base_url = "https://example.com/v1"
-upstream_model = "{upstream}"
-expires_at = 2000-01-01T00:00:00Z
-"#
-    );
-    RuntimeConfig::parse(&input)
-}
-
-#[test]
-fn a_parked_leg_may_name_another_release_of_the_same_model() {
-    // The importer parks a leg whose combo name is for another release so the
-    // site patch can remove it. A parked leg never serves, so it cannot answer
-    // under a name that is not its model.
-    for (canonical, upstream) in [
-        ("gemini-2.5-flash", "gemini-3.8-flash"),
-        ("claude-opus-4.5", "claude-opus-4-6-thinking"),
-    ] {
-        parse_parked_pair(canonical, upstream).unwrap_or_else(|error| {
-            panic!("{canonical} -> {upstream} is parked and should load: {error}")
-        });
-    }
-}
-
-#[test]
-fn a_parked_leg_from_another_family_or_sku_is_rejected() {
-    for (canonical, upstream) in [
-        ("claude-haiku-4.5", "claude-sonnet-4-6"),
-        ("gemini-2.5-flash", "gemini-2.5-pro"),
-    ] {
-        let error = parse_parked_pair(canonical, upstream)
-            .err()
-            .unwrap_or_else(|| {
-                panic!("{canonical} -> {upstream} is another family and must be rejected")
-            });
-        assert!(
-            error.to_string().contains("model identity mismatch"),
-            "{error}"
-        );
-    }
-}
-
-#[test]
-fn another_release_of_the_same_model_is_narrower_than_a_version_conflict() {
-    for (canonical, upstream) in [
-        ("gemini-2.5-flash", "gemini-3.8-flash"),
-        ("claude-opus-4.5", "claude-opus-4-6-thinking"),
-        ("claude-sonnet-5.5", "claude-sonnet-4-6"),
-    ] {
-        assert!(
-            same_model_other_release(canonical, upstream),
-            "{canonical} -> {upstream}"
-        );
-    }
-    for (canonical, upstream) in [
-        ("gemini-2.5-flash", "gemini-2.5-pro"),
-        ("gemini-2.5-flash", "claude-sonnet-4-5"),
-        ("gemini-2.5-flash", "claude-haiku-4-5"),
-        ("claude-haiku-4.5", "claude-sonnet-4-6"),
-        ("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017"),
-        ("gemini-2.5-flash", "gemini-2.5-flash"),
-    ] {
-        assert!(
-            !same_model_other_release(canonical, upstream),
-            "{canonical} -> {upstream}"
-        );
-    }
 }

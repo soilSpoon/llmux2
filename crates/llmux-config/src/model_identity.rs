@@ -116,27 +116,6 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
     family_conflict(&canonical, &upstream).then_some(IdentityConflict::Family)
 }
 
-/// Whether `upstream` names another release of the same model as `canonical`:
-/// the numeric version differs and nothing else does. Both names must carry a
-/// version. A different family or SKU, a different Claude tier, or a different
-/// release-date snapshot is not a release difference.
-pub fn same_model_other_release(canonical: &str, upstream: &str) -> bool {
-    let canonical = normalized_tokens(canonical);
-    let upstream = normalized_tokens(upstream);
-    if claude_tier_conflict(&canonical, &upstream) {
-        return false;
-    }
-    let Some(canonical) = parse(&canonical) else {
-        return false;
-    };
-    let Some(upstream) = parse(&upstream) else {
-        return false;
-    };
-    canonical.version != upstream.version
-        && canonical.snapshots == upstream.snapshots
-        && !family_conflict(&canonical, &upstream)
-}
-
 /// Family evidence lives before the version run and is compared per position:
 /// a vendor prefix on one side (`nvidia-`) does not conflict with post-version
 /// packaging tokens (`-1t-a52b`) on the other.
