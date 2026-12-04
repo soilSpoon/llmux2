@@ -399,32 +399,81 @@ impl LegStateFile {
     }
 
     /// The merge `extend_park` performs, once the file is locked and read.
+    ///
+    /// A new park never shortens the one in the file and never forgets the
+    /// leg's free window. The end is compared under [`later_end`]: no end
+    /// (until the recovery signal) is later than any end.
+    ///
+    /// | Existing row | New row | End written | Reason written |
+    /// | --- | --- | --- | --- |
+    /// | parked, any reason, end E | parked, any reason, end N | `later_end(E, N)` | the reason of the row whose end was kept; the new one when the ends are equal |
+    /// | not parked (`active`, `candidate`) | parked | the new row's | the new row's |
+    /// | any, with a free window | the same, without one | unchanged | unchanged |
     fn merge_park(file: &mut LegStateFile, mut row: LegRow) {
         if let Some(existing) = file.leg(&row.id) {
-            if existing.state == row.state && existing.reason == row.reason {
-                row.parked_until = existing.parked_until.max(row.parked_until);
-                if existing.parked_until == row.parked_until
-                    && existing.upstream_model == row.upstream_model
-                {
-                    return;
-                }
-                row.observed_at = existing.observed_at.max(row.observed_at);
-            } else if existing.free_until.is_some() || existing.free_until_source.is_some() {
+            let same_park = existing.state == row.state && existing.reason == row.reason;
+            let existing_is_parked = existing.state == LegState::Parked;
+            // The end of the park is a property of the leg, so a park of
+            // another reason keeps the longer end and the reason that
+            // goes with it.
+            let keep_existing_reason = existing_is_parked
+                && !same_park
+                && existing.parked_until != row.parked_until
+                && later_end(existing.parked_until, row.parked_until) == existing.parked_until;
+            if keep_existing_reason {
+                row.reason = existing.reason;
+            }
+            if existing_is_parked {
+                row.parked_until = later_end(existing.parked_until, row.parked_until);
+            }
+            if row.free_until.is_none() {
                 // The free window is a fact about the leg, not about this
                 // park: a spent-balance park must not forget when the leg
                 // stops being free.
                 row.free_until = existing.free_until;
                 row.free_until_source = existing.free_until_source.clone();
             }
+            if same_park
+                && existing.parked_until == row.parked_until
+                && existing.upstream_model == row.upstream_model
+                && existing.free_until == row.free_until
+                && existing.free_until_source == row.free_until_source
+            {
+                return;
+            }
+            row.observed_at = existing.observed_at.max(row.observed_at);
         }
         file.upsert_leg(row);
     }
 }
 
+/// The later of two park ends, where no end (parked until the recovery
+/// signal) is later than any end.
+fn later_end(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(a), Some(b)) => Some(a.max(b)),
+    }
+}
+
+/// How long a writer waits for the leg state file's lock before giving
+/// up. A request records a spent-balance park on its own path to the
+/// client, so it must not queue behind a slow or stuck writer for long.
+pub const PARK_LOCK_WAIT: Duration = Duration::from_millis(2_000);
+const PARK_LOCK_RETRY: Duration = Duration::from_millis(20);
+
 /// Take the exclusive lock that serializes writers of the leg state file
 /// at `path`: `<path>.lock`, next to it, created when missing, held by the
-/// returned file for as long as it lives.
+/// returned file for as long as it lives. The lock is polled without
+/// blocking; when another writer holds it for longer than
+/// [`PARK_LOCK_WAIT`] this returns [`std::io::ErrorKind::TimedOut`] and the
+/// file is left alone.
 fn park_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    park_lock_within(path, PARK_LOCK_WAIT)
+}
+
+/// [`park_lock`] with its wait given by the caller (a test keeps it short).
+fn park_lock_within(path: &std::path::Path, wait: Duration) -> std::io::Result<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -432,11 +481,22 @@ fn park_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         .read(true)
         .write(true)
         .open(lock_path(path))?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc == 0 {
-        Ok(file)
-    } else {
-        Err(std::io::Error::last_os_error())
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock || std::time::Instant::now() >= deadline {
+            return Err(match err.kind() {
+                std::io::ErrorKind::WouldBlock => {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, err)
+                }
+                _ => err,
+            });
+        }
+        std::thread::sleep(PARK_LOCK_RETRY.min(deadline - std::time::Instant::now()));
     }
 }
 

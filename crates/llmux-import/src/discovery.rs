@@ -677,10 +677,11 @@ impl CatalogRow {
 }
 
 /// Ids of the `balance_402` park rows in `leg_state` that match no catalog
-/// model id. Park rows are keyed by deployment id and the scan does not read
-/// the operator's config, so such a row changes no verdict; the operator
-/// maps it to a model id. A row whose park has expired is not listed: it is
-/// not evidence and needs no mapping.
+/// model id, by their own id or by their `upstream_model`. Park rows are
+/// keyed by deployment id and the scan does not read the operator's
+/// config, so a row that names no upstream model changes no verdict; the
+/// operator maps it to a model id. A row whose park has expired is not
+/// listed: it is not evidence and needs no mapping.
 pub fn unmatched_balance_402_ids(
     leg_state: &llmux_types::LegStateFile,
     rows: &[ScanRow],
@@ -688,8 +689,8 @@ pub fn unmatched_balance_402_ids(
 ) -> Vec<String> {
     balance_402_answers(leg_state, now)
         .into_iter()
+        .filter(|answer| !rows.iter().any(|row| answer.answers_for(&row.id)))
         .map(|answer| answer.id)
-        .filter(|id| !rows.iter().any(|row| &row.id == id))
         .collect()
 }
 
@@ -718,12 +719,26 @@ pub enum CatalogVerdict {
 /// account received for the row's id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Balance402Answer {
-    /// The catalog id that was probed.
+    /// The catalog id that was probed, or the deployment id of a leg
+    /// state park row.
     pub id: String,
     /// The HTTP status of the answer.
     pub status: StatusCode,
     /// The raw body of the answer.
     pub body: Vec<u8>,
+    /// The upstream model id a leg state park row was recorded under, when
+    /// its `id` is a deployment id. `None` for a probed answer and for a
+    /// park row with no upstream model.
+    pub upstream_model: Option<String>,
+}
+
+impl Balance402Answer {
+    /// Whether this answer is evidence on the catalog row `id`: a probed
+    /// answer is for its own id; a park row also answers for the model its
+    /// deployment sends under.
+    fn answers_for(&self, id: &str) -> bool {
+        self.id == id || self.upstream_model.as_deref() == Some(id)
+    }
 }
 
 /// The 402 balance answers recorded in the runtime leg state file
@@ -740,8 +755,10 @@ pub struct Balance402Answer {
 /// without one is parked until its recovery signal and is always evidence.
 ///
 /// A park row is keyed by deployment id. The scan does not read the
-/// operator's config, so a row whose id is not a catalog model id matches
-/// nothing; the operator maps it. `--leg-state` names such rows on stderr.
+/// operator's config, so it matches a row to a catalog model by the
+/// `upstream_model` the gateway recorded on it, or else by its own id. A
+/// row with neither matching a catalog id changes no verdict;
+/// `--leg-state` names such rows on stderr.
 ///
 /// | Leg state row | Becomes a 402 answer |
 /// | --- | --- |
@@ -768,6 +785,7 @@ pub fn balance_402_answers(
             // A body that `park_reason_for` reads as `Balance402`: the row
             // holds the classification, not the provider's text.
             body: br#"{"error":{"message":"insufficient balance"}}"#.to_vec(),
+            upstream_model: row.upstream_model.clone(),
         })
         .collect()
 }
@@ -778,7 +796,9 @@ pub fn balance_402_answers(
 /// [`CatalogVerdict::Billed`]. Only a row that is free and has such an
 /// answer changes. A `tier: "free"` row with no 402 answer stays free, a
 /// subscription-only 402 is not balance evidence, and a row that was never
-/// free keeps its verdict.
+/// free keeps its verdict. An answer is on a row's id when it was probed
+/// under that id, or when a leg state park row carries that id as its
+/// `upstream_model` (its own id being a deployment id).
 ///
 /// | Row verdict before | Answer on its id | Verdict after |
 /// | --- | --- | --- |
@@ -801,18 +821,21 @@ pub fn demote_balance_spent(
     rows: Vec<CatalogRow>,
     answers: &[Balance402Answer],
 ) -> (Vec<CatalogRow>, Vec<String>) {
-    let balance_spent: Vec<&str> = answers
+    let balance_spent: Vec<&Balance402Answer> = answers
         .iter()
         .filter(|answer| {
             park_reason_for(answer.status, &answer.body) == Some(ParkReason::Balance402)
         })
-        .map(|answer| answer.id.as_str())
         .collect();
     let mut demoted = Vec::new();
     let rows = rows
         .into_iter()
         .map(|mut row| {
-            if row.verdict == CatalogVerdict::Free && balance_spent.contains(&row.id.as_str()) {
+            if row.verdict == CatalogVerdict::Free
+                && balance_spent
+                    .iter()
+                    .any(|answer| answer.answers_for(&row.id))
+            {
                 row.verdict = CatalogVerdict::Billed;
                 // A billed row is never an adoption candidate.
                 row.adoption_candidate = false;

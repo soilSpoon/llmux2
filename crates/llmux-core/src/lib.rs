@@ -318,7 +318,21 @@ struct BalanceSpentWriter {
 }
 
 impl BalanceSpentWriter {
+    /// Record the park without blocking the caller: the lock, the read
+    /// and the two fsyncs run on a blocking thread, so neither the routing
+    /// error path nor a committed stream's poll waits on the file. The
+    /// writer is cloned into that task; nothing is awaited here, so a
+    /// cancelled request does not cancel or stall the write, and a failure
+    /// is reported on stderr by the task itself.
     fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        let writer = self.clone();
+        let id = id.to_owned();
+        let upstream_model = upstream_model.to_owned();
+        tokio::task::spawn_blocking(move || writer.write(&id, &upstream_model, until));
+    }
+
+    /// The file work of [`record`](Self::record), on a blocking thread.
+    fn write(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
         use llmux_types::{LegRow, ParkReason};
         let now = SystemTime::now();
         let mut row = LegRow::parked(id, ParkReason::Balance402, until, now);
@@ -2489,40 +2503,24 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
     }
 }
 
-/// The spent-balance writer gives up on a lock another writer holds
-/// instead of waiting for it, and writes the row when the lock is free.
+/// The spent-balance writer does its file work off the caller's thread
+/// and gives up on a lock another writer holds within a bound.
 #[cfg(test)]
 mod balance_spent_writer_tests {
     use super::BalanceSpentWriter;
+    use llmux_types::leg_state::PARK_LOCK_WAIT;
     use llmux_types::{LegStateFile, ParkReason};
     use std::os::unix::io::AsRawFd;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     fn writer(dir: &tempfile::TempDir) -> (BalanceSpentWriter, std::path::PathBuf) {
         let path = dir.path().join("llmux-leg-state.toml");
         (BalanceSpentWriter { path: path.clone() }, path)
     }
 
-    #[test]
-    fn record_writes_the_park_row_when_the_lock_is_free() {
-        let dir = tempfile::tempdir().unwrap();
-        let (writer, path) = writer(&dir);
-        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
-        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
-        let file = LegStateFile::load(&path).unwrap();
-        let row = file.leg("cantrust-tencent-hy3").unwrap();
-        assert_eq!(row.reason, Some(ParkReason::Balance402));
-        assert_eq!(row.parked_until, Some(until));
-        assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
-    }
-
-    #[test]
-    fn record_gives_up_when_another_writer_holds_the_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let (writer, path) = writer(&dir);
-        // The state file exists, so an unwanted rewrite would be visible.
-        std::fs::write(&path, "# held\n").unwrap();
-        let before = std::fs::read(&path).unwrap();
+    /// Hold the writer lock of `path` from this thread, as a stuck writer
+    /// would, until the returned file is dropped.
+    fn hold_lock(dir: &tempfile::TempDir) -> std::fs::File {
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2534,25 +2532,41 @@ mod balance_spent_writer_tests {
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        // `record` on its own, detached thread: the assertion is that it
-        // gives up within the bound, not that the harness waits forever for
-        // a `record` that never returns.
-        let recording = {
-            let writer = writer.clone();
-            std::thread::spawn(move || {
-                let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
-                writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
-            })
-        };
-        // Far longer than the bound a request may wait for this lock.
-        std::thread::sleep(Duration::from_secs(6));
-        let gave_up = recording.is_finished();
-        // Release the lock so a `record` still waiting ends with the
-        // process.
+        lock
+    }
+
+    #[test]
+    fn write_records_the_park_row_when_the_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        writer.write("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("cantrust-tencent-hy3").unwrap();
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.parked_until, Some(until));
+        assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+    }
+
+    #[test]
+    fn write_gives_up_within_the_bound_when_another_writer_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        // The state file exists, so an unwanted rewrite would be visible.
+        std::fs::write(&path, "# held\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = hold_lock(&dir);
+        let started = Instant::now();
+        writer.write("cantrust-tencent-hy3", "tencent/hy3", None);
+        let waited = started.elapsed();
         drop(lock);
         assert!(
-            gave_up,
-            "record still waits on a lock another writer holds after 6s"
+            waited < PARK_LOCK_WAIT + Duration::from_secs(5),
+            "write waited {waited:?} on a lock another writer holds"
+        );
+        assert!(
+            waited >= PARK_LOCK_WAIT,
+            "write returned in {waited:?}, before its retry budget was spent"
         );
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -2566,5 +2580,30 @@ mod balance_spent_writer_tests {
                 .is_none(),
             "no row was written"
         );
+    }
+
+    #[tokio::test]
+    async fn record_does_not_block_the_caller_on_a_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        // A stuck writer holds the lock for the whole test.
+        let _lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let started = Instant::now();
+        // The caller is an async worker (the routing error path, or a
+        // committed stream's poll): it must get control back at once.
+        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        let returned = started.elapsed();
+        assert!(
+            returned < Duration::from_millis(500),
+            "record blocked its caller for {returned:?}"
+        );
+        assert!(
+            !path.exists(),
+            "the write runs elsewhere; the caller did not wait for it"
+        );
+        // The write itself gives up at its bound and leaves no file.
+        tokio::time::sleep(PARK_LOCK_WAIT + Duration::from_secs(2)).await;
+        assert!(!path.exists(), "a park that gave up wrote nothing");
     }
 }

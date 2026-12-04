@@ -847,6 +847,7 @@ fn cantrust_402(id: &str) -> discovery::Balance402Answer {
         id: id.to_string(),
         status: axum::http::StatusCode::PAYMENT_REQUIRED,
         body: probe_fixture("cantrust-402-insufficient-balance"),
+        upstream_model: None,
     }
 }
 
@@ -913,6 +914,7 @@ fn a_402_subscription_answer_is_not_balance_evidence() {
             id: "tencent/hy3".to_string(),
             status: axum::http::StatusCode::PAYMENT_REQUIRED,
             body: probe_fixture("apinex-402-subscription"),
+            upstream_model: None,
         }],
     );
     assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
