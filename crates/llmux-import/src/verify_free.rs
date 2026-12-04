@@ -271,7 +271,7 @@ impl PassiveEvidence {
         let expired_at = legs
             .iter()
             .filter_map(|leg| leg.expires_at)
-            .filter(|expires| *expires < now)
+            .filter(|expires| now >= *expires)
             .max();
         legs.iter()
             .filter_map(|leg| self.latest.get(leg.id.as_ref()).copied())
@@ -706,15 +706,22 @@ fn row(
     evidence: Evidence,
     now: SystemTime,
 ) -> VerifyRow {
+    // The gateway closes a leg at `now >= end`; the verifier judges the
+    // same instant the same way, so the two never disagree at the boundary.
     // Serving free after the configured expiry means the promotion was
     // extended or the expiry metadata is stale; either way, not an end.
-    let expired = effective_expiry(deployment).is_some_and(|expires| expires < now);
+    let expired = effective_expiry(deployment).is_some_and(|expires| now >= expires);
     let classification = match evidence.classification {
         Classification::StillFree if expired => Classification::PromoExtended,
         other => other,
     };
+    // A leg whose configured `expires_at` has passed is closed by the
+    // gateway on its own (routing spec: permanently ineligible), so it is
+    // not active whatever its `free_until` says: no contradiction to raise.
+    let closed_by_config = deployment.expires_at.is_some_and(|end| now >= end);
     let free_status = if deployment.billing == Billing::Free
-        && deployment.free_until.is_some_and(|end| end < now)
+        && !closed_by_config
+        && deployment.free_until.is_some_and(|end| now >= end)
     {
         FreeStatus::FreeExpiredStillActive
     } else if deployment.free_until.is_none() && deployment.expires_at.is_none() {
@@ -758,7 +765,10 @@ pub fn rfc3339(stamp: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus};
+    use super::{
+        probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus, Observation,
+        ObservationKind, PassiveEvidence,
+    };
     use llmux_types::{Billing, Deployment, DeploymentIdx, ProviderKind};
     use std::{
         sync::Arc,
@@ -852,6 +862,27 @@ mod tests {
         let leg = leg(Some(now()), None);
         let row = row(&leg, "m".into(), still_free(), now());
         assert_eq!(row.classification, Classification::PromoExtended);
+    }
+
+    /// The passive filter looks for an `expires_at` that has already passed.
+    /// At the instant itself the leg is closed, so that expiry counts.
+    #[test]
+    fn latest_for_counts_an_expires_at_equal_to_now_as_passed() {
+        let leg = leg(Some(now()), None);
+        let mut passive = PassiveEvidence::default();
+        let seen = Observation {
+            at: now() - Duration::from_secs(60),
+            kind: ObservationKind::Routed,
+            status: Some(200),
+        };
+        passive.latest.insert("leg".into(), seen);
+        // The leg expired at `now`, so a record from before it is ignored.
+        assert_eq!(passive.latest_for(&[&leg], now()), None);
+        // One instant earlier the leg was still open and the record counts.
+        assert_eq!(
+            passive.latest_for(&[&leg], now() - Duration::from_secs(1)),
+            Some(seen)
+        );
     }
 
     #[test]
