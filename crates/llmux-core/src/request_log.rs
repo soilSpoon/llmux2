@@ -276,12 +276,13 @@ impl Stream for UsageCaptureStream {
     type Item = Result<SseEvent, UpstreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let poll = self.inner.as_mut().poll_next(cx);
+        let this = self.get_mut();
+        let poll = this.inner.as_mut().poll_next(cx);
         match &poll {
             Poll::Ready(Some(Ok(event))) => {
-                observe_event(&mut self.usage, &mut self.finished, event);
+                observe_event(&mut this.usage, &mut this.finished, event);
             }
-            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => self.finish(),
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => this.finish(),
             Poll::Pending => {}
         }
         poll
@@ -332,12 +333,13 @@ impl Stream for SettleStream {
     type Item = Result<SseEvent, UpstreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let poll = self.inner.as_mut().poll_next(cx);
+        let this = self.get_mut();
+        let poll = this.inner.as_mut().poll_next(cx);
         match &poll {
             Poll::Ready(Some(Ok(event))) => {
-                observe_event(&mut self.usage, &mut self.finished, event);
+                observe_event(&mut this.usage, &mut this.finished, event);
             }
-            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => self.finish(),
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => this.finish(),
             Poll::Pending => {}
         }
         poll
