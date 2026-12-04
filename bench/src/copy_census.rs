@@ -391,6 +391,7 @@ fn gateway_request(format: InboundFormat, body: Bytes) -> GatewayRequest {
         client_key: None,
         image_count: 0,
         free_only: false,
+        owned_subscription: false,
     }
 }
 
