@@ -7,6 +7,7 @@ mod host;
 pub mod reload;
 
 pub use cli::{main_entry, Tool};
+pub(crate) use host::socket_address;
 pub use host::{health, http_get, systemctl_args, unit_active, Host};
 use serde_json::{json, Value};
 use std::{

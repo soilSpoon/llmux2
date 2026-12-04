@@ -28,6 +28,10 @@ enum Action {
     Alert {
         config: Option<PathBuf>,
     },
+    Reload {
+        listen: String,
+        key_file: PathBuf,
+    },
     Status,
     Deploy {
         binary: Option<PathBuf>,

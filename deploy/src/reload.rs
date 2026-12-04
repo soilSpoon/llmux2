@@ -1,11 +1,11 @@
 //! `POST /admin/reload` on the running gateway, so a discovery run applies
 //! its leg state without a redeploy. The dashboard key is read from a file
 //! (`--key-file`), never from the environment or a flag value.
-use crate::{host, Result};
+use crate::{scoped_address_parts, socket_address, Result};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::TcpStream,
     path::Path,
     time::Duration,
 };
@@ -57,9 +57,9 @@ pub fn run(listen: &str, key_file: &Path) -> Result<()> {
 }
 
 fn post_reload(listen: &str, bearer: &str) -> Result<(u16, Vec<u8>)> {
-    let (host, scope, port) = host::scoped_address_parts(listen)?;
+    let (host, scope, port) = scoped_address_parts(listen)?;
     let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
-    let address = host::socket_address(host, port, scope)?;
+    let address = socket_address(host, port, scope)?;
     let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
