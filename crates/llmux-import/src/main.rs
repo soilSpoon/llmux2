@@ -228,7 +228,7 @@ fn scan_free_candidates(
                 .ok_or_else(|| discovery::unsupported_provider_error(other))?;
             let url = url_of(page_url, adapter.url)?;
             (
-                ScanPlan::Catalog {
+                discovery::ScanPlan::Catalog {
                     provider: name,
                     adapter,
                     url,
@@ -239,23 +239,18 @@ fn scan_free_candidates(
         }
     };
     let scan = match (&mut scan, leg_state_file.as_deref()) {
-        (plan @ ScanPlan::Catalog { .. }, Some(path)) => {
-            // A missing or unreadable file is one warning line, not a failed
-            // scan: the operator asked for the scan, and the catalog alone
-            // still answers it.
-            match fs::read_to_string(path) {
-                Ok(text) if llmux_types::LegStateFile::parse(&text).is_ok() => {
-                    plan.with_leg_state(&text)
-                }
-                Ok(text) => {
-                    // Unparseable: the same one warning as an unreadable file.
-                    let err = llmux_types::LegStateFile::parse(&text).err();
-                    eprintln!(
-                        "llmux-import: --leg-state {}: {err}; scanning without 402 evidence",
-                        path.display()
-                    );
-                    plan
-                }
+        (plan @ discovery::ScanPlan::Catalog { .. }, Some(path)) => {
+            // A missing, unreadable or unparseable file is one warning line,
+            // not a failed scan: the operator asked for the scan, and the
+            // catalog alone still answers it.
+            match fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    llmux_types::LegStateFile::parse(&text)
+                        .map(|_| text)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(text) => plan.with_leg_state(&text),
                 Err(err) => {
                     eprintln!(
                         "llmux-import: --leg-state {}: {err}; scanning without 402 evidence",
@@ -265,7 +260,7 @@ fn scan_free_candidates(
                 }
             }
         }
-        _ => &mut scan,
+        (_, _) => &mut scan,
     };
     let client = discovery::client()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
