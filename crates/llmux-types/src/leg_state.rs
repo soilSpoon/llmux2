@@ -288,14 +288,17 @@ impl LegStateFile {
     /// syntax error, or a known key with a value that does not parse, is
     /// still an error: a malformed file must never load as "no park".
     pub fn parse(text: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
-        let value = toml::from_str::<toml::Value>(text)?;
-        let warnings = match &value {
-            toml::Value::Table(table) => unknown_keys(table),
+        // Two reads of one text. The typed read is the one that decides what
+        // a known key means and refuses a value that does not parse; it goes
+        // through the string deserializer so a TOML datetime stays a
+        // datetime (a `toml::Value` hands a flattened row its datetimes as
+        // strings). The untyped read only lists the keys this version does
+        // not know.
+        let file: Self = toml::from_str(text)?;
+        let warnings = match toml::from_str::<toml::Value>(text)? {
+            toml::Value::Table(table) => unknown_keys(&table),
             _ => Vec::new(),
         };
-        // The typed read decides what a known key means and refuses a value
-        // that does not parse; only the unknown keys are tolerated above.
-        let file = value.try_into()?;
         Ok((file, warnings))
     }
 
