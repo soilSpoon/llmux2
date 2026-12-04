@@ -92,7 +92,7 @@ pub enum Status {
     Zero200Idle,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Row {
     pub provider: String,
@@ -142,8 +142,6 @@ struct LogLeg {
     #[serde(default)]
     status: Option<u16>,
     #[serde(default)]
-    error_kind: Option<String>,
-    #[serde(default)]
     error_detail: Option<String>,
 }
 
@@ -165,11 +163,15 @@ fn read_traffic(path: &PathBuf, window: &Window) -> Result<Traffic, String> {
                 *traffic.served.entry(leg.deployment).or_default() += 1;
             } else if leg.outcome != "routed" {
                 *traffic.errored.entry(leg.deployment).or_default() += 1;
-                let class = leg
-                    .error_detail
-                    .or(leg.error_kind)
-                    .unwrap_or_else(|| leg.outcome.clone());
-                traffic.last_error.insert(leg.deployment, class);
+                // `outcome` is the error class the runtime assigned; the
+                // detail only narrows it (invalid_auth under auth,
+                // client_version under not_provisioned) and replaces a
+                // generic class such as `error`.
+                let class = match leg.error_detail {
+                    Some(detail) if leg.outcome == "error" => detail,
+                    _ => leg.outcome,
+                };
+                traffic.last_error.insert(leg.deployment.clone(), class);
             }
         }
     }
@@ -197,7 +199,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic) -> Report {
                 .push(dep);
         }
     }
-    let rows = groups
+    let rows: Vec<Row> = groups
         .into_iter()
         .map(
             |((provider, credential_scope, billing_mode, model), deployments)| {

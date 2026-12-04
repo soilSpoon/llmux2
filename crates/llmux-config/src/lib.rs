@@ -4492,7 +4492,6 @@ name = "morph-kimik31"
 [[models.deployments]]
 id = "morph-leg"
 credential = "morph"
-provider = "openai_compat"
 base_url = "https://api.morphllm.com/v1"
 upstream_model = "{model}"
 billing = "{billing}"
