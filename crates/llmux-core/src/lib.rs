@@ -299,6 +299,28 @@ pub struct Executor {
     leg_state_path: Option<std::path::PathBuf>,
 }
 
+/// Writes a spent-balance park row to one leg state file. Owned by a
+/// request's stream so the write needs no borrow of the executor.
+#[derive(Clone)]
+struct BalanceSpentWriter {
+    path: std::path::PathBuf,
+}
+
+impl BalanceSpentWriter {
+    fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        use llmux_types::{LegRow, ParkReason};
+        let now = SystemTime::now();
+        let mut row = LegRow::parked(id, ParkReason::Balance402, until, now);
+        row.upstream_model = Some(upstream_model.to_owned());
+        if let Err(err) = llmux_types::LegStateFile::extend_park(&self.path, row) {
+            eprintln!(
+                "llmux: leg state file {} not updated for {id}: {err}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 /// Shared, process-lived reservation state for credit pools. A config
 /// reload rebuilds the `Executor`, but a pool whose trusted input did not
 /// change must keep its reservations: otherwise an unchanged `/admin/reload`
@@ -796,6 +818,7 @@ impl Executor {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(30))
             .retry_canceled_requests(false);
+        let leg_state_path = cfg.server.leg_state_path.clone();
         Ok(Self {
             catch_all_stats: cfg.server.dashboard_key.is_some().then(Default::default),
             cfg,
@@ -811,7 +834,7 @@ impl Executor {
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(leg_state_file),
-            leg_state_path: cfg.server.leg_state_path.clone(),
+            leg_state_path: leg_state_path,
         })
     }
 
@@ -828,28 +851,24 @@ impl Executor {
         self.leg_state_path = Some(path);
     }
 
-    /// Record a spent balance on `dep` in the runtime leg state file: a
+    /// Record a spent balance on a leg in the runtime leg state file: a
     /// `parked` row with reason `balance_402`, keyed by the deployment id
     /// and carrying the upstream model id, ending when the cooldown the
-    /// gateway applied ends. A missing path writes nothing; a file that
-    /// cannot be read or written is reported, never fatal to the request,
-    /// which already has its answer. A second 402 on the same leg moves the
-    /// row's end later only, so a recovery row an operator wrote with a
-    /// later end is not shortened.
+    /// gateway applied ends. No path writes nothing; a file that cannot be
+    /// read or written is reported, never fatal to the request, which
+    /// already has its answer. The row's end only ever moves later.
     fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
-        use llmux_types::{LegRow, ParkReason};
-        let Some(path) = self.leg_state_path.as_deref() else {
-            return;
-        };
-        let now = SystemTime::now();
-        let mut row = LegRow::parked(id, ParkReason::Balance402, until, now);
-        row.upstream_model = Some(upstream_model.to_owned());
-        if let Err(err) = llmux_types::LegStateFile::extend_park(path, row) {
-            eprintln!(
-                "llmux: leg state file {} not updated for {id}: {err}",
-                path.display()
-            );
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, until);
         }
+    }
+
+    /// The writer for a spent balance, owned by a stream that outlives the
+    /// executor borrow; `None` when the build names no file.
+    fn balance_spent_writer(&self) -> Option<BalanceSpentWriter> {
+        self.leg_state_path
+            .clone()
+            .map(|path| BalanceSpentWriter { path })
     }
 
     fn devin_upstream_missing(&self, dep: &Deployment) -> bool {
@@ -1471,11 +1490,21 @@ impl Executor {
                             .trip
                             .clone()
                             .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
+                        self.balance_spent_writer(),
                         (dep.id.clone(), dep.upstream_model.clone()),
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, observed, key_peers, mut idle, trip, ids) =
-                            state?;
+                        let (
+                            mut events,
+                            stats,
+                            limits,
+                            observed,
+                            key_peers,
+                            mut idle,
+                            trip,
+                            writer,
+                            ids,
+                        ) = state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
                         idle.as_mut().reset(Instant::now() + idle_timeout);
@@ -1484,7 +1513,7 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, observed, key_peers, idle, trip, ids)),
+                                        Some((events, stats, limits, observed, key_peers, idle, trip, writer, ids)),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1524,7 +1553,9 @@ impl Executor {
                                     limits.quota_cooldown_until(Instant::now()).map(|end| {
                                         SystemTime::now() + end.duration_since(Instant::now())
                                     });
-                                self.record_balance_spent(&ids.0, &ids.1, until);
+                                if let Some(writer) = &writer {
+                                    writer.record(&ids.0, &ids.1, until);
+                                }
                             }
                             UpstreamError::NotProvisioned => {
                                 limits.mark_not_provisioned();
@@ -1628,7 +1659,7 @@ fn cool_deployment(
     limits.deployment_quota_limited(hint, default, max, quota_max);
 }
 
-pub(crate) fn cool_credential(
+fn cool_credential(
     limits: &DeploymentLimits,
     observed: &ObservedSlot,
     peers: &[Arc<DeploymentLimits>],
