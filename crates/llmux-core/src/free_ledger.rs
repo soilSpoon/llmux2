@@ -178,9 +178,11 @@ impl Ledger {
     }
 
     /// Advance the ledger to `now`. When a reset instant has passed since
-    /// the window started, usage starts over and the new window begins at
-    /// that reset; returns true when that happened. Several missed resets
-    /// collapse into one new window (usage is not replayed).
+    /// the window started, usage starts over, the new window begins at
+    /// that reset, and every covered leg whose park ended at a reset that
+    /// has passed is released (a 402 park set for later stays); returns
+    /// true when that happened. Several missed resets collapse into one
+    /// new window (usage is not replayed).
     pub fn tick(&self, now: SystemTime) -> bool {
         let mut start = self
             .window_start
@@ -205,7 +207,24 @@ impl Ledger {
         *start = begin
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
+        self.release_parks_passed(begin);
         true
+    }
+
+    /// Clear the park of every covered leg that was parked until an instant
+    /// at or before `reset` (the 90% park ends at the ledger's reset). A
+    /// park set for later is kept, with its reason.
+    fn release_parks_passed(&self, reset: SystemTime) {
+        let line = epoch_nanos(reset);
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
+            let until = slot.load(Ordering::Relaxed);
+            if until > 0 && until <= line {
+                slot.store(0, Ordering::Relaxed);
+                *stored = None;
+            }
+        }
     }
 
     /// The share of the cap used, in whole percent; 0 for an unknown cap.
