@@ -5177,7 +5177,8 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
             .map(|ledger| ledger.scope.as_str()),
         Some("first")
     );
-    assert!(executor.charge_ledger("dep2", 10));
+    // The charge lands on the family ledger (under the line: no park).
+    assert!(!executor.charge_ledger("dep2", 10));
     assert_eq!(executor.ledger_of("dep0").unwrap().used(), 10);
 }
 
