@@ -31,8 +31,10 @@ pub struct QuotaSpec {
     /// The share of a fixed window's `max` a leg may use before it is
     /// parked until the window resets. A provider's free allowance ends at
     /// its cap, but the request that crosses it is billed, so the ledger
-    /// stops short: at 90 percent no further request is admitted. The
-    /// default is 90; 100 admits up to the cap.
+    /// stops short: a leg written with `park_at_percent = 90` admits no
+    /// request past 90 percent of the cap. The default is 100, which
+    /// admits up to the cap as every fixed window did before the ledger;
+    /// a leg whose crossing bills the account states its own level.
     pub park_at_percent: u8,
 }
 
@@ -45,7 +47,7 @@ impl Default for QuotaSpec {
             tpd: None,
             concurrent: None,
             fixed: Vec::new(),
-            park_at_percent: 90,
+            park_at_percent: 100,
         }
     }
 }
@@ -377,21 +379,21 @@ mod tests {
         assert!(serde_json::from_str::<QuotaSpec>(r#"{"fixed":[{"unit":"requests"}]}"#).is_err());
     }
 
-    /// The default park level is 90 percent of a cap: a free allowance is
-    /// parked short of the cap whose crossing bills the account, unless the
-    /// config says otherwise.
+    /// The default park level is the full cap, so a fixed window that
+    /// says nothing parks exactly at its cap as before the ledger. A leg
+    /// whose crossing bills the account states `park_at_percent = 90`.
     #[test]
-    fn quota_spec_parks_at_ninety_percent_by_default() {
+    fn quota_spec_parks_at_the_cap_by_default_and_short_when_told() {
         let spec = QuotaSpec::default();
-        assert_eq!(spec.park_at_percent, 90);
-        assert_eq!(spec.park_at(1_000), 900);
+        assert_eq!(spec.park_at_percent, 100);
+        assert_eq!(spec.park_at(1_000), 1_000);
         assert_eq!(
             QuotaSpec {
-                park_at_percent: 100,
+                park_at_percent: 90,
                 ..QuotaSpec::default()
             }
             .park_at(1_000),
-            1_000
+            900
         );
         assert_eq!(
             QuotaSpec {
@@ -407,7 +409,12 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.fixed[0].unit, FixedUnit::UsdCents);
         assert_eq!(parsed.fixed[0].price.unwrap().output, 2_000);
-        assert_eq!(parsed.park_at_percent, 90);
+        assert_eq!(parsed.park_at_percent, 100);
+        let parked: QuotaSpec = serde_json::from_str(
+            r#"{"park_at_percent":90,"fixed":[{"unit":"tokens","max":1000000,"span_secs":86400,"anchor":"2026-12-01T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parked.park_at(1_000_000), 900_000);
     }
 
     /// A free leg is advertised to free-only traffic only when its
