@@ -37,8 +37,8 @@ fn import(root: &Value, overlay: &str) -> Result<(String, Vec<String>), String> 
     Ok((text, report.warnings))
 }
 
-/// A guard that names the dropped leg next to a leg that stays. The guard
-/// keeps its surviving entry and the import no longer fails validation.
+/// A model can lose one leg and keep another. A guard that names the
+/// dropped leg and the surviving one keeps only the surviving entry.
 #[test]
 fn a_budget_guard_forgets_a_dropped_leg_and_keeps_the_rest() {
     let overlay = r#"
@@ -46,11 +46,19 @@ fn a_budget_guard_forgets_a_dropped_leg_and_keeps_the_rest() {
 name = "gemini-2.5-flash"
 
 [[models.deployments]]
-id = "gemini-2.5-flash-overlay"
+id = "stale-guard-leg"
 auth = "none"
 provider = "openai_compat"
 base_url = "https://example.com/v1"
 upstream_model = "gemini-3.8-flash"
+billing = "free"
+
+[[models.deployments]]
+id = "stale-guard-leg-kept"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "gemini-2.5-flash"
 billing = "free"
 
 [[models]]
@@ -60,9 +68,8 @@ name = "gemini-3.8-flash"
 id = "guard"
 credential = "synthetic-client"
 usage_url = "https://example.com/usage"
-poll_interval_secs = 60
 internal_budget_usd = 1.0
-deployments = ["gemini-2.5-flash-overlay", "gemini-3.8-flash-0"]
+deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
 "#;
     let (text, warnings) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
@@ -78,7 +85,7 @@ deployments = ["gemini-2.5-flash-overlay", "gemini-3.8-flash-0"]
         warnings
             .iter()
             .any(|warning| warning.contains("budget guard")
-                && warning.contains("gemini-2.5-flash-overlay")),
+                && warning.contains("stale-guard-leg")),
         "the guard cleanup is reported: {warnings:?}"
     );
 }
