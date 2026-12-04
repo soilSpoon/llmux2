@@ -1036,6 +1036,11 @@ fn classify_error_details(
         });
     // Morph's account-wide Ultra daily allowance refills at UTC midnight.
     let ultra_daily = [code, kind].contains(&"ultra_daily_budget_exceeded");
+    // 100milionseek answers a spent daily free quota with 429
+    // `daily_quota_exceeded` and no reset hint; the quota refills at 00:00 UTC.
+    let daily_quota = [code, kind]
+        .iter()
+        .any(|marker| normalized_code(marker).contains("daily_quota_exceeded"));
     // The ChatGPT Codex backend reports a spent 5-hour or weekly plan window
     // as `usage_limit_reached`, with the window's end in `resets_at` (unix
     // seconds). A reset in the past or beyond the hint cap is not trusted.
@@ -1082,11 +1087,13 @@ fn classify_error_details(
             || daily
             || cf_daily
             || monthly
-            || ultra_daily =>
+            || ultra_daily
+            || daily_quota =>
         {
             UpstreamError::QuotaExhausted {
                 reset_at: quota_reset(now, cf_daily || ultra_daily, monthly, wait_raw)
-                    .or_else(|| free_allowance.then(|| next_utc_monday(now))),
+                    .or_else(|| free_allowance.then(|| next_utc_monday(now)))
+                    .or_else(|| daily_quota.then(|| next_utc_midnight(now))),
             }
         }
         429 if usage_limit => UpstreamError::QuotaExhausted {
@@ -2450,6 +2457,91 @@ mod tests {
             ),
             UpstreamError::RateLimited { retry_after: None }
         ));
+    }
+
+    #[test]
+    fn daily_quota_exceeded_parks_the_credential_until_the_daily_reset() {
+        // 100milionseek answers a spent daily free quota with 429
+        // `daily_quota_exceeded` (observed on binary #277, 2026-12-04). The
+        // code names a daily quota, so the leg must park until that quota
+        // refills instead of retrying as a transient rate limit.
+        // 2026-12-04T10:30:00Z — the daily quota refills at 00:00 UTC.
+        let now = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::December, 4)
+                .unwrap()
+                .with_hms(10, 30, 0)
+                .unwrap()
+                .assume_utc(),
+        );
+        let midnight = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::December, 5)
+                .unwrap()
+                .midnight()
+                .assume_utc(),
+        );
+        let body = r#"{"error":{"code":"daily_quota_exceeded","message":"Daily quota exceeded. Please try again tomorrow."}}"#;
+        for body in [
+            body,
+            r#"{"error":{"type":"daily_quota_exceeded","message":"Daily quota exceeded. Please try again tomorrow."}}"#,
+            // Case and separators do not change the meaning of the code.
+            r#"{"error":{"code":"Daily-Quota-Exceeded"}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        &HeaderMap::new(),
+                        Bytes::from(body.as_bytes()),
+                        now,
+                    ),
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                ),
+                "{body} must park the credential until UTC midnight, got {:?}",
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &HeaderMap::new(),
+                    Bytes::from(body.as_bytes()),
+                    now,
+                )
+            );
+        }
+
+        // A provider that states the exact wait is authoritative up to the
+        // daily boundary: the same window ends earlier than UTC midnight.
+        let daily =
+            r#"{"error":{"code":"daily_quota_exceeded","message":"Daily quota exceeded."}}"#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3600"));
+        assert!(
+            matches!(
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &headers,
+                    Bytes::from_static(daily.as_bytes()),
+                    now,
+                ),
+                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(3_600)
+            ),
+            "a Retry-After shorter than the daily boundary is honored, got {:?}",
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::from_static(daily.as_bytes()),
+                now,
+            )
+        );
+
+        // `session_limit_reached` is a concurrency cap, not a spent quota: it
+        // stays a retryable rate limit.
+        let session = r#"{"error":{"code":"session_limit_reached","message":"Too many concurrent sessions. Retry later."}}"#;
+        assert!(
+            matches!(
+                classify(429, session),
+                UpstreamError::RateLimited { retry_after: None }
+            ),
+            "session_limit_reached must stay RateLimited, got {:?}",
+            classify(429, session)
+        );
     }
 
     #[test]

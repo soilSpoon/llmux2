@@ -119,6 +119,7 @@ parser behavior rather than current provider evidence:
 | Cloudflare Workers AI | 429 with `errors[].code: 4006` | QuotaExhausted (account) | next UTC midnight |
 | Gemini API | QuotaFailure `perDay` violations | QuotaExhausted | retryInfo delay / daily reset |
 | Morph | 429 `ultra_daily_budget_exceeded` (Ultra daily allowance) | QuotaExhausted (account) | next UTC midnight |
+| 100milionseek | 429 `daily_quota_exceeded` (daily free quota), any case/separator | QuotaExhausted (account) | `Retry-After` when present, else next UTC midnight |
 | Legacy monthly-plan providers | "monthly quota exceeded" | QuotaExhausted (account) | next month UTC |
 | Morph | "no API allowance" | NotProvisioned | config reload |
 | Antigravity | 429 RESOURCE_EXHAUSTED | QuotaExhausted (family) | weekly window end |
