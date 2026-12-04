@@ -1105,9 +1105,13 @@ fn classify_error_details(
         // after `server.ledger_recheck_secs`. Every other 402 (a plan's
         // quota, a free-usage or daily allowance, a spend limit) keeps the
         // quota cooldown with its reset hint.
-        402 if spent_balance_402(code, kind, &message) => UpstreamError::BalanceSpent {
-            subscription_only: llmux_types::subscription_only_402(&body),
-        },
+        402 if spent_balance_402(code, kind, &message)
+            || llmux_types::subscription_only_402(&body) =>
+        {
+            UpstreamError::BalanceSpent {
+                subscription_only: llmux_types::subscription_only_402(&body),
+            }
+        }
         402 => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
         },
