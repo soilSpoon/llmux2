@@ -2175,6 +2175,88 @@ mod tests {
         ));
     }
 
+    /// Error-code classification for WO-SUPPLY-REPAIR-20261204. Each row is
+    /// a refusal production logged under the wrong kind, so every request
+    /// paid for it again: DeepAI 426 as `auth:401`, Alibaba `Arrearage` as
+    /// `bad_request` (157 requests with no failover), DeepAI's plain-text
+    /// 401 `not_available` as a key failure.
+    #[test]
+    fn provider_refusals_classify_by_cause_not_status() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_046_400);
+        let midnight = next_utc_midnight(now);
+        let classify = |status: u16, body: &str| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body.as_bytes()),
+                now,
+            )
+        };
+        // DeepAI: the client lane is blocked. The key is valid, so the leg
+        // parks and the credential keeps serving its other deployments.
+        for status in [426, 403, 401] {
+            assert!(
+                matches!(
+                    classify(
+                        status,
+                        r#"{"error":{"code":"lane_version_unsupported","message":"This version of DeepAI Code is no longer supported. Please update the app."}}"#
+                    ),
+                    UpstreamError::ClientVersion
+                ),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            classify(426, r#"{"error":{"message":"upgrade required"}}"#),
+            UpstreamError::ClientVersion
+        ));
+        // DeepAI: the observed body names the network in both `type` and
+        // `code` (WO-SUPPLY-REPAIR-20261204 D6).
+        assert!(matches!(
+            classify(
+                401,
+                r#"{"error": {"message": "DeepAI is not available with a VPN. Disconnect and try your request again.", "type": "not_available", "code": "not_available"}}"#
+            ),
+            UpstreamError::NotProvisioned
+        ));
+        // A bare 401 is still a key failure.
+        assert!(matches!(
+            classify(401, r#"{"error":{"code":"auth_required"}}"#),
+            UpstreamError::Auth { refreshable: true }
+        ));
+        // Alibaba DashScope: the account is in arrears. The key is valid
+        // (`/models` is 200), so the credential parks until the day rolls
+        // over instead of paying one wasted request per attempt.
+        for body in [
+            r#"{"error":{"code":"Arrearage","message":"Access denied, please make sure your account is in good standing."}}"#,
+            r#"{"error":{"code":"arrearage","message":"Access denied, please make sure your account is in good standing."}}"#,
+            r#"{"error":{"code":"InvalidParameter","message":"Access denied, please make sure your account is in good standing."}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify(400, body),
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                ),
+                "{body}"
+            );
+        }
+        // A model id the provider no longer lists is a dead leg, not a bad
+        // request: the request moves on to its next candidate.
+        assert!(matches!(
+            classify(404, r#"{"error":{"code":"model_not_found","message":"The model `kimi-k3.1-pro:free` does not exist"}}"#),
+            UpstreamError::ModelNotFound { .. }
+        ));
+        assert!(matches!(
+            classify(400, r#"{"error":{"code":"model_not_found","message":"The model `reflection/beam-free` does not exist"}}"#),
+            UpstreamError::ModelNotFound { .. }
+        ));
+        // A buyer's own bad request stays terminal.
+        assert!(matches!(
+            classify(400, r#"{"error":{"code":"invalid_parameter","message":"messages must be a list"}}"#),
+            UpstreamError::BadRequest { .. }
+        ));
+    }
+
     #[test]
     fn a_403_rate_limit_error_is_transient_not_a_dead_credential() {
         let mut headers = HeaderMap::new();

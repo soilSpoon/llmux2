@@ -20,6 +20,11 @@ pub enum UpstreamError {
     /// plan changes, so the deployment is parked until a reload.
     #[error("deployment not provisioned")]
     NotProvisioned,
+    /// The provider refuses this client version (DeepAI 426
+    /// `lane_version_unsupported`). The key is valid, so the leg parks
+    /// until a reload picks up a newer lane; the credential is untouched.
+    #[error("client version blocked")]
+    ClientVersion,
     #[error("auth failed")]
     Auth { refreshable: bool },
     #[error("bad request")]
@@ -60,7 +65,7 @@ impl UpstreamError {
             Self::QuotaExhausted { .. } | Self::DeploymentQuotaExhausted { .. } => {
                 ErrorKind::QuotaExhausted
             }
-            Self::NotProvisioned => ErrorKind::NotProvisioned,
+            Self::NotProvisioned | Self::ClientVersion => ErrorKind::NotProvisioned,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,
             Self::ContextLength => ErrorKind::ContextLength,

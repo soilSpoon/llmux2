@@ -129,6 +129,9 @@ parser behavior rather than current provider evidence:
 | OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, without either window-end value | RateLimited | backoff, keeping any generic reset hint |
 | OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_access_denied` (`retryable: false`) | NotProvisioned | config reload |
 | OrcaRouter (free tier) | 400 code `free_rate_limited`, `metadata.reason: err_free_prompt_cap` | BadRequest, never retried | n/a |
+| DeepAI Code | 426, or code/type `lane_version_unsupported` on 401/403 | NotProvisioned (`ClientVersion`; the key is valid, the leg parks until a reload names a newer lane) | config reload |
+| DeepAI Code | 401 code `not_available` (datacenter/VPN egress refused) | NotProvisioned (the network is refused, not the key) | config reload |
+| Alibaba DashScope | 400/403 code `Arrearage` (any case), or "account is in good standing" | QuotaExhausted (account) | next UTC midnight |
 | Generic | `Retry-After`, `x-ratelimit-remaining{,-requests}: 0` + reset | RateLimited / QuotaExhausted | header |
 | IETF window | `x-ratelimit-{limit,remaining,reset}` (AI Horde) | RateLimited / parked on `remaining: 0` | epoch or delta-seconds header |
 
