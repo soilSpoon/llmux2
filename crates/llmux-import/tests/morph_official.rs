@@ -1,4 +1,5 @@
 use llmux_config::RuntimeConfig;
+use llmux_types::Billing;
 use llmux_import::ImportOptions;
 use serde_json::{json, Value};
 use std::process::Command;
@@ -314,4 +315,43 @@ fn cli_morph_ultra_flag_reaches_the_emitted_config() {
         .unwrap();
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("duplicate argument"));
+}
+
+#[test]
+fn morph_ultra_included_models_are_marked_included_and_the_abliterated_row_stays_billed() {
+    let mut root = fixture();
+    root["combos"][0]["models"] = json!([
+        "morph/morph-kimik31",
+        "morph/morph-dsv41flash",
+        "morph/morph-dsv41flash-1017",
+        "morph/morph-dsv41flash-abliterated"
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            morph_ultra: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let billing = |upstream: &str| {
+        config
+            .deployments
+            .iter()
+            .find(|dep| {
+                dep.credential.as_ref() == "upstream-morph"
+                    && dep.upstream_model.as_ref() == upstream
+            })
+            .map(|dep| dep.billing)
+            .unwrap_or_else(|| panic!("no morph leg for {upstream}"))
+    };
+    assert_eq!(billing("morph-kimik31"), Billing::Included);
+    assert_eq!(billing("morph-dsv41flash"), Billing::Included);
+    assert_eq!(billing("morph-dsv41flash-1017"), Billing::Included);
+    assert_eq!(billing("morph-dsv41flash-abliterated"), Billing::Billed);
 }
