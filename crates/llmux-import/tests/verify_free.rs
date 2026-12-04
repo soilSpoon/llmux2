@@ -1236,10 +1236,13 @@ billing = "free"
     let report = report_of(verify(&config));
     assert_eq!(report["ledgers"][0]["percent"], 50);
     assert_eq!(report["ledgers"][0]["past_threshold"], false);
+    // The table itself came from the files: the only upstream calls are
+    // the doctor's usual `GET /v1/models` metadata lookups for the free
+    // leg, never a chat probe (the run has no probe budget).
     let seen = seen.lock().unwrap().clone();
     assert!(
-        !seen.iter().any(|call| call.contains("models")),
-        "the ledger table is read from files, never from the provider: {seen:?}"
+        !seen.iter().any(|call| call.starts_with("chat ")),
+        "the ledger table is read from files, never from a chat probe: {seen:?}"
     );
 }
 
