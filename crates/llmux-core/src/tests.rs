@@ -5166,7 +5166,7 @@ async fn a_restart_on_a_row_without_window_start_parks_for_a_recheck() {
         .budget_parked_until("dep0", now)
         .expect("parked at startup");
     assert!(
-        parked.abs_diff(recheck) <= Duration::from_secs(1),
+        within_a_second(parked, recheck),
         "parked until {parked:?}, expected the re-check at {recheck:?}"
     );
     assert_eq!(
@@ -5178,7 +5178,12 @@ async fn a_restart_on_a_row_without_window_start_parks_for_a_recheck() {
     let parked = executor
         .budget_parked_until("dep0", now)
         .expect("the tick does not release a re-check park");
-    assert!(parked.abs_diff(recheck) <= Duration::from_secs(1));
+    assert!(within_a_second(parked, recheck));
+}
+
+/// Whether two instants are at most a second apart.
+fn within_a_second(a: SystemTime, b: SystemTime) -> bool {
+    a.duration_since(b).unwrap_or_else(|err| err.duration()) <= Duration::from_secs(1)
 }
 
 #[tokio::test]
