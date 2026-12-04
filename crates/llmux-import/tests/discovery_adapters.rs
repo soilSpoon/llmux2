@@ -1305,7 +1305,7 @@ async fn a_catalog_billed_row_with_a_balance_402_park_row_gets_no_balance_marker
         .find(|r| r.id == "anthropic/claude-haiku-4.5")
         .unwrap();
     assert_eq!(verdict(haiku), "billed");
-    assert_eq!(haiku.park_reason, None, "{haiku:?}");
+    assert_eq!(haiku.park_reason, None, "{}", haiku.evidence);
     assert!(
         !haiku.evidence.contains("leg state: parked balance_402"),
         "{}",
