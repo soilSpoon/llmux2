@@ -194,11 +194,19 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     state.catalog.set_config(devin.clone());
     // The leg state file is re-read with the config, so a park, a recovery
     // or a candidate written by discovery changes routing on this reload.
-    // A malformed file rejects the reload like a malformed config does: a
-    // typo must never silently un-park a leg.
+    // A malformed file rejects the reload like a malformed config does: it
+    // must never silently un-park a leg. An unknown key is not malformed;
+    // it is reported in `warnings`.
     let state_path = leg_state_path(&config, Some(path));
-    let leg_state = match LegStateFile::read_strict(&state_path) {
-        Ok(file) => file,
+    let (leg_state, unknown_key_warnings) = match LegStateFile::read_strict(&state_path) {
+        Ok(loaded) => {
+            // Unknown keys are tolerated; each is reported once per reload.
+            let warnings = crate::leg_state_warnings(&state_path, &loaded.1);
+            for warning in &warnings {
+                eprintln!("llmux-server: {warning}");
+            }
+            (loaded.0, warnings)
+        }
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -235,13 +243,14 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         != config.server.request_body_spool_dir,
                 ),
             ];
-            let warnings: Vec<String> = restart_only
+            let mut warnings: Vec<String> = restart_only
                 .into_iter()
                 .filter(|(_, changed)| *changed)
                 .map(|(field, _)| {
                     format!("server.{field} changes apply on restart only")
                 })
                 .collect();
+            warnings.extend(unknown_key_warnings.iter().cloned());
             // Close the allowance guards before the new routing state is
             // published, so no free leg serves before the first usage read.
             crate::budget_guard::close_allowance_guards(&config, &executor);
