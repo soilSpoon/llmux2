@@ -385,7 +385,8 @@ impl ParkLane {
         };
         *draining = true;
         let lane = Arc::clone(self);
-        tokio::task::spawn_blocking(move || lane.drain(path.to_path_buf(), receiver));
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || lane.drain(path, receiver));
         true
     }
 

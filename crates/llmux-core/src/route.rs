@@ -499,7 +499,7 @@ impl Executor {
                     outcome,
                     stop_groups,
                 } => {
-                    self.apply_step(plan, state, &mut attempt, outcome);
+                    self.apply_step(plan, state, &mut attempt, outcome, trace);
                     return Ok(if stop_groups {
                         Flow::StopGroups
                     } else {
@@ -775,6 +775,7 @@ impl Executor {
         state: &mut RouteState,
         attempt: &mut Attempt<'_>,
         outcome: Outcome,
+        trace: &RouteTrace,
     ) {
         drop(attempt.permit.take());
         if attempt.binding.credit.is_some()
@@ -851,10 +852,14 @@ impl Executor {
                 // balance: it is not recorded.
                 if !subscription_only {
                     // The model of the attempt, not the configured one: a
-                    // catch-all deployment names `*`, the adapter resolves it.
+                    // catch-all deployment names `*`, the adapter resolves it
+                    // (`send_step` put that value in the trace).
                     self.record_balance_spent(
                         &attempt.dep.id,
-                        &attempt_model,
+                        trace
+                            .upstream_model
+                            .as_deref()
+                            .expect("attempt model before send"),
                         Some(SystemTime::now() + self.ledger_recheck),
                     );
                 }
