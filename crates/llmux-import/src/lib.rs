@@ -1114,8 +1114,14 @@ impl Expander<'_> {
                 // A reviewed secondary declares its own marker; its Morph
                 // ids are free supply and the generic billed heuristics
                 // would hide them from free-only traffic.
-                deployment["billing"] = match step.get("billing").and_then(Value::as_str) {
-                    Some("free") => "free".into(),
+                deployment["billing"] = match (
+                    step.get("_reviewed_free").and_then(Value::as_bool),
+                    step.get("billing").and_then(Value::as_str),
+                ) {
+                    // A free marker is trusted only when a reviewed secondary
+                    // route attached it; a source combo step's own marker is
+                    // evidence-free and falls through to the policy.
+                    (Some(true), Some("free")) => "free".into(),
                     _ => {
                         if policy::billed(c, &model, self.policy) {
                             "billed".into()
