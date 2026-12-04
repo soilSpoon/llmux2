@@ -251,7 +251,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                             .credentials
                             .get(dep.credential.as_deref().unwrap_or_default())
                             .is_none_or(|credential| !credential.disabled)
-                        && dep.expires_at.is_none_or(|end| {
+                        && llmux_types::effective_expiry(dep).is_none_or(|end| {
                             end.duration_since(UNIX_EPOCH)
                                 .is_some_and(|age| age.as_nanos() > reference)
                         })

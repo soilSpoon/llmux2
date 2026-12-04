@@ -915,7 +915,7 @@ impl Executor {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         dep.billing == Billing::Free
-            && dep.expires_at.is_none_or(|end| now < end)
+            && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             && self.free_allowance_stated_for(dep)
     }
 

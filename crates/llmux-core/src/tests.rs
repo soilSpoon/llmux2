@@ -333,7 +333,7 @@ async fn fixture_full_billing(
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
             free_until: None,
             free_until_source: None,
-            billing: billing[i as usize], (feat(quota): free allowance ledger — park at 90% of a cap, settle spend to reported usage, and do not advertise a free leg without a stated allowance)
+            billing: billing[i as usize],
         })
         .collect();
     let cfg = RuntimeConfig {
