@@ -403,6 +403,7 @@ impl UpstreamErrorSummary {
             UpstreamError::RateLimited { .. }
             | UpstreamError::QuotaExhausted { .. }
             | UpstreamError::DeploymentQuotaExhausted { .. }
+            | UpstreamError::BalanceSpent { .. }
             | UpstreamError::NotProvisioned
             | UpstreamError::ClientVersion
             | UpstreamError::Auth { .. }

@@ -1730,7 +1730,9 @@ fn doctor_evaluates_expiry_and_newest_error_at_the_requested_now() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.status.success(), "{text}");
+    // Both rows are unhealthy at the requested now (one hidden by expiry,
+    // one failing), so the doctor exits with its documented 2, not 0.
+    assert_eq!(out.status.code(), Some(2), "{text}");
     let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     let rows = body["rows"].as_array().unwrap();
     let row = |id: &str| {
