@@ -37,8 +37,8 @@ use llmux_providers::{
 use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
     provider, AcpAgentSpec, Billing, ContextOverflow, CredentialSource, GatewayRequest,
-    GatewayResponse, InboundFormat, ProviderRegistry, RequestId, SpoolStore, TrafficClass,
-    UpstreamError, MINIMAL_OPENAI_CHAT_COST,
+    GatewayResponse, InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore,
+    TrafficClass, UpstreamError, MINIMAL_OPENAI_CHAT_COST,
 };
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -197,8 +197,11 @@ async fn app_with_state(
         config.server.request_body_spool_budget_bytes,
     )?;
     let credit_ledgers = Arc::new(llmux_core::CreditLedgers::new());
+    let leg_state_path = leg_state_path(&config, config_path.as_deref());
+    let leg_state = LegStateFile::read_strict(&leg_state_path)
+        .map_err(|err| format!("leg state file: {err}"))?;
     let (config, executor, guard_auth) =
-        build(config, devin, catalog.live(), &credit_ledgers).await?;
+        build(config, devin, catalog.live(), &credit_ledgers, leg_state).await?;
     let dashboard = config
         .server
         .dashboard_key
@@ -242,6 +245,7 @@ async fn build(
     devin: DevinAcpConfig,
     live: Arc<LiveModels>,
     credit_ledgers: &llmux_core::CreditLedgers,
+    leg_state: LegStateFile,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
     let mut sources = static_sources(&mut config)?;
@@ -347,15 +351,31 @@ async fn build(
         })
         .collect();
     let config = Arc::new(config);
-    let mut executor = Executor::with_credit_ledgers(
+    let mut executor = Executor::with_leg_state(
         config.clone(),
         &registry,
         &sources,
         request_log,
         Some(credit_ledgers),
+        Some(leg_state),
     )?;
     executor.set_devin_catalog(live);
     Ok((config, executor, guard_auth))
+}
+
+/// Where the runtime leg state file is read from: `server.leg_state_path`
+/// when set, otherwise `llmux-leg-state.toml` next to the config file.
+/// With neither, the process working directory holds the file.
+pub(crate) fn leg_state_path(
+    config: &RuntimeConfig,
+    config_path: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    config
+        .server
+        .leg_state_path
+        .clone()
+        .or_else(|| config_path.map(LegStateFile::default_path))
+        .unwrap_or_else(|| std::path::PathBuf::from("llmux-leg-state.toml"))
 }
 
 /// The explicit `x-llmux-free-only` request flag: absent and `false` are
