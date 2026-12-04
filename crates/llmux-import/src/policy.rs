@@ -550,10 +550,13 @@ mod tests {
         let custom = ProviderIdentity::Custom("dashscope".into());
         let policy = options_policy(
             None,
-            Some(HashMap::from([(
-                FreeEvidence::Node("dashscope-intl.aliyuncs.com".into()),
-                None,
-            )])),
+            Some(HashMap::from([
+                (
+                    FreeEvidence::Node("dashscope-intl.aliyuncs.com".into()),
+                    None,
+                ),
+                (FreeEvidence::Node("example.com".into()), None),
+            ])),
         );
         let mut dashscope = connection(custom.clone(), ModelPolicy::Any);
         dashscope.base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into();
@@ -561,7 +564,8 @@ mod tests {
             billed(&dashscope, "kimi-k2.7-code", &policy),
             "evidence alone must not mark a DashScope leg free without a reviewed cap"
         );
-        // Another host with the same evidence is free as before.
+        // Another host given the same kind of evidence is free as before:
+        // the refusal is DashScope's, not the evidence rule's.
         let other = connection(custom, ModelPolicy::Any);
         assert!(!billed(&other, "m", &policy));
     }
