@@ -6133,7 +6133,7 @@ async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
     // request moves on to the next candidate.
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::ClientVersion],
-        true,
+        false,
         [None; 3],
         &[("model", &[0, 1, 2])],
         Default::default(),
