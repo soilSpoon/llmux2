@@ -465,6 +465,9 @@ pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
         llmux_types::UpstreamError::ModelNotFound { .. } => Some("model_not_found"),
+        // The kind is `not_provisioned` in stats; the detail tells a blocked
+        // client lane (reload with a newer lane lifts it) from a plan gap.
+        llmux_types::UpstreamError::ClientVersion => Some("client_version_blocked"),
         _ => None,
     }
 }

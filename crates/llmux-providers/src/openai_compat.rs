@@ -1081,8 +1081,29 @@ fn classify_error_details(
                 .map(normalized_code)
         })
         .flatten();
+    // DeepAI Code refuses an app lane the server no longer accepts with 426
+    // `lane_version_unsupported`. The key is valid and no retry of this
+    // build can pass, so the leg parks until a reload names a newer lane.
+    let client_version =
+        status.as_u16() == 426 || [code, kind].contains(&"lane_version_unsupported");
+    // DeepAI answers 401 `not_available` when the request comes from a
+    // network it does not serve (datacenter or VPN egress). That names the
+    // network, not the key: the leg parks and the key keeps its other legs.
+    let network_refused = [code, kind].contains(&"not_available");
+    // Alibaba DashScope answers a spendable key on an account in arrears
+    // with 400 `Arrearage`. The account cannot serve until it is settled, so
+    // the credential parks for the day instead of paying per attempt.
+    let arrearage = [code, kind]
+        .iter()
+        .any(|field| field.eq_ignore_ascii_case("arrearage"))
+        || message.contains("account is in good standing");
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
+        _ if client_version => UpstreamError::ClientVersion,
+        401 if network_refused => UpstreamError::NotProvisioned,
+        400 | 403 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: Some(next_utc_midnight(now)),
+        },
         402 => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
         },
@@ -2184,6 +2205,97 @@ mod tests {
                 now
             ),
             UpstreamError::Auth { refreshable: false }
+        ));
+    }
+
+    /// Error-code classification for WO-SUPPLY-REPAIR-20261204. Each row is
+    /// a refusal production logged under the wrong kind, so every request
+    /// paid for it again: DeepAI 426 as `auth:401`, Alibaba `Arrearage` as
+    /// `bad_request` (157 requests with no failover), DeepAI's plain-text
+    /// 401 `not_available` as a key failure.
+    #[test]
+    fn provider_refusals_classify_by_cause_not_status() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_046_400);
+        let midnight = next_utc_midnight(now);
+        let classify = |status: u16, body: &str| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body.as_bytes()),
+                now,
+            )
+        };
+        // DeepAI: the client lane is blocked. The key is valid, so the leg
+        // parks and the credential keeps serving its other deployments.
+        for status in [426, 403, 401] {
+            assert!(
+                matches!(
+                    classify(
+                        status,
+                        r#"{"error":{"code":"lane_version_unsupported","message":"This version of DeepAI Code is no longer supported. Please update the app."}}"#
+                    ),
+                    UpstreamError::ClientVersion
+                ),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            classify(426, r#"{"error":{"message":"upgrade required"}}"#),
+            UpstreamError::ClientVersion
+        ));
+        // DeepAI: the observed body names the network in both `type` and
+        // `code` (WO-SUPPLY-REPAIR-20261204 D6).
+        assert!(matches!(
+            classify(
+                401,
+                r#"{"error": {"message": "DeepAI is not available with a VPN. Disconnect and try your request again.", "type": "not_available", "code": "not_available"}}"#
+            ),
+            UpstreamError::NotProvisioned
+        ));
+        // A bare 401 is still a key failure.
+        assert!(matches!(
+            classify(401, r#"{"error":{"code":"auth_required"}}"#),
+            UpstreamError::Auth { refreshable: true }
+        ));
+        // Alibaba DashScope: the account is in arrears. The key is valid
+        // (`/models` is 200), so the credential parks until the day rolls
+        // over instead of paying one wasted request per attempt.
+        for body in [
+            r#"{"error":{"code":"Arrearage","message":"Access denied, please make sure your account is in good standing."}}"#,
+            r#"{"error":{"code":"arrearage","message":"Access denied, please make sure your account is in good standing."}}"#,
+            r#"{"error":{"code":"InvalidParameter","message":"Access denied, please make sure your account is in good standing."}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify(400, body),
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                ),
+                "{body}"
+            );
+        }
+        // A model id the provider no longer lists is a dead leg, not a bad
+        // request: the request moves on to its next candidate.
+        assert!(matches!(
+            classify(
+                404,
+                r#"{"error":{"code":"model_not_found","message":"The model `kimi-k3.1-pro:free` does not exist"}}"#
+            ),
+            UpstreamError::ModelNotFound { .. }
+        ));
+        assert!(matches!(
+            classify(
+                400,
+                r#"{"error":{"code":"model_not_found","message":"The model `reflection/beam-free` does not exist"}}"#
+            ),
+            UpstreamError::ModelNotFound { .. }
+        ));
+        // A buyer's own bad request stays terminal.
+        assert!(matches!(
+            classify(
+                400,
+                r#"{"error":{"code":"invalid_parameter","message":"messages must be a list"}}"#
+            ),
+            UpstreamError::BadRequest { .. }
         ));
     }
 
