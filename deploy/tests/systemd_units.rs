@@ -173,18 +173,16 @@ fn every_timer_targets_its_service_and_catches_up_after_downtime() {
     // The discovery timer fires at wall-clock times, so a machine that was
     // off at the scheduled moment must run the missed job at boot. (The
     // sweep and prune timers predate this and do not carry Persistent yet.)
-    for timer in ["llmux2-discovery.timer"] {
-        let unit = unit(timer);
-        let text = section(&unit, "[Timer]");
-        assert!(
-            text.contains("OnCalendar="),
-            "{timer} must use a wall-clock schedule"
-        );
-        assert!(
-            text.lines().any(|line| line.trim() == "Persistent=true"),
-            "{timer} must carry Persistent=true so a missed run catches up"
-        );
-    }
+    let discovery_timer = unit("llmux2-discovery.timer");
+    let text = section(&discovery_timer, "[Timer]");
+    assert!(
+        text.contains("OnCalendar="),
+        "llmux2-discovery.timer must use a wall-clock schedule"
+    );
+    assert!(
+        text.lines().any(|line| line.trim() == "Persistent=true"),
+        "llmux2-discovery.timer must carry Persistent=true so a missed run catches up"
+    );
 }
 
 #[test]
