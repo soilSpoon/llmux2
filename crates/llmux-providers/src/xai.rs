@@ -520,10 +520,13 @@ mod tests {
         let waf = parsed_error("grok-4.5", PROXY, 403, "<html>blocked</html>").await;
         assert!(matches!(waf, UpstreamError::Server { .. }), "{waf:?}");
         let spent = parsed_error("grok-4.5", PROXY, 402, r#"{"error":"credits"}"#).await;
+        // A spent-credits 402 is a balance park; it is still quota
+        // exhaustion for routing, cooldown and logging.
         assert!(
-            matches!(spent, UpstreamError::QuotaExhausted { .. }),
+            matches!(spent, UpstreamError::BalanceSpent { .. }),
             "{spent:?}"
         );
+        assert_eq!(spent.kind(), llmux_types::ErrorKind::QuotaExhausted);
         let expired = parsed_error("grok-4.5", PROXY, 401, "{}").await;
         assert!(
             matches!(expired, UpstreamError::Auth { refreshable: true }),
