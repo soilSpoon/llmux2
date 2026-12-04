@@ -5095,6 +5095,8 @@ async fn request_log_names_every_candidate_skip_reason() {
             "free_only": false,
             "skip_reasons": {"expired": 1, "unsupported_conversion": 2},
         })
+    );
+}
 
 /// `free_until` is provenance only: the leg is still gated by one instant,
 /// the earlier of `free_until` and `expires_at`, so a leg whose free offer
