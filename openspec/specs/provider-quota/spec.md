@@ -180,6 +180,46 @@ and the next day's first poll below budget leaves them serving.
 WHEN the usage endpoint times out or answers non-200
 THEN no new park is created, and a park decided earlier the same day stays.
 
+### Requirement: Plan-allowance guard reads the provider's own remainder
+
+When a plan's daily allowance is a dollar amount the provider reports
+itself (Morph Ultra `ultraDailyAllowance`), a `[[budget_guards]]` entry with
+`usage_format = "morph_ultra_allowance"` SHALL read the account's row for the
+current UTC day — `limit`, `spent` as integer milli-dollars and the reset
+instant — and treat `internal_budget_usd` as the reserve to keep: when
+`limit - spent` is at or below the reserve, every deployment on the guard's
+credential plus its listed extra `deployments` SHALL be skipped with reason
+`budget_parked` until the provider's reset instant.
+
+The guard SHALL fail closed. A `null` allowance (the key is not on the
+plan), a failed fetch, a body that does not parse, a row for another day, or
+a row whose reset instant has passed creates a park that lasts until a later
+poll reads a usable allowance, and never less than the guard's poll
+interval, so a poll that stays unknown cannot let the park lapse between two
+ticks. A fresh read above the reserve SHALL lift the park at once, including
+one installed by an earlier unknown on the same day.
+
+Before the first read, routing state SHALL NOT offer the guarded legs: a
+startup or `/admin/reload` that publishes an allowance guard parks its legs
+until the first poll replaces that park.
+
+#### Scenario: Reserve reached
+
+WHEN the provider reports `$70.00` limit and `$61.00` spent with a reserve of `$10`
+THEN the Morph legs skip as `budget_parked` until the reported reset, and the
+first poll after the reset with a fresh row leaves them serving.
+
+#### Scenario: Key not on the plan
+
+WHEN the usage body says `ultraDailyAllowance: null`
+THEN the Morph legs park, and a later body with an allowance above the
+reserve lifts the park without operator action.
+
+#### Scenario: Restart before the first poll
+
+WHEN the gateway starts or reloads with an allowance guard configured
+THEN its legs skip as `budget_parked` until the first poll completes.
+
 ### Requirement: Multi-account providers stay independent
 
 Sibling credentials for one provider (gemini keys, antigravity accounts) SHALL

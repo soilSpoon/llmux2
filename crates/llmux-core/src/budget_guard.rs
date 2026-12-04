@@ -124,12 +124,33 @@ pub enum Verdict {
 }
 
 /// Whether `verdict` says the guarded legs must not serve now.
-pub fn parks_until(verdict: &Verdict, now: SystemTime) -> Option<SystemTime> {
+///
+/// A fail-closed park (`AllowanceUnknown`) lasts until the next 00:00 UTC
+/// and never less than `min_park`, so a poll that stays unknown cannot let
+/// the park lapse between two ticks (the caller passes at least its own poll
+/// interval). A park with a provider reset keeps that instant.
+pub fn parks_until(verdict: &Verdict, now: SystemTime, min_park: Duration) -> Option<SystemTime> {
     match verdict {
         Verdict::Park { until, .. } | Verdict::AllowancePark { until, .. } => Some(*until),
-        Verdict::AllowanceUnknown(_) => Some(next_utc_midnight(now)),
+        Verdict::AllowanceUnknown(_) => Some(next_utc_midnight(now).max(now + min_park)),
         Verdict::Within { .. } | Verdict::AllowanceWithin { .. } | Verdict::Unknown(_) => None,
     }
+}
+
+/// When an allowance guard's legs park before the first read: fail-closed
+/// from the moment routing state is published, until the first tick can
+/// replace it with what the source says. The park has no expiry of its own
+/// (`until_first_read`), so it cannot lapse between startup and the first
+/// poll, whatever the clock says.
+pub fn initial_allowance_park(guard: &BudgetGuard) -> Option<SystemTime> {
+    matches!(guard.usage_format, UsageFormat::MorphUltraAllowance).then(until_first_read)
+}
+
+/// The instant a pre-read park carries: the latest instant the executor's
+/// nanosecond clock can name (year 2554), so later than any real reset and
+/// never reached by a tick's clock. The first read replaces it.
+pub fn until_first_read() -> SystemTime {
+    UNIX_EPOCH + Duration::from_nanos(u64::MAX)
 }
 
 /// `YYYY-MM-DD` of `now` in UTC.
@@ -535,7 +556,7 @@ mod tests {
         );
         assert_eq!(
             parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON)),
-            Some(at(1_795_996_800))
+            Some(closed_until_read())
         );
         assert_eq!(NoAllowance::Stale.log_key(), "usage_allowance_stale");
         // Yesterday's allowance says nothing about today's.
@@ -554,8 +575,13 @@ mod tests {
         ] {
             assert_eq!(
                 parks_until(&verdict, at(NOON)),
-                Some(at(1_795_996_800)),
+                Some(closed_until_read()),
                 "{verdict:?}"
+            );
+            assert_eq!(
+                parks_until(&verdict, at(1_795_996_799)),
+                Some(closed_until_read()),
+                "one second before midnight: {verdict:?}"
             );
         }
         assert_eq!(NoAllowance::Missing.log_key(), "usage_allowance_missing");
