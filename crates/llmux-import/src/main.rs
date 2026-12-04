@@ -255,7 +255,11 @@ fn scan_free_candidates(
                         .map_err(|e| e.to_string())
                 }) {
                 Ok(text) => {
-                    leg_state = llmux_types::LegStateFile::parse(&text).ok();
+                    // An unknown key is tolerated (#317): the typed read
+                    // decides what a known key means.
+                    leg_state = llmux_types::LegStateFile::parse(&text)
+                        .ok()
+                        .map(|(file, _unknown_keys)| file);
                     plan.with_leg_state(&text)
                 }
                 Err(err) => {
