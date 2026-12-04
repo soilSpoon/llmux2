@@ -1590,6 +1590,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
             fallback: false,
         };
@@ -2088,6 +2090,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
             fallback: false,
         };
@@ -3101,6 +3105,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
             fallback: false,
         };
@@ -3831,6 +3837,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Free,
             fallback: false,
         };
@@ -4103,6 +4111,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
             fallback: false,
         };

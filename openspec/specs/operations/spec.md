@@ -1109,6 +1109,19 @@ free by buyer traffic or a budgeted probe
 THEN its row reports `classification = "promo_extended"` rather than
 `still_free`, so stale expiry metadata or a real extension can be reviewed.
 
+#### Scenario: Lapsed free offer still active
+
+WHEN a configured free leg has a `free_until` that the gateway treats as
+passed (`now >= free_until`, the same boundary as its expiry gate) and the
+leg is not already closed by its configured `expires_at`
+THEN its row reports `free_status = "free_expired_still_active"` and the
+verifier exits with `FREE_EXPIRED_STILL_ACTIVE` instead of `0`, because the
+gateway is still routing to a leg whose announced free period has ended.
+
+WHEN the leg's configured `expires_at` has itself passed
+THEN the gateway already skips that leg, so its row SHALL NOT report
+`free_expired_still_active` whatever its `free_until`.
+
 ### Requirement: Reviewed free-tier conditions
 
 The importer SHALL keep a reviewed table of provider-documented free-tier
