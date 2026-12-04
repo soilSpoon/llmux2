@@ -134,7 +134,10 @@ fn a_different_family_or_sku_is_still_rejected() {
         let mut root = fixture();
         root["combos"] = json!([{"name":"gemini-2.5-flash","models":[upstream]}]);
 
-        let error = run(&root).expect_err("a family or SKU mismatch must still fail");
+        let error = match run(&root) {
+            Err(error) => error,
+            Ok(_) => panic!("a family or SKU mismatch must still fail: {upstream}"),
+        };
         assert!(
             error.contains("model identity mismatch"),
             "{upstream}: {error}"
@@ -157,7 +160,6 @@ fn a_parked_leg_keeps_its_own_credential() {
     assert_eq!(credentials.len(), 2, "{credentials:?}");
     let mut names: Vec<String> = credentials
         .into_iter()
-        .flatten()
         .map(|name| name.to_string())
         .collect();
     names.sort();
