@@ -385,20 +385,21 @@ fn a_billed_leg_the_catalog_prices_at_zero_is_a_correction_candidate() {
 
 /// (ii) A new free variant inside the allowed substitution range is
 /// reported for adoption after one probe; the probe is the caller's step.
+/// The configured leg's own id is still listed, so nothing is parked.
 #[test]
 fn a_new_free_variant_inside_the_range_is_marked_for_adoption() {
     let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
-    let (file, diff) = reconcile_with_diff(
-        &configured,
-        &[free("recursive/flint-v1.1:free")],
-        &LegStateFile::default(),
-        observed(),
-    );
+    let scan = vec![
+        free("recursive/flint-v1.1"),
+        free("recursive/flint-v1.1:free"),
+    ];
+    let (file, diff) =
+        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
     assert_eq!(
         diff,
         vec![OverlayDiff::Adopt {
             id: "recursive/flint-v1.1:free".into(),
-            for_leg: "kilo-flint-1-1".into()
+            for_leg: "kilo-flint-1-1".into(),
         }]
     );
     // The configured leg is untouched while the adoption is pending.
@@ -413,23 +414,46 @@ fn a_new_free_variant_inside_the_range_is_marked_for_adoption() {
 #[test]
 fn a_new_free_variant_outside_the_range_is_a_candidate_only() {
     let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
-    let (file, diff) = reconcile_with_diff(
-        &configured,
-        &[free("baidu/ernie-5.5-flash-preview:free")],
-        &LegStateFile::default(),
-        observed(),
+    let scan = vec![
+        free("recursive/flint-v1.1"),
+        free("baidu/ernie-5.5-flash-preview:free"),
+    ];
+    let (file, diff) =
+        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
+    assert_eq!(
+        diff,
+        vec![OverlayDiff::Candidate {
+            id: "baidu/ernie-5.5-flash-preview:free".into(),
+            reason: ParkReason::OutOfSubstitutionRange,
+        }]
     );
     let candidate = file
         .leg("baidu/ernie-5.5-flash-preview:free")
         .expect("candidate row");
     assert_eq!(candidate.state, LegState::Candidate);
     assert_eq!(candidate.reason, Some(ParkReason::OutOfSubstitutionRange));
+}
+
+/// The configured leg's id is gone and a free variant of the same version
+/// is listed: the leg parks `gone` and the variant is reported as the
+/// adoption that would replace it.
+#[test]
+fn a_gone_leg_and_its_free_replacement_are_both_reported() {
+    let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
+    let scan = vec![free("recursive/flint-v1.1:free")];
+    let (_, diff) = reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
     assert_eq!(
         diff,
-        vec![OverlayDiff::Candidate {
-            id: "baidu/ernie-5.5-flash-preview:free".into(),
-            reason: ParkReason::OutOfSubstitutionRange
-        }]
+        vec![
+            OverlayDiff::Parked {
+                id: "kilo-flint-1-1".into(),
+                reason: ParkReason::Gone,
+            },
+            OverlayDiff::Adopt {
+                id: "recursive/flint-v1.1:free".into(),
+                for_leg: "kilo-flint-1-1".into(),
+            },
+        ]
     );
 }
 
