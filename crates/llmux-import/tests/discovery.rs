@@ -264,7 +264,7 @@ fn free_until_reads_expiration_date_retires_on_and_promo_end() {
     assert_eq!(
         at("2026-12-11").map(|seen| (seen.free_until, seen.source)),
         Some((
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_794_435_200),
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_947_200),
             "expiration_date"
         ))
     );
@@ -317,7 +317,7 @@ async fn scan_rows_carry_free_until_or_unknown() {
     let alpha = by_id("gpt-test-alpha:free");
     assert_eq!(
         alpha.free_until,
-        Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_794_435_200))
+        Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_947_200))
     );
     assert_eq!(alpha.free_until_source, Some("expiration_date"));
     let unknown = by_id("deepseek-v4.1-flash");
