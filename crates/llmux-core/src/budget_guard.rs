@@ -123,13 +123,15 @@ pub enum Verdict {
     Unknown(Unknown),
 }
 
-/// Whether `verdict` says the guarded legs must not serve now.
+/// The park a verdict asks for, if any.
 ///
-/// A park with a provider reset or the day's end keeps that instant and
-/// lapses on its own. A fail-closed park (`AllowanceUnknown`) has no expiry:
-/// it lasts until a later poll reads a usable allowance, whatever the clock
-/// says, so midnight or a slow poll cannot open the legs unread.
-pub fn parks_until(verdict: &Verdict, now: SystemTime) -> Option<SystemTime> {
+/// A token-priced guard's park lasts until the next 00:00 UTC and lapses
+/// on its own. An allowance guard's failed or missing read asks for the
+/// closed state, which has no expiry: it lasts until a later poll reads a
+/// usable allowance, whatever the clock says. An allowance read at or
+/// below the reserve names the provider's reset instead; the poller
+/// records that reset in place of the closed state.
+pub fn parks_until(verdict: &Verdict) -> Option<SystemTime> {
     match verdict {
         Verdict::Park { until, .. } | Verdict::AllowancePark { until, .. } => Some(*until),
         Verdict::AllowanceUnknown(_) => Some(closed_until_read()),
@@ -528,7 +530,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parks_until(&Verdict::AllowanceWithin { remaining_usd: 1.0 }, at(NOON)),
+            parks_until(&Verdict::AllowanceWithin { remaining_usd: 1.0 }),
             None
         );
     }
@@ -555,7 +557,7 @@ mod tests {
             Verdict::AllowanceUnknown(NoAllowance::Stale)
         );
         assert_eq!(
-            parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON)),
+            parks_until(&evaluate(&g, at(NOON), Ok(&stale))),
             Some(closed_until_read())
         );
         assert_eq!(NoAllowance::Stale.log_key(), "usage_allowance_stale");
@@ -572,16 +574,14 @@ mod tests {
         for verdict in [
             evaluate(&g, at(NOON), Ok(&none)),
             evaluate(&g, at(NOON), Err("timeout")),
+            evaluate(&g, at(1_795_996_799), Err("timeout")),
         ] {
+            // The last case is one second before midnight: the park still
+            // waits for a successful read, not for the day's end.
             assert_eq!(
-                parks_until(&verdict, at(NOON)),
+                parks_until(&verdict),
                 Some(closed_until_read()),
                 "{verdict:?}"
-            );
-            assert_eq!(
-                parks_until(&verdict, at(1_795_996_799)),
-                Some(closed_until_read()),
-                "one second before midnight: {verdict:?}"
             );
         }
         assert_eq!(NoAllowance::Missing.log_key(), "usage_allowance_missing");

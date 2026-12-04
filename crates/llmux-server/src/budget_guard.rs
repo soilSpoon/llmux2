@@ -21,7 +21,9 @@ use axum::body::Bytes;
 use http::{header, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::{BudgetGuard, UsageFormat};
-use llmux_core::budget_guard::{evaluate, utc_date, Allowance, DailyUsage, ModelUsage, Verdict};
+use llmux_core::budget_guard::{
+    closed_until_read, evaluate, parks_until, utc_date, Allowance, DailyUsage, ModelUsage, Verdict,
+};
 use llmux_types::{AuthMaterial, HttpClient};
 use serde::Deserialize;
 use std::{
@@ -128,15 +130,33 @@ pub(crate) async fn tick(
             {
                 until.remove(&guard.id);
             }
-            if let Some(end) = llmux_core::budget_guard::parks_until(&verdict, now) {
-                let entry = until
-                    .entry(guard.id.clone())
-                    .or_insert_with(|| (account, end));
-                entry.1 = entry.1.max(end);
-            } else if let Verdict::AllowanceWithin { .. } = verdict {
-                // A fresh allowance read supersedes an earlier fail-closed
-                // park (the plan came back, or the day rolled over).
-                until.remove(&guard.id);
+            match &verdict {
+                // A successful read decides this day's park. It replaces
+                // what an earlier read remembered, including the closed
+                // state a failed read left.
+                Verdict::AllowancePark { until: reset, .. } => {
+                    until.insert(guard.id.clone(), (account, *reset));
+                }
+                // A failed or missing read closes the legs. The closed
+                // state is later than any reset, so it covers a park an
+                // earlier read decided.
+                Verdict::AllowanceUnknown(_) => {
+                    until.insert(guard.id.clone(), (account, closed_until_read()));
+                }
+                // A fresh allowance read above the reserve supersedes an
+                // earlier fail-closed park (the plan came back, or the day
+                // rolled over).
+                Verdict::AllowanceWithin { .. } => {
+                    until.remove(&guard.id);
+                }
+                _ => {
+                    if let Some(end) = parks_until(&verdict) {
+                        let entry = until
+                            .entry(guard.id.clone())
+                            .or_insert_with(|| (account, end));
+                        entry.1 = entry.1.max(end);
+                    }
+                }
             }
             until.retain(|_, (_, end)| *end > now);
             until.get(&guard.id).map(|(_, end)| *end)
