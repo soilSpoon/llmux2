@@ -21,3 +21,12 @@ No fixture was taken with a real key, and no model was called. Model names in
 the fixtures are public catalog entries, not credentials.
 `quota_multiplier` on 100milionseek is the multiplier applied to the free
 daily quota; it is never a paid signal.
+
+## Apinex decision models
+
+`free/drex-v2.0` has `allowFree=true` and zero rates like the ten working
+free chat models, and its own `tags` are empty, so nothing on that row alone
+marks it as a non-chat model. Its paid twin `drex-v2.0` carries the
+`decision` tag. The adapter therefore excludes a `free/<id>` row when the
+same catalog has `<id>` tagged `decision`. **Marker unverified**: whether
+Apinex tags every decision model this way is not confirmed.

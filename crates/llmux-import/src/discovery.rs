@@ -1,12 +1,13 @@
-//! Free-model discovery: find new free-tier upstream ids on connected
-//! providers and verify them with a one-token probe before anyone wires
-//! them into routing. Adapters per provider extract candidate ids from
-//! whatever free signal the provider exposes; the probe is the ground
-//! truth (`usage.cost == 0` means the key pays nothing).
+//! Free-model discovery: find free-tier upstream ids on connected
+//! providers. Two paths, chosen per provider by `provider_table`:
 //!
-//! Never probe an id a provider marks paid: billed attempts cost real
-//! money on funded accounts. Probe only candidates an adapter surfaced
-//! through a free signal.
+//! * A catalog adapter reads the provider's model metadata once and decides
+//!   free, billed or unknown from the provider's own signal. It never calls
+//!   chat completions.
+//! * The Experiential adapter reads promotion markers on the public models
+//!   page and verifies each candidate with a one-token probe
+//!   (`usage.cost == 0` means the key pays nothing). It is the only
+//!   probing adapter.
 
 use bytes::Bytes;
 use http::{header, request::Builder, HeaderMap, HeaderValue, Request, StatusCode, Uri};
@@ -433,6 +434,368 @@ fn classify(status: StatusCode, bytes: &[u8]) -> ProbeReport {
     }
 }
 
+/// How a provider's model catalog says a model is free. One variant per
+/// distinct signal; providers that share a signal share the parser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterKind {
+    /// `id` ends with the adapter's free suffix (`:free` or `-free`).
+    IdSuffix,
+    /// A boolean field is exactly `true` (`isFree`, `is_free`).
+    BoolFlag,
+    /// `free_tier == true` and `free_allowance.paused != true`.
+    FreeTierAllowance,
+    /// `pricing.free == true`.
+    PricingFree,
+    /// Input and output cost are both present and zero.
+    CostZero,
+    /// A string field equals `free` (`tier`).
+    TierFree,
+    /// `allowFree == true`, both dollar rates are zero, and the row is not a
+    /// decision model.
+    AllowFreeZeroCost,
+    /// The offer is an account-level free quota judged at request time
+    /// (once per day); the catalog carries no per-model signal.
+    NoSignal,
+}
+
+/// One provider's catalog endpoint and free signal. Pure data: adding a
+/// provider means adding a row, not a code path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderAdapter {
+    /// Catalog URL; the bearer key is sent when one is given.
+    pub url: &'static str,
+    pub kind: AdapterKind,
+    /// Free id suffix for [`AdapterKind::IdSuffix`].
+    pub free_suffix: &'static str,
+    /// Boolean field name for [`AdapterKind::BoolFlag`].
+    pub flag: &'static str,
+    /// Whether `key = None` may read the catalog (public endpoint).
+    pub public: bool,
+}
+
+const OPENROUTER_SHAPED: AdapterKind = AdapterKind::IdSuffix;
+
+const fn suffix_adapter(url: &'static str, free_suffix: &'static str) -> ProviderAdapter {
+    ProviderAdapter {
+        url,
+        kind: OPENROUTER_SHAPED,
+        free_suffix,
+        flag: "",
+        public: true,
+    }
+}
+
+const fn flag_adapter(url: &'static str, flag: &'static str, public: bool) -> ProviderAdapter {
+    ProviderAdapter {
+        url,
+        kind: AdapterKind::BoolFlag,
+        free_suffix: "",
+        flag,
+        public,
+    }
+}
+
+/// Provider name as accepted by `--scan-free` -> adapter.
+pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdapter> {
+    use AdapterKind::*;
+    [
+        (
+            "openrouter",
+            suffix_adapter("https://openrouter.ai/api/v1/models", ":free"),
+        ),
+        (
+            "numes",
+            suffix_adapter("https://api.numes.ai/api/v1/models", ":free"),
+        ),
+        (
+            "orcarouter",
+            suffix_adapter("https://api.orcarouter.ai/v1/models", "-free"),
+        ),
+        (
+            "kilo",
+            flag_adapter("https://ai-gateway.kilo.ai/api/v1/models", "isFree", true),
+        ),
+        (
+            "iteracompute",
+            flag_adapter("https://api.iteracompute.com/v1/models", "is_free", true),
+        ),
+        (
+            "runcrate",
+            ProviderAdapter {
+                url: "https://api.runcrate.ai/v1/models",
+                kind: FreeTierAllowance,
+                free_suffix: "",
+                flag: "",
+                public: true,
+            },
+        ),
+        (
+            "kenari",
+            ProviderAdapter {
+                url: "https://kenari.id/api/v1/models",
+                kind: PricingFree,
+                free_suffix: "",
+                flag: "",
+                public: false,
+            },
+        ),
+        (
+            "respan",
+            ProviderAdapter {
+                url: "https://api.respan.ai/api/v1/models",
+                kind: CostZero,
+                free_suffix: "",
+                flag: "",
+                public: true,
+            },
+        ),
+        (
+            "cantrust",
+            ProviderAdapter {
+                url: "https://api.cantrustai.xyz/api/models",
+                kind: TierFree,
+                free_suffix: "",
+                flag: "",
+                public: true,
+            },
+        ),
+        (
+            "apinex",
+            ProviderAdapter {
+                url: "https://apinex.bond/api/public/models",
+                kind: AllowFreeZeroCost,
+                free_suffix: "",
+                flag: "",
+                public: true,
+            },
+        ),
+        (
+            "100milionseek",
+            ProviderAdapter {
+                url: "https://100milionseek.top/v1/models",
+                kind: NoSignal,
+                free_suffix: "",
+                flag: "",
+                public: false,
+            },
+        ),
+    ]
+    .into()
+}
+
+/// Error text for a provider without an adapter; names every provider that
+/// has one so the operator can pick a valid name.
+pub fn unsupported_provider_error(provider: &str) -> String {
+    let supported: Vec<&str> = provider_table().keys().copied().collect();
+    format!(
+        "--scan-free has no adapter for provider {provider:?}; supported providers: {}",
+        supported.join(", ")
+    )
+}
+
+/// One catalog row after applying the provider's free signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogRow {
+    pub id: String,
+    pub verdict: CatalogVerdict,
+    /// Provider-stated free expiry (`expiration_date`, `retires_on`), if any.
+    pub free_until: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogVerdict {
+    Free,
+    Billed,
+    /// The signal is absent or the row does not carry it: never advertised.
+    Unknown,
+}
+
+fn truthy(value: Option<&Value>) -> Option<bool> {
+    match value {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn zero(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>() == Ok(0.0),
+        _ => false,
+    }
+}
+
+/// Model rows of any known envelope: `data` (OpenRouter, Kilo, Respan,
+/// OrcaRouter, Iteracompute), `models` (CanTrust, Apinex), or a bare list.
+/// `None` only when the body is not one of those shapes; an empty list is
+/// a known shape with no models.
+fn model_rows(body: &Value) -> Option<Vec<&Value>> {
+    match body {
+        Value::Array(rows) => Some(rows.iter().collect()),
+        Value::Object(_) => body
+            .get("data")
+            .or_else(|| body.get("models"))
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().collect()),
+        _ => None,
+    }
+}
+
+/// Rows that carry a string `id`; a row without one is skipped.
+fn catalog_rows(body: &Value) -> Option<Vec<&Value>> {
+    let rows = model_rows(body)?;
+    Some(
+        rows.into_iter()
+            .filter(|row| row.get("id").is_some_and(Value::is_string))
+            .collect(),
+    )
+}
+
+/// `free/<id>` ids whose non-free twin in the same catalog is tagged
+/// `decision`: chat completions rejects them, so they are not free chat.
+fn decision_twins(rows: &[&Value]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| {
+            row.get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|tags| tags.iter().any(|t| t == "decision"))
+        })
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) -> CatalogVerdict {
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+    match adapter.kind {
+        AdapterKind::IdSuffix => {
+            if id.ends_with(adapter.free_suffix) {
+                CatalogVerdict::Free
+            } else {
+                CatalogVerdict::Billed
+            }
+        }
+        AdapterKind::BoolFlag => match truthy(row.get(adapter.flag)) {
+            Some(true) => CatalogVerdict::Free,
+            Some(false) => CatalogVerdict::Billed,
+            None => CatalogVerdict::Unknown,
+        },
+        AdapterKind::FreeTierAllowance => match truthy(row.get("free_tier")) {
+            Some(true)
+                if truthy(row.get("free_allowance").and_then(|a| a.get("paused")))
+                    == Some(true) =>
+            {
+                CatalogVerdict::Billed
+            }
+            Some(true) => CatalogVerdict::Free,
+            Some(false) => CatalogVerdict::Billed,
+            None => CatalogVerdict::Unknown,
+        },
+        AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
+            Some(true) => CatalogVerdict::Free,
+            Some(false) => CatalogVerdict::Billed,
+            _ => CatalogVerdict::Unknown,
+        },
+        AdapterKind::CostZero => {
+            let pricing = row.get("pricing");
+            let input = pricing.and_then(|p| p.get("input_cost"));
+            let output = pricing.and_then(|p| p.get("output_cost"));
+            if input.is_some() && output.is_some() && zero(input) && zero(output) {
+                CatalogVerdict::Free
+            } else if input.is_some() && output.is_some() {
+                CatalogVerdict::Billed
+            } else {
+                CatalogVerdict::Unknown
+            }
+        }
+        AdapterKind::TierFree => match row.get("tier").and_then(Value::as_str) {
+            Some("free") => CatalogVerdict::Free,
+            Some(_) => CatalogVerdict::Billed,
+            None => CatalogVerdict::Unknown,
+        },
+        AdapterKind::AllowFreeZeroCost => {
+            let allow = truthy(row.get("allowFree"));
+            let input = row.get("dollarsPer1M");
+            let output = row.get("outputDollarsPer1M");
+            // The signal is incomplete: neither free nor billed.
+            if allow.is_none() || input.is_none() || output.is_none() {
+                return CatalogVerdict::Unknown;
+            }
+            if allow != Some(true) || !zero(input) || !zero(output) {
+                return CatalogVerdict::Billed;
+            }
+            let twin = id.strip_prefix("free/").unwrap_or(id);
+            if decisions.contains(&twin.to_string()) {
+                return CatalogVerdict::Billed;
+            }
+            CatalogVerdict::Free
+        }
+        AdapterKind::NoSignal => CatalogVerdict::Unknown,
+    }
+}
+
+/// Apply `adapter`'s free signal to a model catalog. `None` means the body
+/// is not a model catalog at all (the caller logs the shape); `Some` rows
+/// carry one entry per distinct string id.
+pub fn classify_catalog(body: &Value, adapter: &ProviderAdapter) -> Vec<CatalogRow> {
+    let Some(rows) = catalog_rows(body) else {
+        return Vec::new();
+    };
+    let decisions = decision_twins(&rows);
+    let mut out: Vec<CatalogRow> = Vec::new();
+    for row in rows {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+        if out.iter().any(|r| r.id == id) {
+            continue;
+        }
+        let free_until = ["expiration_date", "retires_on"]
+            .into_iter()
+            .filter_map(|field| row.get(field).and_then(Value::as_str))
+            .find(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(CatalogRow {
+            id: id.to_string(),
+            verdict: classify_row(row, adapter, &decisions),
+            free_until,
+        });
+    }
+    out
+}
+
+/// Whether `body` is a model catalog of a known envelope at all.
+pub fn is_catalog_shape(body: &Value) -> bool {
+    model_rows(body).is_some()
+}
+
+/// Host of a catalog URL without its query, so a key in the query string
+/// is never logged.
+fn url_host(url: &str) -> &str {
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+}
+
+/// Log line for a response whose shape the adapter does not know: names the
+/// provider, the host, and the top-level JSON keys — never the key or body.
+pub fn unknown_shape_note(provider: &str, url: &str, body: &Value) -> String {
+    let keys: Vec<&str> = match body {
+        Value::Object(map) => map.keys().map(String::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let kind = match body {
+        Value::Object(_) => "object",
+        Value::Array(_) => "array",
+        _ => "scalar",
+    };
+    format!(
+        "discovery: provider {provider} host {} returned an unknown shape ({kind}, keys [{}]); verdict unknown",
+        url_host(url),
+        keys.join(", ")
+    )
+}
+
 pub struct ScanRow {
     pub id: String,
     pub evidence: String,
@@ -469,7 +832,17 @@ async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
 /// One provider's discovery plan: where candidates come from and where
 /// probes go. New providers add a variant plus an adapter function.
 pub enum ScanPlan {
-    Experlabs { page: String, base: String },
+    Experlabs {
+        page: String,
+        base: String,
+    },
+    /// One metadata GET classified by the provider's own free signal.
+    /// No chat completion is ever sent on this path.
+    Catalog {
+        provider: &'static str,
+        adapter: ProviderAdapter,
+        url: String,
+    },
 }
 
 impl ScanPlan {
@@ -481,8 +854,95 @@ impl ScanPlan {
     ) -> Result<Vec<ScanRow>, String> {
         match self {
             Self::Experlabs { page, base } => scan_experlabs(client, page, base, key, known).await,
+            Self::Catalog {
+                provider,
+                adapter,
+                url,
+            } => scan_catalog(client, provider, adapter, url, key, known).await,
         }
     }
+}
+
+/// Read one provider's model catalog with its real key and decide each row
+/// from the provider's own free signal. A public endpoint is read without
+/// the key; a key-only endpoint refuses to run keyless rather than sending
+/// an anonymous request that would 401. A response of an unknown shape
+/// yields no rows and a log line that names the host and top-level keys.
+pub async fn scan_catalog(
+    client: &HttpClient,
+    provider: &'static str,
+    adapter: &ProviderAdapter,
+    url: &str,
+    key: Option<&str>,
+    known: &[String],
+) -> Result<Vec<ScanRow>, String> {
+    if key.is_none() && !adapter.public {
+        return Err(format!(
+            "--scan-free {provider} needs --scan-key-file: its catalog is not public"
+        ));
+    }
+    // The same https-or-loopback rule as the probe: the key rides the
+    // Authorization header and must never leave on a plaintext channel.
+    match url.parse::<Uri>() {
+        Ok(uri) if is_https_or_loopback_http(&uri) => {}
+        _ => {
+            return Err(format!(
+                "GET {provider} catalog: url must be https or loopback http: {url}"
+            ))
+        }
+    }
+    let fetch = async {
+        let builder = Request::get(url).header("user-agent", "llmux-free-scan");
+        let request = with_headers(builder, &HeaderMap::new(), key, Full::new(Bytes::new()))?;
+        let response = client.request(request).await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        let bytes = Limited::new(response.into_body(), MAX_PAGE_BODY)
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((status, bytes))
+    };
+    let (status, bytes) = tokio::time::timeout(PAGE_TIMEOUT, fetch)
+        .await
+        .map_err(|_| format!("GET {url}: timed out after {PAGE_TIMEOUT:?}"))??;
+    if !status.is_success() {
+        return Err(format!("GET {url}: {}", status.as_u16()));
+    }
+    let body = serde_json::from_slice::<Value>(&bytes).ok_or_else(|| {
+        format!(
+            "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
+            url_host(url),
+            status.as_u16()
+        )
+    })?;
+    if !is_catalog_shape(&body) {
+        // Nothing recognisable: say what came back without echoing it.
+        eprintln!("{}", unknown_shape_note(provider, url, &body));
+        return Ok(Vec::new());
+    }
+    let rows = classify_catalog(&body, adapter);
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let evidence = match &row.free_until {
+                Some(until) => format!("{provider} catalog {:?} free_until={until}", adapter.kind),
+                None => format!("{provider} catalog {:?}", adapter.kind),
+            };
+            ScanRow {
+                listed: known.iter().any(|k| k == &row.id),
+                id: row.id,
+                evidence,
+                verdict: Some(match row.verdict {
+                    CatalogVerdict::Free => ProbeVerdict::Free,
+                    CatalogVerdict::Billed => ProbeVerdict::Billed,
+                    CatalogVerdict::Unknown => {
+                        ProbeVerdict::Unknown("no free signal in catalog".to_string())
+                    }
+                }),
+            }
+        })
+        .collect())
 }
 
 /// Scan one provider for free-model candidates and verify each against

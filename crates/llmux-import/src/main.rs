@@ -205,7 +205,24 @@ fn scan_free_candidates(
                 .collect();
             (discovery::ScanPlan::Experlabs { page, base }, known)
         }
-        other => return Err(format!("--scan-free has no adapter for provider {other:?}")),
+        // Every other provider is read from its model catalog by the
+        // provider's own free signal; `--scan-page-url` overrides the
+        // catalog URL for tests and for a moved endpoint.
+        other => {
+            let (name, adapter) = discovery::provider_table()
+                .into_iter()
+                .find(|(name, _)| *name == other)
+                .ok_or_else(|| discovery::unsupported_provider_error(other))?;
+            let url = url_of(page_url, adapter.url)?;
+            (
+                discovery::ScanPlan::Catalog {
+                    provider: name,
+                    adapter,
+                    url,
+                },
+                Vec::new(),
+            )
+        }
     };
     let client = discovery::client()?;
     let runtime = tokio::runtime::Builder::new_current_thread()

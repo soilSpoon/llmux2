@@ -72,7 +72,10 @@ fn openrouter_free_ids_come_from_the_free_suffix_not_from_price() {
     // `openrouter/free` is priced 0 but is not a `:free` model.
     assert_eq!(
         id_list(&free_ids("openrouter")),
-        ["google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"]
+        [
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free"
+        ]
     );
 }
 
@@ -139,10 +142,27 @@ fn respan_free_requires_both_costs_zero() {
 }
 
 #[test]
-fn cantrust_tier_free_yields_text_free_ids_only() {
+fn cantrust_tier_free_yields_free_ids_and_marks_paid_billed() {
+    let rows = rows("cantrust");
+    let free: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.verdict == CatalogVerdict::Free)
+        .map(|row| row.id.as_str())
+        .collect();
+    // The provider's signal is `tier` alone; image models are free too.
+    // Whether a free id is a chat model is an adoption decision, not a
+    // free-signal one.
     assert_eq!(
-        id_list(&free_ids("cantrust")),
-        ["deepseek/deepseek-v4.1-flash", "tencent/hy3"]
+        free,
+        [
+            "deepseek/deepseek-v4.1-flash",
+            "tencent/hy3",
+            "bytedance-seed/seedream-5-0-flash"
+        ]
+    );
+    assert_eq!(
+        row(&rows, "anthropic/claude-haiku-4.5").verdict,
+        CatalogVerdict::Billed
     );
 }
 
@@ -167,7 +187,10 @@ fn apinex_free_excludes_subscription_only_and_non_chat_rows() {
     // `free/hy4-flash` is subscription-only (allowFree=false) and
     // `free/drex-v2.0` is a Decision model that chat completions reject.
     for not_free in ["free/hy4-flash", "free/drex-v2.0", "gemini-4-hydrogen"] {
-        assert!(!free.iter().any(|id| id == not_free), "{not_free} in {free:?}");
+        assert!(
+            !free.iter().any(|id| id == not_free),
+            "{not_free} in {free:?}"
+        );
     }
 }
 
@@ -215,33 +238,95 @@ fn no_signal_provider_is_unknown_even_when_the_body_says_free() {
 
 #[test]
 fn malformed_bodies_are_unknown_and_never_free() {
-    let bodies = [
+    // Not a model catalog: no rows at all.
+    for body in [
         json!({"data": "not-a-list"}),
-        json!({"models": [{"no_id": 1}]}),
-        json!({"data": [{"id": 7}]}),
+        json!({"models": {"id": "x"}}),
         json!({}),
-        json!([]),
-        json!({"data": [{"id": "a"}, {"id": "b", "free_tier": "true"}]}),
+        json!({"unexpected": {"secret": "x"}}),
+        json!("scalar"),
+        json!(null),
+    ] {
+        assert!(
+            !discovery::is_catalog_shape(&body),
+            "{body} must not read as a catalog"
+        );
+        for provider in PROVIDERS {
+            let rows = discovery::classify_catalog(&body, &adapter(provider));
+            assert!(rows.is_empty(), "{provider}: {body} gave {rows:?}");
+        }
+    }
+    // A known envelope whose signal is absent or of the wrong type is
+    // neither free nor billed, and a row without a string id is skipped.
+    // (An id without the free suffix is a genuine `billed` for a suffix
+    // adapter, so those adapters are not part of this table.)
+    let signalless = [
+        (["kilo", "iteracompute"], json!({"data": [{"id": "a"}]})),
+        (["kilo"], json!({"data": [{"id": "a", "isFree": "true"}]})),
+        (["cantrust"], json!({"data": [{"id": "a"}]})),
+        (["cantrust"], json!({"models": [{"id": "a", "tier": True}]})),
+        (
+            ["respan"],
+            json!({"data": [{"id": "a", "pricing": {"input_cost": 0}}]}),
+        ),
+        (
+            ["apinex"],
+            json!({"data": [{"id": "a", "allowFree": True}]}),
+        ),
+        (
+            ["runcrate"],
+            json!({"data": [{"id": "a", "free_tier": "true"}]}),
+        ),
+        (
+            ["kenari"],
+            json!({"data": [{"id": "a", "pricing": {"free": "yes"}}]}),
+        ),
+        (
+            ["100milionseek"],
+            json!({"data": [{"id": "a", "quota_multiplier": 1}]}),
+        ),
     ];
-    for provider in PROVIDERS {
-        let adapter = adapter(provider);
-        for body in &bodies {
-            let rows = discovery::classify_catalog(body, &adapter);
-            assert!(
-                rows.iter()
-                    .all(|row| row.verdict == CatalogVerdict::Unknown),
-                "{provider}: {body} must be unknown, got {rows:?}"
+    for (providers, body) in signalless {
+        for provider in providers {
+            let rows = discovery::classify_catalog(&body, &adapter(provider));
+            assert_eq!(rows.len(), 1, "{provider}: {body} gave {rows:?}");
+            assert_eq!(
+                rows[0].verdict,
+                CatalogVerdict::Unknown,
+                "{provider}: {body} must be unknown"
             );
+        }
+    }
+    // Rows without a string id never become candidates.
+    for provider in PROVIDERS {
+        let rows = discovery::classify_catalog(
+            &json!({"models": [{"no_id": 1}, {"id": 7}]}),
+            &adapter(provider),
+        );
+        assert!(rows.is_empty(), "{provider}: {rows:?}");
+    }
+}
+
+#[test]
+fn an_empty_catalog_is_a_known_shape_with_no_rows() {
+    for body in [json!([]), json!({"data": []}), json!({"models": []})] {
+        assert!(discovery::is_catalog_shape(&body), "{body}");
+        for provider in PROVIDERS {
+            assert!(discovery::classify_catalog(&body, &adapter(provider)).is_empty());
         }
     }
 }
 
 #[test]
 fn unknown_shape_log_line_names_provider_host_and_keys_but_not_the_body() {
-    let line = discovery::unknown_shape_note("kenari", "https://kenari.example/v1/models", &json!({
-        "unexpected": {"key": "value-that-must-not-appear"},
-        "second": 1
-    }));
+    let line = discovery::unknown_shape_note(
+        "kenari",
+        "https://kenari.example/v1/models",
+        &json!({
+            "unexpected": {"key": "value-that-must-not-appear"},
+            "second": 1
+        }),
+    );
     assert!(line.contains("kenari"));
     assert!(line.contains("kenari.example"));
     assert!(line.contains("unexpected"));
@@ -266,4 +351,199 @@ fn provider_error_lists_supported_providers() {
         assert!(error.contains(provider), "missing {provider} in: {error}");
     }
     assert!(error.contains("packetrouter"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_scan_reads_metadata_makes_no_chat_call_and_sends_no_key_to_public_hosts() {
+    use axum::{http::StatusCode, response::Json, routing::post, Router};
+    use llmux_testkit::TestServer;
+
+    let chats = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_chats = chats.clone();
+    let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth = auth_header.clone();
+    let router = Router::new()
+        .route(
+            "/api/v1/models",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let seen_auth = seen_auth.clone();
+                async move {
+                    *seen_auth.lock().unwrap() = headers
+                        .get("authorization")
+                        .map(|v| v.to_str().unwrap().to_string());
+                    Json(json!({"object": "list", "data": [
+                        {"id": "vendor/alpha:free", "pricing": {"prompt": "0"}},
+                        {"id": "vendor/beta", "pricing": {"prompt": "0.5"}}
+                    ]}))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/chat/completions",
+            post(move |body: Json<Value>| {
+                let seen_chats = seen_chats.clone();
+                async move {
+                    seen_chats
+                        .lock()
+                        .unwrap()
+                        .push(body["model"].as_str().unwrap().into());
+                    (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}})))
+                }
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("candidate vendor/alpha:free\tlisted=false\tverdict=free"));
+    assert!(stdout.contains("candidate vendor/beta\tlisted=false\tverdict=billed"));
+    assert!(
+        chats.lock().unwrap().is_empty(),
+        "a catalog scan must never call chat/completions, got {:?}",
+        chats.lock().unwrap()
+    );
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        None,
+        "a public catalog must not receive the key"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_scan_sends_the_key_only_to_key_only_catalogs() {
+    use axum::{http::HeaderMap, response::Json, Router};
+    use llmux_testkit::TestServer;
+
+    let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth = auth_header.clone();
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move |headers: HeaderMap| {
+            let seen_auth = seen_auth.clone();
+            async move {
+                *seen_auth.lock().unwrap() = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                Json(json!({"object": "list", "data": [{"id": "vendor/alpha:free"}]}))
+            }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+
+    // Keyless: refused before any request, instead of an anonymous 401.
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "numes"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("needs --scan-key-file"),
+        "expected a key requirement, got {stderr}"
+    );
+    assert!(auth_header.lock().unwrap().is_none(), "no keyless request");
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "numes"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        Some("Bearer synthetic-key")
+    );
+}
+
+#[test]
+fn scan_free_cli_without_an_adapter_fails_and_lists_supported_providers() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "packetrouter"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("packetrouter"), "{stderr}");
+    for provider in PROVIDERS {
+        assert!(stderr.contains(provider), "missing {provider} in: {stderr}");
+    }
+}
+
+#[test]
+fn catalog_scan_refuses_to_send_the_key_over_plaintext_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "numes"])
+        .arg("--scan-page-url")
+        .arg("http://203.0.113.10/api/v1/models")
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("https or loopback"),
+        "plaintext catalog with a key must be refused, got {stderr}"
+    );
+    assert!(!stderr.contains("synthetic-key"), "key leaked: {stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_scan_of_an_unknown_shape_logs_keys_not_the_body() {
+    use axum::response::Json;
+    use llmux_testkit::TestServer;
+
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async {
+            Json(json!({"unexpected": {"secret": "must-not-be-logged"}}))
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown shape"), "{stderr}");
+    assert!(stderr.contains("unexpected"), "{stderr}");
+    assert!(!stderr.contains("must-not-be-logged"), "{stderr}");
+    assert!(out.stdout.is_empty(), "unknown shape yields no candidates");
 }
