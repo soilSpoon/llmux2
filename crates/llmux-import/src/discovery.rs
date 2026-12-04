@@ -1203,7 +1203,7 @@ impl ScanPlan {
                 let answers = leg_state
                     .as_deref()
                     .and_then(|text| llmux_types::LegStateFile::parse(text).ok())
-                    .map(|file| balance_402_answers(&file, SystemTime::now()));
+                    .map(|(file, _)| balance_402_answers(&file, SystemTime::now()));
                 scan_catalog(
                     client,
                     provider,
