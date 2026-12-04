@@ -377,7 +377,7 @@ impl Ledger {
             // 1. Ended at or before the reset. 2. A 90% park of a window
             // that is over, even when its end is later. 3. Everything else
             // is kept.
-            let past_window = set_in.is_none_or(|start| *start <= window_started);
+            let past_window = set_in.is_none_or(|start| start <= window_started);
             if until <= line || (*stored == Some(ParkReason::Quota90) && past_window) {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
