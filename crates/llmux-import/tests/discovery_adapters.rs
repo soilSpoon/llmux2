@@ -547,3 +547,130 @@ async fn catalog_scan_of_an_unknown_shape_logs_keys_not_the_body() {
     assert!(!stderr.contains("must-not-be-logged"), "{stderr}");
     assert!(out.stdout.is_empty(), "unknown shape yields no candidates");
 }
+
+fn probe_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/discovery/probe/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_402_that_mentions_a_subscription_is_subscription_only() {
+    let reason = discovery::park_reason_for(
+        axum::http::StatusCode::PAYMENT_REQUIRED,
+        &probe_fixture("apinex-402-subscription"),
+    );
+    assert_eq!(reason, Some(discovery::ParkReason::SubscriptionOnly));
+}
+
+#[test]
+fn a_402_without_the_word_subscription_is_a_balance_402() {
+    let reason = discovery::park_reason_for(
+        axum::http::StatusCode::PAYMENT_REQUIRED,
+        &probe_fixture("apinex-402-balance"),
+    );
+    assert_eq!(reason, Some(discovery::ParkReason::Balance402));
+}
+
+#[test]
+fn the_subscription_match_ignores_case_and_no_other_status_parks_for_billing() {
+    for body in [
+        json!({"error": {"message": "available with a SUBSCRIPTION only"}}),
+        json!({"error": {"message": "Subscription required"}}),
+        json!({"message": "needs an active subscription"}),
+        json!({"error": {"type": "subscription_required"}}),
+    ] {
+        assert_eq!(
+            discovery::park_reason_for(
+                axum::http::StatusCode::PAYMENT_REQUIRED,
+                body.to_string().as_bytes()
+            ),
+            Some(discovery::ParkReason::SubscriptionOnly),
+            "{body}"
+        );
+    }
+    for status in [
+        axum::http::StatusCode::OK,
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        axum::http::StatusCode::FORBIDDEN,
+        axum::http::StatusCode::NOT_FOUND,
+    ] {
+        assert_eq!(
+            discovery::park_reason_for(status, probe_fixture("apinex-402-subscription").as_slice()),
+            None,
+            "{status} is not a billing park"
+        );
+    }
+}
+
+#[tokio::test]
+async fn probe_reports_the_park_reason_without_changing_the_billed_outcome() {
+    use axum::{http::StatusCode, response::Json, routing::post, Router};
+    use llmux_testkit::TestServer;
+
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: Json<Value>| async move {
+            match body["model"].as_str().unwrap() {
+                "sub-only" => (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(json!({"error": {"message": "This model is currently available only with a subscription", "type": "insufficient_quota"}})),
+                ),
+                _ => (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(json!({"error": {"message": "insufficient credits"}})),
+                ),
+            }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let client = discovery::client().unwrap();
+    let base = format!("{}/v1", server.url());
+
+    let subscription = discovery::probe_model_detailed(
+        &client,
+        &base,
+        Some("synthetic-key"),
+        "sub-only",
+        &http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(subscription.outcome, discovery::ProbeOutcome::Billed);
+    assert_eq!(
+        subscription.park_reason,
+        Some(discovery::ParkReason::SubscriptionOnly)
+    );
+
+    let balance = discovery::probe_model_detailed(
+        &client,
+        &base,
+        Some("synthetic-key"),
+        "other",
+        &http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(balance.outcome, discovery::ProbeOutcome::Billed);
+    assert_eq!(balance.park_reason, Some(discovery::ParkReason::Balance402));
+}
+
+#[test]
+fn a_free_id_the_operator_has_not_configured_is_an_adoption_candidate() {
+    use llmux_import::discovery::CatalogVerdict;
+
+    let adapter = adapter("apinex");
+    let configured = ["free/glm-5.3"].map(str::to_string);
+    let rows = discovery::classify_catalog(&catalog("apinex"), &adapter);
+    let rows = discovery::with_adoption_state(rows, &configured);
+    let candidate = rows.iter().find(|row| row.id == "free/gpt-6-luna").unwrap();
+    assert_eq!(candidate.verdict, CatalogVerdict::Free);
+    assert!(candidate.adoption_candidate, "unconfigured free id");
+    assert_eq!(candidate.evidence(), "adoption candidate");
+    let listed = rows.iter().find(|row| row.id == "free/glm-5.3").unwrap();
+    assert!(!listed.adoption_candidate, "configured free id");
+
+    // Only a free verdict can be a candidate.
+    let billed = rows.iter().find(|row| row.id == "free/hy4-flash").unwrap();
+    assert!(!billed.adoption_candidate && !billed.id.is_empty());
+}

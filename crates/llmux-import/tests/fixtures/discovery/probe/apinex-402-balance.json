@@ -1,0 +1,6 @@
+{
+ "error": {
+  "message": "Insufficient credits: top up to continue",
+  "type": "insufficient_credits"
+ }
+}
