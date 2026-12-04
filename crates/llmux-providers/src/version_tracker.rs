@@ -182,8 +182,9 @@ impl ClientVersionTracker for FileClientVersionTracker {
         let document: serde_json::Value =
             serde_json::from_slice(&body).map_err(|_| TrackerError::Unavailable)?;
         let value = Self::parse_feed(&document, &self.feed)?;
+        let observed: Arc<str> = Arc::from(value.as_str());
         let tracked = TrackedVersion {
-            value: value.clone(),
+            value,
             source: url,
             observed_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -196,9 +197,8 @@ impl ClientVersionTracker for FileClientVersionTracker {
         let persisted = tokio::task::spawn_blocking(move || Self::persist(&path, &tracked)).await;
         match persisted {
             Ok(Ok(())) => {
-                let value: Arc<str> = tracked.value.clone().into();
-                *self.current.write().unwrap() = Some(value.clone());
-                Ok(Some(value))
+                *self.current.write().unwrap() = Some(observed.clone());
+                Ok(Some(observed))
             }
             _ => Err(TrackerError::Unavailable),
         }
