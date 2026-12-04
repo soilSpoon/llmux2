@@ -4760,9 +4760,9 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
         // into the table, so the fixed windows are written directly.
         let fixed = token_cap.trim_matches(|ch| ch == '{' || ch == '}').trim();
         let shared = free_leg_config("{}").replace(
-            "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n",
+            "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
             &format!(
-                "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n\n[[shared_quotas]]\nname = \"pool\"\nfixed = {fixed}\n"
+                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[shared_quotas]]\nname = \"pool\"\nfixed = {fixed}\n"
             ),
         )
         .replace(
