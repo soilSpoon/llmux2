@@ -1540,9 +1540,9 @@ impl Executor {
         trace: &mut RouteTrace,
     ) {
         let body = match error {
-            UpstreamError::BadRequest { body, .. } | UpstreamError::ModelNotFound { body, .. } => {
-                body
-            }
+            UpstreamError::BadRequest { body, .. }
+            | UpstreamError::ModelNotFound { body, .. }
+            | UpstreamError::ProviderRejected { body, .. } => body,
             _ => return,
         };
         // The response header id stays authoritative: a provider can place a
@@ -1630,6 +1630,13 @@ impl Executor {
                                     &error,
                                     &request_log::auth_secrets(&sent_auth),
                                 ),
+                                upstream_request_id: trace
+                                    .upstream_request_id
+                                    .as_deref()
+                                    .map(Into::into),
+                                provider_error_code: binding
+                                    .adapter
+                                    .provider_error_code(dep, &error),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;

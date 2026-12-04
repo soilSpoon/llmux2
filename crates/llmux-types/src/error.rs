@@ -40,6 +40,14 @@ pub enum UpstreamError {
     BadRequest { status: StatusCode, body: Bytes },
     #[error("model not found at deployment")]
     ModelNotFound { status: StatusCode, body: Bytes },
+    /// The provider refused this leg's request as it stands (HTTP 422, or
+    /// a 404 that is not a model lookup): the credential is valid and the
+    /// buyer's request is well-formed, so the leg is skipped for this
+    /// request and the next candidate is tried. Unlike `ModelNotFound`
+    /// the leg is not recorded as incompatible with the model, and unlike
+    /// `BadRequest` the request does not end here.
+    #[error("request refused by the deployment")]
+    ProviderRejected { status: StatusCode, body: Bytes },
     #[error("context too long")]
     ContextLength,
     #[error("server error ({status})")]
@@ -80,7 +88,9 @@ impl UpstreamError {
             Self::NotProvisioned => ErrorKind::NotProvisioned,
             Self::ClientVersion => ErrorKind::ClientVersion,
             Self::Auth { .. } => ErrorKind::Auth,
-            Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,
+            Self::BadRequest { .. }
+            | Self::ModelNotFound { .. }
+            | Self::ProviderRejected { .. } => ErrorKind::BadRequest,
             Self::ContextLength => ErrorKind::ContextLength,
             Self::Server { .. } => ErrorKind::ServerError,
             Self::Timeout => ErrorKind::Timeout,

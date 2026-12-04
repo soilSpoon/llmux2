@@ -981,6 +981,11 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
         }
         Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
+        // The deployment refused the request as sent to it. The request
+        // is fine, so the leg is left for this request and the next
+        // candidate is tried; nothing is parked, since the refusal may be
+        // specific to this request's shape.
+        Err(GatewayError::Client(UpstreamError::ProviderRejected { .. })) => Outcome::Transient,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }
             | UpstreamError::Timeout
@@ -1023,6 +1028,13 @@ fn record_sent_attempt(
                     error,
                     &request_log::auth_secrets(attempt_secrets(attempt)),
                 ),
+                _ => None,
+            }),
+            upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
+            provider_error_code: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => {
+                    binding.adapter.provider_error_code(&attempt.dep, error)
+                }
                 _ => None,
             }),
         });

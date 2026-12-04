@@ -381,6 +381,15 @@ pub struct AttemptLeg {
     /// the message are masked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_summary: Option<UpstreamErrorSummary>,
+    /// Provider-side request id observed on this exact attempt. The top-level
+    /// record keeps the last attempt's id, so failover cannot use it to attribute
+    /// an earlier leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_request_id: Option<Box<str>>,
+    /// A fixed provider error code admitted by the endpoint-specific allowlist,
+    /// or `unknown`. Never an arbitrary upstream string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<&'static str>,
 }
 
 /// Bounded, key-free summary of one upstream error body for the request log.
@@ -404,6 +413,7 @@ impl UpstreamErrorSummary {
         let (status, body) = match error {
             UpstreamError::BadRequest { status, body }
             | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::ProviderRejected { status, body }
             | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
             UpstreamError::RateLimited { .. }
             | UpstreamError::QuotaExhausted { .. }
@@ -773,6 +783,7 @@ pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
         llmux_types::UpstreamError::ModelNotFound { .. } => Some("model_not_found"),
+        llmux_types::UpstreamError::ProviderRejected { .. } => Some("provider_rejected"),
         // The outcome kind is intentionally broad; the detail keeps the
         // client-version refusal distinguishable from a plan without API
         // access for nightly analysis.
@@ -899,6 +910,8 @@ mod tests {
             status: Some(401),
             error_detail: None,
             error_summary: Some(summary),
+            upstream_request_id: None,
+            provider_error_code: None,
         };
         let json = serde_json::to_value(&leg).unwrap();
         assert_eq!(json["error_summary"]["status"], 401);
@@ -996,6 +1009,8 @@ mod tests {
                         status: None,
                         error_detail: None,
                         error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                     AttemptLeg {
                         deployment: "dep".into(),
@@ -1005,6 +1020,8 @@ mod tests {
                         status: None,
                         error_detail: None,
                         error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                 ],
                 latency_ms: 42,
