@@ -1145,6 +1145,17 @@ fn classify_error_details(
             UpstreamError::NotProvisioned
         }
         429 => UpstreamError::RateLimited { retry_after: wait },
+        // DeepAI Code refuses an out-of-date client lane (426
+        // `lane_version_unsupported`). The key is valid and the lane header
+        // belongs to the deployment, so park the leg only; matching it on a
+        // 401/403 as well keeps a status change from disabling the key.
+        status
+            if status == StatusCode::UPGRADE_REQUIRED
+                || matches!(code, "lane_version_unsupported")
+                || matches!(kind, "lane_version_unsupported") =>
+        {
+            UpstreamError::NotProvisioned
+        }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the
@@ -2273,6 +2284,54 @@ mod tests {
                 now
             ),
             UpstreamError::Auth { refreshable: false }
+        ));
+    }
+
+    /// DeepAI Code started refusing old client lanes on 2026-12-03 with
+    /// 426 `lane_version_unsupported` ("This version of DeepAI Code is no
+    /// longer supported. Please update the app."). The production log showed
+    /// it as `auth:401` nine times in a row, every time for one free
+    /// `claude-haiku-5.5` request, because the refusal landed on the generic
+    /// client-error branch. It is not a key problem: the key is fine and the
+    /// lane header is a deployment header. Park the leg without disabling
+    /// the credential.
+    #[test]
+    fn deepai_code_lane_version_refusal_parks_the_leg_not_the_key() {
+        let now = SystemTime::UNIX_EPOCH;
+        let body = Bytes::from_static(
+            br#"{"error":{"code":"lane_version_unsupported","message":"This version of DeepAI Code is no longer supported. Please update the app."}}"#,
+        );
+        // The observed status is 426; the code is also matched on 403 so a
+        // status change cannot turn it back into a credential failure.
+        for status in [StatusCode::UPGRADE_REQUIRED, StatusCode::FORBIDDEN] {
+            assert!(
+                matches!(
+                    classify_error(status, &HeaderMap::new(), body.clone(), now),
+                    UpstreamError::NotProvisioned
+                ),
+                "{status}"
+            );
+        }
+        // A 426 without the code is still a client-version refusal.
+        assert!(matches!(
+            classify_error(
+                StatusCode::UPGRADE_REQUIRED,
+                &HeaderMap::new(),
+                Bytes::from_static(b"{\"error\":{\"message\":\"upgrade required\"}}"),
+                now
+            ),
+            UpstreamError::NotProvisioned
+        ));
+        // The 401 the production log showed is not this refusal: a bare 401
+        // stays a refreshable auth failure.
+        assert!(matches!(
+            classify_error(
+                StatusCode::UNAUTHORIZED,
+                &HeaderMap::new(),
+                Bytes::from_static(b"{\"error\":{\"code\":\"lane_version_unsupported\"}}"),
+                now
+            ),
+            UpstreamError::NotProvisioned
         ));
     }
 

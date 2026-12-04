@@ -4402,6 +4402,69 @@ async fn budget_park_covers_listed_deployments_and_lapses_at_reset() {
     assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
 }
 
+/// The closed-until-read park that an allowance guard installs before its
+/// first read, and after a failed one, has no expiry. A successful read is
+/// the only thing that replaces it: with an open leg, or with a park until
+/// the provider's reset. A park decided by another guard on the same legs
+/// is kept.
+#[tokio::test]
+async fn closed_until_read_park_is_replaced_only_by_a_successful_read() {
+    let (executor, _adapter, _, _server) = fixture(Vec::new(), false).await;
+    let now = SystemTime::now();
+    let reset = now + Duration::from_secs(3_600);
+    let closed = crate::budget_guard::closed_until_read();
+    let allowance = llmux_config::BudgetGuard {
+        usage_format: llmux_config::UsageFormat::MorphUltraAllowance,
+        ..budget_guard("second", &["dep0"])
+    };
+
+    // Startup: the allowance guard closes its legs before the first read.
+    assert_eq!(executor.park_budget_guard(&allowance, closed), 2);
+    assert_eq!(
+        executor.budget_parked_until(
+            "dep0",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ),
+        Some(closed),
+        "the closed park does not lapse with time"
+    );
+
+    // A read at or below the reserve replaces it with a park to the reset,
+    // which then lapses on its own.
+    assert_eq!(executor.release_budget_guard(&allowance, reset), 2);
+    assert_eq!(
+        executor.budget_parked_until("dep2", reset - Duration::from_secs(1)),
+        Some(reset)
+    );
+    assert_eq!(executor.budget_parked_until("dep2", reset), None);
+
+    // A failed read closes the legs again ...
+    executor.park_budget_guard(&allowance, closed);
+    assert!(executor
+        .budget_parked_until(
+            "dep2",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        )
+        .is_some());
+    // ... and only a successful read opens them.
+    assert_eq!(
+        executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH),
+        2
+    );
+    assert_eq!(executor.budget_parked_until("dep2", now), None);
+    assert_eq!(executor.budget_parked_until("dep0", now), None);
+
+    // A park until a real instant, decided by another guard on the same
+    // legs, outlives a read that would open them sooner.
+    let later = SystemTime::now() + Duration::from_secs(600);
+    executor.park_budget_guard(&budget_guard("other", &["dep0"]), later);
+    assert_eq!(
+        executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH),
+        0
+    );
+    assert_eq!(executor.budget_parked_until("dep0", now), Some(later));
+}
+
 #[tokio::test]
 async fn budget_park_landing_during_spool_read_is_honored_before_send() {
     let dir = tempfile::tempdir().unwrap();

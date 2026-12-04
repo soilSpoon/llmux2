@@ -814,8 +814,9 @@ impl Executor {
 
     /// Park every deployment on the guard's credential plus its listed extra
     /// deployments until `until`. Returns how many deployments the call
-    /// covers. A later reset never shortens an existing park; a park lapses on
-    /// its own once `until` passes, so recovery needs no further call.
+    /// covers. A later reset never shortens an existing park; a park until a
+    /// real instant lapses on its own once `until` passes, while the
+    /// closed-until-read park leaves only through `release_budget_guard`.
     pub fn park_budget_guard(&self, guard: &BudgetGuard, until: SystemTime) -> usize {
         let until = epoch_nanos(until);
         let mut parked = 0;
@@ -828,6 +829,33 @@ impl Executor {
             }
         }
         parked
+    }
+
+    /// Replace the closed-until-read park on the guard's deployments with
+    /// `until` (zero opens them), once a read succeeded. Only the park a
+    /// failed or missing read installed is replaced; a park until a real
+    /// instant, decided by this or another guard on the same deployments,
+    /// stays unless it ends no later than `until`. Returns how many
+    /// deployments changed.
+    pub fn release_budget_guard(&self, guard: &BudgetGuard, until: SystemTime) -> usize {
+        let until = epoch_nanos(until);
+        let closed = epoch_nanos(crate::budget_guard::closed_until_read());
+        let mut released = 0;
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if dep.credential == guard.credential || guard.deployments.contains(&dep.id) {
+                let current = binding.budget_parked_until.load(Ordering::Relaxed);
+                let replaceable = current == closed || (current > 0 && current <= until);
+                if replaceable
+                    && binding
+                        .budget_parked_until
+                        .compare_exchange(current, until, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    released += 1;
+                }
+            }
+        }
+        released
     }
 
     /// When the deployment's budget park ends, if one is active at `now`.

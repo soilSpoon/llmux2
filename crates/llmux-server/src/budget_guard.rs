@@ -1,18 +1,29 @@
 //! Polls each `[[budget_guards]]` account usage endpoint and parks the
-//! guarded legs once internal spend reaches the daily budget.
+//! guarded legs once the guarded budget is reached.
 //!
-//! Failure policy is fail-open: when usage cannot be read or priced, no new
-//! park is created. A park already decided for the current UTC day is kept and
-//! re-applied every tick (so it survives `/admin/reload`), and lapses by itself
-//! at the next 00:00 UTC. The provider's own exhaustion response still parks
-//! the credential reactively (`ultra_daily_budget_exceeded`).
+//! The two usage formats fail in opposite directions:
+//!
+//! - Token-priced guards (`morph` and the default) fail open: when usage
+//!   cannot be read or priced, no new park is created. A park already decided
+//!   for the current UTC day is kept and re-applied every tick (so it
+//!   survives `/admin/reload`), and lapses by itself at the next 00:00 UTC.
+//! - Allowance guards (`morph_ultra_allowance`) fail closed: their legs are
+//!   parked from the moment routing state is published, a failed or missing
+//!   read keeps them parked without expiry (not even midnight releases
+//!   them), and only a successful read opens them or parks them until the
+//!   provider's reset.
+//!
+//! The provider's own exhaustion response still parks the credential
+//! reactively (`ultra_daily_budget_exceeded`).
 
 use crate::AppState;
 use axum::body::Bytes;
 use http::{header, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
-use llmux_config::BudgetGuard;
-use llmux_core::budget_guard::{evaluate, utc_date, DailyUsage, ModelUsage, Verdict};
+use llmux_config::{BudgetGuard, UsageFormat};
+use llmux_core::budget_guard::{
+    closed_until_read, evaluate, parks_until, utc_date, Allowance, DailyUsage, ModelUsage, Verdict,
+};
 use llmux_types::{AuthMaterial, HttpClient};
 use serde::Deserialize;
 use std::{
@@ -61,6 +72,21 @@ pub(crate) struct Parks {
     until: Mutex<HashMap<Arc<str>, (String, SystemTime)>>,
 }
 
+/// Close the legs of every allowance guard before routing state is
+/// published, so no free Morph leg serves between startup (or a reload)
+/// and the first usage read. The first tick replaces this with what the
+/// source says: a park at the reset, or a lift.
+pub(crate) fn close_allowance_guards(
+    config: &llmux_config::RuntimeConfig,
+    executor: &llmux_core::Executor,
+) {
+    for guard in config.budget_guards.iter() {
+        if let Some(end) = llmux_core::budget_guard::initial_allowance_park(guard) {
+            executor.park_budget_guard(guard, end);
+        }
+    }
+}
+
 /// The account a guard measures: its credential and usage endpoint.
 fn account(guard: &BudgetGuard) -> String {
     format!("{}\n{}", guard.credential, guard.usage_url)
@@ -73,6 +99,8 @@ pub(crate) struct TickReport {
     pub verdict: Verdict,
     /// End of the park applied this tick, if any (fresh or remembered).
     pub parked_until: Option<SystemTime>,
+    /// Deployments this tick left parked. A read that opens the legs
+    /// reports zero here and `parked_until: None`.
     pub parked_deployments: usize,
 }
 
@@ -85,13 +113,17 @@ pub(crate) async fn tick(
     let active = state.active.load_full();
     let mut reports = Vec::with_capacity(active.config.budget_guards.len());
     for guard in active.config.budget_guards.iter() {
-        let now = clock.now();
-        let date = utc_date(now);
+        let requested_at = clock.now();
+        let date = utc_date(requested_at);
         let auth = active
             .guard_auth
             .get(&guard.credential)
             .and_then(|source| source.current().ok());
         let usage = source.fetch(guard, auth, &date).await;
+        // Judge the row against the clock after the fetch, not before it:
+        // a fetch that straddles the reset must not accept yesterday's row
+        // as fresh.
+        let now = clock.now();
         let verdict = evaluate(guard, now, usage.as_ref().map_err(String::as_str));
         let parked_until = {
             let mut until = parks.until.lock().expect("budget parks");
@@ -102,17 +134,57 @@ pub(crate) async fn tick(
             {
                 until.remove(&guard.id);
             }
-            if let Verdict::Park { until: end, .. } = verdict {
-                let entry = until
-                    .entry(guard.id.clone())
-                    .or_insert_with(|| (account, end));
-                entry.1 = entry.1.max(end);
+            match &verdict {
+                // A successful read decides this day's park. It replaces
+                // what an earlier read remembered, including the closed
+                // state a failed read left.
+                Verdict::AllowancePark { until: reset, .. } => {
+                    until.insert(guard.id.clone(), (account, *reset));
+                }
+                // A failed or missing read closes the legs. The closed
+                // state is later than any reset, so it covers a park an
+                // earlier read decided.
+                Verdict::AllowanceUnknown(_) => {
+                    until.insert(guard.id.clone(), (account, closed_until_read()));
+                }
+                // A fresh allowance read above the reserve supersedes an
+                // earlier fail-closed park (the plan came back, or the day
+                // rolled over).
+                Verdict::AllowanceWithin { .. } => {
+                    until.remove(&guard.id);
+                }
+                _ => {
+                    if let Some(end) = parks_until(&verdict) {
+                        let entry = until
+                            .entry(guard.id.clone())
+                            .or_insert_with(|| (account, end));
+                        entry.1 = entry.1.max(end);
+                    }
+                }
             }
             until.retain(|_, (_, end)| *end > now);
             until.get(&guard.id).map(|(_, end)| *end)
         };
-        let parked_deployments =
-            parked_until.map_or(0, |end| active.executor.park_budget_guard(guard, end));
+        // A failed or missing read keeps the legs closed until a read
+        // succeeds. A successful read replaces that closed state with what
+        // it says: open (above the reserve) or parked until the reset.
+        let parked_deployments = match &verdict {
+            Verdict::AllowanceWithin { .. } => {
+                active
+                    .executor
+                    .release_budget_guard(guard, SystemTime::UNIX_EPOCH);
+                0
+            }
+            // A park until the reset replaces the closed state on every
+            // guarded deployment. `park_budget_guard` alone would keep the
+            // closed state, which is later than any reset.
+            Verdict::AllowancePark { until, .. } => {
+                let parked = active.executor.park_budget_guard(guard, *until);
+                active.executor.release_budget_guard(guard, *until);
+                parked
+            }
+            _ => parked_until.map_or(0, |end| active.executor.park_budget_guard(guard, end)),
+        };
         reports.push(TickReport {
             guard: guard.id.clone(),
             verdict,
@@ -127,6 +199,16 @@ fn describe(report: &TickReport) -> String {
     let state = match &report.verdict {
         Verdict::Within { internal_usd } => format!("within internal_usd={internal_usd:.2}"),
         Verdict::Park { internal_usd, .. } => format!("park internal_usd={internal_usd:.2}"),
+        Verdict::AllowanceWithin { remaining_usd } => {
+            format!("allowance within remaining_usd={remaining_usd:.2}")
+        }
+        Verdict::AllowancePark { remaining_usd, .. } => {
+            format!("allowance park remaining_usd={remaining_usd:.2}")
+        }
+        Verdict::AllowanceUnknown(missing) => format!(
+            "allowance unknown reason={} (fail-closed)",
+            missing.log_key()
+        ),
         Verdict::Unknown(unknown) => format!("unknown reason={} (fail-open)", unknown.log_key()),
     };
     let parked = report.parked_until.map_or(String::new(), |until| {
@@ -196,9 +278,13 @@ impl HttpUsageSource {
         auth: Option<AuthMaterial>,
         date: &str,
     ) -> Result<DailyUsage, String> {
-        let uri: Uri = format!("{}?start={date}&end={date}", guard.usage_url)
-            .parse()
-            .map_err(|_| "invalid usage url".to_owned())?;
+        let uri: Uri = if guard.usage_format == UsageFormat::MorphUltraAllowance {
+            guard.usage_url.clone()
+        } else {
+            format!("{}?start={date}&end={date}", guard.usage_url)
+                .parse()
+                .map_err(|_| "invalid usage url".to_owned())?
+        };
         let mut request = Request::get(uri)
             .header(header::USER_AGENT, llmux_types::USER_AGENT)
             .header(header::ACCEPT, "application/json");
@@ -235,7 +321,10 @@ impl HttpUsageSource {
         .map_err(|_| "timeout".to_owned())?
         .map_err(|_| "body unreadable or too large".to_owned())?
         .to_bytes();
-        parse_morph_usage(&body, date)
+        match guard.usage_format {
+            UsageFormat::MorphUltraAllowance => parse_morph_allowance(&body, date),
+            UsageFormat::Morph => parse_morph_usage(&body, date),
+        }
     }
 }
 
@@ -307,6 +396,141 @@ fn parse_morph_usage(body: &[u8], date: &str) -> Result<DailyUsage, String> {
                 output_tokens: row.output_tokens,
             })
             .collect(),
+        allowance: None,
+    })
+}
+
+/// The Morph account usage body's plan allowance for today. The endpoint
+/// is the same as the per-model one; the allowance guard reads only
+/// `ultraDailyAllowance`, which is `null` when the key is not on the plan.
+/// `limit` and `spent` arrive as decimal strings ("70.00", "2.13"); they
+/// are parsed as integer milli-dollars so the reserve comparison never
+/// depends on float parsing. A body whose allowance is missing or `null`
+/// still parses (with `allowance: None`), so `evaluate` fails closed on it
+/// instead of the guard reporting a fetch error.
+#[derive(Deserialize)]
+struct MorphAllowance {
+    #[serde(default, rename = "ultraDailyAllowance")]
+    ultra_daily_allowance: Option<MorphAllowanceRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MorphAllowanceRow {
+    #[serde(default)]
+    date: Option<String>,
+    limit: MorphUsd,
+    spent: MorphUsd,
+    /// ISO-8601 instant, for example "2026-11-30T00:00:00.000Z".
+    resets_at: String,
+}
+
+/// A decimal USD amount as the provider prints it, kept as milli-dollars.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct MorphUsd(u64);
+
+impl TryFrom<String> for MorphUsd {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let millis = parse_usd_millis(&value)?;
+        Ok(Self(millis))
+    }
+}
+
+/// `"70.00"` → `70_000`. Rejects signs, exponents and more than three
+/// decimal places, so the provider cannot widen the unit by formatting.
+fn parse_usd_millis(value: &str) -> Result<u64, String> {
+    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || (value.ends_with('.') && frac.is_empty())
+        || frac.len() > 3
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !frac.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!("invalid usd amount {value:?}"));
+    }
+    let frac = format!("{frac:0<3}");
+    let millis = format!("{whole}{frac}");
+    millis
+        .parse()
+        .map_err(|_| format!("usd amount out of range: {value:?}"))
+}
+
+/// `2026-11-30T00:00:00.000Z` → unix seconds. Only the exact UTC `Z` form
+/// the provider sends is accepted; an offset form is an error, because a
+/// wrong offset would park the legs for the wrong length of time.
+fn parse_reset_instant(value: &str) -> Result<u64, String> {
+    let bytes = value.as_bytes();
+    let ok = bytes.len() == 24
+        && bytes.ends_with(b"Z")
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'.';
+    if !ok {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    let digits: Vec<u8> = (0..24)
+        .filter(|i| !matches!(i, 4 | 7 | 10 | 13 | 16 | 19 | 23))
+        .map(|i| bytes[i])
+        .collect();
+    if !digits.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    let number = |from: usize, to: usize| -> i64 {
+        value[from..to]
+            .bytes()
+            .fold(0i64, |acc, digit| acc * 10 + i64::from(digit - b'0'))
+    };
+    let year = number(0, 4);
+    let month = number(5, 7);
+    let day = number(8, 10);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    // Days since 1970-01-01 by civil-from-days (Howard Hinnant's algorithm,
+    // reversed), valid for every year after 1970.
+    let hour = number(11, 13);
+    let minute = number(14, 16);
+    let second = number(17, 19);
+    if hour > 23 || minute > 59 || second > 59 || year < 1970 {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    let secs = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(secs).map_err(|_| format!("invalid reset instant {value:?}"))
+}
+
+fn parse_morph_allowance(body: &[u8], date: &str) -> Result<DailyUsage, String> {
+    let usage: MorphAllowance =
+        serde_json::from_slice(body).map_err(|_| "invalid usage body".to_owned())?;
+    // The row's own `date` is the day the allowance describes; a body with
+    // no row date is read as the day that was asked for.
+    let Some(row) = usage.ultra_daily_allowance else {
+        return Ok(DailyUsage {
+            date: date.to_owned(),
+            models: Vec::new(),
+            allowance: None,
+        });
+    };
+    let allowance = Allowance {
+        limit_usd_millis: row.limit.0,
+        spent_usd_millis: row.spent.0,
+        resets_at_unix: parse_reset_instant(&row.resets_at)?,
+    };
+    Ok(DailyUsage {
+        date: row.date.unwrap_or_else(|| date.to_owned()),
+        models: Vec::new(),
+        allowance: Some(allowance),
     })
 }
 
@@ -398,7 +622,430 @@ mod tests {
                     output_tokens,
                 },
             ],
+            allowance: None,
         }
+    }
+
+    /// The 2026-12-04 Morph Ultra dashboard, as the account usage endpoint
+    /// reports it: "Used today $2.13 of $70.00", resetting at 00:00 UTC.
+    const ULTRA_BODY: &str = r#"{"ultraDailyAllowance":{"date":"2026-11-29","limit":"70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#;
+
+    fn ultra(date: &str, spent_millis: u64) -> DailyUsage {
+        ultra_resetting_at(date, spent_millis, RESET)
+    }
+
+    fn ultra_resetting_at(date: &str, spent_millis: u64, resets_at_unix: u64) -> DailyUsage {
+        DailyUsage {
+            date: date.into(),
+            models: Vec::new(),
+            allowance: Some(Allowance {
+                limit_usd_millis: 70_000,
+                spent_usd_millis: spent_millis,
+                resets_at_unix,
+            }),
+        }
+    }
+
+    /// `config_for` with the guard reading the plan allowance and no prices.
+    fn ultra_config() -> String {
+        ultra_config_with_usage_url("https://usage.example/api/v1/account/usage")
+    }
+
+    fn ultra_config_with_usage_url(usage_url: &str) -> String {
+        let config = config_for(usage_url, Some(("morph", r#"["morph-kimi"]"#)));
+        config
+            .replace(
+                "internal_budget_usd = 10.0",
+                "usage_format = \"morph_ultra_allowance\"\ninternal_budget_usd = 10.0",
+            )
+            .replace(
+                "external_models = [\"DeepSeek V4.1 Flash\"]\n",
+                "",
+            )
+            .replace(
+                "[budget_guards.prices]\n\"Kimi K3.1 Pro\" = { input = 2.5, cached_input = 0.29, output = 14.0 }\n",
+                "",
+            )
+    }
+
+    #[test]
+    fn allowance_body_parses_to_millis_and_reset_instant() {
+        let parsed = parse_morph_allowance(ULTRA_BODY.as_bytes(), "2026-11-29").unwrap();
+        assert_eq!(parsed, ultra("2026-11-29", 2_130));
+        // A body for another day keeps that day, so `evaluate` sees it as stale.
+        let other_day = ULTRA_BODY.replace("2026-11-29", "2026-11-28");
+        assert_eq!(
+            parse_morph_allowance(other_day.as_bytes(), "2026-11-29").unwrap(),
+            ultra("2026-11-28", 2_130)
+        );
+        // `null`: the key is not on the plan. It parses, and fails closed.
+        assert_eq!(
+            parse_morph_allowance(br#"{"ultraDailyAllowance":null}"#, "2026-11-29").unwrap(),
+            DailyUsage {
+                date: "2026-11-29".into(),
+                ..DailyUsage::default()
+            }
+        );
+        assert_eq!(
+            parse_morph_allowance(b"{}", "2026-11-29")
+                .unwrap()
+                .allowance,
+            None
+        );
+        for (body, reason) in [
+            // A row without `resetsAt` never deserialises: the park could not
+            // be timed, so the body is refused as a whole.
+            (
+                r#"{"ultraDailyAllowance":{"limit":"70.00","spent":"2.13"}}"#,
+                "usage body",
+            ),
+            // A JSON number is not the provider's decimal-string form.
+            (
+                r#"{"ultraDailyAllowance":{"limit":70.00,"spent":2.13,"resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            // Signs, exponents and a fourth decimal are refused by the
+            // milli-dollar parser; serde folds its error into the body error.
+            (
+                r#"{"ultraDailyAllowance":{"limit":"-70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            (
+                r#"{"ultraDailyAllowance":{"limit":"7e1","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            (
+                r#"{"ultraDailyAllowance":{"limit":"70.0001","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            (
+                r#"{"ultraDailyAllowance":{"limit":"70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00+00:00"}}"#,
+                "reset",
+            ),
+        ] {
+            let err = parse_morph_allowance(body.as_bytes(), "2026-11-29")
+                .expect_err("malformed allowance must be a fetch error");
+            assert!(err.contains(reason), "{body}: {err}");
+        }
+        for bad in ["-70.00", "7e1", "70.0001", "", ".5", "70.", "７0.00"] {
+            assert!(parse_usd_millis(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_usd_millis("70").unwrap(), 70_000);
+        assert_eq!(parse_usd_millis("70.5").unwrap(), 70_500);
+        assert_eq!(parse_usd_millis("0.070").unwrap(), 70);
+        assert_eq!(parse_reset_instant("1970-01-01T00:00:00.000Z").unwrap(), 0);
+        assert_eq!(
+            parse_reset_instant("2026-11-30T00:00:00.000Z").unwrap(),
+            RESET
+        );
+        // 2026-12-31T23:59:59Z and 2027-01-01T00:00:00Z are one second apart.
+        assert_eq!(
+            parse_reset_instant("2027-01-01T00:00:00.000Z").unwrap()
+                - parse_reset_instant("2026-12-31T23:59:59.000Z").unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn allowance_guard_parks_at_the_reserve_and_fails_closed_on_null() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        // $2.13 spent → $67.87 left: serve. $61 spent → $9 left: park until
+        // the provider's reset. `null`: park (fail-closed). A fresh read
+        // after the reset lifts the park.
+        let source = Scripted::new(vec![
+            Ok(ultra("2026-11-29", 2_130)),
+            Ok(ultra("2026-11-29", 61_000)),
+            Ok(DailyUsage {
+                date: "2026-11-29".into(),
+                ..DailyUsage::default()
+            }),
+            // The fresh row after the reset names the following midnight.
+            Ok(ultra_resetting_at("2026-11-30", 0, RESET + 86_400)),
+        ]);
+
+        let within = tick(&state, &parks, &clock, &source).await;
+        assert!(
+            matches!(within[0].verdict, Verdict::AllowanceWithin { remaining_usd } if (remaining_usd - 67.87).abs() < 1e-9)
+        );
+        assert_eq!(within[0].parked_until, None);
+        assert!(!parked(&state, "morph-kimi", NOON));
+
+        clock.set(NOON + 600);
+        let low = tick(&state, &parks, &clock, &source).await;
+        let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
+        assert_eq!(low[0].parked_until, Some(reset));
+        assert_eq!(low[0].parked_deployments, 1);
+        assert!(parked(&state, "morph-kimi", NOON + 600));
+        assert!(!parked(&state, "relay-other", NOON + 600));
+
+        // The next read is `null`: the allowance is unknown again, so the
+        // legs stay closed until a read succeeds, not only until the reset.
+        clock.set(NOON + 1_200);
+        let null = tick(&state, &parks, &clock, &source).await;
+        assert_eq!(
+            null[0].parked_until,
+            Some(llmux_core::budget_guard::closed_until_read())
+        );
+        assert!(parked(&state, "morph-kimi", NOON + 1_200));
+        assert!(describe(&null[0]).contains("fail-closed"));
+
+        // After the reset a fresh allowance lifts the park.
+        clock.set(RESET + 60);
+        let fresh = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(fresh[0].verdict, Verdict::AllowanceWithin { .. }));
+        assert_eq!(fresh[0].parked_until, None);
+        assert!(!parked(&state, "morph-kimi", RESET + 60));
+        assert!(!parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(30)
+        ));
+    }
+
+    /// A failed read parks without expiry: the park is still in force after
+    /// midnight, and after any number of later failed reads. Only a
+    /// successful read lifts it.
+    #[tokio::test]
+    async fn unknown_allowance_stays_parked_across_midnight_until_a_read_succeeds() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        let clock = FixedClock::at(RESET - 300);
+        let null = || {
+            Ok(DailyUsage {
+                date: "2026-11-29".into(),
+                ..DailyUsage::default()
+            })
+        };
+        let source = Scripted::new(vec![
+            Err("timeout".into()),
+            null(),
+            Err("timeout".into()),
+            // The fresh row after the reset names the following midnight;
+            // a row whose reset already passed is stale and stays closed.
+            Ok(ultra_resetting_at("2026-11-30", 2_130, RESET + 86_400)),
+        ]);
+
+        let first = tick(&state, &parks, &clock, &source).await;
+        let closed = llmux_core::budget_guard::closed_until_read();
+        assert_eq!(
+            first[0].parked_until,
+            Some(closed),
+            "a failed read parks until a read succeeds, not until midnight"
+        );
+
+        // Midnight passes; the next read is `null`. The legs stay parked.
+        clock.set(RESET + 60);
+        let after_midnight = tick(&state, &parks, &clock, &source).await;
+        assert!(parked(&state, "morph-kimi", RESET + 60));
+        assert!(parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ));
+        assert_eq!(after_midnight[0].parked_until, first[0].parked_until);
+
+        // Still failing half an hour later: still parked.
+        clock.set(RESET + 1_800);
+        tick(&state, &parks, &clock, &source).await;
+        assert!(parked(&state, "morph-kimi", RESET + 1_800));
+
+        // A successful read lifts the park at once.
+        clock.set(RESET + 2_400);
+        let recovered = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(
+            recovered[0].verdict,
+            Verdict::AllowanceWithin { .. }
+        ));
+        assert_eq!(recovered[0].parked_until, None);
+        assert!(!parked(&state, "morph-kimi", RESET + 2_400));
+    }
+
+    /// A successful read above the reserve opens legs an earlier failed
+    /// read closed, on the same day: the executor's park is released, not
+    /// only the poller's memory of it.
+    #[tokio::test]
+    async fn recovered_allowance_read_releases_the_executor_park() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        let source = Scripted::new(vec![
+            Err("status 503".into()),
+            Ok(ultra("2026-11-29", 2_130)),
+            Err("status 503".into()),
+        ]);
+
+        tick(&state, &parks, &clock, &source).await;
+        assert!(
+            parked(&state, "morph-kimi", NOON),
+            "a failed read closes the legs"
+        );
+
+        // The source recovers within the day: the legs open now.
+        clock.set(NOON + 600);
+        let recovered = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(
+            recovered[0].verdict,
+            Verdict::AllowanceWithin { .. }
+        ));
+        assert_eq!(recovered[0].parked_deployments, 0);
+        assert!(!parked(&state, "morph-kimi", NOON + 600));
+        assert!(!parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(30)
+        ));
+
+        // The source fails again: the legs close again, until the next read.
+        clock.set(NOON + 1_200);
+        tick(&state, &parks, &clock, &source).await;
+        assert!(parked(&state, "morph-kimi", NOON + 1_200));
+    }
+
+    /// A fetch that starts before the reset and completes after it must not
+    /// accept yesterday's row: judged against the clock after the fetch,
+    /// the row is stale, so the legs stay closed until a current read.
+    #[tokio::test]
+    async fn allowance_row_is_judged_against_the_clock_after_the_fetch() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        // The request is dated before midnight; the answer arrives after.
+        struct StraddlingClock;
+        impl Clock for StraddlingClock {
+            fn now(&self) -> SystemTime {
+                static CALLS: AtomicUsize = AtomicUsize::new(0);
+                let first = CALLS.fetch_add(1, Ordering::Relaxed) == 0;
+                let secs = if first { RESET - 1 } else { RESET + 1 };
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+            }
+        }
+        let source = Scripted::new(vec![Ok(ultra("2026-11-29", 2_130))]);
+
+        let report = tick(&state, &parks, &StraddlingClock, &source).await;
+        assert!(
+            matches!(
+                report[0].verdict,
+                Verdict::AllowanceUnknown(llmux_core::budget_guard::NoAllowance::Missing)
+            ),
+            "yesterday's row belongs to another day once the fetch crossed the reset"
+        );
+        assert_eq!(
+            report[0].parked_until,
+            Some(closed_until_read()),
+            "the legs stay closed"
+        );
+        assert!(parked(&state, "morph-kimi", RESET + 1));
+    }
+
+    /// A successful read at or below the reserve replaces the closed state
+    /// with a park until the provider's reset, which then lapses on its own.
+    #[tokio::test]
+    async fn reserve_read_replaces_the_closed_state_with_a_park_to_the_reset() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        let source = Scripted::new(vec![Err("timeout".into()), Ok(ultra("2026-11-29", 61_000))]);
+
+        tick(&state, &parks, &clock, &source).await;
+        assert!(parked_at(
+            &state,
+            "morph-kimi",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ));
+
+        let low = tick(&state, &parks, &clock, &source).await;
+        let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
+        assert_eq!(low[0].parked_until, Some(reset));
+        assert!(parked(&state, "morph-kimi", RESET - 1));
+        assert!(
+            !parked(&state, "morph-kimi", RESET),
+            "the reset park lapses on its own"
+        );
+    }
+
+    /// Publishing routing state closes the allowance guards at once: a leg
+    /// on the plan's credential is parked before any usage read ran, at
+    /// startup and after `/admin/reload`. A token-priced guard is unchanged.
+    #[tokio::test]
+    async fn allowance_legs_are_closed_before_the_first_read() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let now = SystemTime::now();
+        assert!(
+            parked_at(&state, "morph-kimi", now),
+            "closed before the first read"
+        );
+        assert!(
+            parked_at(&state, "morph-kimi", now + Duration::from_secs(86_400 * 30)),
+            "the pre-read park does not lapse on its own"
+        );
+        assert!(!parked_at(&state, "relay-other", now));
+
+        // `/admin/reload` publishes a new executor: it is closed the same
+        // way, before the poller's first read on it.
+        let reloaded = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        state.active.store(reloaded.active.load_full());
+        assert!(parked_at(&state, "morph-kimi", SystemTime::now()));
+
+        // The older, fail-open guard format keeps its start-open behaviour.
+        let fail_open = app_with_state(
+            RuntimeConfig::parse(&config("https://usage.example/api/v1/account/usage")).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        assert!(!parked_at(&fail_open, "morph-kimi", SystemTime::now()));
     }
 
     fn config(usage_url: &str) -> String {
@@ -493,11 +1140,15 @@ priority = 2
     }
 
     fn parked(state: &AppState, dep: &str, at: u64) -> bool {
+        parked_at(state, dep, SystemTime::UNIX_EPOCH + Duration::from_secs(at))
+    }
+
+    fn parked_at(state: &AppState, dep: &str, at: SystemTime) -> bool {
         state
             .active
             .load()
             .executor
-            .budget_parked_until(dep, SystemTime::UNIX_EPOCH + Duration::from_secs(at))
+            .budget_parked_until(dep, at)
             .is_some()
     }
 
@@ -643,6 +1294,7 @@ priority = 2
                     cached_input_tokens: 2,
                     output_tokens: 1,
                 }],
+                allowance: None,
             }
         );
         let error = source
@@ -665,6 +1317,63 @@ priority = 2
         assert_eq!(
             calls[0].1.get("end").map(String::as_str),
             Some("2026-11-29")
+        );
+    }
+
+    /// The allowance format goes out as one GET on the configured URL with
+    /// the credential, no date query, and its body is dispatched to the
+    /// allowance parser.
+    #[tokio::test]
+    async fn allowance_source_reads_the_plan_endpoint_over_http() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let server = TestServer::start(Router::new().route(
+            "/api/v1/account/usage",
+            get(
+                move |headers: http::HeaderMap, uri: http::Uri| {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap().to_owned());
+                    seen.lock().unwrap().push((auth, uri.to_string()));
+                    async move {
+                        (
+                            StatusCode::OK,
+                            r#"{"ultraDailyAllowance":{"date":"2026-11-29","limit":"70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#.to_owned(),
+                        )
+                    }
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config_with_usage_url(&format!(
+                "{}/api/v1/account/usage",
+                server.url()
+            )))
+            .unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let active = state.active.load_full();
+        let guard = &active.config.budget_guards[0];
+        let auth = active.guard_auth.get("morph").unwrap().current().unwrap();
+        let source = HttpUsageSource::new();
+        let usage = source.fetch(guard, Some(auth), "2026-11-29").await.unwrap();
+        assert_eq!(usage, ultra("2026-11-29", 2_130));
+        // The spawned poller may have read the endpoint too; every call
+        // carries the credential and the plan URL has no date query.
+        let calls = calls.lock().unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls
+            .iter()
+            .all(|(auth, _)| auth.as_deref() == Some("Bearer synthetic-morph")));
+        assert!(
+            calls.iter().all(|(_, uri)| !uri.contains('?')),
+            "no date query on the plan endpoint: {calls:?}"
         );
     }
 

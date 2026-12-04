@@ -204,6 +204,7 @@ async fn app_with_state(
         .dashboard_key
         .is_some()
         .then(dashboard::Dashboard::new);
+    budget_guard::close_allowance_guards(&config, &executor);
     let state = Arc::new(AppState {
         active: arc_swap::ArcSwap::from_pointee(Active {
             config,
