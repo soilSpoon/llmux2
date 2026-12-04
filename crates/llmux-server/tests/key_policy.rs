@@ -511,7 +511,9 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free-quota"
 billing = "free"
-quota = {{ rpm = 1 }}
+# The per-minute window is what the test drains; the fixed token window
+# states the allowance free-only advertising requires.
+quota = {{ rpm = 1, fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
