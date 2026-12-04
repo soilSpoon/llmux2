@@ -143,6 +143,15 @@ pub enum UsageFormat {
     /// `days[].models[]` token counts (Morph account usage).
     #[default]
     Morph,
+    /// `GET <usage_url>` returning the account's plan allowance for today
+    /// as `ultraDailyAllowance {date, limit, spent, resetsAt}` (Morph Ultra,
+    /// <https://docs.morphllm.com/api-reference/endpoint/account-usage-get>).
+    /// The guard parks its legs once `limit - spent` is at or below the
+    /// guard's `internal_budget_usd`, read as the reserve to keep. `spent`
+    /// covers the whole account, so no per-model prices are needed and no
+    /// `external_models` split applies; a `null` allowance (the key is not
+    /// on the plan) parks the legs until the source reports one again.
+    MorphUltraAllowance,
 }
 
 /// Daily internal-spend guard on one account credential. The account's daily
@@ -1560,6 +1569,18 @@ impl RawConfig {
                 if dep.nonstream_max_output_tokens == Some(0) {
                     return Err(invalid("nonstream_max_output_tokens must be positive"));
                 }
+                // An omitted base URL is the provider default; the marker
+                // is judged only against the URL as written.
+                let free_marked = dep
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|base_url| free_marked(base_url, &dep.upstream_model));
+                if dep.billing == Billing::Billed && free_marked {
+                    return Err(invalid(&format!(
+                        "deployment {id} upstream_model '{}' is a free-marked upstream model; register it with billing = \"free\" or drop the marker",
+                        dep.upstream_model
+                    )));
+                }
                 let quota = &dep.quota;
                 if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                     || invalid_fixed_windows(quota)
@@ -2129,6 +2150,39 @@ fn invalid_fixed_windows(quota: &QuotaSpec) -> bool {
         .any(|window| window.max == 0 || window.span_secs == 0)
 }
 
+/// Hosts whose own model ids mark free capacity with a name suffix: an
+/// OpenRouter-style `:free` variant, or a leaf ending in `-free`. Each row is
+/// the provider's documented marker (`llmux-import`'s free-conditions table
+/// asserts free on the same suffix for OpenRouter; Kenari and 100milionseek
+/// were confirmed by the 2026-12-04 production scan). A `:free` on any other
+/// host is an unreviewed name and says nothing about billing, so it is not
+/// judged here.
+const FREE_MARKED_HOSTS: &[&str] = &["openrouter.ai", "api.kenari.dev", "100milionseek.com"];
+
+/// Whether a leg's upstream model id carries its provider's free marker on a
+/// host where that marker is known to mean free. A leg named this way is free
+/// capacity by the provider's definition, so registering it as
+/// `billing = "billed"` silently drops it from free-only routing; the
+/// 2026-12-04 production scan found five such legs. A billed leg on a
+/// free-marked name is a config error: the leg must say `billing = "free"`
+/// or the name must drop the marker.
+fn free_marked(base_url: &str, upstream_model: &str) -> bool {
+    let leaf = upstream_model.rsplit('/').next().unwrap_or(upstream_model);
+    if !(leaf.ends_with(":free") || (leaf.ends_with("-free") && leaf.len() > "-free".len())) {
+        return false;
+    }
+    // The loader sees the URL as written; `http::Uri` is built after parse.
+    let host = base_url
+        .rsplit("://")
+        .next()
+        .unwrap_or(base_url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    FREE_MARKED_HOSTS.contains(&host)
+}
+
 fn rfc3339(
     deployment: &str,
     field: &str,
@@ -2610,6 +2664,7 @@ billing = "billed"
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
             ("OPENROUTER_API_KEY", "example-openrouter-key"),
+            ("MORPH_API_KEY", "example-morph-key"),
         ] {
             std::env::set_var(name, value);
         }
@@ -2660,8 +2715,31 @@ billing = "billed"
             "openrouter-gemma-4-26b-a4b-it",
             "openrouter-gemma-4-31b-it",
             "openrouter-free-router",
+            "morph-kimik31",
+            "morph-dsv41flash",
+            "morph-dsv41flash-1017",
         ];
         assert_eq!(parsed.deployments.len(), expected.len());
+        // Morph Ultra: three free legs on one plan allowance. The USD guard
+        // reads the account's `ultraDailyAllowance`; the abliterated model
+        // is metered and must not appear as a free leg.
+        let ultra = &parsed.budget_guards[0];
+        assert_eq!(ultra.id.as_ref(), "morph-ultra-allowance");
+        assert_eq!(ultra.usage_format, UsageFormat::MorphUltraAllowance);
+        assert_eq!(ultra.credential.as_ref(), "morph-ultra-key");
+        assert_eq!(ultra.internal_budget_usd, 10.0);
+        assert!(ultra.prices.is_empty() && ultra.external_models.is_empty());
+        assert!(
+            parsed.shared_quotas.contains_key("morph-ultra-free"),
+            "the three legs share one client-side rpm family"
+        );
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|dep| !dep.id.contains("abliterated")),
+            "a metered Morph model is never a free leg"
+        );
         let mut seen = HashSet::new();
         for dep in parsed.deployments.iter() {
             seen.insert(dep.id.to_string());
@@ -2818,6 +2896,97 @@ billing = "billed"
             )
             .is_err());
         }
+    }
+
+    /// A leg whose upstream model carries the provider's own free marker
+    /// (`:free`, a `-free` leaf) must not be registered as `billed`: a
+    /// free-only request would skip free capacity. The leg ids are the ones
+    /// the 2026-12-04 production scan found misclassified.
+    #[test]
+    fn free_marked_upstream_models_cannot_be_registered_as_billed() {
+        // Set the test secret `config()` relies on, so the only failure below
+        // is the billing lint and not a missing environment reference.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let leg = |credential: &str, base_url: &str, upstream: &str| {
+            format!(
+                r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "{credential}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "{upstream}"
+[[models.deployments]]
+id = "leg-{credential}"
+credential = "{credential}"
+base_url = "{base_url}"
+upstream_model = "{upstream}"
+"#
+            )
+        };
+        // Kenari hy4-flash:free and 100milionseek's three deepseek aliases.
+        let violations = [
+            ("kenari", "https://api.kenari.dev/v1", "hy4-flash:free"),
+            (
+                "100milionseek",
+                "https://100milionseek.com/v1",
+                "deepseek-v4.1-flash-free",
+            ),
+            (
+                "100milionseek",
+                "https://100milionseek.com/v1",
+                "moonshotai/deepseek-v4.1-flash-free",
+            ),
+            (
+                "100milionseek",
+                "https://100milionseek.com/v1",
+                "deepseek/deepseek-v4.1-flash-free",
+            ),
+            // OpenRouter's own `:free` variant suffix on a paid model name.
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "qwen/qwen3-14b:free",
+            ),
+        ];
+        for (credential, base_url, upstream) in violations {
+            let err = RuntimeConfig::parse(&leg(credential, base_url, upstream))
+                .err()
+                .expect("a free-marked upstream model must not load as billed");
+            assert!(
+                err.to_string().contains("free-marked upstream model"),
+                "{upstream}: {err}"
+            );
+        }
+        // A `:free` name on a host whose marker is unreviewed (an import
+        // fixture's `openrouter.ai.evil.com`) says nothing about billing.
+        for (base_url, upstream) in [
+            (
+                "https://openrouter.ai.evil.com/api/v1",
+                "qwen/qwen3-14b:free",
+            ),
+            (
+                "https://not-a-known-host.example/v1",
+                "deepseek-v4.1-flash-free",
+            ),
+        ] {
+            assert!(
+                RuntimeConfig::parse(&leg("mystery", base_url, upstream)).is_ok(),
+                "{base_url} {upstream}: an unreviewed host keeps its billing"
+            );
+        }
+        // Marking the same leg free, or dropping the marker, keeps it loadable.
+        let fixed = leg("kenari", "https://kenari.example/v1", "hy4-flash:free")
+            .replace("upstream_model =", "billing = \"free\"\nupstream_model =");
+        assert!(RuntimeConfig::parse(&fixed).is_ok());
+        let plain = leg("kenari", "https://kenari.example/v1", "hy4-flash");
+        assert!(RuntimeConfig::parse(&plain).is_ok());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! outside traffic, and parks the guarded legs until the next 00:00 UTC once
 //! the remaining internal spend reaches its budget.
 
-use llmux_config::BudgetGuard;
+use llmux_config::{BudgetGuard, UsageFormat};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY_SECS: u64 = 86_400;
@@ -26,6 +26,29 @@ pub struct ModelUsage {
 pub struct DailyUsage {
     pub date: String,
     pub models: Vec<ModelUsage>,
+    /// The plan's own daily allowance for the same day, when the source
+    /// reports one (Morph Ultra's `ultraDailyAllowance`). Amounts are USD at
+    /// list price. `None` with a `MorphUltraAllowance` guard means the
+    /// account reported no allowance — the key is not on the plan.
+    pub allowance: Option<Allowance>,
+}
+
+/// A plan's daily allowance as the account reports it: the ceiling, what the
+/// whole account has spent today (this gateway included), and when it
+/// resets. `spent` may exceed `limit` by up to the 30-minute reporting lag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    pub limit_usd_millis: u64,
+    pub spent_usd_millis: u64,
+    /// Unix seconds of the next reset; the source's `resetsAt`.
+    pub resets_at_unix: u64,
+}
+
+impl Allowance {
+    /// USD still available before the ceiling, floored at zero.
+    pub fn remaining_usd(&self) -> f64 {
+        self.limit_usd_millis.saturating_sub(self.spent_usd_millis) as f64 / 1_000.0
+    }
 }
 
 /// Why the guard could not decide. Every variant is fail-open: no new park is
@@ -50,6 +73,32 @@ impl Unknown {
     }
 }
 
+/// Why an allowance-reading guard could not serve traffic. Unlike
+/// `Unknown`, every variant here fails closed: the legs stay parked until
+/// the source answers again, because a leg on a plan the key does not have
+/// would either bill per token or be refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoAllowance {
+    /// The usage source failed (network, status, timeout, or body shape).
+    Fetch(String),
+    /// The source returned no allowance: the key is not on the plan
+    /// (`ultraDailyAllowance: null`), or no row for today.
+    Missing,
+    /// The row's own reset instant is already in the past: the row is stale
+    /// and its remaining amount says nothing about right now.
+    Stale,
+}
+
+impl NoAllowance {
+    pub fn log_key(&self) -> &'static str {
+        match self {
+            Self::Fetch(_) => "usage_fetch_failed",
+            Self::Missing => "usage_allowance_missing",
+            Self::Stale => "usage_allowance_stale",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     /// Internal spend is below budget; leave routing as it is.
@@ -59,8 +108,28 @@ pub enum Verdict {
         internal_usd: f64,
         until: SystemTime,
     },
+    /// The plan allowance still has more than the reserve left.
+    AllowanceWithin { remaining_usd: f64 },
+    /// The plan allowance is at or below the reserve: park until the
+    /// plan's reset, as the source reports it (00:00 UTC for Morph Ultra).
+    AllowancePark {
+        remaining_usd: f64,
+        until: SystemTime,
+    },
+    /// Fail-closed for an allowance guard: no allowance is known, so the
+    /// legs park until the next successful read.
+    AllowanceUnknown(NoAllowance),
     /// Fail-open: the guard changes nothing.
     Unknown(Unknown),
+}
+
+/// Whether `verdict` says the guarded legs must not serve now.
+pub fn parks_until(verdict: &Verdict, now: SystemTime) -> Option<SystemTime> {
+    match verdict {
+        Verdict::Park { until, .. } | Verdict::AllowancePark { until, .. } => Some(*until),
+        Verdict::AllowanceUnknown(_) => Some(next_utc_midnight(now)),
+        Verdict::Within { .. } | Verdict::AllowanceWithin { .. } | Verdict::Unknown(_) => None,
+    }
 }
 
 /// `YYYY-MM-DD` of `now` in UTC.
@@ -118,8 +187,13 @@ pub fn internal_spend(guard: &BudgetGuard, usage: &DailyUsage) -> Result<f64, Un
 }
 
 /// Decide for the UTC day containing `now`. `usage` is the source's answer
-/// for that day; an `Err` is the source's failure description.
+/// for that day; an `Err` is the source's failure description. A guard with
+/// the `MorphUltraAllowance` format reads the plan allowance; every other
+/// guard prices the per-model rows.
 pub fn evaluate(guard: &BudgetGuard, now: SystemTime, usage: Result<&DailyUsage, &str>) -> Verdict {
+    if guard.usage_format == UsageFormat::MorphUltraAllowance {
+        return evaluate_allowance(guard, now, usage);
+    }
     let usage = match usage {
         Ok(usage) => usage,
         Err(error) => return Verdict::Unknown(Unknown::Fetch(error.to_owned())),
@@ -134,6 +208,42 @@ pub fn evaluate(guard: &BudgetGuard, now: SystemTime, usage: Result<&DailyUsage,
             until: next_utc_midnight(now),
         },
         Ok(internal_usd) => Verdict::Within { internal_usd },
+    }
+}
+
+/// Park once the plan's remaining allowance is at or below the guard's
+/// `internal_budget_usd`, read as the reserve to keep for the rest of the
+/// day. The park lasts until the allowance's own reset; a row whose reset
+/// is already in the past is stale, and stale rows fail closed (`Stale`)
+/// rather than trusting an amount that describes a closed day.
+fn evaluate_allowance(
+    guard: &BudgetGuard,
+    now: SystemTime,
+    usage: Result<&DailyUsage, &str>,
+) -> Verdict {
+    let usage = match usage {
+        Ok(usage) => usage,
+        Err(error) => return Verdict::AllowanceUnknown(NoAllowance::Fetch(error.to_owned())),
+    };
+    let Some(allowance) = usage
+        .allowance
+        .as_ref()
+        .filter(|_| usage.date == utc_date(now))
+    else {
+        return Verdict::AllowanceUnknown(NoAllowance::Missing);
+    };
+    let until = UNIX_EPOCH + Duration::from_secs(allowance.resets_at_unix);
+    if until <= now {
+        return Verdict::AllowanceUnknown(NoAllowance::Stale);
+    }
+    let remaining_usd = allowance.remaining_usd();
+    if remaining_usd <= guard.internal_budget_usd {
+        Verdict::AllowancePark {
+            remaining_usd,
+            until,
+        }
+    } else {
+        Verdict::AllowanceWithin { remaining_usd }
     }
 }
 
@@ -196,6 +306,7 @@ mod tests {
         DailyUsage {
             date: date.into(),
             models,
+            allowance: None,
         }
     }
 
@@ -320,6 +431,137 @@ mod tests {
         assert_eq!(
             Unknown::Unpriced(String::new()).log_key(),
             "usage_unpriced_model"
+        );
+    }
+
+    /// The 2026-12-04 dashboard baseline: "Used today $2.13 of $70.00, resets
+    /// 00:00 UTC". Amounts travel as integer millis so the arithmetic never
+    /// depends on float parsing of the provider's decimal strings.
+    fn ultra_guard(reserve_usd: f64) -> BudgetGuard {
+        BudgetGuard {
+            usage_format: UsageFormat::MorphUltraAllowance,
+            prices: HashMap::new(),
+            external_models: Box::new([]),
+            internal_budget_usd: reserve_usd,
+            ..guard(reserve_usd)
+        }
+    }
+
+    fn with_allowance(
+        date: &str,
+        limit_millis: u64,
+        spent_millis: u64,
+        resets_at_unix: u64,
+    ) -> DailyUsage {
+        DailyUsage {
+            date: date.into(),
+            models: Vec::new(),
+            allowance: Some(Allowance {
+                limit_usd_millis: limit_millis,
+                spent_usd_millis: spent_millis,
+                resets_at_unix,
+            }),
+        }
+    }
+
+    #[test]
+    fn allowance_remaining_is_limit_minus_spent_and_the_reserve_parks() {
+        let g = ultra_guard(10.0);
+        // $70.00 limit, $2.13 spent: $67.87 remain, well above the $10 reserve.
+        let rich = with_allowance("2026-11-29", 70_000, 2_130, 1_795_996_800);
+        assert_eq!(
+            evaluate(&g, at(NOON), Ok(&rich)),
+            Verdict::AllowanceWithin {
+                remaining_usd: 67.87
+            }
+        );
+        // $61.00 spent leaves $9.00: at or below the reserve, park until the
+        // provider's reset (the row's own resetsAt, not a guessed midnight).
+        let low = with_allowance("2026-11-29", 70_000, 61_000, 1_795_996_800);
+        assert_eq!(
+            evaluate(&g, at(NOON), Ok(&low)),
+            Verdict::AllowancePark {
+                remaining_usd: 9.0,
+                until: at(1_795_996_800)
+            }
+        );
+        // Exactly the reserve parks too; one milli-dollar above it does not.
+        let edge = with_allowance("2026-11-29", 70_000, 60_000, 1_795_996_800);
+        assert!(matches!(
+            evaluate(&g, at(NOON), Ok(&edge)),
+            Verdict::AllowancePark { .. }
+        ));
+        let above = with_allowance("2026-11-29", 70_000, 59_999, 1_795_996_800);
+        assert!(matches!(
+            evaluate(&g, at(NOON), Ok(&above)),
+            Verdict::AllowanceWithin { .. }
+        ));
+        // The 30-minute reporting lag can report spent above limit; remaining
+        // floors at zero rather than going negative.
+        let over = with_allowance("2026-11-29", 70_000, 70_500, 1_795_996_800);
+        assert_eq!(
+            evaluate(&g, at(NOON), Ok(&over)),
+            Verdict::AllowancePark {
+                remaining_usd: 0.0,
+                until: at(1_795_996_800)
+            }
+        );
+        assert_eq!(
+            parks_until(&Verdict::AllowanceWithin { remaining_usd: 1.0 }, at(NOON)),
+            None
+        );
+    }
+
+    #[test]
+    fn allowance_guards_fail_closed_on_null_stale_or_unreadable_usage() {
+        let g = ultra_guard(10.0);
+        // `ultraDailyAllowance: null` — the key is not on the plan. No free
+        // leg may be advertised, so the legs park until a read succeeds.
+        let none = DailyUsage {
+            date: "2026-11-29".into(),
+            models: Vec::new(),
+            allowance: None,
+        };
+        assert_eq!(
+            evaluate(&g, at(NOON), Ok(&none)),
+            Verdict::AllowanceUnknown(NoAllowance::Missing)
+        );
+        // A row whose reset already passed is stale: its amount describes a
+        // closed day, so the legs park (fail-closed) until a fresh read.
+        let stale = with_allowance("2026-11-29", 70_000, 0, NOON - 1);
+        assert_eq!(
+            evaluate(&g, at(NOON), Ok(&stale)),
+            Verdict::AllowanceUnknown(NoAllowance::Stale)
+        );
+        assert_eq!(
+            parks_until(&evaluate(&g, at(NOON), Ok(&stale)), at(NOON)),
+            Some(at(1_795_996_800))
+        );
+        assert_eq!(NoAllowance::Stale.log_key(), "usage_allowance_stale");
+        // Yesterday's allowance says nothing about today's.
+        let yesterday = with_allowance("2026-11-28", 70_000, 0, 1_795_996_800);
+        assert_eq!(
+            evaluate(&g, at(NOON), Ok(&yesterday)),
+            Verdict::AllowanceUnknown(NoAllowance::Missing)
+        );
+        assert_eq!(
+            evaluate(&g, at(NOON), Err("status 401")),
+            Verdict::AllowanceUnknown(NoAllowance::Fetch("status 401".into()))
+        );
+        for verdict in [
+            evaluate(&g, at(NOON), Ok(&none)),
+            evaluate(&g, at(NOON), Err("timeout")),
+        ] {
+            assert_eq!(
+                parks_until(&verdict, at(NOON)),
+                Some(at(1_795_996_800)),
+                "{verdict:?}"
+            );
+        }
+        assert_eq!(NoAllowance::Missing.log_key(), "usage_allowance_missing");
+        assert_eq!(
+            NoAllowance::Fetch(String::new()).log_key(),
+            "usage_fetch_failed"
         );
     }
 }

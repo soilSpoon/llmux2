@@ -10,7 +10,7 @@
 # keyless OpenCode-client lane instead of an operator key.
 #
 # Required environment: LLMUX_CLIENT_KEY, EXPLABS_API_KEY, PACKET_API_KEY,
-# NVIDIA_API_KEY, FREEMODEL_API_KEY, OPENROUTER_API_KEY.
+# NVIDIA_API_KEY, FREEMODEL_API_KEY, OPENROUTER_API_KEY, MORPH_API_KEY.
 
 [server]
 client_keys = ["env:LLMUX_CLIENT_KEY"]
@@ -48,6 +48,17 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:OPENROUTER_API_KEY"
 
+# Morph Ultra: one paid plan whose daily allowance covers the `morph-*`
+# models below. The legs are free to this gateway (no per-token bill inside
+# the allowance); the allowance itself is shared with every other seat and
+# client on the account, so the budget guard below reads it rather than
+# counting tokens here.
+[[credentials]]
+id = "morph-ultra-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:MORPH_API_KEY"
+
 # Account-wide guards. The exact documented account ceilings are used where
 # published; otherwise the rpm is a conservative guard, not a verified quota.
 # freemodel.in's fixed anchor is account-specific: replace it with the cycle
@@ -81,6 +92,29 @@ fixed = [ { unit = "tokens", max = 1000000, span_secs = 2592000, anchor = "2026-
 name = "openrouter-free"
 rpm = 20
 rpd = 50
+
+# Morph Ultra: a conservative client-side rpm across the three free legs.
+# The plan's real limit is the daily USD allowance, read by the
+# `morph-ultra-allowance` budget guard.
+[[shared_quotas]]
+name = "morph-ultra-free"
+rpm = 10
+
+# Morph Ultra's plan allowance, as the account usage endpoint reports it:
+# `ultraDailyAllowance {date, limit, spent, resetsAt}`. `$70.00` a day is
+# shared with every other client on the account; the gateway sees only its
+# own spend, so the guard reads the account's own number. The legs park once
+# `limit - spent` is at or below `internal_budget_usd` (here a $10 reserve),
+# until the provider's reset (00:00 UTC). A `null` allowance (key not on the
+# plan) parks the legs until a read succeeds: no free Morph leg is then
+# advertised. Metered or abliterated `morph-*` models are not listed here.
+[[budget_guards]]
+id = "morph-ultra-allowance"
+credential = "morph-ultra-key"
+usage_url = "https://api.morphllm.com/api/v1/account/usage"
+usage_format = "morph_ultra_allowance"
+internal_budget_usd = 10.0
+poll_interval_secs = 300
 
 [[models]]
 name = "explabs-gpt-6-luna"
@@ -674,5 +708,47 @@ base_url = "https://openrouter.ai/api/v1"
 upstream_model = "openrouter/free"
 billing = "free"
 shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "morph-kimik31"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph-ultra-key"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "free"
+shared_quota = "morph-ultra-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "morph-dsv41flash"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "morph-dsv41flash"
+credential = "morph-ultra-key"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-dsv41flash"
+billing = "free"
+shared_quota = "morph-ultra-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "morph-dsv41flash-1017"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "morph-dsv41flash-1017"
+credential = "morph-ultra-key"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-dsv41flash-1017"
+billing = "free"
+shared_quota = "morph-ultra-free"
 priority = 0
 timeout_ms = 60000

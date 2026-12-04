@@ -11,8 +11,8 @@ use crate::AppState;
 use axum::body::Bytes;
 use http::{header, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
-use llmux_config::BudgetGuard;
-use llmux_core::budget_guard::{evaluate, utc_date, DailyUsage, ModelUsage, Verdict};
+use llmux_config::{BudgetGuard, UsageFormat};
+use llmux_core::budget_guard::{evaluate, utc_date, Allowance, DailyUsage, ModelUsage, Verdict};
 use llmux_types::{AuthMaterial, HttpClient};
 use serde::Deserialize;
 use std::{
@@ -102,11 +102,15 @@ pub(crate) async fn tick(
             {
                 until.remove(&guard.id);
             }
-            if let Verdict::Park { until: end, .. } = verdict {
+            if let Some(end) = llmux_core::budget_guard::parks_until(&verdict, now) {
                 let entry = until
                     .entry(guard.id.clone())
                     .or_insert_with(|| (account, end));
                 entry.1 = entry.1.max(end);
+            } else if let Verdict::AllowanceWithin { .. } = verdict {
+                // A fresh allowance read supersedes an earlier fail-closed
+                // park (the plan came back, or the day rolled over).
+                until.remove(&guard.id);
             }
             until.retain(|_, (_, end)| *end > now);
             until.get(&guard.id).map(|(_, end)| *end)
@@ -127,6 +131,16 @@ fn describe(report: &TickReport) -> String {
     let state = match &report.verdict {
         Verdict::Within { internal_usd } => format!("within internal_usd={internal_usd:.2}"),
         Verdict::Park { internal_usd, .. } => format!("park internal_usd={internal_usd:.2}"),
+        Verdict::AllowanceWithin { remaining_usd } => {
+            format!("allowance within remaining_usd={remaining_usd:.2}")
+        }
+        Verdict::AllowancePark { remaining_usd, .. } => {
+            format!("allowance park remaining_usd={remaining_usd:.2}")
+        }
+        Verdict::AllowanceUnknown(missing) => format!(
+            "allowance unknown reason={} (fail-closed)",
+            missing.log_key()
+        ),
         Verdict::Unknown(unknown) => format!("unknown reason={} (fail-open)", unknown.log_key()),
     };
     let parked = report.parked_until.map_or(String::new(), |until| {
@@ -196,9 +210,13 @@ impl HttpUsageSource {
         auth: Option<AuthMaterial>,
         date: &str,
     ) -> Result<DailyUsage, String> {
-        let uri: Uri = format!("{}?start={date}&end={date}", guard.usage_url)
-            .parse()
-            .map_err(|_| "invalid usage url".to_owned())?;
+        let uri: Uri = if guard.usage_format == UsageFormat::MorphUltraAllowance {
+            guard.usage_url.clone()
+        } else {
+            format!("{}?start={date}&end={date}", guard.usage_url)
+                .parse()
+                .map_err(|_| "invalid usage url".to_owned())?
+        };
         let mut request = Request::get(uri)
             .header(header::USER_AGENT, llmux_types::USER_AGENT)
             .header(header::ACCEPT, "application/json");
@@ -230,7 +248,10 @@ impl HttpUsageSource {
         .map_err(|_| "timeout".to_owned())?
         .map_err(|_| "body unreadable or too large".to_owned())?
         .to_bytes();
-        parse_morph_usage(&body, date)
+        match guard.usage_format {
+            UsageFormat::MorphUltraAllowance => parse_morph_allowance(&body, date),
+            UsageFormat::Morph => parse_morph_usage(&body, date),
+        }
     }
 }
 
@@ -302,6 +323,141 @@ fn parse_morph_usage(body: &[u8], date: &str) -> Result<DailyUsage, String> {
                 output_tokens: row.output_tokens,
             })
             .collect(),
+        allowance: None,
+    })
+}
+
+/// The Morph account usage body's plan allowance for today. The endpoint
+/// is the same as the per-model one; the allowance guard reads only
+/// `ultraDailyAllowance`, which is `null` when the key is not on the plan.
+/// `limit` and `spent` arrive as decimal strings ("70.00", "2.13"); they
+/// are parsed as integer milli-dollars so the reserve comparison never
+/// depends on float parsing. A body whose allowance is missing or `null`
+/// still parses (with `allowance: None`), so `evaluate` fails closed on it
+/// instead of the guard reporting a fetch error.
+#[derive(Deserialize)]
+struct MorphAllowance {
+    #[serde(default, rename = "ultraDailyAllowance")]
+    ultra_daily_allowance: Option<MorphAllowanceRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MorphAllowanceRow {
+    #[serde(default)]
+    date: Option<String>,
+    limit: MorphUsd,
+    spent: MorphUsd,
+    /// ISO-8601 instant, for example "2026-11-30T00:00:00.000Z".
+    resets_at: String,
+}
+
+/// A decimal USD amount as the provider prints it, kept as milli-dollars.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct MorphUsd(u64);
+
+impl TryFrom<String> for MorphUsd {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let millis = parse_usd_millis(&value)?;
+        Ok(Self(millis))
+    }
+}
+
+/// `"70.00"` → `70_000`. Rejects signs, exponents and more than three
+/// decimal places, so the provider cannot widen the unit by formatting.
+fn parse_usd_millis(value: &str) -> Result<u64, String> {
+    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || (value.ends_with('.') && frac.is_empty())
+        || frac.len() > 3
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !frac.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!("invalid usd amount {value:?}"));
+    }
+    let frac = format!("{frac:0<3}");
+    let millis = format!("{whole}{frac}");
+    millis
+        .parse()
+        .map_err(|_| format!("usd amount out of range: {value:?}"))
+}
+
+/// `2026-11-30T00:00:00.000Z` → unix seconds. Only the exact UTC `Z` form
+/// the provider sends is accepted; an offset form is an error, because a
+/// wrong offset would park the legs for the wrong length of time.
+fn parse_reset_instant(value: &str) -> Result<u64, String> {
+    let bytes = value.as_bytes();
+    let ok = bytes.len() == 24
+        && bytes.ends_with(b"Z")
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'.';
+    if !ok {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    let digits: Vec<u8> = (0..24)
+        .filter(|i| !matches!(i, 4 | 7 | 10 | 13 | 16 | 19 | 23))
+        .map(|i| bytes[i])
+        .collect();
+    if !digits.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    let number = |from: usize, to: usize| -> i64 {
+        value[from..to]
+            .bytes()
+            .fold(0i64, |acc, digit| acc * 10 + i64::from(digit - b'0'))
+    };
+    let year = number(0, 4);
+    let month = number(5, 7);
+    let day = number(8, 10);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    // Days since 1970-01-01 by civil-from-days (Howard Hinnant's algorithm,
+    // reversed), valid for every year after 1970.
+    let hour = number(11, 13);
+    let minute = number(14, 16);
+    let second = number(17, 19);
+    if hour > 23 || minute > 59 || second > 59 || year < 1970 {
+        return Err(format!("invalid reset instant {value:?}"));
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    let secs = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(secs).map_err(|_| format!("invalid reset instant {value:?}"))
+}
+
+fn parse_morph_allowance(body: &[u8], date: &str) -> Result<DailyUsage, String> {
+    let usage: MorphAllowance =
+        serde_json::from_slice(body).map_err(|_| "invalid usage body".to_owned())?;
+    // The row's own `date` is the day the allowance describes; a body with
+    // no row date is read as the day that was asked for.
+    let Some(row) = usage.ultra_daily_allowance else {
+        return Ok(DailyUsage {
+            date: date.to_owned(),
+            models: Vec::new(),
+            allowance: None,
+        });
+    };
+    let allowance = Allowance {
+        limit_usd_millis: row.limit.0,
+        spent_usd_millis: row.spent.0,
+        resets_at_unix: parse_reset_instant(&row.resets_at)?,
+    };
+    Ok(DailyUsage {
+        date: row.date.unwrap_or_else(|| date.to_owned()),
+        models: Vec::new(),
+        allowance: Some(allowance),
     })
 }
 
@@ -393,7 +549,183 @@ mod tests {
                     output_tokens,
                 },
             ],
+            allowance: None,
         }
+    }
+
+    /// The 2026-12-04 Morph Ultra dashboard, as the account usage endpoint
+    /// reports it: "Used today $2.13 of $70.00", resetting at 00:00 UTC.
+    const ULTRA_BODY: &str = r#"{"ultraDailyAllowance":{"date":"2026-11-29","limit":"70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#;
+
+    fn ultra(date: &str, spent_millis: u64) -> DailyUsage {
+        ultra_resetting_at(date, spent_millis, RESET)
+    }
+
+    fn ultra_resetting_at(date: &str, spent_millis: u64, resets_at_unix: u64) -> DailyUsage {
+        DailyUsage {
+            date: date.into(),
+            models: Vec::new(),
+            allowance: Some(Allowance {
+                limit_usd_millis: 70_000,
+                spent_usd_millis: spent_millis,
+                resets_at_unix,
+            }),
+        }
+    }
+
+    /// `config_for` with the guard reading the plan allowance and no prices.
+    fn ultra_config() -> String {
+        let config = config_for(
+            "https://usage.example/api/v1/account/usage",
+            Some(("morph", r#"["morph-kimi"]"#)),
+        );
+        config
+            .replace(
+                "internal_budget_usd = 10.0",
+                "usage_format = \"morph_ultra_allowance\"\ninternal_budget_usd = 10.0",
+            )
+            .replace(
+                "external_models = [\"DeepSeek V4.1 Flash\"]\n",
+                "",
+            )
+            .replace(
+                "[budget_guards.prices]\n\"Kimi K3.1 Pro\" = { input = 2.5, cached_input = 0.29, output = 14.0 }\n",
+                "",
+            )
+    }
+
+    #[test]
+    fn allowance_body_parses_to_millis_and_reset_instant() {
+        let parsed = parse_morph_allowance(ULTRA_BODY.as_bytes(), "2026-11-29").unwrap();
+        assert_eq!(parsed, ultra("2026-11-29", 2_130));
+        // A body for another day keeps that day, so `evaluate` sees it as stale.
+        let other_day = ULTRA_BODY.replace("2026-11-29", "2026-11-28");
+        assert_eq!(
+            parse_morph_allowance(other_day.as_bytes(), "2026-11-29").unwrap(),
+            ultra("2026-11-28", 2_130)
+        );
+        // `null`: the key is not on the plan. It parses, and fails closed.
+        assert_eq!(
+            parse_morph_allowance(br#"{"ultraDailyAllowance":null}"#, "2026-11-29").unwrap(),
+            DailyUsage {
+                date: "2026-11-29".into(),
+                ..DailyUsage::default()
+            }
+        );
+        assert_eq!(
+            parse_morph_allowance(b"{}", "2026-11-29")
+                .unwrap()
+                .allowance,
+            None
+        );
+        for (body, reason) in [
+            // A row without `resetsAt` never deserialises: the park could not
+            // be timed, so the body is refused as a whole.
+            (
+                r#"{"ultraDailyAllowance":{"limit":"70.00","spent":"2.13"}}"#,
+                "usage body",
+            ),
+            // A JSON number is not the provider's decimal-string form.
+            (
+                r#"{"ultraDailyAllowance":{"limit":70.00,"spent":2.13,"resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            // Signs, exponents and a fourth decimal are refused by the
+            // milli-dollar parser; serde folds its error into the body error.
+            (
+                r#"{"ultraDailyAllowance":{"limit":"-70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            (
+                r#"{"ultraDailyAllowance":{"limit":"7e1","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            (
+                r#"{"ultraDailyAllowance":{"limit":"70.0001","spent":"2.13","resetsAt":"2026-11-30T00:00:00.000Z"}}"#,
+                "usage body",
+            ),
+            (
+                r#"{"ultraDailyAllowance":{"limit":"70.00","spent":"2.13","resetsAt":"2026-11-30T00:00:00+00:00"}}"#,
+                "reset",
+            ),
+        ] {
+            let err = parse_morph_allowance(body.as_bytes(), "2026-11-29")
+                .expect_err("malformed allowance must be a fetch error");
+            assert!(err.contains(reason), "{body}: {err}");
+        }
+        for bad in ["-70.00", "7e1", "70.0001", "", ".5", "70.", "７0.00"] {
+            assert!(parse_usd_millis(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_usd_millis("70").unwrap(), 70_000);
+        assert_eq!(parse_usd_millis("70.5").unwrap(), 70_500);
+        assert_eq!(parse_usd_millis("0.070").unwrap(), 70);
+        assert_eq!(parse_reset_instant("1970-01-01T00:00:00.000Z").unwrap(), 0);
+        assert_eq!(
+            parse_reset_instant("2026-11-30T00:00:00.000Z").unwrap(),
+            RESET
+        );
+        // 2026-12-31T23:59:59Z and 2027-01-01T00:00:00Z are one second apart.
+        assert_eq!(
+            parse_reset_instant("2027-01-01T00:00:00.000Z").unwrap()
+                - parse_reset_instant("2026-12-31T23:59:59.000Z").unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn allowance_guard_parks_at_the_reserve_and_fails_closed_on_null() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        let clock = FixedClock::at(NOON);
+        // $2.13 spent → $67.87 left: serve. $61 spent → $9 left: park until
+        // the provider's reset. `null`: park (fail-closed). A fresh read
+        // after the reset lifts the park.
+        let source = Scripted::new(vec![
+            Ok(ultra("2026-11-29", 2_130)),
+            Ok(ultra("2026-11-29", 61_000)),
+            Ok(DailyUsage {
+                date: "2026-11-29".into(),
+                ..DailyUsage::default()
+            }),
+            // The fresh row after the reset names the following midnight.
+            Ok(ultra_resetting_at("2026-11-30", 0, RESET + 86_400)),
+        ]);
+
+        let within = tick(&state, &parks, &clock, &source).await;
+        assert!(
+            matches!(within[0].verdict, Verdict::AllowanceWithin { remaining_usd } if (remaining_usd - 67.87).abs() < 1e-9)
+        );
+        assert_eq!(within[0].parked_until, None);
+        assert!(!parked(&state, "morph-kimi", NOON));
+
+        clock.set(NOON + 600);
+        let low = tick(&state, &parks, &clock, &source).await;
+        let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
+        assert_eq!(low[0].parked_until, Some(reset));
+        assert_eq!(low[0].parked_deployments, 1);
+        assert!(parked(&state, "morph-kimi", NOON + 600));
+        assert!(!parked(&state, "relay-other", NOON + 600));
+
+        // Still parked when the next read is `null`, for the rest of the day.
+        clock.set(NOON + 1_200);
+        let null = tick(&state, &parks, &clock, &source).await;
+        assert_eq!(null[0].parked_until, Some(reset));
+        assert!(parked(&state, "morph-kimi", NOON + 1_200));
+        assert!(describe(&null[0]).contains("fail-closed"));
+
+        // After the reset a fresh allowance lifts the park.
+        clock.set(RESET + 60);
+        let fresh = tick(&state, &parks, &clock, &source).await;
+        assert!(matches!(fresh[0].verdict, Verdict::AllowanceWithin { .. }));
+        assert_eq!(fresh[0].parked_until, None);
+        assert!(!parked(&state, "morph-kimi", RESET + 60));
     }
 
     fn config(usage_url: &str) -> String {
@@ -638,6 +970,7 @@ priority = 2
                     cached_input_tokens: 2,
                     output_tokens: 1,
                 }],
+                allowance: None,
             }
         );
         let error = source
