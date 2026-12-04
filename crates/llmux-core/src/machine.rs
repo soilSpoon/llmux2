@@ -37,6 +37,10 @@ pub(crate) enum Outcome {
     Refreshable {
         can_refresh: bool,
     },
+    /// The upstream refused the client version (HTTP 426): the leg's tracker
+    /// is re-read once, then the request is sent again with the new value.
+    /// No tracker, a failed re-read or a second refusal parks the leg.
+    StaleClientVersion,
     AuthFatal,
     Limited {
         fallback: bool,
@@ -90,6 +94,10 @@ pub(crate) struct State {
     /// rebuilds before re-admission so a credential that stays dead is never
     /// charged a second admission.
     pub refresh_for_build: bool,
+    /// The refresh came from a client-version refusal: it re-reads the
+    /// version tracker instead of the credential, and a failed re-read parks
+    /// the leg rather than disabling the credential.
+    pub refresh_for_version: bool,
 }
 
 impl State {
@@ -100,6 +108,7 @@ impl State {
             max_attempts,
             refreshed: false,
             refresh_for_build: false,
+            refresh_for_version: false,
         }
     }
 
@@ -108,6 +117,7 @@ impl State {
         self.phase = Phase::Select;
         self.refreshed = false;
         self.refresh_for_build = false;
+        self.refresh_for_version = false;
     }
 
     fn exhausted(&self) -> bool {
@@ -142,6 +152,7 @@ impl State {
                 } else {
                     self.refreshed = true;
                     self.refresh_for_build = true;
+                    self.refresh_for_version = false;
                     self.phase = P::Refresh;
                     Effect::Refresh
                 }
@@ -160,10 +171,24 @@ impl State {
                 self.phase = P::Done;
                 Effect::Respond
             }
+            (P::Send, E::Result(Outcome::StaleClientVersion)) => {
+                if !self.refreshed {
+                    self.refreshed = true;
+                    self.refresh_for_build = false;
+                    self.refresh_for_version = true;
+                    self.phase = P::Refresh;
+                    return Effect::Refresh;
+                }
+                Effect::Apply {
+                    outcome: Outcome::NotProvisioned,
+                    stop_groups: false,
+                }
+            }
             (P::Send, E::Result(Outcome::Refreshable { can_refresh })) => {
                 if can_refresh && !self.refreshed {
                     self.refreshed = true;
                     self.refresh_for_build = false;
+                    self.refresh_for_version = false;
                     self.phase = P::Refresh;
                     return Effect::Refresh;
                 }
@@ -200,7 +225,13 @@ impl State {
                 }
             }
             (P::Refresh, E::Refreshed(false)) => Effect::Apply {
-                outcome: Outcome::AuthFatal,
+                // A version tracker that cannot be re-read says nothing about
+                // the credential: the leg parks, the key stays enabled.
+                outcome: if self.refresh_for_version {
+                    Outcome::NotProvisioned
+                } else {
+                    Outcome::AuthFatal
+                },
                 stop_groups: false,
             },
             (phase, event) => unreachable!("invalid transition {phase:?} on {event:?}"),
@@ -222,6 +253,7 @@ mod tests {
             max_attempts: 3,
             refreshed,
             refresh_for_build: false,
+            refresh_for_version: false,
         }
     }
 

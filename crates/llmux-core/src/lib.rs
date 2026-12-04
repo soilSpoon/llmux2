@@ -1610,9 +1610,13 @@ impl Executor {
                                         .contains(&ErrorKind::QuotaExhausted)
                                         && binding.adapter.fallback_on_quota_exhausted(),
                                 },
-                                Err(GatewayError::Client(
-                                    UpstreamError::NotProvisioned | UpstreamError::ClientVersion,
-                                )) => Outcome::NotProvisioned,
+                                Err(GatewayError::Client(UpstreamError::ClientVersion)) => {
+                                    // One re-read of the version tracker and
+                                    // one retry with the new value; a refusal
+                                    // that persists parks the leg below.
+                                    Outcome::StaleClientVersion
+                                }
+                                Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
                                 Err(GatewayError::Client(UpstreamError::ModelNotFound {
                                     ..
                                 })) => Outcome::ModelNotFound,
@@ -1663,22 +1667,42 @@ impl Executor {
                             if !machine.refresh_for_build {
                                 drop(permit.take());
                             }
-                            let refreshed = match binding.auth.as_ref() {
-                                Some(source) => {
-                                    match timeout_at(deadline, source.refresh()).await {
-                                        Ok(result) => result.is_ok(),
-                                        // The request ran out of time, not the credential:
-                                        // a refresh cut off here may still finish (Dahl
-                                        // rotation runs detached), so do not latch the
-                                        // credential disabled.
-                                        Err(_) => {
-                                            return Err(GatewayError::Client(
-                                                UpstreamError::Timeout,
-                                            ))
+                            // A client-version refusal re-reads the leg's
+                            // version tracker (a public feed, never a model
+                            // call); a credential refresh re-reads the key.
+                            let refreshed = if machine.refresh_for_version {
+                                match binding.adapter.version_tracker() {
+                                    Some(tracker) => {
+                                        match timeout_at(deadline, tracker.refresh()).await {
+                                            Ok(Ok(_)) => true,
+                                            Ok(Err(_)) => false,
+                                            Err(_) => {
+                                                return Err(GatewayError::Client(
+                                                    UpstreamError::Timeout,
+                                                ))
+                                            }
                                         }
                                     }
+                                    None => false,
                                 }
-                                None => false,
+                            } else {
+                                match binding.auth.as_ref() {
+                                    Some(source) => {
+                                        match timeout_at(deadline, source.refresh()).await {
+                                            Ok(result) => result.is_ok(),
+                                            // The request ran out of time, not the credential:
+                                            // a refresh cut off here may still finish (Dahl
+                                            // rotation runs detached), so do not latch the
+                                            // credential disabled.
+                                            Err(_) => {
+                                                return Err(GatewayError::Client(
+                                                    UpstreamError::Timeout,
+                                                ))
+                                            }
+                                        }
+                                    }
+                                    None => false,
+                                }
                             };
                             event = Event::Refreshed(refreshed);
                         }

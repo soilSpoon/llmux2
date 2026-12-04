@@ -9,6 +9,7 @@ mod dahl;
 mod deepai;
 mod devin_acp;
 mod freebuff;
+pub mod version_tracker;
 mod messages;
 pub mod nous_portal;
 pub mod oauth;
