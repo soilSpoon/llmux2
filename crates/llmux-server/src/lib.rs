@@ -124,18 +124,19 @@ fn deepai_code_state_path() -> std::path::PathBuf {
         .join("deepai_code_version.json")
 }
 
-type DeepAiCodeTracker =
-    Arc<llmux_providers::version_tracker::FileClientVersionTracker>;
+type DeepAiCodeTracker = Arc<llmux_providers::version_tracker::FileClientVersionTracker>;
 
 fn deepai_code_tracker(feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
-    Arc::new(llmux_providers::version_tracker::FileClientVersionTracker::new(
-        provider::DEEPAI_CODE_LANE_HEADER,
-        deepai_code_state_path(),
-        llmux_providers::version_tracker::FeedSpec {
-            url: feed.url,
-            field_path: feed.field_path,
-        },
-    ))
+    Arc::new(
+        llmux_providers::version_tracker::FileClientVersionTracker::new(
+            provider::DEEPAI_CODE_LANE_HEADER,
+            deepai_code_state_path(),
+            llmux_providers::version_tracker::FeedSpec {
+                url: feed.url,
+                field_path: feed.field_path,
+            },
+        ),
+    )
 }
 
 fn provider_registry(

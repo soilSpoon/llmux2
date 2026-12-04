@@ -3,8 +3,9 @@ use async_trait::async_trait;
 use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
 use llmux_types::{
-    AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities, ClientVersionTracker,
-    ContextOverflow, InboundFormat, LimitObservation, ProviderKind, RequestId, SseEvent,
+    AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities,
+    ClientVersionTracker, ContextOverflow, InboundFormat, LimitObservation, ProviderKind,
+    RequestId, SseEvent,
 };
 use std::{collections::VecDeque, sync::Mutex};
 
@@ -64,9 +65,7 @@ impl ProviderAdapter for Adapter {
         &self.kind
     }
 
-    fn version_tracker(
-        &self,
-    ) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
+    fn version_tracker(&self) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
         self.tracker.lock().unwrap().clone()
     }
 
@@ -4728,4 +4727,3 @@ async fn client_version_refusal_that_persists_after_refresh_parks_the_leg() {
     assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
     assert!(executor.bindings[0].limits.not_provisioned());
 }
-

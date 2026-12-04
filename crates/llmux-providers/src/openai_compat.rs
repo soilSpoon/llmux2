@@ -610,9 +610,7 @@ impl ProviderAdapter for OpenAiCompat {
         &self.kind
     }
 
-    fn version_tracker(
-        &self,
-    ) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
+    fn version_tracker(&self) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
         self.version_tracker.clone()
     }
 
@@ -2153,10 +2151,9 @@ mod tests {
         };
         // The deployment header carries the value the bundle shipped with;
         // the tracker's observed value is what goes on the wire.
-        deployment.headers.insert(
-            "x-deepai-code-theos",
-            HeaderValue::from_static("7"),
-        );
+        deployment
+            .headers
+            .insert("x-deepai-code-theos", HeaderValue::from_static("7"));
         let req = GatewayRequest {
             format: InboundFormat::OpenAiChat,
             model: "m".into(),
@@ -2180,23 +2177,14 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        assert_eq!(
-            build(&deployment).headers()["x-deepai-code-theos"],
-            "8"
-        );
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "8");
         // The observed value changes (new state file): the next build sends it
         // without any code or configuration change.
         *tracker.value.lock().unwrap() = Some("9".into());
-        assert_eq!(
-            build(&deployment).headers()["x-deepai-code-theos"],
-            "9"
-        );
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "9");
         // A tracker without an observed value leaves the deployment header.
         *tracker.value.lock().unwrap() = None;
-        assert_eq!(
-            build(&deployment).headers()["x-deepai-code-theos"],
-            "7"
-        );
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "7");
     }
 
     #[test]

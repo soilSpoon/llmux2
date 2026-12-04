@@ -86,7 +86,9 @@ pub trait ProviderAdapter: Send + Sync + 'static {
     /// The client-identity tracker this adapter stamps on every request, when
     /// the provider insists on a current app marker. The executor re-reads it
     /// once when the upstream refuses the client version (HTTP 426).
-    fn version_tracker(&self) -> Option<std::sync::Arc<dyn crate::client_version::ClientVersionTracker>> {
+    fn version_tracker(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::client_version::ClientVersionTracker>> {
         None
     }
 

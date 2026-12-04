@@ -1616,7 +1616,9 @@ impl Executor {
                                     // that persists parks the leg below.
                                     Outcome::StaleClientVersion
                                 }
-                                Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
+                                Err(GatewayError::Client(UpstreamError::NotProvisioned)) => {
+                                    Outcome::NotProvisioned
+                                }
                                 Err(GatewayError::Client(UpstreamError::ModelNotFound {
                                     ..
                                 })) => Outcome::ModelNotFound,
