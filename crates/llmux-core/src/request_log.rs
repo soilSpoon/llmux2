@@ -211,6 +211,11 @@ pub struct UsageCaptureStream {
     inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
     pending: Option<PendingStreamRecord>,
     usage: Option<TokenUsage>,
+    /// Whether a completion marker was seen. Usage that arrives before it
+    /// is preliminary (Anthropic's `message_start` opens with an output
+    /// count of zero), and must not replace the admission estimate: a
+    /// stream cut short after generating output keeps its reservation.
+    finished: bool,
 }
 
 impl UsageCaptureStream {
@@ -222,13 +227,48 @@ impl UsageCaptureStream {
             inner,
             pending: Some(pending),
             usage: None,
+            finished: false,
         }
     }
 
     fn finish(&mut self) {
         if let Some(pending) = self.pending.take() {
-            pending.finish(self.usage.as_ref());
+            pending.finish(self.finished.then_some(self.usage.as_ref()).flatten());
         }
+    }
+}
+
+/// Whether an event states that the response finished: a chat chunk's
+/// `finish_reason`, Anthropic's `message_delta`/`message_stop`, or the
+/// Responses API's terminal event. Usage is final only once this is seen.
+fn states_completion(value: &serde_json::Value) -> bool {
+    let finish_reason = value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("finish_reason"))
+        .is_some_and(|reason| !reason.is_null());
+    let terminal = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "message_delta" | "message_stop" | "response.completed" | "response.incomplete"
+            )
+        });
+    finish_reason || terminal
+}
+
+/// Records an event's usage and completion marker for a settling stream.
+fn observe_event(usage: &mut Option<TokenUsage>, finished: &mut bool, event: &SseEvent) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+        return;
+    };
+    if states_completion(&value) {
+        *finished = true;
+    }
+    if let Some(newer) = usage_from_json(&value) {
+        usage.get_or_insert_with(TokenUsage::default).merge(newer);
     }
 }
 
@@ -239,15 +279,7 @@ impl Stream for UsageCaptureStream {
         let poll = self.inner.as_mut().poll_next(cx);
         match &poll {
             Poll::Ready(Some(Ok(event))) => {
-                if event.data.contains("\"usage\"") {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) {
-                        if let Some(usage) = usage_from_json(&value) {
-                            self.usage
-                                .get_or_insert_with(TokenUsage::default)
-                                .merge(usage);
-                        }
-                    }
-                }
+                observe_event(&mut self.usage, &mut self.finished, event);
             }
             Poll::Ready(Some(Err(_))) | Poll::Ready(None) => self.finish(),
             Poll::Pending => {}
@@ -270,6 +302,8 @@ pub struct SettleStream {
     inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
     settle: Option<crate::limits::SettleHook>,
     usage: Option<TokenUsage>,
+    /// Same completion requirement as [`UsageCaptureStream::finished`].
+    finished: bool,
 }
 
 impl SettleStream {
@@ -281,12 +315,15 @@ impl SettleStream {
             inner,
             settle,
             usage: None,
+            finished: false,
         }
     }
 
     fn finish(&mut self) {
-        if let (Some(settle), Some(usage)) = (self.settle.take(), self.usage.as_ref()) {
-            settle(usage);
+        if let (Some(settle), true) = (self.settle.take(), self.finished) {
+            if let Some(usage) = self.usage.as_ref() {
+                settle(usage);
+            }
         }
     }
 }
@@ -298,15 +335,7 @@ impl Stream for SettleStream {
         let poll = self.inner.as_mut().poll_next(cx);
         match &poll {
             Poll::Ready(Some(Ok(event))) => {
-                if event.data.contains("\"usage\"") {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) {
-                        if let Some(usage) = usage_from_json(&value) {
-                            self.usage
-                                .get_or_insert_with(TokenUsage::default)
-                                .merge(usage);
-                        }
-                    }
-                }
+                observe_event(&mut self.usage, &mut self.finished, event);
             }
             Poll::Ready(Some(Err(_))) | Poll::Ready(None) => self.finish(),
             Poll::Pending => {}

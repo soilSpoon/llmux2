@@ -4184,6 +4184,43 @@ async fn a_stream_settles_its_spend_estimate_with_logging_off() {
 }
 
 #[tokio::test]
+async fn a_stream_cut_short_of_its_completion_keeps_the_spend_reservation() {
+    use std::sync::{Arc, Mutex};
+    let settled = Arc::new(Mutex::new(0usize));
+    let sink = Arc::clone(&settled);
+    let settle: crate::limits::SettleHook =
+        Box::new(move |_usage: &crate::request_log::TokenUsage| {
+            *sink.lock().unwrap() += 1;
+        });
+    // Anthropic opens with a usage block whose output count is zero; the
+    // stream then breaks before `message_delta` reports the real count.
+    let input = [
+        r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#.to_owned(),
+    ];
+    let mut events = crate::request_log::SettleStream::new(
+        Box::pin(futures_util::stream::iter(
+            input
+                .into_iter()
+                .map(|data| Ok(SseEvent { event: None, data }))
+                .chain(futures_util::stream::once(async {
+                    Err(UpstreamError::StreamBroken { bytes_sent: 40 })
+                })),
+        )),
+        Some(settle),
+    );
+    assert!(events.next().await.unwrap().is_ok());
+    assert!(matches!(
+        events.next().await,
+        Some(Err(UpstreamError::StreamBroken { bytes_sent: 40 }))
+    ));
+    assert_eq!(
+        *settled.lock().unwrap(),
+        0,
+        "a cut-short stream must not settle"
+    );
+}
+
+#[tokio::test]
 async fn request_log_writes_stream_record_on_first_upstream_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
