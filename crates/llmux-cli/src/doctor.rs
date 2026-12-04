@@ -187,13 +187,21 @@ fn read_traffic(path: &PathBuf, window: &Window) -> Result<Traffic, String> {
             // narrows it (invalid_auth under auth, client_version under
             // not_provisioned) wherever one is present.
             let class = error_detail.unwrap_or(outcome);
-            traffic.last_error.insert(
-                deployment,
-                LastError {
-                    class,
-                    ts_ms: record.ts_ms,
-                },
-            );
+            // The log is not promised to be in time order: a row keeps
+            // the newest error for the deployment, whichever line it is on.
+            let keep = traffic
+                .last_error
+                .get(&deployment)
+                .is_none_or(|kept| kept.ts_ms <= record.ts_ms);
+            if keep {
+                traffic.last_error.insert(
+                    deployment,
+                    LastError {
+                        class,
+                        ts_ms: record.ts_ms,
+                    },
+                );
+            }
         }
     }
     Ok(traffic)
@@ -305,4 +313,39 @@ fn billing_mode(billing: Billing) -> &'static str {
 
 fn now_ms(time: OffsetDateTime) -> u64 {
     u64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deployment_keeps_its_newest_error_whichever_line_it_is_on() {
+        // The request log is read line by line; a deployment's reported
+        // error is the one with the newest record time, not the one that
+        // happens to sit last in the file.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("requests.jsonl");
+        let lines = [
+            r#"{"ts_ms":3000,"legs":[{"deployment":"dep","outcome":"server","status":502}]}"#,
+            r#"{"ts_ms":1000,"legs":[{"deployment":"dep","outcome":"auth","status":401}]}"#,
+            r#"{"ts_ms":2000,"legs":[{"deployment":"dep","outcome":"not_provisioned","status":426,"error_detail":"client_version"}]}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).expect("the log is written");
+        let traffic = read_traffic(
+            &path,
+            &Window {
+                start_ms: 0,
+                end_ms: 9_999,
+            },
+        )
+        .expect("the log reads back");
+        assert_eq!(traffic.errored["dep"], 3);
+        let last = traffic
+            .last_error
+            .get("dep")
+            .expect("the deployment has an error recorded");
+        assert_eq!(last.class, "server");
+        assert_eq!(last.ts_ms, 3000);
+    }
 }

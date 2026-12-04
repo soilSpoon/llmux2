@@ -591,17 +591,16 @@ pub(crate) fn apply_auth(
 /// tolerated so the check also covers a pre-formatted header value.
 pub(crate) fn reject_unresolved_secret_reference(value: &str) -> Result<(), BuildError> {
     let trimmed = value.trim_start();
-    // The scheme is matched without regard to case: `BEARER file:/x` must
-    // not slip past a check that only strips the two usual spellings.
-    let scheme = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-        .or_else(|| {
-            let lower = trimmed.to_ascii_lowercase();
-            lower.strip_prefix("bearer ").map(|_| &trimmed[7..])
-        })
-        .unwrap_or(trimmed);
-    let lower = scheme.to_ascii_lowercase();
+    // The scheme is matched without regard to case or to the whitespace
+    // after it: `BEARER  file:/x` and `Bearer\tfile:/x` must not slip past
+    // a check that only strips the one usual spelling.
+    let after_scheme = trimmed
+        .get(..6)
+        .filter(|head| head.eq_ignore_ascii_case("bearer"))
+        .map(|_| &trimmed[6..])
+        .unwrap_or(trimmed)
+        .trim_start();
+    let lower = after_scheme.to_ascii_lowercase();
     if lower.starts_with("file:") || lower.starts_with("env:") {
         return Err(BuildError::InvalidAuth);
     }
@@ -1118,9 +1117,14 @@ fn classify_error_details(
     let arrearage = [code, kind]
         .iter()
         .any(|marker| marker.eq_ignore_ascii_case("arrearage"))
-        || message
-            .split([':', ' ', '"', '\''])
-            .any(|word| word.eq_ignore_ascii_case("arrearage"));
+        || message.split(':').any(|part| {
+            // The first part is the start of the message; every later part
+            // is what follows a colon.
+            part.split_whitespace().next().is_some_and(|word| {
+                word.trim_end_matches([',', '.', ';'])
+                    .eq_ignore_ascii_case("arrearage")
+            })
+        });
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.
     let free_usage_limit = [code, kind, message.as_str()]
@@ -2624,6 +2628,9 @@ mod tests {
             "BEARER file:/run/secret",
             "Bearer ENV:KEY",
             "bEaReR env:KEY",
+            "Bearer  file:/run/secret",
+            "Bearer\tfile:/run/secret",
+            "Bearer \t env:KEY",
         ] {
             assert!(
                 reject_unresolved_secret_reference(value).is_err(),

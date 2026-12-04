@@ -1865,9 +1865,11 @@ mod tests {
             ..TokenUsage::default()
         });
         let guard = window.lock(Instant::now());
+        // One dollar of a 1Mtok request at 1000 micro-cents a token, the
+        // second admission's estimate, untouched by the first's settle.
         assert_eq!(
             guard.total(),
-            1_000_000_000_000,
+            1_000_000_000,
             "the late settle neither refunds nor charges the new window"
         );
         drop(second);

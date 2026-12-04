@@ -10,10 +10,9 @@ pub use model_identity::{
 
 use http::{HeaderName, Uri};
 use llmux_types::{
-    free_allowance_known, provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing,
-    CanonicalModel, Capabilities, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx,
-    ErrorKind, FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
-    DEFAULT_TRIP_429S,
+    provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
+    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, FixedUnit, NousState,
+    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -439,7 +438,7 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
-                    && (dep.billing != Billing::Free || self.free_allowance_stated(dep, now)) (fix(route): count credential and shared allowances in free-leg eligibility)
+                    && (dep.billing != Billing::Free || self.free_allowance_stated(dep, now))
             })
         })
     }
@@ -1809,7 +1808,8 @@ impl RawConfig {
         }
 
         consistent_free_billing(&deployments)?;
-        let free_allowance_unknown = unknown_free_allowance(&deployments);
+        let free_allowance_unknown =
+            unknown_free_allowance(&deployments, &credential_quotas, &shared_quotas);
         let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
         let mut exact_first_upgrade_requests = HashSet::new();
         let mut upgrade_pairs = HashSet::new();
@@ -2513,12 +2513,31 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
 /// no priced spend cap, or an expiry already passed. Free-only traffic
 /// skips them (`free_allowance_unknown`); the list is the operator's cue
 /// to add the cap or drop the `free` mark. Nothing is changed or refused.
-fn unknown_free_allowance(deployments: &[Deployment]) -> Box<[Arc<str>]> {
+/// Free legs whose allowance is not stated on the leg, its credential or
+/// its shared group: routing hides them from free-only traffic, so the
+/// operator gets the list at every load. The same three places the runtime
+/// predicate reads, so the two never disagree.
+fn unknown_free_allowance(
+    deployments: &[Deployment],
+    credential_quotas: &HashMap<Arc<str>, QuotaSpec>,
+    shared_quotas: &HashMap<Arc<str>, QuotaSpec>,
+) -> Box<[Arc<str>]> {
     let now = SystemTime::now();
     deployments
         .iter()
         .filter(|dep| dep.billing == Billing::Free)
-        .filter(|dep| !free_allowance_known(&dep.quota, dep.expires_at, now))
+        .filter(|dep| {
+            !llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+                || !(llmux_types::quota_states_an_allowance(&dep.quota)
+                    || credential_quotas
+                        .get(dep.credential.as_ref())
+                        .is_some_and(llmux_types::quota_states_an_allowance)
+                    || dep
+                        .shared_quota
+                        .as_ref()
+                        .and_then(|group| shared_quotas.get(group))
+                        .is_some_and(llmux_types::quota_states_an_allowance))
+        })
         .map(|dep| dep.id.clone())
         .collect()
 }

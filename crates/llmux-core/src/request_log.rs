@@ -463,7 +463,7 @@ pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
 }
 
 fn mask_markers(text: &str) -> String {
-    const MARKERS: [(&str, usize); 4] = [("bearer ", 7), ("sk-", 3), ("file:", 5), ("env:", 4)];
+    const MARKERS: [(&str, usize); 3] = [("sk-", 3), ("file:", 5), ("env:", 4)];
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut rest_start = 0;
@@ -480,11 +480,32 @@ fn mask_markers(text: &str) -> String {
                 .chars()
                 .next_back()
                 .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
-        let Some((_, token_start)) = MARKERS.iter().find_map(|(marker, len)| {
-            (at_word_start && lower[at..].starts_with(marker)).then_some((*len, at + len))
-        }) else {
+        if !at_word_start {
             scan = at + 1;
             continue;
+        }
+        // `Bearer` is not a secret itself; what follows it, after any run
+        // of whitespace (a space, several, or a tab), is.
+        let token_start = if lower[at..].starts_with("bearer") {
+            let after = at + "bearer".len();
+            match text[after..].chars().next() {
+                Some(ch) if ch.is_whitespace() => after + ch.len_utf8(),
+                _ => {
+                    scan = at + 1;
+                    continue;
+                }
+            }
+        } else {
+            match MARKERS
+                .iter()
+                .find(|(marker, _)| lower[at..].starts_with(marker))
+            {
+                Some((marker, _)) => at + marker.len(),
+                None => {
+                    scan = at + 1;
+                    continue;
+                }
+            }
         };
         let token_len = text[token_start..]
             .chars()
@@ -778,6 +799,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(output_only.total_tokens(), None);
+    }
+
+    #[test]
+    fn bearer_is_masked_after_a_tab_or_several_spaces_and_only_at_a_word_start() {
+        // The scheme word is not the secret; whatever follows it, after any
+        // run of whitespace, is. A tab is as good as a separator for that.
+        assert_eq!(
+            mask_secret_fragments("Bearer\tfile:/run/secrets/key", &[]),
+            "Bearer\t<masked>"
+        );
+        assert_eq!(
+            mask_secret_fragments("Bearer  sk-abcdef", &[]),
+            "Bearer  <masked>"
+        );
+        // Not a scheme word: `rebearer` and `xbearer` keep their text.
+        assert_eq!(
+            mask_secret_fragments("rebearer token xbearer value", &[]),
+            "rebearer token xbearer value"
+        );
+        // A lone `Bearer` with nothing after it is left alone.
+        assert_eq!(mask_secret_fragments("Bearer", &[]), "Bearer");
+        assert_eq!(mask_secret_fragments("Bearer ", &[]), "Bearer ");
     }
 
     #[test]
