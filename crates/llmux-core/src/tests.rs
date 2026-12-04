@@ -2034,7 +2034,8 @@ async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
         .await;
     assert!(
         matches!(first, Err(GatewayError::AllCandidatesExhausted { .. })),
-        "{first:?}"
+        "{:?}",
+        first.err()
     );
     // dep1: same family as the exhausted dep0, different credential. The
     // family window is not spent by a refusal, so the sibling is still
