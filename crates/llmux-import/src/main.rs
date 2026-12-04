@@ -251,13 +251,18 @@ fn scan_free_candidates(
                 .map_err(|e| e.to_string())
                 .and_then(|text| {
                     llmux_types::LegStateFile::parse(&text)
-                        .map(|_| text)
+                        .map(|(_, warnings)| (text, warnings))
                         .map_err(|e| e.to_string())
                 }) {
-                Ok(text) => {
+                Ok((text, warnings)) => {
+                    // An unknown key is ignored and named, the way the server
+                    // names it, so a file another version wrote still scans.
+                    for warning in &warnings {
+                        eprintln!("llmux-import: --leg-state {}: {warning}", path.display());
+                    }
                     leg_state = llmux_types::LegStateFile::parse(&text)
                         .ok()
-                        .map(|(file, _unknown_keys)| file);
+                        .map(|(file, _)| file);
                     plan.with_leg_state(&text)
                 }
                 Err(err) => {
