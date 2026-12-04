@@ -790,6 +790,17 @@ pub fn balance_402_answers(
 /// A row turned `Billed` here loses its adoption-candidate mark: a billed
 /// row is never a candidate, whoever set the mark before.
 pub fn with_balance_402(rows: Vec<CatalogRow>, answers: &[Balance402Answer]) -> Vec<CatalogRow> {
+    demote_balance_spent(rows, answers).0
+}
+
+/// [`with_balance_402`], also returning the ids of the rows it turned from
+/// `Free` to `Billed`. A row billed by the catalog itself is not among them,
+/// whatever park row carries its id: the marker and the park reason belong
+/// to rows the 402 demoted, so both are read from this set and nowhere else.
+pub fn demote_balance_spent(
+    rows: Vec<CatalogRow>,
+    answers: &[Balance402Answer],
+) -> (Vec<CatalogRow>, Vec<String>) {
     let balance_spent: Vec<&str> = answers
         .iter()
         .filter(|answer| {
@@ -797,16 +808,20 @@ pub fn with_balance_402(rows: Vec<CatalogRow>, answers: &[Balance402Answer]) -> 
         })
         .map(|answer| answer.id.as_str())
         .collect();
-    rows.into_iter()
+    let mut demoted = Vec::new();
+    let rows = rows
+        .into_iter()
         .map(|mut row| {
             if row.verdict == CatalogVerdict::Free && balance_spent.contains(&row.id.as_str()) {
                 row.verdict = CatalogVerdict::Billed;
                 // A billed row is never an adoption candidate.
                 row.adoption_candidate = false;
+                demoted.push(row.id.clone());
             }
             row
         })
-        .collect()
+        .collect();
+    (rows, demoted)
 }
 
 fn truthy(value: Option<&Value>) -> Option<bool> {
@@ -1269,21 +1284,18 @@ pub async fn scan_catalog(
         return Ok(Vec::new());
     }
     let rows = with_adoption_state(classify_catalog(&body, adapter), known);
-    let rows = match balance_402 {
-        Some(answers) => with_balance_402(rows, answers),
+    // The rows the 402 answers demote, by id: the balance marker and the
+    // park reason are read from this set alone, so a row the catalog itself
+    // bills never carries them.
+    let (rows, demoted) = match balance_402 {
+        Some(answers) => demote_balance_spent(rows, answers),
         // No leg state file: the free verdicts carry no balance evidence.
-        None => rows,
+        None => (rows, Vec::new()),
     };
     Ok(rows
         .into_iter()
         .map(|row| {
-            let balance_spent = balance_402.is_some_and(|answers| {
-                row.verdict == CatalogVerdict::Billed
-                    && answers.iter().any(|a| {
-                        a.id == row.id
-                            && park_reason_for(a.status, &a.body) == Some(ParkReason::Balance402)
-                    })
-            });
+            let balance_spent = demoted.iter().any(|id| id == &row.id);
             let mut evidence = format!("{provider} catalog {:?} {}", adapter.kind, row.evidence());
             if let Some(until) = row.free_until {
                 evidence.push_str(&format!(
