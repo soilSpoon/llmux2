@@ -288,6 +288,11 @@ impl LegStateFile {
     /// Read the file at `path`. A missing file is an empty state (no park,
     /// no ledger); any other read or parse error is returned so the caller
     /// decides whether to refuse the load.
+    ///
+    /// Callers that build an executor want [`Self::read_strict`] instead:
+    /// it names the file in the error and its `String` error cannot be
+    /// dropped by `.ok()` without the result being `Option`, which is how
+    /// a malformed file once became a silent "no park".
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text)

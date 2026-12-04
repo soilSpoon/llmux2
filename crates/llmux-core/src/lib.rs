@@ -588,14 +588,15 @@ impl Executor {
         ledgers: Option<&CreditLedgers>,
         leg_state: Option<LegStateFile>,
     ) -> Result<Self, InitError> {
+        // Reading from `leg_state_path` refuses what the server refuses: a
+        // malformed file is an error, never a silent "no park". A missing
+        // file is still no park.
         let leg_state_file = match leg_state {
             Some(file) => file,
-            None => cfg
-                .server
-                .leg_state_path
-                .as_deref()
-                .and_then(|path| LegStateFile::load(path).ok())
-                .unwrap_or_default(),
+            None => match cfg.server.leg_state_path.as_deref() {
+                Some(path) => LegStateFile::read_strict(path).map_err(InitError::LegState)?,
+                None => LegStateFile::default(),
+            },
         };
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
@@ -915,15 +916,16 @@ impl Executor {
     /// `budget_parked_until` reports: one park representation, shared with
     /// the budget guard and seeded from the leg state file on every build.
     /// A later call never shortens a park already set for longer. Returns
-    /// false for an unknown deployment id.
+    /// false for an unknown deployment id, and for a candidate marker
+    /// (`CorrectionToFree`, `OutOfSubstitutionRange`): a candidate is not a
+    /// park, in every build, so the slot is left untouched.
     pub fn park_deployment(&self, id: &str, reason: ParkReason, until: Option<SystemTime>) -> bool {
-        debug_assert!(
-            !matches!(
-                reason,
-                ParkReason::CorrectionToFree | ParkReason::OutOfSubstitutionRange
-            ),
-            "a candidate marker is not a park reason"
-        );
+        if matches!(
+            reason,
+            ParkReason::CorrectionToFree | ParkReason::OutOfSubstitutionRange
+        ) {
+            return false;
+        }
         let until = park_until(until);
         match self.binding_index(id) {
             Some(idx) => {
@@ -962,8 +964,15 @@ impl Executor {
                 let binding = &self.bindings[idx];
                 // Closed by config or a trip, or parked (state file, budget
                 // guard or `park_deployment`): never selected either way.
+                let dep = &self.cfg.deployments[idx];
+                // Closed by config or a trip, parked (state file, budget
+                // guard or `park_deployment`), or expired by config: never
+                // selected either way, the same three checks
+                // `deployment_available` and `skip_reason` apply.
+                let expired = dep.expires_at.is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || expired
                 {
                     LegState::Parked
                 } else {

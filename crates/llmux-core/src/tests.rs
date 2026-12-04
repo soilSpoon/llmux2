@@ -4903,15 +4903,18 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
     registry.register(adapter);
-    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([(
-        Arc::from("first"),
+    let credential = || {
         Arc::new(Credential {
             refreshes: AtomicUsize::new(0),
             fail: false,
             stale: AtomicBool::new(false),
             dead: AtomicBool::new(false),
-        }) as Arc<dyn CredentialSource>,
-    )]);
+        }) as Arc<dyn CredentialSource>
+    };
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+        (Arc::from("first"), credential()),
+        (Arc::from("second"), credential()),
+    ]);
     Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
 }
 
@@ -4951,7 +4954,7 @@ async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
     // A well-formed park is honoured on the same path.
     std::fs::write(
         &path,
-        "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\n",
+        "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = 2026-12-04T00:00:00Z\n",
     )
     .unwrap();
     let executor = executor_from_leg_state_path(path).await.unwrap();
