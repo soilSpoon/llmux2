@@ -1035,7 +1035,7 @@ fn record_sent_attempt(
                 GatewayError::Client(error) => attempt
                     .binding
                     .adapter
-                    .provider_error_code(&attempt.dep, error),
+                    .provider_error_code(attempt.dep, error),
                 _ => None,
             }),
         });
