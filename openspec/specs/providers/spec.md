@@ -592,8 +592,9 @@ refresh token before use. `400002` SHALL retry once at
 failed refresh, handled by the existing refresh backoff (doubling to 60s),
 never a retry loop.
 
-A 403 whose body is a top-level `{"code": N}` envelope with no `error`
-object SHALL be classified by that code: `810000` as a spent quota,
+A 403 whose body carries a top-level `{"code": N}` envelope SHALL be
+classified by that code unless an earlier rule already matched the body's
+`error` object: `810000` as a spent quota,
 `810001` as a rate limit that honors `retry-after-ms`, and `410004` or
 `410005` as a credential refusal that is never refreshed. Any other 403
 envelope code SHALL keep the generic 403 handling, a credential refusal
