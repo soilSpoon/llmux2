@@ -391,13 +391,13 @@ pub struct UpstreamErrorSummary {
     pub code: Option<Box<str>>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub r#type: Option<Box<str>>,
-    /// First [`UPSTREAM_ERROR_BODY_HEAD_BYTES`] printable characters of the
+    /// First [`UPSTREAM_ERROR_BODY_HEAD_CHARS`] printable characters of the
     /// body, with secret-looking fragments masked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_head: Option<Box<str>>,
 }
 
-pub const UPSTREAM_ERROR_BODY_HEAD_BYTES: usize = 200;
+pub const UPSTREAM_ERROR_BODY_HEAD_CHARS: usize = 200;
 
 impl UpstreamErrorSummary {
     pub fn from_error(error: &UpstreamError, secrets: &[&str]) -> Option<Self> {
@@ -440,7 +440,7 @@ impl UpstreamErrorSummary {
         };
         let head: String = mask_secret_fragments(&text, secrets)
             .chars()
-            .take(UPSTREAM_ERROR_BODY_HEAD_BYTES)
+            .take(UPSTREAM_ERROR_BODY_HEAD_CHARS)
             .collect();
         Some(Self {
             status,
