@@ -3958,10 +3958,13 @@ billing = "{billing}"
 "#
             )
         };
-        let error = RuntimeConfig::parse(&leg("billed")).unwrap_err();
+        let refused = match RuntimeConfig::parse(&leg("billed")) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("free-named leg marked billed must be refused"),
+        };
         assert!(
-            error.to_string().contains("free"),
-            "free-named leg marked billed must be refused: {error}"
+            refused.contains("free"),
+            "free-named leg marked billed must be refused: {refused}"
         );
         assert!(RuntimeConfig::parse(&leg("free")).is_ok());
     }
