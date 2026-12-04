@@ -22,7 +22,8 @@ use http::{header, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::{BudgetGuard, UsageFormat};
 use llmux_core::budget_guard::{
-    closed_until_read, evaluate, parks_until, utc_date, Allowance, DailyUsage, ModelUsage, Verdict,
+    closed_until_read, evaluate, parks_until, utc_date, Allowance, DailyUsage, ModelUsage,
+    NoAllowance, Verdict,
 };
 use llmux_types::{AuthMaterial, HttpClient};
 use serde::Deserialize;
@@ -113,13 +114,17 @@ pub(crate) async fn tick(
     let active = state.active.load_full();
     let mut reports = Vec::with_capacity(active.config.budget_guards.len());
     for guard in active.config.budget_guards.iter() {
-        let now = clock.now();
-        let date = utc_date(now);
+        let requested_at = clock.now();
+        let date = utc_date(requested_at);
         let auth = active
             .guard_auth
             .get(&guard.credential)
             .and_then(|source| source.current().ok());
         let usage = source.fetch(guard, auth, &date).await;
+        // Judge the row against the clock after the fetch, not before it:
+        // a fetch that straddles the reset must not accept yesterday's row
+        // as fresh.
+        let now = clock.now();
         let verdict = evaluate(guard, now, usage.as_ref().map_err(String::as_str));
         let parked_until = {
             let mut until = parks.until.lock().expect("budget parks");
@@ -913,6 +918,48 @@ mod tests {
         clock.set(NOON + 1_200);
         tick(&state, &parks, &clock, &source).await;
         assert!(parked(&state, "morph-kimi", NOON + 1_200));
+    }
+
+    /// A fetch that starts before the reset and completes after it must not
+    /// accept yesterday's row: judged against the clock after the fetch,
+    /// the row is stale, so the legs stay closed until a current read.
+    #[tokio::test]
+    async fn allowance_row_is_judged_against_the_clock_after_the_fetch() {
+        let state = app_with_state(
+            RuntimeConfig::parse(&ultra_config()).unwrap(),
+            None,
+            devin(),
+        )
+        .await
+        .unwrap()
+        .1;
+        let parks = Parks::default();
+        // The request is dated before midnight; the answer arrives after.
+        struct StraddlingClock;
+        impl Clock for StraddlingClock {
+            fn now(&self) -> SystemTime {
+                static CALLS: AtomicUsize = AtomicUsize::new(0);
+                let first = CALLS.fetch_add(1, Ordering::Relaxed) == 0;
+                let secs = if first { RESET - 1 } else { RESET + 1 };
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+            }
+        }
+        let source = Scripted::new(vec![Ok(ultra("2026-11-29", 2_130))]);
+
+        let report = tick(&state, &parks, &StraddlingClock, &source).await;
+        assert!(
+            matches!(
+                report[0].verdict,
+                Verdict::AllowanceUnknown(NoAllowance::Stale)
+            ),
+            "yesterday's row is stale once the fetch has crossed the reset"
+        );
+        assert_eq!(
+            report[0].parked_until,
+            Some(closed_until_read()),
+            "the legs stay closed"
+        );
+        assert!(parked(&state, "morph-kimi", RESET + 1));
     }
 
     /// A successful read at or below the reserve replaces the closed state
