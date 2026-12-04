@@ -21,6 +21,10 @@ pub const DEEPAI: &str = "deepai";
 pub const DEEPAI_CODE: &str = "deepai_code";
 /// Freebuff through the Codebuff Chat Completions API.
 pub const FREEBUFF: &str = "freebuff";
+/// AutoClaw's managed, OpenAI-compatible gateway. Its service codes ride on
+/// a 403 and it signs every request; the `autoclaw_portal` credential source
+/// holds the signed-in account's tokens.
+pub const AUTOCLAW: &str = "autoclaw";
 
 /// xAI OAuth at api.x.ai. Chat and Responses, selected per model.
 pub const XAI: &str = "xai";
@@ -69,11 +73,12 @@ mod tests {
                 DEVIN_ACP,
                 ACP_AGENT,
                 AWS_QUICK,
+                AUTOCLAW,
             ]
             .into_iter()
             .collect::<HashSet<_>>()
             .len(),
-            13
+            14
         );
         assert_eq!(ANTHROPIC_KEY_HEADER, "x-api-key");
     }

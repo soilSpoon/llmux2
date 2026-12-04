@@ -1195,12 +1195,24 @@ mod tests {
         };
         dep.headers
             .insert("x-deployment", HeaderValue::from_static("static-value"));
+        // Built as a credential source builds it: the token is marked
+        // sensitive by its source, the signature is not.
+        let mut token = HeaderValue::from_static("secret");
+        token.set_sensitive(true);
+        let headers = vec![
+            (http::HeaderName::from_static("x-authorization"), token),
+            (
+                http::HeaderName::from_static("x-signature"),
+                HeaderValue::from_static("public"),
+            ),
+        ];
         for auth in [
             AuthMaterial::Bearer("secret".into()),
             AuthMaterial::Header {
                 name: http::HeaderName::from_static("custom"),
                 value: HeaderValue::from_static("secret"),
             },
+            AuthMaterial::Headers(headers.clone()),
             AuthMaterial::None,
         ] {
             let request = a
@@ -1227,6 +1239,13 @@ mod tests {
                     assert!(request.headers()["x-api-key"].is_sensitive());
                 }
                 AuthMaterial::Header { .. } => assert!(request.headers()["custom"].is_sensitive()),
+                // A list keeps each value's own sensitivity: the token is
+                // marked sensitive by its source, the signature over public
+                // client identifiers is not.
+                AuthMaterial::Headers(_) => {
+                    assert!(request.headers()["x-authorization"].is_sensitive());
+                    assert!(!request.headers()["x-signature"].is_sensitive());
+                }
                 AuthMaterial::None => assert!(!request.headers().contains_key("x-api-key")),
             }
         }

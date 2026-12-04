@@ -2,6 +2,7 @@
 
 mod acp;
 mod adapter;
+mod autoclaw;
 mod devin;
 mod error;
 mod model;
@@ -15,6 +16,7 @@ pub mod upstream_expiry;
 
 pub use acp::*;
 pub use adapter::*;
+pub use autoclaw::*;
 pub use devin::*;
 pub use error::*;
 pub use model::*;

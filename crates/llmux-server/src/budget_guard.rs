@@ -209,6 +209,11 @@ impl HttpUsageSource {
             Some(AuthMaterial::Header { name, value }) => {
                 request = request.header(name, value);
             }
+            Some(AuthMaterial::Headers(headers)) => {
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+            }
             Some(AuthMaterial::None) | None => return Err("credential unavailable".to_owned()),
         }
         let request = request

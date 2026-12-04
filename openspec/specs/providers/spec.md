@@ -566,6 +566,89 @@ no credential, for providers that allow anonymous access.
 WHEN a deployment is configured with `auth = "none"` and no credential
 THEN requests are sent upstream without an adapter-generated authorization header.
 
+### Requirement: AutoClaw managed gateway
+
+The gateway SHALL serve AutoClaw's managed gateway as an OpenAI-compatible
+`autoclaw` deployment with an `autoclaw_portal` credential. The credential
+SHALL read the signed-in account's `access_token`, `refresh_token`,
+`device_id` and `api_base_url` from one state file, and SHALL resolve the
+signing `app_id` and `app_key` only from `env:` or `file:` references. A
+literal signing value, a missing or relative state file, or a static
+`x-authorization` header on the deployment SHALL fail configuration loading.
+
+Every inference request SHALL carry the access token in `x-authorization`
+as a sensitive header, never in `Authorization`, plus `x-auth-timestamp`
+(unix seconds) and `x-auth-sign`, the MD5 of `app_id`, that timestamp and
+`app_key`. The signature SHALL be computed per request and not stored.
+
+The token lifetime SHALL come from the access token's JWT `exp` claim. The
+source SHALL refresh `refresh_skew_ms` (default 300000) before expiry, and
+SHALL refresh at start when the saved token has less than the skew left.
+A refresh SHALL post the refresh token, `source_id: "autoclaw"` and the
+device id to `<api_base_url>/userapi/v1/refresh`, accept only
+`{code: 0, data: {access_token, refresh_token}}`, and persist the returned
+refresh token before use. `400002` SHALL retry once at
+`/userapi/v1/agent-refresh`. `400000` and every other code SHALL be a
+failed refresh, handled by the existing refresh backoff (doubling to 60s),
+never a retry loop.
+
+A 403 whose body is a top-level `{"code": N}` envelope with no `error`
+object SHALL be classified by that code: `810000` as a spent quota,
+`810001` as a rate limit that honors `retry-after-ms`, and `410004` or
+`410005` as a credential refusal that is never refreshed. Any other 403
+envelope code SHALL keep the generic 403 handling, a credential refusal
+that is never refreshed.
+
+`x-auth-appid` is a static deployment header. The gateway SHALL NOT compare
+it with the credential's `app_id`.
+
+#### Scenario: Signed request
+
+WHEN an `autoclaw` deployment sends an inference request
+THEN the request carries `x-authorization`, `x-auth-timestamp` and
+`x-auth-sign`, and no `Authorization` header.
+
+#### Scenario: Spent credit balance
+
+WHEN the gateway answers 403 with code 810000
+THEN the deployment is treated as quota-exhausted and no refresh is
+attempted.
+
+#### Scenario: Banned account
+
+WHEN the gateway answers 403 with code 410004
+THEN the credential is disabled and no refresh is attempted.
+
+#### Scenario: Re-login required
+
+WHEN a refresh answers code 400000
+THEN the refresh fails and the source waits for its backoff before trying
+again.
+
+#### Scenario: Static app id differs from the signing app id
+
+WHEN a deployment's static `x-auth-appid` differs from its credential's
+`app_id`
+THEN configuration loading succeeds
+AND token refresh succeeds, because the refresh request sends the
+credential's `app_id` itself
+AND each inference request is signed with the credential's `app_id` while
+reporting the other value, so the gateway answers 403 and the deployment
+is parked as a credential refusal until an operator corrects the header.
+
+### Requirement: Startup check collects every credential kind
+
+The startup check that `llmux-server --check` runs SHALL accept every
+configuration the gateway can serve, so it SHALL collect credential ids
+from every credential kind the gateway starts, including `autoclaw_portal`
+accounts.
+
+#### Scenario: Startup check on an AutoClaw deployment
+
+WHEN `llmux-server --check` reads a configuration with an `autoclaw_portal`
+credential and a deployment that uses it
+THEN the check passes.
+
 ### Requirement: Deployment-specific Chat Completions field filtering
 
 The OpenAI Chat adapter SHALL omit configured unsupported fields from the

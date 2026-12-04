@@ -525,7 +525,7 @@ pub(crate) fn endpoint_uri(base: &Uri, suffix: &str) -> Result<Uri, BuildError> 
 }
 
 /// Insert the credential's headers: `bearer_name: <prefix><token>` for Bearer,
-/// the stored name/value for Header, nothing for None.
+/// the stored name/value for Header and Headers, nothing for None.
 pub(crate) fn apply_auth(
     headers: &mut HeaderMap,
     auth: &AuthMaterial,
@@ -543,6 +543,14 @@ pub(crate) fn apply_auth(
             let mut value = value.clone();
             value.set_sensitive(true);
             headers.insert(name.clone(), value);
+        }
+        // Values keep the sensitivity the credential source marked them with:
+        // a token is sensitive, a timestamp or signature over public client
+        // identifiers is not.
+        AuthMaterial::Headers(list) => {
+            for (name, value) in list {
+                headers.insert(name.clone(), value.clone());
+            }
         }
         AuthMaterial::None => {}
     }
@@ -1081,6 +1089,12 @@ fn classify_error_details(
                 .map(normalized_code)
         })
         .flatten();
+    // A service code in a top-level `{"code":N}` envelope, where there is no
+    // `error` object to read it from.
+    let envelope_code = serde_json::from_slice::<serde_json::Value>(&body[..])
+        .ok()
+        .filter(|_| details.is_null())
+        .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
         402 => UpstreamError::QuotaExhausted {
@@ -1157,6 +1171,18 @@ fn classify_error_details(
         // would hide a deployment/model mismatch and disable the key.
         403 if matches!(code, "model_not_allowed") || matches!(kind, "model_not_allowed") => {
             UpstreamError::ModelNotFound { status, body }
+        }
+        // AutoClaw's gateway puts its service code in a top-level envelope
+        // `{"code":N}` rather than an `error` object: 810000 is a spent credit
+        // balance (a quota), 810001 a rate limit, and 410004/410005 an account
+        // that is banned or deleted (never refreshable). The other 8200xx
+        // codes keep the generic 403 handling.
+        403 if envelope_code == Some(810_000) => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw),
+        },
+        403 if envelope_code == Some(810_001) => UpstreamError::RateLimited { retry_after: wait },
+        403 if matches!(envelope_code, Some(410_004 | 410_005)) => {
+            UpstreamError::Auth { refreshable: false }
         }
         403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
             status,
@@ -1957,6 +1983,69 @@ mod tests {
             classify(401, "<html>login</html>"),
             UpstreamError::Auth { refreshable: true }
         ));
+    }
+
+    /// AutoClaw's gateway reports its service codes in a top-level
+    /// `{"code":N}` envelope on a 403, with no `error` object.
+    #[test]
+    fn autoclaw_envelope_codes_on_403_classify_without_an_error_object() {
+        // 810000: credit spent, a quota with no reported reset time.
+        assert!(matches!(
+            classify(403, r#"{"code":810000,"msg":"credit exhausted"}"#),
+            UpstreamError::QuotaExhausted { reset_at: None }
+        ));
+        // 410004 / 410005: banned or deleted account, never refreshable.
+        for code in [410004, 410005] {
+            assert!(matches!(
+                classify(403, &format!(r#"{{"code":{code},"msg":"account"}}"#)),
+                UpstreamError::Auth { refreshable: false }
+            ));
+        }
+        // 810001 is a rate limit and honors the `retry-after-ms` hint.
+        let error = classify_error(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::from_iter([(
+                HeaderName::from_static("retry-after-ms"),
+                HeaderValue::from_static("7000"),
+            )]),
+            Bytes::from_static(br#"{"code":810001,"msg":"slow down"}"#),
+            SystemTime::UNIX_EPOCH,
+        );
+        assert!(matches!(
+            error,
+            UpstreamError::RateLimited { retry_after: Some(wait) } if wait == Duration::from_secs(7)
+        ));
+        // Other codes keep the plain 403 handling.
+        assert!(matches!(
+            classify(403, r#"{"code":820005,"msg":"migration window"}"#),
+            UpstreamError::Auth { refreshable: false }
+        ));
+        // An `error` object still wins over a coincidental top-level code.
+        assert!(matches!(
+            classify(
+                403,
+                r#"{"code":810000,"error":{"code":"no_api_allowance"}}"#,
+            ),
+            UpstreamError::NotProvisioned
+        ));
+    }
+
+    /// The top-level code is read only when the body has no `error` object.
+    /// An `error` code no rule knows still falls to the plain 403 refusal.
+    #[test]
+    fn autoclaw_envelope_code_is_ignored_when_the_body_has_an_error_object() {
+        for code in [810001, 410004] {
+            assert!(
+                matches!(
+                    classify(
+                        403,
+                        &format!(r#"{{"code":{code},"error":{{"code":"invalid_api_key"}}}}"#),
+                    ),
+                    UpstreamError::Auth { refreshable: false }
+                ),
+                "top-level code {code} must not classify a body with an error object"
+            );
+        }
     }
 
     #[test]
