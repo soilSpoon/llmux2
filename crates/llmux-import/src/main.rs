@@ -1,4 +1,6 @@
-use std::{env, fs, path::PathBuf};
+use llmux_import::verify_free::FreeStatus;
+use std::{env, fs, path::PathBuf, time::SystemTime};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 fn run() -> Result<(), String> {
     let mut input = None;
@@ -218,9 +220,15 @@ fn scan_free_candidates(
             .verdict
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
+        // FREE_UNTIL is the offer's end from provider metadata, or
+        // `unknown` when the provider gave none.
+        let free_until = row
+            .free_until
+            .map(|until| format!("{} ({})", rfc3339(until), row.free_until_source.unwrap_or("?")))
+            .unwrap_or_else(|| "unknown".to_string());
         println!(
-            "candidate {}\tlisted={}\tverdict={}\tevidence={}",
-            row.id, row.listed, verdict, row.evidence
+            "candidate {}\tlisted={}\tverdict={}\tfree_until={}\tevidence={}",
+            row.id, row.listed, verdict, free_until, row.evidence
         );
     }
     Ok(())
@@ -242,7 +250,30 @@ fn verify_free_legs(
     ))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
+    // A free leg still enabled after the free offer's announced end is a
+    // contradiction the operator must resolve: the table is still printed,
+    // but the run fails so a timer or CI check notices.
+    let lapsed = report
+        .legs
+        .iter()
+        .filter(|row| row.free_status == FreeStatus::FreeExpiredStillActive)
+        .count();
+    if lapsed > 0 {
+        return Err(format!(
+            "FREE_EXPIRED_STILL_ACTIVE: {lapsed} free leg(s) are enabled after their free end"
+        ));
+    }
     Ok(())
+}
+
+fn rfc3339(stamp: SystemTime) -> String {
+    let nanos: i128 = match stamp.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .map(|stamp| stamp.format(&Rfc3339).expect("RFC3339 formatting cannot fail"))
+        .unwrap_or_default()
 }
 
 fn main() {

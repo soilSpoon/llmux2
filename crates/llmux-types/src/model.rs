@@ -174,6 +174,19 @@ pub struct Deployment {
     pub billing: Billing,
 }
 
+/// The one instant after which a leg is no longer eligible: the earlier of
+/// `expires_at` and `free_until`. `None` only when neither is known. Routing
+/// must consult this rather than either field alone, so a provider-announced
+/// free end parks the leg even when no `expires_at` was configured, and a
+/// `free_until` can never extend a leg past its `expires_at`.
+pub fn effective_expiry(dep: &Deployment) -> Option<SystemTime> {
+    match (dep.expires_at, dep.free_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 /// Whether a leg of a model can be called at no cost. `Billed` covers paid
 /// providers, billed credentials, and quota-capped legs (Workers AI's daily
 /// cap), and is the default for configs that carry no marker.

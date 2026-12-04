@@ -1041,7 +1041,7 @@ fn overlay_value(value: toml::Value) -> Result<Value, String> {
 /// RFC 3339 strings for the JSON merge; `config_to_toml` restores them to
 /// bare datetimes before emission — a quoted `expires_at` fails
 /// llmux-config's parse. Extend when the schema adds datetime fields.
-const TOML_DATETIME_KEYS: &[&str] = &["expires_at", "priority_boost_until"];
+const TOML_DATETIME_KEYS: &[&str] = &["expires_at", "priority_boost_until", "free_until"];
 
 fn restore_toml_datetimes(value: &mut toml::Value) {
     // Restore only at the declared schema paths — models[*].deployments[*]

@@ -21,6 +21,7 @@ use hyper_util::{
 use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
+    effective_expiry,
     provider, AuthMaterial, Billing, BuildError, ContextOverflow, CredentialSource, Deployment,
     DeploymentIdx, ErrorKind, GatewayRequest, GatewayResponse, InboundFormat, ProviderAdapter,
     ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, Support, UpstreamError,
@@ -801,7 +802,7 @@ impl Executor {
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
-            || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
+            || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
             || self.devin_upstream_missing(dep)
             || !fits_context(dep, needed)
         {
@@ -871,7 +872,7 @@ impl Executor {
         };
         // An expired deployment's auth failure says nothing about the account.
         let auth_fatal = outcome == Outcome::AuthFatal;
-        if trip.observe(&binding.disabled, error, auth_fatal, dep.expires_at) {
+        if trip.observe(&binding.disabled, error, auth_fatal, effective_expiry(dep)) {
             park_account(&binding.limits, &binding.key_peers);
         }
     }
@@ -1167,7 +1168,7 @@ impl Executor {
                     || !billing_eligible(dep.billing)
                     || binding.limits.not_provisioned()
                     || binding.adapter.supports(req.format) == Support::No
-                    || dep.expires_at.is_some_and(|end| SystemTime::now() >= end)
+                    || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
                 {
                     continue;
                 }
@@ -1187,7 +1188,7 @@ impl Executor {
                             support,
                             fits(dep),
                             output_fits(dep),
-                            dep.expires_at,
+                            effective_expiry(dep),
                         ) {
                             binding.record_skip(reason);
                         }
@@ -1329,7 +1330,12 @@ impl Executor {
                 }
                 machine.select();
                 let mut skip_reason =
-                    binding.skip_reason(support, fits(dep), output_fits(dep), dep.expires_at);
+                    binding.skip_reason(
+                        support,
+                        fits(dep),
+                        output_fits(dep),
+                        effective_expiry(dep),
+                    );
                 let mut skip_log_key = skip_reason.map(skip_reason_log_key);
                 let mut event = if skip_reason.is_some() {
                     Event::Ineligible
@@ -1577,8 +1583,7 @@ impl Executor {
                                     Outcome::Refreshable {
                                         can_refresh: binding.auth.is_some()
                                             && *refreshable
-                                            && dep
-                                                .expires_at
+                                            && effective_expiry(dep)
                                                 .is_none_or(|end| SystemTime::now() < end),
                                     }
                                 }
@@ -1695,7 +1700,7 @@ impl Executor {
                                 (Outcome::AuthFatal, _) => {
                                     // An expired deployment must not poison the
                                     // credential's shared disabled flag.
-                                    if dep.expires_at.is_none_or(|end| SystemTime::now() < end) {
+                                    if effective_expiry(dep).is_none_or(|end| SystemTime::now() < end) {
                                         binding.disabled.store(true, Ordering::Relaxed);
                                     }
                                     // A credential that cannot be built or
@@ -1794,7 +1799,7 @@ impl Executor {
                 let dep = &self.cfg.deployments[index(*idx)];
                 billing_eligible(dep.billing)
                     && fits(dep)
-                    && dep.expires_at.is_none_or(|end| SystemTime::now() < end)
+                    && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
             // A leg kept out by another pool's credit denial on the same
@@ -2030,7 +2035,7 @@ impl Executor {
                         binding
                             .trip
                             .clone()
-                            .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
+                            .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
                     )),
                     move |state| async move {
                         let (mut events, stats, limits, observed, key_peers, mut idle, trip) =
