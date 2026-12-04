@@ -1261,14 +1261,13 @@ billing = "free"
     );
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), &deployments);
-    fs::write(
-        &config,
-        format!(
-            "{}\n[[credentials]]\nid = \"off\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\ndisabled = true\n",
-            dir.path().join("upstream.key").display()
-        ),
-    )
-    .unwrap();
+    // Append the disabled credential to the config the helper wrote.
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[[credentials]]\nid = \"off\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\ndisabled = true\n",
+        dir.path().join("upstream.key").display()
+    ));
+    fs::write(&config, text).unwrap();
     let state = config.with_file_name("llmux-leg-state.toml");
     fs::write(
         &state,
