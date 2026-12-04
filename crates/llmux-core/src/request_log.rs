@@ -885,6 +885,69 @@ mod tests {
         assert!(!json.to_string().contains("file:/run/secrets/upstream-key"));
     }
 
+    /// A credential sent as `Authorization: <scheme> <token>` lists both the
+    /// whole header value and the bare token: an upstream that echoes the
+    /// key without its scheme in an error body must not survive redaction.
+    #[test]
+    fn header_auth_secrets_include_the_bare_token_after_a_scheme() {
+        let material = AuthMaterial::Header {
+            name: http::header::AUTHORIZATION,
+            value: http::HeaderValue::from_str("Bearer sk-live-RED-TOKEN-123").unwrap(),
+        };
+        let secrets = auth_secrets(&material);
+        assert!(
+            secrets.contains(&"sk-live-RED-TOKEN-123"),
+            "the bare token is a secret: {secrets:?}"
+        );
+        assert!(
+            secrets.contains(&"Bearer sk-live-RED-TOKEN-123"),
+            "the whole header value stays a secret: {secrets:?}"
+        );
+    }
+
+    #[test]
+    fn upstream_error_summary_masks_a_bare_key_an_upstream_echoes() {
+        // The leg's credential is a preformatted header value. The upstream
+        // echoes only the key, without its scheme, in a 400 body.
+        let key = "live-RED-BARE-KEY-456";
+        let body = format!(
+            r#"{{"error":{{"message":"Incorrect API key: {key}","type":"invalid_request_error","code":"invalid_api_key"}}}}"#
+        );
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from(body),
+        };
+        let material = AuthMaterial::Header {
+            name: http::header::AUTHORIZATION,
+            value: http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+        };
+        let summary = UpstreamErrorSummary::from_error(&error, &auth_secrets(&material))
+            .expect("a body-bearing error yields a summary");
+        let head = summary.body_head.as_deref().unwrap_or_default();
+        assert!(
+            !head.contains(key) && !summary.code.as_deref().unwrap_or("").contains(key),
+            "the bare key must not survive in the logged summary: {head}"
+        );
+        assert!(
+            head.contains("<masked>"),
+            "the key is replaced by the mask marker: {head}"
+        );
+        // Control: a body that carries no secret is kept verbatim.
+        let plain = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from_static(
+                br#"{"error":{"message":"max_tokens must be positive","type":"invalid_request_error"}}"#,
+            ),
+        };
+        let summary = UpstreamErrorSummary::from_error(&plain, &auth_secrets(&material)).unwrap();
+        assert_eq!(
+            summary.body_head.as_deref(),
+            Some(
+                r#"{"error":{"message":"max_tokens must be positive","type":"invalid_request_error"}}"#
+            )
+        );
+    }
+
     #[test]
     fn records_append_one_json_line_each() {
         let dir = tempfile::tempdir().unwrap();

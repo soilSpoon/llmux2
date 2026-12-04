@@ -538,6 +538,48 @@ mod tests {
                 P::Build,
                 1,
             ),
+            // The attempts cap also binds a refresh: with the budget spent, a
+            // successful refresh must not start another build, admission or
+            // send.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Apply {
+                    outcome: Outcome::Transient,
+                    stop_groups: true,
+                },
+                P::Refresh,
+                1,
+            ),
+            (
+                State {
+                    refresh_for_build: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Apply {
+                    outcome: Outcome::Transient,
+                    stop_groups: true,
+                },
+                P::Refresh,
+                1,
+            ),
+            (
+                State {
+                    max_attempts: 1,
+                    ..at(P::Refresh, 1, true)
+                },
+                E::Refreshed(true),
+                F::Apply {
+                    outcome: Outcome::Transient,
+                    stop_groups: true,
+                },
+                P::Refresh,
+                1,
+            ),
             (
                 at(P::Refresh, 1, true),
                 E::Refreshed(false),
@@ -623,6 +665,32 @@ mod tests {
             state.step(E::Result(Outcome::Transient));
         }
         assert_eq!(state.attempts, 2);
+    }
+
+    /// With one attempt allowed, a client-version refusal on the only send
+    /// spends the budget. The refresh that follows may succeed, but it must
+    /// not start a second send: the machine stops as it does at `Select`
+    /// and `Admit` when the budget is already spent.
+    #[test]
+    fn a_spent_attempt_budget_stops_a_version_refresh_instead_of_resending() {
+        let mut state = State::new(1);
+        assert_eq!(state.step(E::Eligible), F::Admit);
+        state.step(E::Admit { permit: true });
+        state.step(E::Built(Built::Other));
+        assert_eq!(state.step(E::Gate { permit: true }), F::Send);
+        assert_eq!(
+            state.step(E::Result(Outcome::StaleClientVersion)),
+            F::Refresh
+        );
+        assert_eq!(
+            state.step(E::Refreshed(true)),
+            F::Apply {
+                outcome: Outcome::Transient,
+                stop_groups: true,
+            },
+            "a successful refresh must not lead to a second upstream send"
+        );
+        assert_eq!((state.phase, state.attempts), (P::Refresh, 1));
     }
 
     #[test]

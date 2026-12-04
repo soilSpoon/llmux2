@@ -277,6 +277,24 @@ mod tests {
         );
     }
 
+    /// An empty or whitespace-only version is no version: the refresh fails
+    /// so the last known value stays in use instead of being replaced by "".
+    #[test]
+    fn an_empty_feed_value_is_a_failed_refresh() {
+        let spec = FeedSpec {
+            url: Some("https://example.invalid/feed".into()),
+            field_path: Some("lane".into()),
+        };
+        assert_eq!(
+            FileClientVersionTracker::parse_feed(&serde_json::json!({"lane": ""}), &spec),
+            Err(TrackerError::Unavailable)
+        );
+        assert_eq!(
+            FileClientVersionTracker::parse_feed(&serde_json::json!({"lane": "  \t "}), &spec),
+            Err(TrackerError::Unavailable)
+        );
+    }
+
     #[tokio::test]
     async fn unconfigured_tracker_skips_the_feed_and_keeps_the_last_known_value() {
         // A state file left by an earlier run is still the value to send.

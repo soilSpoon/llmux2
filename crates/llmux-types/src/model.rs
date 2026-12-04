@@ -439,6 +439,20 @@ mod tests {
         assert_eq!(parked.park_at(1_000_000), 900_000);
     }
 
+    /// A spend window of one cent parks at 90 percent of it: rounding the
+    /// percentage down would give zero, closing a window that still has
+    /// room.
+    #[test]
+    fn park_at_is_never_zero_while_the_cap_is_positive() {
+        let spec = QuotaSpec {
+            park_at_percent: 90,
+            ..QuotaSpec::default()
+        };
+        assert_eq!(spec.park_at(1), 1, "90 percent of one cent rounds up");
+        assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
+        assert_eq!(QuotaSpec::default().park_at(1), 1);
+    }
+
     /// A free leg is advertised to free-only traffic only when its
     /// allowance is stated: a token cap, a priced spend cap, or the budget
     /// of the credit pool it draws on, counted on the leg, its credential
