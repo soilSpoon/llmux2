@@ -209,7 +209,7 @@ fn scan_free_candidates(
                 .map(|key| key.trim().to_string())
         })
         .transpose()?;
-    let (scan, known) = match provider {
+    let (mut scan, known) = match provider {
         "experlabs" | "xplabs" => {
             let page = url_of(page_url, discovery::EXPERLABS_PAGE)?;
             let base = url_of(probe_base, discovery::EXPERLABS_API)?;
