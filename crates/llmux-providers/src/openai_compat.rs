@@ -490,37 +490,16 @@ impl CredentialSource for StaticKey {
     }
 }
 
-pub struct OpenAiCompat {
-    kind: ProviderKind,
-    /// Tracks a client version the provider insists on (DeepAI Code's lane
-    /// header). `None` for every other OpenAI-compatible provider.
-    version_tracker: Option<Arc<dyn llmux_types::ClientVersionTracker>>,
-}
+pub struct OpenAiCompat(ProviderKind);
 
 impl OpenAiCompat {
     pub fn new(kind: impl Into<Arc<str>>) -> Self {
-        Self {
-            kind: ProviderKind(kind.into()),
-            version_tracker: None,
-        }
-    }
-
-    /// The same adapter, stamping the tracker's observed value under the
-    /// tracker's header on every request in place of the deployment's own
-    /// value for that header.
-    pub fn with_version_tracker(
-        kind: impl Into<Arc<str>>,
-        tracker: Arc<dyn llmux_types::ClientVersionTracker>,
-    ) -> Self {
-        Self {
-            kind: ProviderKind(kind.into()),
-            version_tracker: Some(tracker),
-        }
+        Self(ProviderKind(kind.into()))
     }
 
     fn forwards_end_user(&self) -> bool {
         matches!(
-            self.kind.0.as_ref(),
+            self.0 .0.as_ref(),
             provider::OPENAI | provider::OPENAI_COMPAT
         )
     }
@@ -607,11 +586,7 @@ const GENERIC_RESET: &str = "x-ratelimit-reset";
 #[async_trait]
 impl ProviderAdapter for OpenAiCompat {
     fn kind(&self) -> &ProviderKind {
-        &self.kind
-    }
-
-    fn version_tracker(&self) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
-        self.version_tracker.clone()
+        &self.0
     }
 
     fn supports(&self, inbound: InboundFormat) -> Support {
@@ -663,19 +638,6 @@ impl ProviderAdapter for OpenAiCompat {
 
         request.headers_mut().extend(dep.headers.clone());
         llmux_types::default_user_agent(request.headers_mut());
-        // The tracked client version, when one is observed, is the value the
-        // provider currently accepts; the deployment header is only the
-        // fallback for a tracker that has never seen a value.
-        if let Some(tracker) = self.version_tracker.as_ref() {
-            if let Some(value) = tracker.current() {
-                if let (Ok(name), Ok(value)) = (
-                    http::header::HeaderName::from_bytes(tracker.header().as_bytes()),
-                    HeaderValue::from_str(&value),
-                ) {
-                    request.headers_mut().insert(name, value);
-                }
-            }
-        }
         apply_auth(
             request.headers_mut(),
             auth,
