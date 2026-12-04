@@ -613,6 +613,35 @@ impl Executor {
                 None => LegStateFile::default(),
             },
         };
+        // A `free_until` on a leg's state row is the free offer's end when
+        // the config states none: the discovery overlay writes it from the
+        // provider's own `expiration_date`, so the leg parks at that
+        // instant without a config change. The config's value, where it
+        // states one, wins: it was reviewed by hand.
+        let cfg = {
+            let mut next = cfg;
+            let mut changed = false;
+            for dep in Arc::make_mut(&mut next).deployments.iter_mut() {
+                let Some(row) = leg_state_file.leg(&dep.id) else {
+                    continue;
+                };
+                if let Some(until) = llmux_types::leg_free_until(dep, Some(row)) {
+                    if dep.free_until.is_none() {
+                        dep.free_until = Some(until);
+                        dep.free_until_source = Some(Arc::from(format!(
+                            "leg state: {}",
+                            row.free_until_source.as_deref().unwrap_or("unknown")
+                        )));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                next
+            } else {
+                cfg
+            }
+        };
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
         // Deployments that reach the same upstream route draw on one provider limit.

@@ -187,6 +187,23 @@ pub fn effective_expiry(dep: &Deployment) -> Option<SystemTime> {
     }
 }
 
+/// The free offer's end as the runtime and the doctor must both see it:
+/// the config's `free_until` when it states one (reviewed by hand), else
+/// the leg state row's (written by the discovery overlay from the
+/// provider's own `expiration_date`). `None` when neither is known.
+///
+/// One rule for every reader, so the gateway and `--verify-free` never
+/// disagree about which instant closes a leg.
+pub fn leg_free_until<'a>(
+    dep: &'a Deployment,
+    state_row: Option<&'a crate::LegRow>,
+) -> Option<SystemTime> {
+    match (dep.free_until, state_row.and_then(|row| row.free_until)) {
+        (configured, _) if configured.is_some() => configured,
+        (_, from_state) => from_state,
+    }
+}
+
 /// Whether a leg of a model can be called at no cost. `Billed` covers paid
 /// providers, billed credentials, and quota-capped legs (Workers AI's daily
 /// cap), and is the default for configs that carry no marker.

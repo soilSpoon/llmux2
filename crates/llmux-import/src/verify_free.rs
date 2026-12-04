@@ -304,6 +304,7 @@ pub async fn verify_runtime_config(
     client: &HttpClient,
     options: VerifyOptions,
     passive: &PassiveEvidence,
+    leg_state: Option<&llmux_types::LegStateFile>,
 ) -> VerifyReport {
     let now = SystemTime::now();
     let canonical = canonical_names(config);
@@ -337,7 +338,23 @@ pub async fn verify_runtime_config(
             }
         };
         let canonical = canonical.get(&deployment.idx).cloned().unwrap_or_default();
-        legs.push(row(deployment, canonical, evidence, now));
+        // The leg state row's `free_until` stands in when the config states
+        // none: the same rule the gateway applies.
+        let from_state = leg_state.and_then(|state| state.leg(deployment.id.as_ref()));
+        let effective = match llmux_types::leg_free_until(deployment, from_state) {
+            Some(until) if deployment.free_until.is_none() => Deployment {
+                free_until: Some(until),
+                free_until_source: Some(Arc::from(format!(
+                    "leg state: {}",
+                    from_state
+                        .and_then(|row| row.free_until_source.as_deref())
+                        .unwrap_or("unknown")
+                ))),
+                ..deployment.clone()
+            },
+            _ => deployment.clone(),
+        };
+        legs.push(row(&effective, canonical, evidence, now));
     }
     VerifyReport {
         generated_at: rfc3339(now),
@@ -367,9 +384,23 @@ pub async fn verify_config(
         None => PassiveEvidence::default(),
     };
     let client = discovery::client()?;
-    let mut report = verify_runtime_config(&config, &client, options, &passive).await;
+    // The leg state file, when there is one: its rows carry the free
+    // offer's end the discovery overlay wrote, and the doctor must show
+    // the same instant the gateway closes the leg at.
+    let leg_state = read_leg_state(&config.leg_state_path(Some(path)));
+    let mut report =
+        verify_runtime_config(&config, &client, options, &passive, leg_state.as_ref()).await;
     build_ledger_table(&mut report, &config, Some(path));
     Ok(report)
+}
+
+/// The leg state file for the doctor, read once. A missing file is no
+/// state; an unreadable one is reported by `build_ledger_table`, so here it
+/// is simply absent.
+fn read_leg_state(path: &Path) -> Option<llmux_types::LegStateFile> {
+    llmux_types::LegStateFile::read_strict(path)
+        .ok()
+        .map(|(state, _)| state)
 }
 
 /// Fill the report's free-limit ledger table from the leg state file: one
@@ -920,6 +951,32 @@ mod tests {
         );
         let row = row(&leg, "m".into(), still_free(), now());
         assert_eq!(row.free_status, FreeStatus::Ok, "{row:?}");
+    }
+
+    /// The discovery overlay writes the provider's `expiration_date` into
+    /// the leg state row, not the config. The doctor shows that instant as
+    /// the leg's `free_until` and flags a lapsed one the same way it flags
+    /// a config `free_until`: the two readers use one rule.
+    #[test]
+    fn a_leg_state_free_until_is_shown_as_the_leg_free_until() {
+        let leg = leg(None, None);
+        let row = llmux_types::LegRow {
+            id: "leg".into(),
+            state: llmux_types::LegState::Active,
+            reason: None,
+            parked_until: None,
+            free_until: Some(now() - Duration::from_secs(60)),
+            free_until_source: Some("expiration_date".into()),
+            observed_at: now(),
+        };
+        let effective = llmux_types::leg_free_until(&leg, Some(&row));
+        assert_eq!(effective, row.free_until);
+        // The config's own date still wins over the row's.
+        let configured = leg(None, Some(now() + Duration::from_secs(3_600)));
+        assert_eq!(
+            llmux_types::leg_free_until(&configured, Some(&row)),
+            configured.free_until
+        );
     }
 
     /// The boundary agrees with the gateway on `expires_at` too: at the

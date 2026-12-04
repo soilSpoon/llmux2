@@ -4866,6 +4866,48 @@ async fn fixture_with_leg_state_full(
     (executor, adapter, server)
 }
 
+/// A `free_until` on the leg state row is the offer's end when the config
+/// states none (the discovery overlay writes it from the provider's
+/// `expiration_date`). Past it, the leg is not selected: the row is the
+/// same gate the config's `free_until` is.
+#[tokio::test]
+async fn a_leg_state_free_until_that_has_passed_is_not_selected() {
+    let mut file = leg_state_cfg();
+    // dep2 is the active leg; give it a lapsed free offer.
+    file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+    let (executor, adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "a lapsed free offer parks the leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
+    // dep0 is parked `gone`, dep1 is an eligible candidate: the request
+    // lands on dep1 alone.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dep1"]
+    );
+}
+
+/// A future `free_until` on the row keeps the leg eligible; the config's
+/// own `free_until`, when it states one, is still the earlier gate.
+#[tokio::test]
+async fn a_leg_state_free_until_in_the_future_keeps_the_leg_eligible() {
+    let mut file = leg_state_cfg();
+    file.leg[2].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
 #[tokio::test]
 async fn leg_state_file_parks_a_leg_until_recovery_and_revives_it() {
     let (executor, _adapter, _server) = fixture_with_leg_state(leg_state_cfg(), &[]).await;
