@@ -1003,8 +1003,18 @@ fn classify_error_details(
     // For Runcrate's weekly allowance, only the exact free_tier.resets_at
     // timestamp is quota evidence. Generic retry hints belong to transient
     // throttling and must not shorten the weekly boundary.
+    // 100milionseek answers a spent daily free quota with 429
+    // `daily_quota_exceeded` and no reset hint; the quota refills at 00:00 UTC.
+    // Only a standard `Retry-After` states that window's end: generic
+    // throttle hints describe a per-minute limit and must not shorten the
+    // daily park.
+    let daily_quota = [code, kind]
+        .iter()
+        .any(|marker| normalized_code(marker).contains("daily_quota_exceeded"));
     let wait_raw = if free_allowance {
         free_allowance_reset
+    } else if daily_quota {
+        retry_after_cap(headers, hint_now).map(|wait| wait.saturating_sub(elapsed))
     } else {
         wait_raw
     };
@@ -1082,11 +1092,13 @@ fn classify_error_details(
             || daily
             || cf_daily
             || monthly
-            || ultra_daily =>
+            || ultra_daily
+            || daily_quota =>
         {
             UpstreamError::QuotaExhausted {
                 reset_at: quota_reset(now, cf_daily || ultra_daily, monthly, wait_raw)
-                    .or_else(|| free_allowance.then(|| next_utc_monday(now))),
+                    .or_else(|| free_allowance.then(|| next_utc_monday(now)))
+                    .or_else(|| daily_quota.then(|| next_utc_midnight(now))),
             }
         }
         429 if usage_limit => UpstreamError::QuotaExhausted {
@@ -2453,6 +2465,116 @@ mod tests {
     }
 
     #[test]
+    fn daily_quota_exceeded_parks_the_credential_until_the_daily_reset() {
+        // 100milionseek answers a spent daily free quota with 429
+        // `daily_quota_exceeded` (observed on binary #277, 2026-12-04). The
+        // code names a daily quota, so the leg must park until that quota
+        // refills instead of retrying as a transient rate limit.
+        // 2026-12-04T10:30:00Z — the daily quota refills at 00:00 UTC.
+        let now = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::December, 4)
+                .unwrap()
+                .with_hms(10, 30, 0)
+                .unwrap()
+                .assume_utc(),
+        );
+        let midnight = SystemTime::from(
+            time::Date::from_calendar_date(2026, time::Month::December, 5)
+                .unwrap()
+                .midnight()
+                .assume_utc(),
+        );
+        let body = r#"{"error":{"code":"daily_quota_exceeded","message":"Daily quota exceeded. Please try again tomorrow."}}"#;
+        for body in [
+            body,
+            r#"{"error":{"type":"daily_quota_exceeded","message":"Daily quota exceeded. Please try again tomorrow."}}"#,
+            // Case and separators do not change the meaning of the code.
+            r#"{"error":{"code":"Daily-Quota-Exceeded"}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        &HeaderMap::new(),
+                        Bytes::from(body.as_bytes()),
+                        now,
+                    ),
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                ),
+                "{body} must park the credential until UTC midnight, got {:?}",
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &HeaderMap::new(),
+                    Bytes::from(body.as_bytes()),
+                    now,
+                )
+            );
+        }
+
+        // A provider that states the exact wait is authoritative up to the
+        // daily boundary: the same window ends earlier than UTC midnight.
+        let daily =
+            r#"{"error":{"code":"daily_quota_exceeded","message":"Daily quota exceeded."}}"#;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3600"));
+        assert!(
+            matches!(
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &headers,
+                    Bytes::from_static(daily.as_bytes()),
+                    now,
+                ),
+                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(3_600)
+            ),
+            "a Retry-After shorter than the daily boundary is honored, got {:?}",
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Bytes::from_static(daily.as_bytes()),
+                now,
+            )
+        );
+
+        // Generic throttle hints (per-minute windows) do not end a daily
+        // quota: without a standard `Retry-After` the park still runs to
+        // midnight instead of reopening the credential after a second.
+        let mut throttle = HeaderMap::new();
+        throttle.insert("retry-after-ms", HeaderValue::from_static("1000"));
+        throttle.insert("x-ratelimit-reset", HeaderValue::from_static("2"));
+        assert!(
+            matches!(
+                classify_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &throttle,
+                    Bytes::from_static(daily.as_bytes()),
+                    now,
+                ),
+                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+            ),
+            "a generic throttle hint must not shorten the daily park, got {:?}",
+            classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &throttle,
+                Bytes::from_static(daily.as_bytes()),
+                now,
+            )
+        );
+
+        // `session_limit_reached` is a concurrency cap, not a spent quota: it
+        // stays a retryable rate limit.
+        let session = r#"{"error":{"code":"session_limit_reached","message":"Too many concurrent sessions. Retry later."}}"#;
+        assert!(
+            matches!(
+                classify(429, session),
+                UpstreamError::RateLimited { retry_after: None }
+            ),
+            "session_limit_reached must stay RateLimited, got {:?}",
+            classify(429, session)
+        );
+    }
+
+    #[test]
     fn morph_ultra_daily_budget_exhaustion_parks_until_utc_midnight() {
         // 2026-11-28T12:39:31Z. The observed response carried Retry-After:
         // 40,829 seconds; this test omits that header so the fixed daily boundary,
@@ -3187,6 +3309,34 @@ mod tests {
         assert!(
             wait <= Duration::from_secs(31),
             "quota reset restarted the window: {wait:?} left"
+        );
+        assert!(wait >= Duration::from_secs(28), "reset too early: {wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_late_daily_quota_error_parks_only_for_the_rest_of_the_window() {
+        let now = SystemTime::now();
+        // The headers asked for 60 s and the `daily_quota_exceeded` frame
+        // arrives 30 s later: the credential may park only for the 30 s left,
+        // not a fresh 60 s from the frame.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        let error = late_error(
+            headers,
+            now - Duration::from_secs(30),
+            r#"{"choices":[],"error":{"code":"daily_quota_exceeded","message":"Daily quota exceeded.","type":"rate_limit_error"}}"#,
+        )
+        .await;
+        let UpstreamError::QuotaExhausted {
+            reset_at: Some(reset),
+        } = error
+        else {
+            panic!("expected a quota error with its reset, got {error:?}");
+        };
+        let wait = reset.duration_since(now).unwrap_or_default();
+        assert!(
+            wait <= Duration::from_secs(31),
+            "daily quota reset restarted the window: {wait:?} left"
         );
         assert!(wait >= Duration::from_secs(28), "reset too early: {wait:?}");
     }
