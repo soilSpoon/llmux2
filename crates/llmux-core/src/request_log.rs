@@ -2,7 +2,7 @@
 
 use crate::GatewayError;
 use futures_util::Stream;
-use llmux_types::{BoxStream, ErrorKind, SseEvent, TrafficClass, UpstreamError};
+use llmux_types::{AuthMaterial, BoxStream, ErrorKind, SseEvent, TrafficClass, UpstreamError};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -305,7 +305,7 @@ pub struct UpstreamErrorSummary {
 pub const UPSTREAM_ERROR_BODY_HEAD_BYTES: usize = 200;
 
 impl UpstreamErrorSummary {
-    pub fn from_error(error: &UpstreamError) -> Option<Self> {
+    pub fn from_error(error: &UpstreamError, secrets: &[&str]) -> Option<Self> {
         let (status, body) = match error {
             UpstreamError::BadRequest { status, body }
             | UpstreamError::ModelNotFound { status, body }
@@ -340,9 +340,9 @@ impl UpstreamErrorSummary {
                 .and_then(|details| details.get(name))
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.is_empty())
-                .map(|value| mask_secret_fragments(value).into_boxed_str())
+                .map(|value| mask_secret_fragments(value, secrets).into_boxed_str())
         };
-        let head: String = mask_secret_fragments(&text)
+        let head: String = mask_secret_fragments(&text, secrets)
             .chars()
             .take(UPSTREAM_ERROR_BODY_HEAD_BYTES)
             .collect();
@@ -356,10 +356,24 @@ impl UpstreamErrorSummary {
 }
 
 /// Replaces anything that looks like a credential or secret reference in
-/// log-bound text: `Bearer <token>`, `sk-…` keys, `file:`/`env:` references.
-/// Everything after the marker up to the first whitespace is replaced.
-pub fn mask_secret_fragments(text: &str) -> String {
+/// log-bound text: `Bearer <token>`, `sk-…` keys, `file:`/`env:` references,
+/// and the actual credential material of the leg that answered, when the
+/// upstream echoed it back without a recognized prefix. Everything after a
+/// marker up to the first whitespace is replaced. A marker only counts at a
+/// word boundary, so `profile:` or `task-` are left alone.
+pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
     const MARKERS: [(&str, usize); 4] = [("bearer ", 7), ("sk-", 3), ("file:", 5), ("env:", 4)];
+    let mut out = mask_markers(text);
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        if !out.contains(secret) {
+            continue;
+        }
+        out = out.replace(secret, "<masked>");
+    }
+    out
+}
+
+fn mask_markers(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut rest_start = 0;
@@ -369,10 +383,16 @@ pub fn mask_secret_fragments(text: &str) -> String {
             Some(at) => scan + at,
             None => break,
         };
-        let Some((_, token_start)) = MARKERS
-            .iter()
-            .find_map(|(marker, len)| lower[at..].starts_with(marker).then_some((*len, at + len)))
-        else {
+        // A marker must start a word: the character before it is not a
+        // letter, digit, `-` or `_`.
+        let at_word_start = at == 0
+            || !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+        let Some((_, token_start)) = MARKERS.iter().find_map(|(marker, len)| {
+            (at_word_start && lower[at..].starts_with(marker)).then_some((*len, at + len))
+        }) else {
             scan = at + 1;
             continue;
         };
@@ -388,6 +408,20 @@ pub fn mask_secret_fragments(text: &str) -> String {
     }
     out.push_str(&text[rest_start..]);
     out
+}
+
+/// The secret values of a credential, for redaction from log-bound text.
+pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
+    let mut secrets = Vec::new();
+    match material {
+        AuthMaterial::Bearer(token) => secrets.push(token.as_ref()),
+        AuthMaterial::Header { value, .. } => secrets.push(value.to_str().unwrap_or_default()),
+        AuthMaterial::Headers(entries) => {
+            secrets.extend(entries.iter().filter_map(|(_, value)| value.to_str().ok()))
+        }
+        AuthMaterial::None => {}
+    }
+    secrets
 }
 
 #[derive(Default, Serialize)]

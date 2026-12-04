@@ -20,8 +20,8 @@ use crate::GatewayError;
 use bytes::Bytes;
 use http::Request;
 use llmux_types::{
-    Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
-    GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
+    AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -1010,11 +1010,26 @@ fn record_sent_attempt(
                 _ => None,
             }),
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(error),
+                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
+                    error,
+                    &request_log::auth_secrets(&attempt_secrets(attempt)),
+                ),
                 _ => None,
             }),
         });
     }
+}
+
+/// The secret values of the attempt's credential, for redaction from the
+/// request log. A credential that cannot be read right now redacts nothing
+/// extra; the prefix markers still apply.
+fn attempt_secrets(attempt: &Attempt<'_>) -> AuthMaterial {
+    attempt
+        .binding
+        .auth
+        .as_ref()
+        .and_then(|source| source.current().ok())
+        .unwrap_or(AuthMaterial::None)
 }
 
 impl Executor {

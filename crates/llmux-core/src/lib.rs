@@ -1576,6 +1576,13 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
+                                    &request_log::auth_secrets(
+                                        &binding
+                                            .auth
+                                            .as_ref()
+                                            .and_then(|auth| auth.current().ok())
+                                            .unwrap_or(AuthMaterial::None),
+                                    ),
                                 ),
                             });
                             upstream = Request::from_parts(parts, repaired);
