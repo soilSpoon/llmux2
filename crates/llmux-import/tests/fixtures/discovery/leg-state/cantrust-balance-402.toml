@@ -1,6 +1,7 @@
-# Shape of the runtime leg state file (llmux-leg-state.toml, #292) when the
-# gateway has parked a free-marked CanTrust leg for a 402 insufficient_balance
-# answer. Invented rows; no production file was read or copied.
+# Shape of the runtime leg state file (llmux-leg-state.toml, #292) for a
+# free-marked CanTrust leg parked as balance_402 after a 402
+# insufficient_balance answer. No code writes such a row yet. Invented rows;
+# no production file was read or copied.
 [[leg]]
 id = "tencent/hy3"
 state = "parked"

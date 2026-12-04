@@ -9,5 +9,6 @@ was read or copied.
 | `cantrust-balance-402.toml` | one `parked` row, `reason = "balance_402"`, for `tencent/hy3` | that id is `billed`, `park=balance_402` |
 | `cantrust-mixed.toml` | `balance_402` park, `subscription_only` park, `active`, `manual` park, `candidate` row carrying `balance_402` | only `tencent/hy3` changes; the rest stay `free` |
 
-A `parked` row counts whatever its `parked_until`: the gateway parks a
-`parked` row regardless of that stamp, so the scan reads it the same way.
+A `parked` row counts as evidence whatever its `parked_until`. No code
+writes such a row yet, on `main` or on this branch, so a real state file
+holds no `balance_402` row today. The writer is a separate PR after #301.
