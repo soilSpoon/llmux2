@@ -21,7 +21,7 @@ use bytes::Bytes;
 use http::Request;
 use llmux_types::{
     Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
-    GatewayResponse, SpooledBody, Support, UpstreamError,
+    GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -751,17 +751,33 @@ impl Executor {
         if !state.machine.refresh_for_build {
             drop(attempt.permit.take());
         }
-        let refreshed = match attempt.binding.auth.as_ref() {
-            Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
-                Ok(result) => result.is_ok(),
-                // The request ran out of time, not the credential: a refresh
-                // cut off here may still finish (Dahl rotation runs detached),
-                // so do not latch the credential disabled.
-                Err(_) => {
-                    return Err(GatewayError::Client(UpstreamError::Timeout));
-                }
-            },
-            None => false,
+        // A client-version refusal re-reads the leg's version tracker (a
+        // public feed, never a model call); a credential refresh re-reads the
+        // key.
+        let refreshed = if state.machine.refresh_for_version {
+            match attempt.binding.adapter.version_tracker() {
+                Some(tracker) => match timeout_at(plan.deadline, tracker.refresh()).await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(TrackerError::Unconfigured)) | Ok(Err(TrackerError::Unavailable)) => {
+                        false
+                    }
+                    Err(_) => return Err(GatewayError::Client(UpstreamError::Timeout)),
+                },
+                None => false,
+            }
+        } else {
+            match attempt.binding.auth.as_ref() {
+                Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
+                    Ok(result) => result.is_ok(),
+                    // The request ran out of time, not the credential: a refresh
+                    // cut off here may still finish (Dahl rotation runs detached),
+                    // so do not latch the credential disabled.
+                    Err(_) => {
+                        return Err(GatewayError::Client(UpstreamError::Timeout));
+                    }
+                },
+                None => false,
+            }
         };
         Ok(Event::Refreshed(refreshed))
     }
@@ -926,9 +942,12 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),
         },
-        Err(GatewayError::Client(
-            UpstreamError::NotProvisioned | UpstreamError::ClientVersion,
-        )) => Outcome::NotProvisioned,
+        Err(GatewayError::Client(UpstreamError::ClientVersion)) => {
+            // One re-read of the version tracker and one retry with the new
+            // value; a refusal that persists parks the leg below.
+            Outcome::StaleClientVersion
+        }
+        Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }

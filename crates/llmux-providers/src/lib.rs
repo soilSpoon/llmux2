@@ -10,7 +10,6 @@ mod dahl;
 mod deepai;
 mod devin_acp;
 mod freebuff;
-pub mod version_tracker;
 mod messages;
 pub mod nous_portal;
 pub mod oauth;
@@ -20,6 +19,7 @@ pub mod opencode;
 mod responses;
 mod sse;
 mod truncate;
+pub mod version_tracker;
 mod xai;
 
 pub use acp_agent::{AcpAgent, NoAuthSource};
