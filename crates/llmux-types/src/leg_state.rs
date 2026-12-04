@@ -651,6 +651,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "parked_until",
     "free_until",
     "free_until_source",
+    "upstream_model",
     "observed_at",
 ];
 /// The keys of a `[[ledger]]` row this version reads.
@@ -967,7 +968,7 @@ observed_at = 2026-12-04T00:00:00Z
 [[leg]]
 id = "kilo-beam"
 state = "active"
-upstream_model = "kilo-beam-v2"
+future_key = "kilo-beam-v2"
 extra = 1
 observed_at = 2026-12-04T00:00:00Z
 "#;
@@ -975,7 +976,7 @@ observed_at = 2026-12-04T00:00:00Z
         assert_eq!(
             warnings,
             [
-                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys extra, upstream_model (ignored)"#
+                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys extra, future_key (ignored)"#
             ]
         );
 
