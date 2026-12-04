@@ -305,45 +305,68 @@ fn copy_missing_shared_quotas(
     if needed.is_empty() {
         return Ok(());
     }
-    let trusted_rows = trusted.raw["shared_quotas"].as_array();
-    let missing: Vec<Value> = {
-        let generated: HashSet<&str> = config["shared_quotas"]
+    // A free route binds either a request-limit quota or, through the same
+    // `shared_quota` field, a credit pool. Each definition must be copied
+    // into its own array, or the restored config names a binding nothing
+    // defines.
+    let generated_in = |array: &str| -> HashSet<&str> {
+        config[array]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|row| row["name"].as_str())
-            .collect();
-        needed
-            .iter()
-            .filter(|name| !generated.contains(**name))
-            .map(|name| {
-                trusted_rows
-                    .iter()
-                    .flat_map(|rows| rows.iter())
-                    .find(|row| row["name"].as_str() == Some(*name))
-                    .cloned()
-                    .ok_or_else(|| {
-                        "trusted free route references a shared quota missing from trusted config"
-                            .to_owned()
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect()
     };
-    if missing.is_empty() {
-        return Ok(());
+    let mut generated_quotas = generated_in("shared_quotas");
+    let mut generated_pools = generated_in("credit_pools");
+    let mut missing_quotas: Vec<Value> = Vec::new();
+    let mut missing_pools: Vec<Value> = Vec::new();
+    for name in &needed {
+        if generated_quotas.contains(name) || generated_pools.contains(name) {
+            continue;
+        }
+        let (found, from_pools) = [("shared_quotas", false), ("credit_pools", true)]
+            .into_iter()
+            .find_map(|(array, pools)| {
+                trusted.raw[array]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["name"].as_str() == Some(*name))
+                    .map(|row| (row.clone(), pools))
+            })
+            .ok_or_else(|| {
+                "trusted free route references a shared quota missing from trusted config"
+                    .to_owned()
+            })?;
+        if from_pools {
+            missing_pools.push(found);
+            generated_pools.insert(name);
+        } else {
+            missing_quotas.push(found);
+            generated_quotas.insert(name);
+        }
     }
-    if !config.get("shared_quotas").is_some_and(Value::is_array) {
-        config["shared_quotas"] = Value::Array(Vec::new());
-    }
-    let rows = config["shared_quotas"].as_array_mut().unwrap();
-    let mut existing: HashSet<String> = rows
-        .iter()
-        .filter_map(|row| row["name"].as_str().map(str::to_owned))
-        .collect();
-    for row in missing {
-        let name = row["name"].as_str().unwrap_or_default().to_owned();
-        if existing.insert(name) {
-            rows.push(row);
+    for (array, missing) in [
+        ("shared_quotas", missing_quotas),
+        ("credit_pools", missing_pools),
+    ] {
+        if missing.is_empty() {
+            continue;
+        }
+        if !config.get(array).is_some_and(Value::is_array) {
+            config[array] = Value::Array(Vec::new());
+        }
+        let rows = config[array].as_array_mut().unwrap();
+        let mut existing: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row["name"].as_str().map(str::to_owned))
+            .collect();
+        for row in missing {
+            let name = row["name"].as_str().unwrap_or_default().to_owned();
+            if existing.insert(name) {
+                rows.push(row);
+            }
         }
     }
     Ok(())

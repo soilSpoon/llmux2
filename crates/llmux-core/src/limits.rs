@@ -205,29 +205,44 @@ impl CreditLedger {
         self.pool.reset_at
     }
 
+    /// Why a reservation of one request would be refused right now, from the
+    /// same input `admit` applies. Read-only: it reserves nothing, so the
+    /// availability probe can apply the credit gate without spending credit.
+    pub fn denial(&self) -> Option<AdmissionDenial> {
+        let reserved = self
+            .reserved_micros
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        Self::denial_with(&reserved, &self.pool, SystemTime::now())
+    }
+
+    fn denial_with(reserved: &u64, pool: &CreditPool, now: SystemTime) -> Option<AdmissionDenial> {
+        let (Some(budget), Some(reset_at), Some(valid_until)) =
+            (pool.budget_micros, pool.reset_at, pool.valid_until)
+        else {
+            return Some(AdmissionDenial::CreditMissing);
+        };
+        if now >= reset_at || now >= valid_until {
+            return Some(AdmissionDenial::CreditStale);
+        }
+        if pool.reserve_micros_per_request > budget.saturating_sub(*reserved) {
+            return Some(AdmissionDenial::CreditExhausted);
+        }
+        None
+    }
+
     pub fn admit<T>(
         &self,
         admit: impl FnOnce() -> Result<T, AdmissionDenial>,
     ) -> Result<T, AdmissionDenial> {
-        let now = SystemTime::now();
         let mut reserved = self
             .reserved_micros
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (Some(budget), Some(reset_at), Some(valid_until)) = (
-            self.pool.budget_micros,
-            self.pool.reset_at,
-            self.pool.valid_until,
-        ) else {
-            return Err(AdmissionDenial::CreditMissing);
-        };
-        if now >= reset_at || now >= valid_until {
-            return Err(AdmissionDenial::CreditStale);
+        if let Some(denial) = Self::denial_with(&reserved, &self.pool, SystemTime::now()) {
+            return Err(denial);
         }
         let reserve = self.pool.reserve_micros_per_request;
-        if reserve > budget.saturating_sub(*reserved) {
-            return Err(AdmissionDenial::CreditExhausted);
-        }
         let admitted = admit()?;
         *reserved = reserved.saturating_add(reserve);
         Ok(admitted)

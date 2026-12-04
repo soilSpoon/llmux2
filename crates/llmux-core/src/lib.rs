@@ -781,9 +781,9 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
-    /// stale-upstream, context-fit, cooldown, quota, concurrency, and format
-    /// gates routing applies before `Send`. The probe is read-only: it charges
-    /// no quota and takes no concurrency permit.
+    /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
+    /// format gates routing applies before `Send`. The probe is read-only: it
+    /// charges no quota, reserves no credit, and takes no concurrency permit.
     pub fn deployment_available(
         &self,
         idx: DeploymentIdx,
@@ -794,6 +794,10 @@ impl Executor {
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
         if binding.closed()
+            || binding
+                .credit
+                .as_ref()
+                .is_some_and(|credit| credit.denial().is_some())
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No

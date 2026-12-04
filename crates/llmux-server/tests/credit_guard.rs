@@ -172,6 +172,20 @@ async fn start_with_plain(
     extra_top_probe: bool,
     plain_sibling: bool,
 ) -> (tempfile::TempDir, TestServer, TestServer) {
+    start_with(state, pools, legs, extra_top_probe, plain_sibling, |text| {
+        text
+    })
+    .await
+}
+
+async fn start_with(
+    state: Arc<Upstream>,
+    pools: &[String],
+    legs: &[(i32, &str)],
+    extra_top_probe: bool,
+    plain_sibling: bool,
+    adjust: impl FnOnce(String) -> String,
+) -> (tempfile::TempDir, TestServer, TestServer) {
     let remote = TestServer::start(
         Router::new()
             .route("/v1/chat/completions", post(upstream))
@@ -180,19 +194,48 @@ async fn start_with_plain(
     .await
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = RuntimeConfig::parse(&config(
+    let text = adjust(config(
         &remote.url(),
         dir.path(),
         pools,
         legs,
         extra_top_probe,
         plain_sibling,
-    ))
-    .unwrap();
+    ));
+    let cfg = RuntimeConfig::parse(&text).unwrap();
     let gateway = TestServer::start(llmux_server::app(cfg).await.unwrap())
         .await
         .unwrap();
     (dir, remote, gateway)
+}
+
+/// The `billing` label a free-only probe's `/v1/models` gives `model` for the
+/// owner key; `None` when that list omits the model.
+async fn free_only_billing(gateway: &str, model: &str) -> Option<String> {
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Full<axum::body::Bytes>>();
+    let response = client
+        .request(
+            http::Request::get(format!("{gateway}/v1/models"))
+                .header(http::header::AUTHORIZATION, "Bearer owner-key")
+                .header("x-llmux-free-only", "true")
+                .body(http_body_util::Full::new(axum::body::Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_parts().1)
+        .await
+        .unwrap()
+        .to_bytes();
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    list["data"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["id"] == model)
+        .and_then(|entry| entry["billing"].as_str())
+        .map(str::to_owned)
 }
 
 async fn chat(gateway: &str, model: &str) -> StatusCode {
@@ -217,6 +260,38 @@ async fn chat(gateway: &str, model: &str) -> StatusCode {
 
 fn valid(name: &str, budget: u64) -> String {
     pool(name, Some(budget), Some(FUTURE), Some(FUTURE))
+}
+
+/// Discovery and admission agree on credit: once the only free leg's pool
+/// is spent, a free-only probe's `/v1/models` drops the model, exactly as a
+/// free-only request to it is refused.
+#[tokio::test]
+async fn model_discovery_drops_a_model_whose_only_free_leg_is_a_spent_credit_pool() {
+    let state = Arc::new(Upstream::default());
+    let pools = [valid("coding", 1_000)];
+    let (_dir, _remote, gateway) = start_with(
+        state.clone(),
+        &pools,
+        &[(0, "coding")],
+        false,
+        false,
+        |text| text.replace("priority = 0", "priority = 0\nbilling = \"free\""),
+    )
+    .await;
+    let gateway = gateway.url();
+    assert_eq!(
+        free_only_billing(&gateway, MODEL).await.as_deref(),
+        Some("free"),
+        "a pool with credit keeps its free leg listed"
+    );
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::OK);
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        free_only_billing(&gateway, MODEL).await,
+        None,
+        "a spent pool's leg is not a usable free route"
+    );
+    assert_eq!(state.hits.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
