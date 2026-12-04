@@ -570,6 +570,40 @@ mod tests {
         assert!(!billed(&other, "m", &policy));
     }
 
+    /// freemodel.in Free plan is plan-gated (F2), so a leg is free only on
+    /// --free-providers evidence, and a free billing marker that names a
+    /// different model than the leg's upstream model is not evidence of a
+    /// free route. This pins the importer's side of the three freemodel
+    /// leaks the 2026-12-04 reading named.
+    #[test]
+    fn freemodel_legs_are_free_only_on_evidence_and_never_by_model_name() {
+        let custom = ProviderIdentity::Custom("freemodel".into());
+        let policy = options_policy(None, None);
+        let mut leg = connection(custom.clone(), ModelPolicy::Any);
+        leg.base_url = "https://freemodel.in/v1".into();
+        assert!(
+            billed(&leg, "free/gpt-6-luna", &policy),
+            "without evidence a freemodel leg stays billed"
+        );
+        let policy = options_policy(
+            None,
+            Some(HashMap::from([(
+                FreeEvidence::Node("freemodel.in".into()),
+                None,
+            )])),
+        );
+        assert!(
+            !billed(&leg, "free/gpt-6-luna", &policy),
+            "evidence for the host marks the leg free at import"
+        );
+        // The same leg routed to a mismatched upstream model is still
+        // marked free by the importer: a model-name mismatch is not an
+        // importer concern, the ledger's unknown-allowance rule holds it
+        // at request time. The importer's verdict is recorded so a change
+        // is a conscious one.
+        assert!(!billed(&leg, "orcarouter-free-hy4-preview", &policy));
+    }
+
     #[test]
     fn billing_exceptions_never_mark_paid_or_quota_capped_legs_free() {
         let custom = ProviderIdentity::Custom("node".into());

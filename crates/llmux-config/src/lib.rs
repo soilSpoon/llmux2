@@ -4618,6 +4618,64 @@ quota = {quota}
         )
     }
 
+    /// freemodel.in's reviewed row (F2: 30 RPM / 400K TPM / 33,333 tokens a
+    /// day, all sliding) is the shape the 2026-12-04 reading found three
+    /// paid leaks on. The ledger must hold all three without a per-leak
+    /// rule: a free leg with only the row's sliding windows, a leg with no
+    /// window at all, and a leg whose upstream model name does not match the
+    /// requested model are all unknown and therefore never advertised to
+    /// free-only traffic. The row's windows keep working as rate limits.
+    #[test]
+    fn freemodel_legs_with_sliding_or_missing_windows_are_not_advertised_as_free() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let config = free_leg_config("{}").replace(
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            "https://freemodel.in/v1",
+        ) + r#"
+[[models]]
+name = "gpt-6-luna"
+[[models.deployments]]
+id = "freemodel-sliding-only"
+credential = "dashscope"
+base_url = "https://freemodel.in/v1"
+upstream_model = "free/gpt-6-luna"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+
+[[models]]
+name = "claude-opus-4.6"
+[[models.deployments]]
+id = "freemodel-mismatched"
+credential = "dashscope"
+base_url = "https://freemodel.in/v1"
+upstream_model = "orcarouter-free-hy4-preview"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+"#;
+        let config = RuntimeConfig::parse(&config)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "dashscope-kimi-k27",
+                "freemodel-sliding-only",
+                "freemodel-mismatched",
+            ],
+            "a sliding-only free leg and a model-name mismatch are both unknown; the row's rate limits stay in the config"
+        );
+        assert_eq!(
+            config.models.len(),
+            3,
+            "listing changes nothing: every model is still loaded"
+        );
+    }
+
     /// A spend window needs a price: without one the ledger cannot turn
     /// tokens into cents and would count nothing while the leg looks capped.
     #[test]
