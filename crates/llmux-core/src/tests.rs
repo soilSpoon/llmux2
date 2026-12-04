@@ -4416,12 +4416,12 @@ async fn closed_until_read_park_is_replaced_only_by_a_successful_read() {
     };
 
     // Startup: the allowance guard closes its legs before the first read.
+    assert_eq!(executor.park_budget_guard(&allowance, closed), 2);
     assert_eq!(
-        executor.park_budget_guard(&allowance, closed),
-        2
-    );
-    assert_eq!(
-        executor.budget_parked_until("dep0", SystemTime::now() + Duration::from_secs(86_400 * 400)),
+        executor.budget_parked_until(
+            "dep0",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        ),
         Some(closed),
         "the closed park does not lapse with time"
     );
@@ -4438,7 +4438,10 @@ async fn closed_until_read_park_is_replaced_only_by_a_successful_read() {
     // A failed read closes the legs again ...
     executor.park_budget_guard(&allowance, closed);
     assert!(executor
-        .budget_parked_until("dep2", SystemTime::now() + Duration::from_secs(86_400 * 400))
+        .budget_parked_until(
+            "dep2",
+            SystemTime::now() + Duration::from_secs(86_400 * 400)
+        )
         .is_some());
     // ... and only a successful read opens them.
     assert_eq!(executor.release_budget_guard(&allowance, SystemTime::UNIX_EPOCH), 2);

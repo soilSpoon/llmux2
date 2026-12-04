@@ -97,6 +97,8 @@ pub(crate) struct TickReport {
     pub verdict: Verdict,
     /// End of the park applied this tick, if any (fresh or remembered).
     pub parked_until: Option<SystemTime>,
+    /// Deployments this tick left parked. A read that opens the legs
+    /// reports zero here and `parked_until: None`.
     pub parked_deployments: usize,
 }
 
@@ -144,8 +146,12 @@ pub(crate) async fn tick(
         // it says: open (above the reserve) or parked until the reset.
         let parked_deployments = match &verdict {
             Verdict::AllowanceWithin { .. } => {
-                active.executor.release_budget_guard(guard, SystemTime::UNIX_EPOCH)
+                active.executor.release_budget_guard(guard, SystemTime::UNIX_EPOCH);
+                0
             }
+            // A park until the reset replaces the closed state on every
+            // guarded deployment. `park_budget_guard` alone would keep the
+            // closed state, which is later than any reset.
             Verdict::AllowancePark { until, .. } => {
                 let parked = active.executor.park_budget_guard(guard, *until);
                 active.executor.release_budget_guard(guard, *until);
@@ -754,7 +760,10 @@ mod tests {
         // legs stay closed until a read succeeds, not only until the reset.
         clock.set(NOON + 1_200);
         let null = tick(&state, &parks, &clock, &source).await;
-        assert_eq!(null[0].parked_until, Some(llmux_core::budget_guard::closed_until_read()));
+        assert_eq!(
+            null[0].parked_until,
+            Some(llmux_core::budget_guard::closed_until_read())
+        );
         assert!(parked(&state, "morph-kimi", NOON + 1_200));
         assert!(describe(&null[0]).contains("fail-closed"));
 
@@ -909,7 +918,10 @@ mod tests {
         let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
         assert_eq!(low[0].parked_until, Some(reset));
         assert!(parked(&state, "morph-kimi", RESET - 1));
-        assert!(!parked(&state, "morph-kimi", RESET), "the reset park lapses on its own");
+        assert!(
+            !parked(&state, "morph-kimi", RESET),
+            "the reset park lapses on its own"
+        );
     }
 
     /// Publishing routing state closes the allowance guards at once: a leg
