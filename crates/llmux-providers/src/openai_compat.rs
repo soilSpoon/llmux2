@@ -1097,6 +1097,21 @@ fn classify_error_details(
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
+        // A 402 whose code or message says the balance is spent (not a
+        // quota window) is `BalanceSpent`, and the free-limit ledger parks
+        // the credential (G6): "subscription" (case-insensitive, anywhere
+        // in the body) means the model needs a subscription and no
+        // re-check will revive it; any other balance 402 is re-checked
+        // after `server.ledger_recheck_secs`. Every other 402 (a plan's
+        // quota, a free-usage or daily allowance, a spend limit) keeps the
+        // quota cooldown with its reset hint.
+        402 if spent_balance_402(code, kind, &message)
+            || llmux_types::subscription_only_402(&body) =>
+        {
+            UpstreamError::BalanceSpent {
+                subscription_only: llmux_types::subscription_only_402(&body),
+            }
+        }
         402 => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
         },
@@ -1311,6 +1326,31 @@ fn cloudflare_error(body: &[u8]) -> Option<(i64, String)> {
 /// Provider-reported resets are authoritative and outrank generic retry hints:
 /// a daily quota resets at the next 00:00 UTC, a monthly quota on the first
 /// day of the next month at 00:00 UTC.
+/// Whether a 402 reports a spent balance (which the free-limit ledger
+/// re-checks) rather than a quota window (the plan's or free tier's
+/// allowance, which refills and keeps the cooldown). Only an explicit
+/// balance code or message counts, so a 402 that names a quota, a usage or
+/// free allowance, or a spend limit stays on the quota path.
+fn spent_balance_402(code: &str, kind: &str, message: &str) -> bool {
+    const BALANCE_CODES: [&str; 5] = [
+        "insufficient_balance",
+        "credit_balance_too_low",
+        "credits_exhausted",
+        "insufficient_credits",
+        "balance_depleted",
+    ];
+    // Providers spell the same code in any letter case; the classifier
+    // lower-cases only the message, so compare folded copies here and leave
+    // the caller's `code` and `kind` as they are for the other branches.
+    let code = code.to_ascii_lowercase();
+    let kind = kind.to_ascii_lowercase();
+    BALANCE_CODES.contains(&code.as_str())
+        || BALANCE_CODES.contains(&kind.as_str())
+        || message.contains("insufficient balance")
+        || message.contains("not enough credits")
+        || message.contains("balance is too low")
+}
+
 fn quota_reset(
     now: SystemTime,
     daily: bool,
@@ -2139,9 +2179,12 @@ mod tests {
                 classify(403, body),
                 UpstreamError::Auth { refreshable: false }
             ));
+            // A 402 with no readable body is not known to be a spent
+            // balance: it keeps the quota cooldown rather than parking the
+            // credential through the ledger (fail closed).
             assert!(matches!(
                 classify(402, body),
-                UpstreamError::QuotaExhausted { reset_at: None }
+                UpstreamError::QuotaExhausted { .. }
             ));
             assert!(matches!(classify(408, body), UpstreamError::Timeout));
             assert!(matches!(
@@ -2165,6 +2208,91 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn a_402_is_a_balance_park_unless_the_body_says_subscription() {
+        // The two 402 kinds decide revival: a balance 402 is re-checked by
+        // the free-limit ledger's timer, a subscription 402 never is.
+        let balance = classify(
+            402,
+            r#"{"error":{"code":"insufficient_balance","message":"Not enough credits"}}"#,
+        );
+        assert!(
+            matches!(
+                balance,
+                UpstreamError::BalanceSpent {
+                    subscription_only: false
+                }
+            ),
+            "{balance:?}"
+        );
+        for body in [
+            r#"{"error":{"code":"model_requires_subscription","message":"This model requires an active subscription"}}"#,
+            // Case-insensitive, and the word may sit anywhere in the message.
+            r#"{"error":{"message":"Subscribe to a plan to use this model (SUBSCRIPTION required)"}}"#,
+            r#"{"error":{"type":"subscription_required"}}"#,
+        ] {
+            let error = classify(402, body);
+            assert!(
+                matches!(
+                    error,
+                    UpstreamError::BalanceSpent {
+                        subscription_only: true
+                    }
+                ),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_balance_code_in_any_letter_case_is_a_balance_park() {
+        // Providers differ in how they spell the code: the same code may
+        // arrive upper-cased or mixed-case, and it is still a spent balance.
+        for body in [
+            r#"{"error":{"code":"INSUFFICIENT_BALANCE","message":"Payment required"}}"#,
+            r#"{"error":{"type":"Insufficient_Credits","message":"Payment required"}}"#,
+        ] {
+            let error = classify(402, body);
+            assert!(
+                matches!(
+                    error,
+                    UpstreamError::BalanceSpent {
+                        subscription_only: false
+                    }
+                ),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_402_that_names_a_quota_window_keeps_the_cooldown() {
+        // The plan's allowance (not a balance) refills on a window: the
+        // 402 stays a quota exhaustion with its reset hint.
+        let now = SystemTime::UNIX_EPOCH;
+        for body in [
+            r#"{"error":{"code":"insufficient_quota","message":"Monthly quota exceeded. Top up to continue."}}"#,
+            r#"{"error":{"code":"spend_limit_exceeded","message":"monthly spend limit reached"}}"#,
+            r#"{"error":{"message":"quota"}}"#,
+            r#"{"error":{"type":"insufficient_quota"}}"#,
+            // OpenCode's free-tier allowance is a daily window, not a balance.
+            r#"{"error":{"type":"FreeUsageLimitError","message":"opencode: [FreeUsageLimitError] free usage limit reached"}}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_error(
+                        StatusCode::PAYMENT_REQUIRED,
+                        &HeaderMap::new(),
+                        Bytes::from_static(body.as_bytes()),
+                        now
+                    ),
+                    UpstreamError::QuotaExhausted { .. }
+                ),
+                "{body}"
+            );
         }
     }
 

@@ -62,6 +62,19 @@ impl TokenUsage {
             }
         }
     }
+
+    /// Total tokens a usage report bills: input plus output. The cache
+    /// counters are already inside `input_tokens` where a provider reports
+    /// both, so they are a fallback for a report that has only them, never
+    /// an addition. `None` when no counter was reported at all.
+    pub fn total_tokens(&self) -> Option<u64> {
+        let input = self.input_tokens.or_else(|| {
+            self.cached_input_tokens
+                .zip(self.cache_creation_input_tokens)
+                .and_then(|(cached, created)| cached.checked_add(created))
+        });
+        Some(input?.saturating_add(self.output_tokens.unwrap_or(0)))
+    }
 }
 
 fn number(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
@@ -494,6 +507,34 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn total_tokens_adds_input_and_output_without_double_counting_cache() {
+        let full = TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            cached_input_tokens: Some(60),
+            cache_creation_input_tokens: Some(10),
+        };
+        // The cache counters sit inside the input count: 120, not 190.
+        assert_eq!(full.total_tokens(), Some(120));
+        // A report with only cache counters (Anthropic style, no plain
+        // input) sums them as the input.
+        let cache_only = TokenUsage {
+            input_tokens: None,
+            output_tokens: Some(5),
+            cached_input_tokens: Some(60),
+            cache_creation_input_tokens: Some(10),
+        };
+        assert_eq!(cache_only.total_tokens(), Some(75));
+        // Nothing reported: no number, so a ledger is not charged a fake 0.
+        assert_eq!(TokenUsage::default().total_tokens(), None);
+        let output_only = TokenUsage {
+            output_tokens: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(output_only.total_tokens(), None);
+    }
 
     #[test]
     fn records_append_one_json_line_each() {
