@@ -525,6 +525,39 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_inside_the_window_leaves_a_park_set_for_the_reset_in_place() {
+        // Runtime: the charge that reaches 90% parks until the next reset.
+        // Ticks before that reset must not touch the park; the tick that
+        // passes it zeroes the usage and releases the park with it.
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            dec(10),
+        );
+        let a = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&a), "dep0");
+        assert!(tokens.charge_and_park(95, dec(12)));
+        let until = epoch_nanos(dec(24));
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        // Same window: no reset passed, nothing is released.
+        assert!(!tokens.tick(dec(23)));
+        assert!(!tokens.tick(dec(24) - Duration::from_secs(1)));
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", dec(23)), Some(ParkReason::Quota90));
+        // Just after the reset: the usage starts over and the park goes.
+        assert!(tokens.tick(dec(24) + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 0);
+        assert_eq!(a.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            tokens.reason_on("dep0", dec(24) + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
     fn several_missed_resets_collapse_into_one_new_window() {
         let tokens = Ledger::at(
             "t",
