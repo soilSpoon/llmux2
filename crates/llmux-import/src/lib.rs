@@ -67,12 +67,6 @@ fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
     if !dropped.is_empty() {
         warnings.extend(dropped);
     }
-    let Some(upgrades) = config
-        .get_mut("model_upgrades")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
     let names: HashSet<String> = array(config, "models")
         .iter()
         .map(|model| string(model, "name").to_owned())
@@ -82,6 +76,12 @@ fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) {
         .flat_map(|model| array(model, "deployments").iter())
         .map(|deployment| string(deployment, "id").to_owned())
         .collect();
+    let Some(upgrades) = config
+        .get_mut("model_upgrades")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
     let mut dropped = Vec::new();
     upgrades.retain(|pair| {
         let request = string(pair, "request");
