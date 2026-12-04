@@ -446,7 +446,10 @@ async fn a_spent_balance_402_never_creates_a_leg_state_file_at_the_default_path(
     // No `server.leg_state_path`: the resolved path is the default, next to
     // the config, and nothing is there.
     let text = cantrust_config(&a.url(), &dir.path().join("unused.toml"))
-        .replace(r#"leg_state_path = ".*""#, "");
+        .lines()
+        .filter(|line| !line.contains("leg_state_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!text.contains("leg_state_path"));
     std::fs::write(&path, text).unwrap();
     let default = dir.path().join("llmux-leg-state.toml");
