@@ -694,6 +694,50 @@ pub enum CatalogVerdict {
     Unknown,
 }
 
+/// One probe answer to apply to a catalog row: the HTTP status and body the
+/// account received for the row's id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Balance402Answer {
+    /// The catalog id that was probed.
+    pub id: String,
+    /// The HTTP status of the answer.
+    pub status: StatusCode,
+    /// The raw body of the answer.
+    pub body: Vec<u8>,
+}
+
+/// Apply the account's 402 balance answers to the catalog verdicts. A row the
+/// provider marks free is only free if this account can use it for free: a
+/// 402 `insufficient_balance` answer on that id says it cannot, so the row is
+/// [`CatalogVerdict::Billed`]. Only a row that is free and has such an
+/// answer changes. A `tier: "free"` row with no 402 answer stays free, a
+/// subscription-only 402 is not balance evidence, and a row that was never
+/// free keeps its verdict.
+///
+/// | Row verdict before | Answer on its id | Verdict after |
+/// | --- | --- | --- |
+/// | Free | 402, no "subscription" in the text (`Balance402`) | Billed |
+/// | Free | 402 mentioning "subscription" (`SubscriptionOnly`) | Free (unchanged) |
+/// | Free | any other status, or no answer | Free (unchanged) |
+/// | Billed or Unknown | any answer | unchanged |
+pub fn with_balance_402(rows: Vec<CatalogRow>, answers: &[Balance402Answer]) -> Vec<CatalogRow> {
+    let balance_spent: Vec<&str> = answers
+        .iter()
+        .filter(|answer| {
+            park_reason_for(answer.status, &answer.body) == Some(ParkReason::Balance402)
+        })
+        .map(|answer| answer.id.as_str())
+        .collect();
+    rows.into_iter()
+        .map(|mut row| {
+            if row.verdict == CatalogVerdict::Free && balance_spent.contains(&row.id.as_str()) {
+                row.verdict = CatalogVerdict::Billed;
+            }
+            row
+        })
+        .collect()
+}
+
 fn truthy(value: Option<&Value>) -> Option<bool> {
     match value {
         Some(Value::Bool(b)) => Some(*b),
