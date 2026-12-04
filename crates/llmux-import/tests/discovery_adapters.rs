@@ -620,7 +620,7 @@ async fn probe_reports_the_park_reason_without_changing_the_billed_outcome() {
             match body["model"].as_str().unwrap() {
                 "sub-only" => (
                     StatusCode::PAYMENT_REQUIRED,
-                    Json(json!({"error": {"message": "This model is currently available only with a subscription", "type": "insufficient_quota"}})),
+                    Json(json!({"error": {"message": "This model is currently available only with a subscription"}})),
                 ),
                 _ => (
                     StatusCode::PAYMENT_REQUIRED,

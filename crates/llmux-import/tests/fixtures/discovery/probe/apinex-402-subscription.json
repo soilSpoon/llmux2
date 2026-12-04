@@ -1,6 +1,5 @@
 {
  "error": {
-  "message": "This model is currently available only with a subscription",
-  "type": "insufficient_quota"
+  "message": "This model is currently available only with a subscription"
  }
 }
