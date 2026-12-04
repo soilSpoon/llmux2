@@ -53,30 +53,32 @@ fn leg_ids(text: &str, model: &str) -> Vec<String> {
 fn a_leg_named_for_another_model_is_dropped_not_kept() {
     let (text, warnings) = import(&stale_combo_root(), None).expect("the import succeeds");
 
-    let dropped = leg_ids(&text, "gemini-2.5-flash");
+    let config = RuntimeConfig::parse(&text).unwrap();
     assert!(
-        dropped.is_empty(),
-        "the mismatched leg is not in the result: {text}"
+        !config.model_names.contains_key("gemini-2.5-flash"),
+        "a model whose only leg was dropped is not in the result: {text}"
     );
 
     let kept = leg_ids(&text, "gemini-3.8-flash");
     assert_eq!(
-        kept.iter().map(String::as_str).collect::<Vec<_>>(),
+        kept,
         ["gemini-3.8-flash-0"],
         "a leg that matches its model name is kept"
     );
 
     let warning = warnings
         .iter()
-        .find(|warning| warning.contains("gemini-2.5-flash"))
+        .find(|warning| warning.contains("gemini-2.5-flash-0"))
         .expect("the dropped leg is reported");
     assert!(
         warning.contains("gemini-3.8-flash") && warning.contains("version"),
-        "the warning names the model, the upstream and the kind: {warning}"
+        "the warning names the upstream and the kind of conflict: {warning}"
     );
     assert!(
-        warning.contains("gemini-2.5-flash-0"),
-        "the warning names the leg id: {warning}"
+        warnings.iter().any(
+            |warning| warning.contains("gemini-2.5-flash") && warning.contains("without a leg")
+        ),
+        "the model left without a leg is listed: {warnings:?}"
     );
 }
 
@@ -84,14 +86,15 @@ fn a_leg_named_for_another_model_is_dropped_not_kept() {
 fn a_leg_from_another_family_is_dropped_the_same_way() {
     let (text, warnings) = import(&stale_combo_root(), None).expect("the import succeeds");
 
+    let config = RuntimeConfig::parse(&text).unwrap();
     assert!(
-        leg_ids(&text, "claude-haiku-4.5").is_empty(),
+        !config.model_names.contains_key("claude-haiku-4.5"),
         "the other-family leg is not in the result: {text}"
     );
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("claude-haiku-4.5") && warning.contains("family")),
+            .any(|warning| warning.contains("claude-haiku-4.5-0") && warning.contains("families")),
         "{warnings:?}"
     );
 }
