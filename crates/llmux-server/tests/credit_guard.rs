@@ -49,8 +49,11 @@ async fn upstream(State(state): State<Arc<Upstream>>, Json(_body): Json<Value>) 
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         })).into_response()
     } else {
+        // A named wait makes the gateway cool this leg down, as a real
+        // provider's 429 would.
         (
             status,
+            [(http::header::RETRY_AFTER, "2")],
             Json(json!({"error":{"type":"synthetic_upstream_error","message":"synthetic"}})),
         )
             .into_response()
@@ -67,13 +70,15 @@ fn pool(name: &str, budget: Option<u64>, reset: Option<&str>, valid: Option<&str
 }
 
 /// `legs` is `(priority, pool)` for the exact Sonnet model. `extra_top_probe`
-/// adds a second opaque model bound only to the valid top pool.
+/// adds a second opaque model bound only to the valid top pool, and
+/// `plain_sibling` a leg on the same credential that binds no pool.
 fn config(
     url: &str,
     dir: &std::path::Path,
     pools: &[String],
     legs: &[(i32, &str)],
     extra_top_probe: bool,
+    plain_sibling: bool,
 ) -> String {
     std::fs::write(dir.join("owner"), "owner-key").unwrap();
     std::fs::write(dir.join("opendesign"), "synthetic-opendesign-key").unwrap();
@@ -112,6 +117,20 @@ priority = 0
     } else {
         String::new()
     };
+    let plain = if plain_sibling {
+        format!(
+            r#"
+[[models.deployments]]
+id = "sonnet-plain"
+credential = "opendesign"
+base_url = "{url}/v1"
+upstream_model = "{MODEL}"
+priority = 1
+"#
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"
 [server]
@@ -128,10 +147,11 @@ key = "file:{dir}/opendesign"
 [[models]]
 name = "{MODEL}"
 {}
-{}
+{}{}
 "#,
         pools.join("\n"),
         deployments,
+        plain,
         probe
     )
 }
@@ -141,6 +161,16 @@ async fn start(
     pools: &[String],
     legs: &[(i32, &str)],
     extra_top_probe: bool,
+) -> (tempfile::TempDir, TestServer, TestServer) {
+    start_with_plain(state, pools, legs, extra_top_probe, false).await
+}
+
+async fn start_with_plain(
+    state: Arc<Upstream>,
+    pools: &[String],
+    legs: &[(i32, &str)],
+    extra_top_probe: bool,
+    plain_sibling: bool,
 ) -> (tempfile::TempDir, TestServer, TestServer) {
     let remote = TestServer::start(
         Router::new()
@@ -156,6 +186,7 @@ async fn start(
         pools,
         legs,
         extra_top_probe,
+        plain_sibling,
     ))
     .unwrap();
     let gateway = TestServer::start(llmux_server::app(cfg).await.unwrap())
@@ -459,4 +490,43 @@ async fn credit_denied_response_omits_zero_retry_after() {
         "a credit denial must not send Retry-After: {retry_after:?}"
     );
     assert_eq!(state.hits.load(Ordering::Relaxed), 0);
+}
+
+/// A spent credit pool denies credit, but a sibling leg without a pool that
+/// is cooling down recovers on its own. The hint names the soonest recovery
+/// among the remaining candidates, not the pool's reset, which may be years
+/// away.
+#[tokio::test]
+async fn credit_denial_keeps_the_soonest_sibling_recovery_in_retry_after() {
+    // The second upstream call answers 429 with a two-second wait; the
+    // first spends the coding pool on a 200.
+    let state = Arc::new(Upstream {
+        statuses: Mutex::new(vec![StatusCode::TOO_MANY_REQUESTS, StatusCode::OK]),
+        ..Default::default()
+    });
+    let pools = [valid("coding", 1_000)];
+    let (_dir, _remote, gateway) =
+        start_with_plain(state.clone(), &pools, &[(0, "coding")], false, true).await;
+    let gateway = gateway.url();
+    assert_eq!(chat(&gateway, MODEL).await, StatusCode::OK);
+    assert_eq!(
+        chat(&gateway, MODEL).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "coding is spent and the pool-less sibling answers 429"
+    );
+    let (status, retry_after) = chat_with_retry_after(&gateway, MODEL).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        state.hits.load(Ordering::Relaxed),
+        2,
+        "a denied request must not reach upstream"
+    );
+    let seconds: u64 = retry_after
+        .as_deref()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX);
+    assert!(
+        seconds < 60,
+        "Retry-After must follow the sibling's recovery, got {retry_after:?}"
+    );
 }

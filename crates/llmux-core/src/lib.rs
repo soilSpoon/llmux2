@@ -1799,28 +1799,40 @@ impl Executor {
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(req.format) != Support::No
             })
-            .map(|(dep, binding)| {
+            .filter_map(|(dep, binding)| {
+                // A credit denial carries its own honest wait: the pool's
+                // reset instant. A pool with no reset in its input never
+                // admits again on its own, so it contributes no instant;
+                // `now` here would tell the client to retry at once.
+                if credit_denied.iter().any(|ledger| {
+                    binding
+                        .credit
+                        .as_ref()
+                        .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
+                }) {
+                    return binding
+                        .credit
+                        .as_ref()
+                        .and_then(|credit| {
+                            credit
+                                .retry_at()
+                                .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
+                        })
+                        .map(|wait| now + wait);
+                }
                 let ready = binding.available_at(now, needed);
-                if blocked_by_terminal_quota(dep) {
+                Some(if blocked_by_terminal_quota(dep) {
                     ready.max(terminal_quota_until.unwrap_or(now))
                 } else {
                     ready
-                }
+                })
             })
             .min();
-        // A credit denial carries its own honest wait: the pool's reset
-        // instant. A pool with no reset in its input never admits again on
-        // its own, so the response must not promise a time; `Some(0)` here
-        // would tell the client to retry at once.
-        let retry_after = if machine.attempts == 0 && !credit_denied.is_empty() {
-            credit_denied
-                .iter()
-                .filter_map(|ledger| ledger.retry_at())
-                .min()
-                .map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default())
-        } else {
-            earliest.map(|ready| ready.saturating_duration_since(Instant::now()))
-        };
+        // The hint is the soonest recovery among the remaining candidates.
+        // A spent pool without a reset in its input contributes no instant,
+        // so a denial that is the only candidate leaves the header out
+        // rather than promising `0`.
+        let retry_after = earliest.map(|ready| ready.saturating_duration_since(Instant::now()));
         trace.candidate_retry_after = retry_after;
         Err(GatewayError::AllCandidatesExhausted {
             attempts: machine.attempts as _,
