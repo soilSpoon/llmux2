@@ -834,7 +834,7 @@ impl Executor {
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(leg_state_file),
-            leg_state_path: leg_state_path,
+            leg_state_path,
         })
     }
 
