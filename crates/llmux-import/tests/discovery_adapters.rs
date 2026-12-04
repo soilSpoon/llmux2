@@ -906,8 +906,12 @@ fn leg_state_fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-/// A local catalog server answering with one provider's fixture.
-async fn catalog_server(provider: &str) -> (discovery::HttpClient, String) {
+/// Run a catalog scan of one provider's fixture through a local catalog
+/// server, with the given leg state text (`None`: no `--leg-state`).
+async fn scan_with_leg_state(
+    provider: &'static str,
+    leg_state: Option<&str>,
+) -> Vec<discovery::ScanRow> {
     use axum::{response::Json, Router};
     use llmux_testkit::TestServer;
     let body = catalog(provider);
@@ -919,10 +923,22 @@ async fn catalog_server(provider: &str) -> (discovery::HttpClient, String) {
         }),
     );
     let server = TestServer::start(router).await.unwrap();
-    (
-        discovery::client().unwrap(),
-        format!("{}/api/v1/models", server.url()),
-    )
+    let mut plan = discovery::ScanPlan::Catalog {
+        provider,
+        adapter: adapter(provider),
+        url: format!("{}/api/v1/models", server.url()),
+        leg_state: None,
+    };
+    if let Some(text) = leg_state {
+        plan.with_leg_state(text);
+    }
+    plan.run(&discovery::client().unwrap(), None, &[])
+        .await
+        .unwrap()
+}
+
+fn verdict(row: &discovery::ScanRow) -> String {
+    row.verdict.as_ref().map(|v| v.to_string()).unwrap()
 }
 
 fn balance_answers(text: &str) -> Vec<discovery::Balance402Answer> {
@@ -974,19 +990,10 @@ fn an_empty_leg_state_file_changes_no_catalog_row() {
 
 #[tokio::test]
 async fn catalog_scan_with_a_balance_402_leg_state_row_reports_billed_with_the_park_reason() {
-    let (client, url) = catalog_server("cantrust").await;
-    let plan = discovery::ScanPlan::Catalog {
-        provider: "cantrust",
-        adapter: adapter("cantrust"),
-        url,
-    };
-    let out = plan
-        .with_leg_state(&leg_state_fixture("cantrust-balance-402"))
-        .run(&client, None, &[])
-        .await
-        .unwrap();
+    let out =
+        scan_with_leg_state("cantrust", Some(&leg_state_fixture("cantrust-balance-402"))).await;
     let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
-    assert_eq!(hy3.verdict, Some(discovery::ProbeVerdict::Billed));
+    assert_eq!(verdict(hy3), "billed");
     assert_eq!(hy3.park_reason, Some(discovery::ParkReason::Balance402));
     assert!(
         hy3.evidence.contains("leg state: parked balance_402"),
@@ -998,7 +1005,7 @@ async fn catalog_scan_with_a_balance_402_leg_state_row_reports_billed_with_the_p
         .iter()
         .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
         .unwrap();
-    assert_eq!(flash.verdict, Some(discovery::ProbeVerdict::Free));
+    assert_eq!(verdict(flash), "free");
     assert!(
         !flash.evidence.contains("no-402-evidence"),
         "{}",
@@ -1007,16 +1014,28 @@ async fn catalog_scan_with_a_balance_402_leg_state_row_reports_billed_with_the_p
 }
 
 #[tokio::test]
-async fn catalog_scan_without_leg_state_keeps_free_rows_and_marks_them_no_402_evidence() {
-    let (client, url) = catalog_server("cantrust").await;
-    let plan = discovery::ScanPlan::Catalog {
-        provider: "cantrust",
-        adapter: adapter("cantrust"),
-        url,
-    };
-    let out = plan.run(&client, None, &[]).await.unwrap();
+async fn catalog_scan_with_a_subscription_only_leg_state_row_keeps_the_free_row_free() {
+    let out = scan_with_leg_state("cantrust", Some(&leg_state_fixture("cantrust-mixed"))).await;
+    let sub = out
+        .iter()
+        .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
+        .unwrap();
+    assert_eq!(verdict(sub), "free");
+    assert_eq!(sub.park_reason, None);
+    assert!(
+        !sub.evidence.contains("leg state: parked"),
+        "{}",
+        sub.evidence
+    );
     let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
-    assert_eq!(hy3.verdict, Some(discovery::ProbeVerdict::Free));
+    assert_eq!(verdict(hy3), "billed");
+}
+
+#[tokio::test]
+async fn catalog_scan_without_leg_state_keeps_free_rows_and_marks_them_no_402_evidence() {
+    let out = scan_with_leg_state("cantrust", None).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "free");
     assert_eq!(hy3.park_reason, None);
     assert!(hy3.evidence.contains("no-402-evidence"), "{}", hy3.evidence);
 }
