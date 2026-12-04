@@ -1,7 +1,7 @@
 use super::*;
 use crate::merge_gate::authors;
 
-const FILLED: &str = "## Summary\n\nAdds X.\n\n## Verification\n\nRed: `cargo test -p llmux-core x` failed with 500; green: passes.\n\n## Reliability and compatibility\n\nNo config change.\n\n## Workflow and learning\n\nRepo-native fallback.\n\nAuthor-Session: author-session-01\n";
+const FILLED: &str = "Author-Session: author-session-01\n\n## Summary\n\nAdds X.\n\n## Verification\n\nRed: `cargo test -p llmux-core x` failed with 500; green: passes.\n\n## Reliability and compatibility\n\nNo config change.\n\n## Workflow and learning\n\nRepo-native fallback.\n";
 const SRC: &[&str] = &["crates/llmux-core/src/router.rs"];
 const DIFF: &str = "diff --git a/crates/llmux-core/src/router.rs b/crates/llmux-core/src/router.rs\n@@ -1,2 +1,2 @@\n-    let x = 1;\n+    let x = 2;\n";
 
