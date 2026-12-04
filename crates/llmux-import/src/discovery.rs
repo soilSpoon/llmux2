@@ -528,13 +528,17 @@ pub struct ProviderAdapter {
 
 const OPENROUTER_SHAPED: AdapterKind = AdapterKind::IdSuffix;
 
-const fn suffix_adapter(url: &'static str, free_suffix: &'static str) -> ProviderAdapter {
+const fn suffix_adapter(
+    url: &'static str,
+    free_suffix: &'static str,
+    public: bool,
+) -> ProviderAdapter {
     ProviderAdapter {
         url,
         kind: OPENROUTER_SHAPED,
         free_suffix,
         flag: "",
-        public: true,
+        public,
     }
 }
 
@@ -554,15 +558,15 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
     [
         (
             "openrouter",
-            suffix_adapter("https://openrouter.ai/api/v1/models", ":free"),
+            suffix_adapter("https://openrouter.ai/api/v1/models", ":free", true),
         ),
         (
             "numes",
-            suffix_adapter("https://api.numes.ai/api/v1/models", ":free"),
+            suffix_adapter("https://api.numes.ai/api/v1/models", ":free", false),
         ),
         (
             "orcarouter",
-            suffix_adapter("https://api.orcarouter.ai/v1/models", "-free"),
+            suffix_adapter("https://api.orcarouter.ai/v1/models", "-free", true),
         ),
         (
             "kilo",
