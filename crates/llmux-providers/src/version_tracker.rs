@@ -64,10 +64,10 @@ impl FileClientVersionTracker {
     /// Loads the state file if it exists; a missing or unreadable file leaves
     /// `current()` unset, which is not an error (a fresh host has no value yet).
     pub fn new(header: &'static str, state_path: PathBuf, feed: FeedSpec) -> Self {
-        let current = std::fs::read(&state_path)
+        let current: Option<Arc<str>> = std::fs::read(&state_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TrackedVersion>(&bytes).ok())
-            .map(|tracked| tracked.value.into());
+            .map(|tracked| Arc::from(tracked.value.as_str()));
         Self {
             header,
             state_path,
@@ -128,10 +128,10 @@ impl FileClientVersionTracker {
     /// Re-reads the state file from disk so a value another process wrote
     /// (the scheduled refresh) is picked up without a restart.
     pub fn reload(&self) -> Option<Arc<str>> {
-        let value = std::fs::read(&self.state_path)
+        let value: Option<Arc<str>> = std::fs::read(&self.state_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TrackedVersion>(&bytes).ok())
-            .map(|tracked| tracked.value.into());
+            .map(|tracked| Arc::from(tracked.value.as_str()));
         if let Some(value) = &value {
             *self.current.write().unwrap() = Some(value.clone());
         }
