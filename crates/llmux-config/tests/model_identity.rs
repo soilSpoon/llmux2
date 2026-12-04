@@ -1099,7 +1099,6 @@ fn variant_substitution_still_rejects_other_versions_snapshots_families_and_tier
     for (request, supply) in [
         ("acme-4.1-fast", "acme-4.2"),
         ("acme-4.1-fast", "acme-4.2-fast"),
-        ("acme-4.1-fast", "acme-4.1"),
         ("acme-4.1-fast", "other-4.1-fast"),
         ("acme-4.1-fast", "other-4.1"),
         ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1028"),

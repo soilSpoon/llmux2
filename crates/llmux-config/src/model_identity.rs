@@ -23,6 +23,12 @@
 //! A name without a version token yields no comparable evidence (opaque or
 //! incomplete) and is not judged, except that differing Claude tier tokens
 //! always conflict.
+//!
+//! An explicit `[[model_upgrades]]` pair has its own lane. A strictly higher
+//! same-line version is one valid shape ([`upgrade_substitution_conflict`]).
+//! A serving-variant pair is the other: one or both names carry a serving
+//! variant and, without the variants, both name the same model
+//! ([`variant_substitution_pair`]). Any other pair is rejected.
 
 use std::collections::BTreeSet;
 
@@ -199,7 +205,9 @@ impl UpgradeSubstitutionConflict {
             Self::Family => "different model families or SKUs",
             Self::Snapshot => "date snapshot selectors are never substituted",
             Self::ClaudeTier => "Claude tier substitutions are not approved",
-            Self::ServingVariant => "serving variants are not upgrade substitutions",
+            Self::ServingVariant => {
+                "serving variants substitute only within one version and snapshot"
+            }
             Self::Packaging => "packaging tokens are not upgrade substitutions",
             Self::AmbiguousShape => "model shape is not an exact same-line version upgrade",
         }
@@ -207,10 +215,10 @@ impl UpgradeSubstitutionConflict {
 }
 
 /// Returns why `supply` may not explicitly serve requests for `request`, or
-/// `None` for one narrow shape: the same model line, same two-part version
-/// shape, no snapshot or serving variant, and a strictly higher version. This
-/// deliberately does not infer quality or compatibility from ordering; it only
-/// validates an operator-approved pair.
+/// `None` for one of two shapes: the same model line, same two-part version
+/// shape, no snapshot or serving variant, and a strictly higher version; or a
+/// [`variant_substitution_pair`]. This deliberately does not infer quality or
+/// compatibility from ordering; it only validates an operator-approved pair.
 pub fn upgrade_substitution_conflict(
     request: &str,
     supply: &str,
@@ -233,6 +241,9 @@ pub fn upgrade_substitution_conflict(
         .chain(&supply_tokens)
         .any(|token| SERVING_VARIANTS.contains(&token.as_str()))
     {
+        if variant_pair_tokens(&request_tokens, &supply_tokens) {
+            return None;
+        }
         return Some(UpgradeSubstitutionConflict::ServingVariant);
     }
     if request_tokens
@@ -299,6 +310,41 @@ pub fn upgrade_substitution_conflict(
         return Some(UpgradeSubstitutionConflict::NotStrictUpgrade);
     }
     None
+}
+
+/// Whether an explicit `[[model_upgrades]]` pair is a serving-variant
+/// substitution: at least one side carries a [`SERVING_VARIANTS`] token and,
+/// with every serving-variant token removed, the two names are the identical
+/// model: same tokens in the same order, so the same family, SKU, numeric
+/// version and date-snapshot selectors. A pair whose stripped names differ
+/// (another version, snapshot, family or SKU) is not a pair.
+pub fn variant_substitution_pair(request: &str, supply: &str) -> bool {
+    variant_pair_tokens(&normalized_tokens(request), &normalized_tokens(supply))
+}
+
+fn variant_pair_tokens(request: &[String], supply: &[String]) -> bool {
+    if !has_serving_variant(request) && !has_serving_variant(supply) {
+        return false;
+    }
+    strip_serving_variants(request) == strip_serving_variants(supply)
+}
+
+fn has_serving_variant(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| is_serving_variant(token))
+}
+
+/// The name without its serving-variant tokens, as owned strings so the two
+/// sides compare without borrowing from either input.
+fn strip_serving_variants(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|token| !is_serving_variant(token))
+        .cloned()
+        .collect()
+}
+
+fn is_serving_variant(token: &str) -> bool {
+    SERVING_VARIANTS.contains(&token)
 }
 
 /// Packaging word, including one attached to the version (`beta1`, `rc2`),
@@ -634,6 +680,49 @@ mod tests {
             IdentityConflict::Version.reason(),
             IdentityConflict::Family.reason()
         );
+    }
+
+    #[test]
+    fn variant_pair_strips_only_serving_variants() {
+        for (request, supply, expected) in [
+            ("acme-4.1", "acme-4.1", false),
+            ("acme-4.1", "acme-4.2", false),
+            ("acme-4.1-fast", "acme-4.1", true),
+            ("acme-4.1-fast", "acme-4.1-fast", true),
+            ("acme-4.1-fast", "acme-4.1-ultrafast", true),
+            ("acme-4.1-fast", "acme-4.2-ultrafast", false),
+            ("acme-4.1-fast", "acme-4.1-low-preview-ultrafast", false),
+            ("acme-4.1-fast", "acme-4.1-pro", false),
+            ("acme-4.1-low", "acme-4.1-high", true),
+            ("acme-4.1-thinking", "acme-4.1-fast", true),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-1017",
+                true,
+            ),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-1017-ultrafast",
+                true,
+            ),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-1028-ultrafast",
+                false,
+            ),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-fast",
+                false,
+            ),
+            ("claude-sonnet-4.5-low", "claude-opus-4.5-high", false),
+        ] {
+            assert_eq!(
+                variant_substitution_pair(request, supply),
+                expected,
+                "{request} <-> {supply}"
+            );
+        }
     }
 
     #[test]
