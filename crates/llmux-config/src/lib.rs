@@ -4656,8 +4656,8 @@ credential = "dashscope"
 base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 upstream_model = "glm-5.3"
 billing = "free"
-quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 expires_at = "2000-01-01T00:00:00Z"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 
 [[models]]
 name = "paid-model"
@@ -4669,7 +4669,8 @@ upstream_model = "paid-model"
 billing = "billed"
 "#,
         );
-        let config = RuntimeConfig::parse(&config).expect("the config loads");
+        let config = RuntimeConfig::parse(&config)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
         let listed: Vec<&str> = config
             .free_allowance_unknown
             .iter()
