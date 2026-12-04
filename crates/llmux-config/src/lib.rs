@@ -4762,7 +4762,7 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
         let shared = free_leg_config("{}").replace(
             "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
             &format!(
-                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[shared_quotas]]\nname = \"pool\"\nfixed = {fixed}\n"
+                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[shared_quotas]]\nname = \"pool\"\n{fixed}\n"
             ),
         )
         .replace(
