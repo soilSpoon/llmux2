@@ -2496,7 +2496,7 @@ mod balance_spent_writer_tests {
     use super::BalanceSpentWriter;
     use llmux_types::{LegStateFile, ParkReason};
     use std::os::unix::io::AsRawFd;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, SystemTime};
 
     fn writer(dir: &tempfile::TempDir) -> (BalanceSpentWriter, std::path::PathBuf) {
         let path = dir.path().join("llmux-leg-state.toml");
