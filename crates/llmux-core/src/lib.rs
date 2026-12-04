@@ -1680,8 +1680,8 @@ impl Executor {
                             .clone()
                             .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
                         self.balance_spent_writer(),
-                        self.ledger_recheck,
                         (dep.id.clone(), dep.upstream_model.clone()),
+                        self.ledger_recheck,
                     )),
                     move |state| async move {
                         let (
