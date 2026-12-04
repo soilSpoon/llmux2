@@ -213,7 +213,10 @@ deployment, carrying `upstream_model` and a `parked_until` no earlier than
 the cooldown the gateway applied or the end already in the file. The file
 SHALL be written atomically and SHALL keep its other rows; a file that
 cannot be read or written SHALL NOT fail the request. A 402 that mentions a
-subscription SHALL NOT write such a row.
+subscription SHALL NOT write such a row. The gateway SHALL NOT create the
+leg state file: it writes only when `server.leg_state_path` is set or the
+file at the resolved path already exists, so a deployment that has neither
+is unchanged.
 
 #### Scenario: A spent balance is recorded in the leg state file
 
@@ -222,6 +225,13 @@ and the config resolves a leg state file
 THEN the file gains one `parked` row with `reason = "balance_402"` for that
 deployment id, its `upstream_model`, and the cooldown end as `parked_until`,
 and the request is answered as a quota exhaustion.
+
+#### Scenario: No leg state file, no configured path
+
+WHEN the resolved leg state file does not exist and `server.leg_state_path`
+is not set
+THEN a spent-balance 402 cools the credential as before and no file is
+created.
 
 #### Scenario: A subscription-only 402 records nothing
 

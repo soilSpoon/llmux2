@@ -247,9 +247,26 @@ async fn app_with_state(
     Ok((router, state))
 }
 
+/// The file the gateway writes a runtime park row to: the configured
+/// `server.leg_state_path`, or the default path once that file exists. The
+/// gateway never creates the leg state file: a deployment that has no file
+/// and names no path keeps having none, so a writer that appeared in a
+/// later version changes nothing for it until an operator adds the file or
+/// the setting.
+fn leg_state_write_path(
+    config: &RuntimeConfig,
+    resolved: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    config
+        .server
+        .leg_state_path
+        .clone()
+        .or_else(|| resolved.exists().then(|| resolved.to_path_buf()))
+}
+
 /// `leg_state_path` is the resolved runtime leg state file: the one
-/// `leg_state` was read from, and the one the gateway writes a runtime park
-/// row to.
+/// `leg_state` was read from, and, when it exists or is configured, the one
+/// the gateway writes a runtime park row to.
 async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
@@ -371,7 +388,9 @@ async fn build(
         Some(leg_state),
     )?;
     executor.set_devin_catalog(live);
-    executor.set_leg_state_path(leg_state_path);
+    if let Some(path) = leg_state_write_path(&config, &leg_state_path) {
+        executor.set_leg_state_path(path);
+    }
     Ok((config, executor, guard_auth))
 }
 

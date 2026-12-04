@@ -291,7 +291,8 @@ async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_mod
     let path = dir.path().join("llmux.toml");
     let state_path = dir.path().join("llmux-leg-state.toml");
     std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
-    // No leg state file exists yet: the writer creates it.
+    // No leg state file exists yet, and the config names the path: the
+    // writer creates it.
     let router =
         llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
             .await
@@ -424,7 +425,8 @@ async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park(
     assert!(!default.exists());
 
     // Today a missing file is no park and startup succeeds: a gateway with
-    // no file yet serves every leg. This test fixes that behaviour.
+    // no file yet serves every leg. This test fixes that behaviour, and
+    // the writer below never creates the file for such a gateway.
     let router =
         llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
             .await
@@ -433,4 +435,42 @@ async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park(
     let client = Client::builder(TokioExecutor::new()).build_http();
     assert_eq!(chat(&client, &gateway).await, "from-a");
     assert!(!default.exists(), "startup alone writes no file");
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_never_creates_a_leg_state_file_at_the_default_path() {
+    env();
+    let (a, calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    // No `server.leg_state_path`: the resolved path is the default, next to
+    // the config, and nothing is there.
+    let text = cantrust_config(&a.url(), &dir.path().join("unused.toml"))
+        .replace(r#"leg_state_path = ".*""#, "");
+    assert!(!text.contains("leg_state_path"));
+    std::fs::write(&path, text).unwrap();
+    let default = dir.path().join("llmux-leg-state.toml");
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The request is cooled in memory as before; the gateway does not
+    // create the file, so a deployment without one is unchanged by this
+    // feature until an operator adds the file or the setting.
+    assert!(
+        !default.exists(),
+        "the gateway never creates the leg state file"
+    );
 }
