@@ -107,6 +107,8 @@ async fn run() -> Result<(String, u8), String> {
         let config = options
             .remove("--config")
             .ok_or_else(|| format!("doctor needs --config PATH\n{USAGE}"))?;
+        let request_log = options.remove("--request-log").map(PathBuf::from);
+        let now = options.remove("--now");
         if !args.flags.is_empty() || !options.is_empty() {
             let unknown = options
                 .keys()
@@ -118,8 +120,8 @@ async fn run() -> Result<(String, u8), String> {
         }
         let report = doctor::run(&doctor::DoctorOptions {
             config: PathBuf::from(config),
-            request_log: options.remove("--request-log").map(PathBuf::from),
-            now: options.remove("--now"),
+            request_log,
+            now,
         })?;
         let code = doctor::exit_code(&report);
         let body = serde_json::to_string_pretty(&report)

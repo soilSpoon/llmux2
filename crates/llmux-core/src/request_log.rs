@@ -654,12 +654,10 @@ mod tests {
         // A non-2xx upstream body is summarised into the leg record so the
         // operator can tell auth from quota from client-version refusals
         // without replaying the request. The full body is never stored.
-        let body = format!(
-            r#"{{"error":{{"message":"Bearer file:/run/secrets/upstream-key is not a valid key. Refusing request.","type":"invalid_request_error","code":"invalid_api_key"}},"request_id":"req_9"}}"#
-        );
+        let body = r#"{"error":{"message":"Bearer file:/run/secrets/upstream-key is not a valid key. Refusing request.","type":"invalid_request_error","code":"invalid_api_key"},"request_id":"req_9"}"#;
         let error = UpstreamError::BadRequest {
             status: http::StatusCode::UNAUTHORIZED,
-            body: bytes::Bytes::from(body.clone()),
+            body: bytes::Bytes::from_static(body.as_bytes()),
         };
         let summary = UpstreamErrorSummary::from_error(&error).expect("a body-bearing error yields a summary");
         assert_eq!(summary.status, 401);
