@@ -2236,8 +2236,8 @@ pub fn import_with_options(
         // it. A leg from another family or SKU is left for configuration
         // validation to reject.
         for dep in &mut deployments {
-            let upstream = string(dep, "upstream_model");
-            if model_identity_conflict(&name, upstream) == Some(IdentityConflict::Version) {
+            let upstream = string(dep, "upstream_model").to_owned();
+            if model_identity_conflict(&name, &upstream) == Some(IdentityConflict::Version) {
                 if dep.get("expires_at").is_none() {
                     dep["expires_at"] = PARKED_EXPIRY.into();
                 }
