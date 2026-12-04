@@ -200,8 +200,15 @@ async fn app_with_state(
     let leg_state_path = leg_state_path(&config, config_path.as_deref());
     let leg_state = LegStateFile::read_strict(&leg_state_path)
         .map_err(|err| format!("leg state file: {err}"))?;
-    let (config, executor, guard_auth) =
-        build(config, devin, catalog.live(), &credit_ledgers, leg_state).await?;
+    let (config, executor, guard_auth) = build(
+        config,
+        devin,
+        catalog.live(),
+        &credit_ledgers,
+        leg_state,
+        leg_state_path,
+    )
+    .await?;
     let dashboard = config
         .server
         .dashboard_key
@@ -240,12 +247,16 @@ async fn app_with_state(
     Ok((router, state))
 }
 
+/// `leg_state_path` is the resolved runtime leg state file: the one
+/// `leg_state` was read from, and the one the gateway writes a runtime park
+/// row to.
 async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
     live: Arc<LiveModels>,
     credit_ledgers: &llmux_core::CreditLedgers,
     leg_state: LegStateFile,
+    leg_state_path: std::path::PathBuf,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
     let mut sources = static_sources(&mut config)?;
@@ -360,6 +371,7 @@ async fn build(
         Some(leg_state),
     )?;
     executor.set_devin_catalog(live);
+    executor.set_leg_state_path(leg_state_path);
     Ok((config, executor, guard_auth))
 }
 

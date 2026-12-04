@@ -207,7 +207,16 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 .into_response()
         }
     };
-    match build(config, devin, state.catalog.live(), &state.credit_ledgers, leg_state).await {
+    match build(
+        config,
+        devin,
+        state.catalog.live(),
+        &state.credit_ledgers,
+        leg_state,
+        state_path,
+    )
+    .await
+    {
         Ok((config, executor, guard_auth)) => {
             state
                 .spool

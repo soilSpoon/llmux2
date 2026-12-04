@@ -10,6 +10,13 @@ pub enum UpstreamError {
     RateLimited { retry_after: Option<Duration> },
     #[error("quota exhausted")]
     QuotaExhausted { reset_at: Option<SystemTime> },
+    /// A 402 whose answer does not mention a subscription: the account's
+    /// balance ran out. The gateway treats it exactly like
+    /// [`Self::QuotaExhausted`] and additionally records the leg as parked
+    /// `balance_402` in the runtime leg state file, so a reader can tell a
+    /// spent balance from a quota window that refills on its own.
+    #[error("balance spent")]
+    BalanceSpent { reset_at: Option<SystemTime> },
     /// The credential still has capacity, but this deployment cannot serve
     /// until its own provider window resets.
     #[error("deployment quota exhausted")]
@@ -57,9 +64,9 @@ impl UpstreamError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::RateLimited { .. } => ErrorKind::RateLimited,
-            Self::QuotaExhausted { .. } | Self::DeploymentQuotaExhausted { .. } => {
-                ErrorKind::QuotaExhausted
-            }
+            Self::QuotaExhausted { .. }
+            | Self::BalanceSpent { .. }
+            | Self::DeploymentQuotaExhausted { .. } => ErrorKind::QuotaExhausted,
             Self::NotProvisioned => ErrorKind::NotProvisioned,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,

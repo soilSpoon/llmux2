@@ -293,6 +293,10 @@ pub struct Executor {
     /// The runtime leg state file as last loaded; `[[leg]]` rows seeded the
     /// park slots of this build and `[[ledger]]` rows are read by G6/F4.
     leg_state_file: Arc<LegStateFile>,
+    /// Where the gateway writes a park row it produces at runtime (a spent
+    /// balance): the resolved leg state file, or `None` when the build was
+    /// given the state directly and names no path, so nothing is written.
+    leg_state_path: Option<std::path::PathBuf>,
 }
 
 /// Shared, process-lived reservation state for credit pools. A config
@@ -807,6 +811,7 @@ impl Executor {
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(leg_state_file),
+            leg_state_path: cfg.server.leg_state_path.clone(),
         })
     }
 
@@ -814,6 +819,37 @@ impl Executor {
     /// whose upstream id is absent, the same way a cooldown does.
     pub fn set_devin_catalog(&mut self, catalog: Arc<LiveModels>) {
         self.devin_catalog = catalog;
+    }
+
+    /// The resolved leg state file the gateway writes runtime park rows to.
+    /// The server sets it because it owns the default (next to the config
+    /// file); `None` writes nothing.
+    pub fn set_leg_state_path(&mut self, path: std::path::PathBuf) {
+        self.leg_state_path = Some(path);
+    }
+
+    /// Record a spent balance on `dep` in the runtime leg state file: a
+    /// `parked` row with reason `balance_402`, keyed by the deployment id
+    /// and carrying the upstream model id, ending when the cooldown the
+    /// gateway applied ends. A missing path writes nothing; a file that
+    /// cannot be read or written is reported, never fatal to the request,
+    /// which already has its answer. A second 402 on the same leg moves the
+    /// row's end later only, so a recovery row an operator wrote with a
+    /// later end is not shortened.
+    fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        use llmux_types::{LegRow, ParkReason};
+        let Some(path) = self.leg_state_path.as_deref() else {
+            return;
+        };
+        let now = SystemTime::now();
+        let mut row = LegRow::parked(id, ParkReason::Balance402, until, now);
+        row.upstream_model = Some(upstream_model.to_owned());
+        if let Err(err) = llmux_types::LegStateFile::extend_park(path, row) {
+            eprintln!(
+                "llmux: leg state file {} not updated for {id}: {err}",
+                path.display()
+            );
+        }
     }
 
     fn devin_upstream_missing(&self, dep: &Deployment) -> bool {
@@ -1435,9 +1471,10 @@ impl Executor {
                             .trip
                             .clone()
                             .map(|trip| (trip, binding.disabled.clone(), dep.expires_at)),
+                        (dep.id.clone(), dep.upstream_model.clone()),
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, observed, key_peers, mut idle, trip) =
+                        let (mut events, stats, limits, observed, key_peers, mut idle, trip, ids) =
                             state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
@@ -1447,7 +1484,7 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, observed, key_peers, idle, trip)),
+                                        Some((events, stats, limits, observed, key_peers, idle, trip, ids)),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1477,6 +1514,17 @@ impl Executor {
                                     &limits, &observed, &key_peers, *reset_at, cooldown.0,
                                     cooldown.1, cooldown.2,
                                 );
+                            }
+                            UpstreamError::BalanceSpent { reset_at } => {
+                                cool_credential(
+                                    &limits, &observed, &key_peers, *reset_at, cooldown.0,
+                                    cooldown.1, cooldown.2,
+                                );
+                                let until =
+                                    limits.quota_cooldown_until(Instant::now()).map(|end| {
+                                        SystemTime::now() + end.duration_since(Instant::now())
+                                    });
+                                self.record_balance_spent(&ids.0, &ids.1, until);
                             }
                             UpstreamError::NotProvisioned => {
                                 limits.mark_not_provisioned();
@@ -1580,7 +1628,7 @@ fn cool_deployment(
     limits.deployment_quota_limited(hint, default, max, quota_max);
 }
 
-fn cool_credential(
+pub(crate) fn cool_credential(
     limits: &DeploymentLimits,
     observed: &ObservedSlot,
     peers: &[Arc<DeploymentLimits>],

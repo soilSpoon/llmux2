@@ -843,6 +843,29 @@ impl Executor {
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
             }
+            // A spent balance is the same credential cooldown, and the one
+            // park the gateway records in the leg state file so the scan
+            // can read that this leg is billed for this account.
+            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { reset_at }))) => {
+                cool_credential(
+                    &attempt.binding.limits,
+                    &attempt.binding.observed,
+                    &attempt.binding.key_peers,
+                    reset_at,
+                    self.cfg.cooldown.default,
+                    self.cfg.cooldown.max,
+                    self.cfg.cooldown.quota_max,
+                );
+                state.terminal_quota_until = state
+                    .terminal_quota_until
+                    .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
+                let until = attempt
+                    .binding
+                    .limits
+                    .quota_cooldown_until(Instant::now())
+                    .map(|end| SystemTime::now() + end.duration_since(Instant::now()));
+                self.record_balance_spent(&attempt.dep.id, &attempt.dep.upstream_model, until);
+            }
             (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                 // The credential itself works: only this leg is parked,
                 // until the config reloads.
@@ -920,7 +943,9 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             fallback: fallback_on.contains(&ErrorKind::RateLimited),
         },
         Err(GatewayError::Client(
-            UpstreamError::QuotaExhausted { .. } | UpstreamError::DeploymentQuotaExhausted { .. },
+            UpstreamError::QuotaExhausted { .. }
+            | UpstreamError::BalanceSpent { .. }
+            | UpstreamError::DeploymentQuotaExhausted { .. },
         )) => Outcome::QuotaExhausted {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),

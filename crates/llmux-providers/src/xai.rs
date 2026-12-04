@@ -521,7 +521,7 @@ mod tests {
         assert!(matches!(waf, UpstreamError::Server { .. }), "{waf:?}");
         let spent = parsed_error("grok-4.5", PROXY, 402, r#"{"error":"credits"}"#).await;
         assert!(
-            matches!(spent, UpstreamError::QuotaExhausted { .. }),
+            matches!(spent, UpstreamError::BalanceSpent { .. }),
             "{spent:?}"
         );
         let expired = parsed_error("grok-4.5", PROXY, 401, "{}").await;

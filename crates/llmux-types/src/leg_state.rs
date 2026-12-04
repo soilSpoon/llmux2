@@ -218,6 +218,12 @@ pub struct LegRow {
     /// announcement, ...); omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_until_source: Option<String>,
+    /// The upstream model id the deployment sends under, when it differs
+    /// from `id` (a deployment id). Written by the gateway so a reader that
+    /// knows model ids, not deployment ids, can match the row. Omitted by
+    /// older files and by rows whose id already is the model id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
 }
@@ -238,6 +244,7 @@ impl LegRow {
             parked_until: until,
             free_until: None,
             free_until_source: None,
+            upstream_model: None,
             observed_at,
         }
     }
@@ -251,6 +258,7 @@ impl LegRow {
             parked_until: None,
             free_until: None,
             free_until_source: None,
+            upstream_model: None,
             observed_at,
         }
     }
@@ -329,6 +337,52 @@ impl LegStateFile {
     /// The row for `id`, if the file has one.
     pub fn leg(&self, id: &str) -> Option<&LegRow> {
         self.leg.iter().find(|row| row.id == id)
+    }
+
+    /// Replace the `[[leg]]` row whose id is `row.id`, or append `row`.
+    /// Other rows and every `[[ledger]]` row are kept. Rows are compared
+    /// whole, so writing an unchanged row changes nothing.
+    pub fn upsert_leg(&mut self, row: LegRow) {
+        match self.leg.iter_mut().find(|existing| existing.id == row.id) {
+            Some(existing) => *existing = row,
+            None => self.leg.push(row),
+        }
+    }
+
+    /// Add `row` to the file at `path` without losing what is already
+    /// there: the file is read again, the row is upserted, and the result
+    /// replaces the file atomically. A missing file starts an empty state;
+    /// a file that does not parse is an error, never overwritten. A row
+    /// that is already present unchanged writes nothing.
+    pub fn write_leg(path: &std::path::Path, row: LegRow) -> std::io::Result<()> {
+        let mut file = Self::load(path)?;
+        if file.leg(&row.id) == Some(&row) {
+            return Ok(());
+        }
+        file.upsert_leg(row);
+        crate::persist::atomic_write(path, file.to_toml().as_bytes())
+    }
+
+    /// Like [`Self::write_leg`], for a park the gateway re-records on every
+    /// spent-balance answer: the row's `parked_until` never moves earlier
+    /// than the one already in the file, so a longer park an operator or a
+    /// provider reset hint set stays, and the file is not rewritten when
+    /// only `observed_at` would change.
+    pub fn extend_park(path: &std::path::Path, mut row: LegRow) -> std::io::Result<()> {
+        let mut file = Self::load(path)?;
+        if let Some(existing) = file.leg(&row.id) {
+            if existing.state == row.state && existing.reason == row.reason {
+                row.parked_until = existing.parked_until.max(row.parked_until);
+                if existing.parked_until == row.parked_until
+                    && existing.upstream_model == row.upstream_model
+                {
+                    return Ok(());
+                }
+                row.observed_at = existing.observed_at.max(row.observed_at);
+            }
+        }
+        file.upsert_leg(row);
+        crate::persist::atomic_write(path, file.to_toml().as_bytes())
     }
 }
 
@@ -544,6 +598,69 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: Vec::new(),
         };
         assert!(!plain.to_toml().contains("upstream_model"));
+    }
+
+    #[test]
+    fn extending_a_park_never_shortens_it_and_keeps_the_other_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let later = t0 + Duration::from_secs(3_600);
+        let sooner = t0 + Duration::from_secs(60);
+        std::fs::write(
+            &path,
+            format!(
+                "[[leg]]\nid = \"other\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = \"2026-12-04T00:00:00Z\"\n\n[[ledger]]\nid = \"other\"\ncap = 1\nunit = \"requests\"\nreset = \"none\"\nused = 0\n"
+            ),
+        )
+        .unwrap();
+        // No row yet: the park is written with its end and upstream model.
+        let mut row = LegRow::parked("dep", ParkReason::Balance402, Some(later), t0);
+        row.upstream_model = Some("upstream".into());
+        LegStateFile::extend_park(&path, row.clone()).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg("dep").unwrap().parked_until, Some(later));
+        assert_eq!(file.leg.len(), 2, "the other row is kept");
+        assert_eq!(file.ledger.len(), 1, "the ledger row is kept");
+
+        // A sooner answer for the same leg does not shorten the park, and
+        // the file is not rewritten for it.
+        let before = std::fs::read(&path).unwrap();
+        let mut sooner_row = LegRow::parked("dep", ParkReason::Balance402, Some(sooner), t0);
+        sooner_row.upstream_model = Some("upstream".into());
+        LegStateFile::extend_park(&path, sooner_row).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "unchanged: not rewritten"
+        );
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg("dep").unwrap().parked_until, Some(later));
+
+        // A later answer moves the end later.
+        let much_later = later + Duration::from_secs(86_400);
+        let mut later_row = LegRow::parked("dep", ParkReason::Balance402, Some(much_later), t0);
+        later_row.upstream_model = Some("upstream".into());
+        LegStateFile::extend_park(&path, later_row).unwrap();
+        assert_eq!(
+            LegStateFile::load(&path)
+                .unwrap()
+                .leg("dep")
+                .unwrap()
+                .parked_until,
+            Some(much_later)
+        );
+
+        // A file that does not parse is reported, never overwritten.
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "[[leg]]\nid = 1\n").unwrap();
+        let mut row = LegRow::parked("dep", ParkReason::Balance402, Some(later), t0);
+        row.upstream_model = Some("upstream".into());
+        assert!(LegStateFile::extend_park(&broken, row).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "[[leg]]\nid = 1\n"
+        );
     }
 
     #[test]

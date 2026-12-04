@@ -1097,9 +1097,16 @@ fn classify_error_details(
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
-        402 => UpstreamError::QuotaExhausted {
-            reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
-        },
+        402 => {
+            let reset_at = quota_reset(now, cf_daily, monthly, wait_raw);
+            // A 402 that names a subscription needs a plan this key lacks;
+            // any other 402 is a balance that ran out.
+            if mentions_subscription(&body) {
+                UpstreamError::QuotaExhausted { reset_at }
+            } else {
+                UpstreamError::BalanceSpent { reset_at }
+            }
+        }
         429 if quota
             || free_allowance
             || free_usage_limit
@@ -1324,6 +1331,29 @@ fn quota_reset(
         return Some(next_month(now));
     }
     wait.and_then(|wait| now.checked_add(wait))
+}
+
+/// Whether a 402 error body says the model needs a subscription (the word
+/// "subscription", any letter case, anywhere in the error text). Such an
+/// answer is not a spent balance: topping up would not make the model
+/// available. The same rule the import scan applies to a 402 probe.
+fn mentions_subscription(body: &[u8]) -> bool {
+    fn strings(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) => strings(&value, &mut texts),
+        Err(_) => texts.push(String::from_utf8_lossy(body).into_owned()),
+    }
+    texts
+        .iter()
+        .any(|text| text.to_ascii_lowercase().contains("subscription"))
 }
 
 fn next_utc_midnight(now: SystemTime) -> SystemTime {
@@ -2137,7 +2167,7 @@ mod tests {
             ));
             assert!(matches!(
                 classify(402, body),
-                UpstreamError::QuotaExhausted { reset_at: None }
+                UpstreamError::BalanceSpent { reset_at: None }
             ));
             assert!(matches!(classify(408, body), UpstreamError::Timeout));
             assert!(matches!(
@@ -2457,7 +2487,7 @@ mod tests {
         // cooldown policy's quota_max — not the generic retry cap — bounds it.
         assert!(matches!(
             classify_error(StatusCode::PAYMENT_REQUIRED, &headers, Bytes::from_static(br#"{"error":{"message":"quota"}}"#), now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(2_592_000)
+            UpstreamError::BalanceSpent { reset_at: Some(reset) } if reset == now + Duration::from_secs(2_592_000)
         ));
         // Proactive reset headers keep their full length too.
         let adapter = OpenAiCompat::new("test");
@@ -2585,7 +2615,7 @@ mod tests {
                 StatusCode::PAYMENT_REQUIRED,
                 r#"{"error":{"code":"spend_limit_exceeded","message":"monthly spend limit reached"}}"#
             ),
-            UpstreamError::QuotaExhausted { .. }
+            UpstreamError::BalanceSpent { .. }
         ));
         assert!(matches!(
             classify(
@@ -2837,10 +2867,16 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(
-                    classify_error(status, &HeaderMap::new(), Bytes::from_static(body.as_bytes()), now),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == next_month
-                ),
+                match status {
+                    StatusCode::PAYMENT_REQUIRED => matches!(
+                        classify_error(status, &HeaderMap::new(), Bytes::from_static(body.as_bytes()), now),
+                        UpstreamError::BalanceSpent { reset_at: Some(reset) } if reset == next_month
+                    ),
+                    _ => matches!(
+                        classify_error(status, &HeaderMap::new(), Bytes::from_static(body.as_bytes()), now),
+                        UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == next_month
+                    ),
+                },
                 "{status} {body}"
             );
         }
@@ -2860,7 +2896,7 @@ mod tests {
                 Bytes::from_static(br#"{"error":{"message":"monthly quota exceeded"}}"#),
                 SystemTime::from(december),
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == SystemTime::from(january)
+            UpstreamError::BalanceSpent { reset_at: Some(reset) } if reset == SystemTime::from(january)
         ));
     }
 
