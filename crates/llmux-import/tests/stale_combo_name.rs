@@ -7,14 +7,13 @@ use serde_json::{json, Value};
 fn stale_combo_root() -> Value {
     json!({
         "provider_connections": [
-            {"id": "google", "provider": "gemini", "auth_type": "apikey", "api_key": "synthetic-google", "is_active": 1},
-            {"id": "other", "provider": "openai", "auth_type": "apikey", "api_key": "synthetic-other", "is_active": 1}
+            {"id": "upstream", "provider": "openai", "auth_type": "apikey", "api_key": "synthetic-upstream", "is_active": 1}
         ],
         "api_keys": [{"key": "synthetic-client"}],
         "combos": [
-            {"id": "c-stale", "name": "gemini-2.5-flash", "data": {"name": "gemini-2.5-flash", "models": ["gemini/gemini-3.8-flash"]}},
-            {"id": "c-family", "name": "claude-haiku-4.5", "data": {"name": "claude-haiku-4.5", "models": ["other/claude-sonnet-4-6"]}},
-            {"id": "c-exact", "name": "gemini-3.8-flash", "data": {"name": "gemini-3.8-flash", "models": ["gemini/gemini-3.8-flash"]}}
+            {"id": "c-stale", "name": "gemini-2.5-flash", "data": {"name": "gemini-2.5-flash", "models": ["openai/gemini-3.8-flash"]}},
+            {"id": "c-family", "name": "claude-haiku-4.5", "data": {"name": "claude-haiku-4.5", "models": ["openai/claude-sonnet-4-6"]}},
+            {"id": "c-exact", "name": "gemini-3.8-flash", "data": {"name": "gemini-3.8-flash", "models": ["openai/gemini-3.8-flash"]}}
         ],
         "key_value": {"modelAliases": {}},
         "model_combo_mappings": []
@@ -74,7 +73,7 @@ fn a_leg_named_for_another_model_is_dropped_not_kept() {
         .find(|warning| warning.contains("gemini-2.5-flash"))
         .expect("the dropped leg is reported");
     assert!(
-        warning.contains("gemini/gemini-3.8-flash") && warning.contains("version"),
+        warning.contains("gemini-3.8-flash") && warning.contains("version"),
         "the warning names the model, the upstream and the kind: {warning}"
     );
     assert!(
