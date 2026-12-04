@@ -4678,7 +4678,7 @@ billing = "billed"
             .collect();
         assert_eq!(
             listed,
-            ["dashscope-glm-expired", "dashscope-kimi-k27"],
+            ["dashscope-kimi-k27", "dashscope-glm-expired"],
             "the uncapped and the expired free leg are listed; the capped and the billed are not"
         );
         assert_eq!(
