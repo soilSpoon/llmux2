@@ -659,7 +659,8 @@ mod tests {
             status: http::StatusCode::UNAUTHORIZED,
             body: bytes::Bytes::from_static(body.as_bytes()),
         };
-        let summary = UpstreamErrorSummary::from_error(&error).expect("a body-bearing error yields a summary");
+        let summary = UpstreamErrorSummary::from_error(&error)
+            .expect("a body-bearing error yields a summary");
         assert_eq!(summary.status, 401);
         assert_eq!(summary.code.as_deref(), Some("invalid_api_key"));
         assert_eq!(summary.r#type.as_deref(), Some("invalid_request_error"));
