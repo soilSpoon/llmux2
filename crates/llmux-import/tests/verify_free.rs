@@ -1165,3 +1165,63 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
         .unwrap()
         .contains("probe inconclusive"));
 }
+
+/// A free leg whose offer end is unknown must say so in the report rather
+/// than print a date; the run stays a success because nothing is wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_reports_unknown_free_until_when_metadata_has_no_date() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-unknown-end"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let report = report_of(verify_with_active_probe(&config));
+
+    let row = row(&report, "free-unknown-end");
+    assert_eq!(row["free_until"], Value::Null, "{row}");
+    assert_eq!(row["free_until_source"], Value::Null, "{row}");
+    assert_eq!(row["free_status"], "unknown", "{row}");
+}
+
+/// A free leg still enabled after the end its own metadata announced is a
+/// contradiction the operator must see: a named status and a non-zero exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_exits_non_zero_on_free_expired_still_active() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-lapsed"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+free_until = 2020-01-01T00:00:00Z
+free_until_source = "kilo:expiration_date"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let out = verify_with_active_probe(&config);
+
+    assert!(
+        !out.status.success(),
+        "a lapsed free offer that is still active must fail the run: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = row(&report, "free-lapsed");
+    assert_eq!(row["free_status"], "free_expired_still_active", "{row}");
+}

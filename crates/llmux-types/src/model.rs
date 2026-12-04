@@ -152,6 +152,16 @@ pub struct Deployment {
     /// When this deployment stops being eligible, for time-limited offers.
     /// `None` means it never expires.
     pub expires_at: Option<SystemTime>,
+    /// When the provider said this leg's free offer ends, read from its
+    /// metadata (`expiration_date`, `retires_on`, a promo end). Provenance
+    /// only: it never gates routing by itself. The leg is gated by
+    /// [`effective_expiry`], the earlier of this and `expires_at`. `None`
+    /// means the provider gave no date (unknown), never "never".
+    pub free_until: Option<SystemTime>,
+    /// Where `free_until` came from (provider and metadata field, e.g.
+    /// `kilo:expiration_date`). Required whenever `free_until` is set, so a
+    /// date can always be traced to the signal that announced it.
+    pub free_until_source: Option<Arc<str>>,
     /// Effective priority while `priority_boost_until` is in the future;
     /// promotes legs carrying quota that dies at a deadline. `None` leaves
     /// ordering to `priority` alone.
@@ -162,6 +172,19 @@ pub struct Deployment {
     /// Whether probing this leg can spend money or quota; `Billed` is the
     /// safe default when the config does not say.
     pub billing: Billing,
+}
+
+/// The one instant after which a leg is no longer eligible: the earlier of
+/// `expires_at` and `free_until`. `None` only when neither is known. Routing
+/// must consult this rather than either field alone, so a provider-announced
+/// free end parks the leg even when no `expires_at` was configured, and a
+/// `free_until` can never extend a leg past its `expires_at`.
+pub fn effective_expiry(dep: &Deployment) -> Option<SystemTime> {
+    match (dep.expires_at, dep.free_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 /// Whether a leg of a model can be called at no cost. `Billed` covers paid
@@ -292,5 +315,74 @@ mod tests {
         let spec: QuotaSpec = serde_json::from_str("{}").unwrap();
         assert!(spec.fixed.is_empty());
         assert!(serde_json::from_str::<QuotaSpec>(r#"{"fixed":[{"unit":"requests"}]}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod free_until_tests {
+    use super::{effective_expiry, Deployment, DeploymentIdx, ProviderKind};
+    use std::time::SystemTime;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    fn deployment(expires_at: Option<SystemTime>, free_until: Option<SystemTime>) -> Deployment {
+        Deployment {
+            headers: http::HeaderMap::new(),
+            fallback: false,
+            idx: DeploymentIdx(0),
+            id: "leg".into(),
+            provider: ProviderKind("test".into()),
+            credential: "".into(),
+            base_url: "http://127.0.0.1:9/".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            priority: 0,
+            quota: Default::default(),
+            shared_quota: None,
+            timeout: std::time::Duration::from_secs(1),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at,
+            free_until,
+            free_until_source: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            billing: super::Billing::Free,
+        }
+    }
+
+    #[test]
+    fn effective_expiry_is_none_only_when_both_dates_are_unknown() {
+        assert_eq!(effective_expiry(&deployment(None, None)), None);
+    }
+
+    #[test]
+    fn effective_expiry_takes_the_earlier_date() {
+        assert_eq!(
+            effective_expiry(&deployment(Some(at(30)), Some(at(20)))),
+            Some(at(20))
+        );
+        assert_eq!(
+            effective_expiry(&deployment(Some(at(10)), Some(at(50)))),
+            Some(at(10))
+        );
+        assert_eq!(
+            effective_expiry(&deployment(Some(at(10)), None)),
+            Some(at(10))
+        );
+        assert_eq!(
+            effective_expiry(&deployment(None, Some(at(20)))),
+            Some(at(20))
+        );
+    }
+
+    #[test]
+    fn effective_expiry_treats_equal_dates_as_one_instant() {
+        assert_eq!(
+            effective_expiry(&deployment(Some(at(20)), Some(at(20)))),
+            Some(at(20))
+        );
     }
 }
