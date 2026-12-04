@@ -31,6 +31,7 @@ fn run() -> Result<(), String> {
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
     let mut scan_configured = None;
+    let mut scan_leg_state = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -104,10 +105,11 @@ fn run() -> Result<(), String> {
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
             Some("--scan-configured") => &mut scan_configured,
+            Some("--leg-state") => &mut scan_leg_state,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -123,6 +125,7 @@ fn run() -> Result<(), String> {
             scan_probe_base,
             scan_key_file,
             scan_configured,
+            scan_leg_state,
         );
     }
     if let Some(config) = verify_free {
@@ -185,6 +188,7 @@ fn scan_free_candidates(
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
     configured_file: Option<PathBuf>,
+    leg_state_file: Option<PathBuf>,
 ) -> Result<(), String> {
     use llmux_import::discovery;
     let provider = provider
@@ -206,7 +210,7 @@ fn scan_free_candidates(
                 .map(|key| key.trim().to_string())
         })
         .transpose()?;
-    let (scan, known) = match provider {
+    let (mut scan, known) = match provider {
         "experlabs" | "xplabs" => {
             let page = url_of(page_url, discovery::EXPERLABS_PAGE)?;
             let base = url_of(probe_base, discovery::EXPERLABS_API)?;
@@ -229,10 +233,41 @@ fn scan_free_candidates(
                     provider: name,
                     adapter,
                     url,
+                    leg_state: None,
                 },
                 configured_ids(configured_file.as_deref())?,
             )
         }
+    };
+    // The leg state file when it was read and parsed; kept so the unmatched
+    // park rows can be named after the scan.
+    let mut leg_state: Option<llmux_types::LegStateFile> = None;
+    let scan = match (&mut scan, leg_state_file.as_deref()) {
+        (plan @ discovery::ScanPlan::Catalog { .. }, Some(path)) => {
+            // A missing, unreadable or unparseable file is one warning line,
+            // not a failed scan: the operator asked for the scan, and the
+            // catalog alone still answers it.
+            match fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    llmux_types::LegStateFile::parse(&text)
+                        .map(|_| text)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(text) => {
+                    leg_state = llmux_types::LegStateFile::parse(&text).ok();
+                    plan.with_leg_state(&text)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "llmux-import: --leg-state {}: {err}; scanning without 402 evidence",
+                        path.display()
+                    );
+                    plan
+                }
+            }
+        }
+        (_, _) => &mut scan,
     };
     let client = discovery::client()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -240,6 +275,15 @@ fn scan_free_candidates(
         .build()
         .map_err(|e| e.to_string())?;
     let rows = runtime.block_on(scan.run(&client, key.as_deref(), &known))?;
+    // A park row keyed by a deployment id changes no verdict; say so, once
+    // per row, so the operator can map it to the model id.
+    if let Some(file) = &leg_state {
+        for id in discovery::unmatched_balance_402_ids(file, &rows, std::time::SystemTime::now()) {
+            eprintln!(
+                "leg state: balance_402 row {id} matches no catalog model id; park rows are keyed by deployment id, pass the model id"
+            );
+        }
+    }
     for row in rows {
         let verdict = row
             .verdict

@@ -676,6 +676,23 @@ impl CatalogRow {
     }
 }
 
+/// Ids of the `balance_402` park rows in `leg_state` that match no catalog
+/// model id. Park rows are keyed by deployment id and the scan does not read
+/// the operator's config, so such a row changes no verdict; the operator
+/// maps it to a model id. A row whose park has expired is not listed: it is
+/// not evidence and needs no mapping.
+pub fn unmatched_balance_402_ids(
+    leg_state: &llmux_types::LegStateFile,
+    rows: &[ScanRow],
+    now: SystemTime,
+) -> Vec<String> {
+    balance_402_answers(leg_state, now)
+        .into_iter()
+        .map(|answer| answer.id)
+        .filter(|id| !rows.iter().any(|row| &row.id == id))
+        .collect()
+}
+
 /// Mark free rows the operator has not configured as adoption candidates.
 /// A free verdict alone is not a candidate once the id is configured;
 /// billed and unknown rows never are.
@@ -695,6 +712,116 @@ pub enum CatalogVerdict {
     Billed,
     /// The signal is absent or the row does not carry it: never advertised.
     Unknown,
+}
+
+/// One probe answer to apply to a catalog row: the HTTP status and body the
+/// account received for the row's id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Balance402Answer {
+    /// The catalog id that was probed.
+    pub id: String,
+    /// The HTTP status of the answer.
+    pub status: StatusCode,
+    /// The raw body of the answer.
+    pub body: Vec<u8>,
+}
+
+/// The 402 balance answers recorded in the runtime leg state file
+/// (`llmux-leg-state.toml`, #292): one answer per leg row that is `parked`
+/// with `reason = "balance_402"` and whose park is still on at `now`. This
+/// reads such a row; nothing writes one yet. No code on `main` parks a leg
+/// as `balance_402` in that file: it is planned as a separate PR after
+/// #301. Until it lands, a real state file holds no `balance_402` row, so
+/// `--leg-state` changes no verdict. The scan still sends no probe and
+/// needs no new input format.
+///
+/// A park ends like [`llmux_types::leg_state::park_until`]: a row with a
+/// `parked_until` is evidence until that instant and not after it; a row
+/// without one is parked until its recovery signal and is always evidence.
+///
+/// A park row is keyed by deployment id. The scan does not read the
+/// operator's config, so a row whose id is not a catalog model id matches
+/// nothing; the operator maps it. `--leg-state` names such rows on stderr.
+///
+/// | Leg state row | Becomes a 402 answer |
+/// | --- | --- |
+/// | `parked`, `balance_402`, no `parked_until` | yes, for its `id` |
+/// | `parked`, `balance_402`, `parked_until` in the future | yes, for its `id` |
+/// | `parked`, `balance_402`, `parked_until` already passed | no |
+/// | `parked` with any other reason (`subscription_only`, `manual`, ...) | no |
+/// | `active` or `candidate`, whatever the reason | no |
+pub fn balance_402_answers(
+    leg_state: &llmux_types::LegStateFile,
+    now: SystemTime,
+) -> Vec<Balance402Answer> {
+    leg_state
+        .leg
+        .iter()
+        .filter(|row| {
+            row.state == llmux_types::LegState::Parked
+                && row.reason == Some(llmux_types::ParkReason::Balance402)
+                && row.parked_until.is_none_or(|until| now < until)
+        })
+        .map(|row| Balance402Answer {
+            id: row.id.clone(),
+            status: StatusCode::PAYMENT_REQUIRED,
+            // A body that `park_reason_for` reads as `Balance402`: the row
+            // holds the classification, not the provider's text.
+            body: br#"{"error":{"message":"insufficient balance"}}"#.to_vec(),
+        })
+        .collect()
+}
+
+/// Apply the account's 402 balance answers to the catalog verdicts. A row the
+/// provider marks free is only free if this account can use it for free: a
+/// 402 `insufficient_balance` answer on that id says it cannot, so the row is
+/// [`CatalogVerdict::Billed`]. Only a row that is free and has such an
+/// answer changes. A `tier: "free"` row with no 402 answer stays free, a
+/// subscription-only 402 is not balance evidence, and a row that was never
+/// free keeps its verdict.
+///
+/// | Row verdict before | Answer on its id | Verdict after |
+/// | --- | --- | --- |
+/// | Free | 402, no "subscription" in the text (`Balance402`) | Billed |
+/// | Free | 402 mentioning "subscription" (`SubscriptionOnly`) | Free (unchanged) |
+/// | Free | any other status, or no answer | Free (unchanged) |
+/// | Billed or Unknown | any answer | unchanged |
+///
+/// A row turned `Billed` here loses its adoption-candidate mark: a billed
+/// row is never a candidate, whoever set the mark before.
+pub fn with_balance_402(rows: Vec<CatalogRow>, answers: &[Balance402Answer]) -> Vec<CatalogRow> {
+    demote_balance_spent(rows, answers).0
+}
+
+/// [`with_balance_402`], also returning the ids of the rows it turned from
+/// `Free` to `Billed`. A row billed by the catalog itself is not among them,
+/// whatever park row carries its id: the marker and the park reason belong
+/// to rows the 402 demoted, so both are read from this set and nowhere else.
+pub fn demote_balance_spent(
+    rows: Vec<CatalogRow>,
+    answers: &[Balance402Answer],
+) -> (Vec<CatalogRow>, Vec<String>) {
+    let balance_spent: Vec<&str> = answers
+        .iter()
+        .filter(|answer| {
+            park_reason_for(answer.status, &answer.body) == Some(ParkReason::Balance402)
+        })
+        .map(|answer| answer.id.as_str())
+        .collect();
+    let mut demoted = Vec::new();
+    let rows = rows
+        .into_iter()
+        .map(|mut row| {
+            if row.verdict == CatalogVerdict::Free && balance_spent.contains(&row.id.as_str()) {
+                row.verdict = CatalogVerdict::Billed;
+                // A billed row is never an adoption candidate.
+                row.adoption_candidate = false;
+                demoted.push(row.id.clone());
+            }
+            row
+        })
+        .collect();
+    (rows, demoted)
 }
 
 fn truthy(value: Option<&Value>) -> Option<bool> {
@@ -1037,10 +1164,28 @@ pub enum ScanPlan {
         provider: &'static str,
         adapter: ProviderAdapter,
         url: String,
+        /// Text of the runtime leg state file the operator gave with
+        /// `--leg-state`; `None` when none was given. Until a writer for
+        /// `balance_402` rows lands (after #301), the file has none and this
+        /// changes no verdict.
+        leg_state: Option<String>,
     },
 }
 
 impl ScanPlan {
+    /// Give the plan the text of the runtime leg state file. Its `parked`
+    /// `balance_402` rows become 402 answers for the catalog scan. No code
+    /// writes such a row yet (planned after #301), so today there are none.
+    pub fn with_leg_state(&mut self, leg_state: &str) -> &mut Self {
+        if let Self::Catalog {
+            leg_state: slot, ..
+        } = self
+        {
+            *slot = Some(leg_state.to_string());
+        }
+        self
+    }
+
     pub async fn run(
         &self,
         client: &HttpClient,
@@ -1053,7 +1198,23 @@ impl ScanPlan {
                 provider,
                 adapter,
                 url,
-            } => scan_catalog(client, provider, adapter, url, key, known).await,
+                leg_state,
+            } => {
+                let answers = leg_state
+                    .as_deref()
+                    .and_then(|text| llmux_types::LegStateFile::parse(text).ok())
+                    .map(|file| balance_402_answers(&file, SystemTime::now()));
+                scan_catalog(
+                    client,
+                    provider,
+                    adapter,
+                    url,
+                    key,
+                    known,
+                    answers.as_deref(),
+                )
+                .await
+            }
         }
     }
 }
@@ -1070,6 +1231,9 @@ pub async fn scan_catalog(
     url: &str,
     key: Option<&str>,
     known: &[String],
+    // `Some(answers)` when the operator gave a leg state file (possibly
+    // holding no balance park); `None` when no file was given.
+    balance_402: Option<&[Balance402Answer]>,
 ) -> Result<Vec<ScanRow>, String> {
     if key.is_none() && !adapter.public {
         return Err(format!(
@@ -1120,9 +1284,18 @@ pub async fn scan_catalog(
         return Ok(Vec::new());
     }
     let rows = with_adoption_state(classify_catalog(&body, adapter), known);
+    // The rows the 402 answers demote, by id: the balance marker and the
+    // park reason are read from this set alone, so a row the catalog itself
+    // bills never carries them.
+    let (rows, demoted) = match balance_402 {
+        Some(answers) => demote_balance_spent(rows, answers),
+        // No leg state file: the free verdicts carry no balance evidence.
+        None => (rows, Vec::new()),
+    };
     Ok(rows
         .into_iter()
         .map(|row| {
+            let balance_spent = demoted.iter().any(|id| id == &row.id);
             let mut evidence = format!("{provider} catalog {:?} {}", adapter.kind, row.evidence());
             if let Some(until) = row.free_until {
                 evidence.push_str(&format!(
@@ -1131,10 +1304,18 @@ pub async fn scan_catalog(
                     row.free_until_source.unwrap_or("?")
                 ));
             }
+            // A free row with no balance evidence for its id says so, whether
+            // the operator gave no leg state file or one without a
+            // `balance_402` park for that id.
+            if balance_spent {
+                evidence.push_str(" leg state: parked balance_402");
+            } else if row.verdict == CatalogVerdict::Free {
+                evidence.push_str(" no-402-evidence");
+            }
             ScanRow {
                 listed: known.iter().any(|k| k == &row.id),
                 id: row.id,
-                park_reason: None,
+                park_reason: balance_spent.then_some(ParkReason::Balance402),
                 free_until: row.free_until,
                 free_until_source: row.free_until_source,
                 evidence,
