@@ -316,14 +316,14 @@ impl Ledger {
         true
     }
 
-    /// Clear the park of every covered leg that was set for a window that
-    /// is over. `window_started` is the start of the window the tick ends.
-    /// A park goes when its end is at or before `reset`, whatever its
-    /// reason, or when it is a `quota_90` park set before the new window
-    /// began: it existed for usage the tick has just zeroed. A `quota_90`
-    /// park set in the new window, by a request that completed after the
-    /// reset and before this tick, is kept: it stands on that request. A 402
-    /// park set for later is kept, with its reason.
+    /// Clear the park of every covered leg that was set for a window
+    /// that is over. `window_started` is the start of the window the tick
+    /// ends. A park goes when its end is at or before `reset`, whatever its
+    /// reason, or when it is a `quota_90` park set no later than the start
+    /// of the new window: it existed for usage the tick has just zeroed.
+    /// A `quota_90` park set after that start, by a request that completed
+    /// after the reset and before this tick, is kept: it stands on that
+    /// request. A 402 park set for later is kept, with its reason.
     fn release_parks_passed(&self, reset: SystemTime, window_started: SystemTime) {
         let line = epoch_nanos(reset);
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
@@ -336,7 +336,7 @@ impl Ledger {
             if until == 0 {
                 continue;
             }
-            let old_window = set_at.is_none_or(|set| set < window_started);
+            let old_window = set_at.is_none_or(|set| set <= window_started);
             if until <= line || (*stored == Some(ParkReason::Quota90) && old_window) {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
