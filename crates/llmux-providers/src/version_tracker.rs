@@ -301,6 +301,40 @@ mod tests {
         );
     }
 
+    /// A version is sent as an HTTP header value. A feed value holding a
+    /// character a header cannot carry (an internal newline, a control
+    /// byte) would make every request's `HeaderValue` conversion fail and
+    /// silently fall back to the deployment's stale configured header, so
+    /// it is refused as an observation and the last known value stays.
+    #[test]
+    fn a_feed_value_that_cannot_be_a_header_is_a_failed_refresh() {
+        let spec = FeedSpec {
+            url: Some("https://example.invalid/feed".into()),
+            field_path: Some("lane".into()),
+        };
+        for value in [
+            "8\n9",
+            "8\r\nx-injected: 1",
+            "8\u{0}9",
+            "8\u{7f}",
+            "lane\u{1f}",
+        ] {
+            assert_eq!(
+                FileClientVersionTracker::parse_feed(&serde_json::json!({ "lane": value }), &spec),
+                Err(TrackerError::Unavailable),
+                "{value:?} cannot be sent as a header"
+            );
+        }
+        // An outer trim keeps a printable value usable.
+        assert_eq!(
+            FileClientVersionTracker::parse_feed(
+                &serde_json::json!({"lane": " 2026.12.1 "}),
+                &spec
+            ),
+            Ok("2026.12.1".into())
+        );
+    }
+
     #[tokio::test]
     async fn unconfigured_tracker_skips_the_feed_and_keeps_the_last_known_value() {
         // A state file left by an earlier run is still the value to send.

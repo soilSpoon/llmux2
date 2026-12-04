@@ -2620,6 +2620,59 @@ mod tests {
         ));
     }
 
+    /// An account in arrears is quota state whatever status carries it: a
+    /// 401 or 403 `Arrearage` body must park the credential until the quota
+    /// refills, not disable it as an authentication failure.
+    #[test]
+    fn arrearage_on_an_auth_status_is_quota_not_auth() {
+        let now = SystemTime::UNIX_EPOCH;
+        for status in [401, 403] {
+            for field in ["code", "type"] {
+                for marker in ["Arrearage", "arrearage"] {
+                    let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
+                    let error = classify_error(
+                        StatusCode::from_u16(status).unwrap(),
+                        &HeaderMap::new(),
+                        Bytes::copy_from_slice(body.as_bytes()),
+                        now,
+                    );
+                    assert!(
+                        matches!(error, UpstreamError::QuotaExhausted { .. }),
+                        "{status} {body}: {error:?}"
+                    );
+                    assert!(
+                        !matches!(error, UpstreamError::Auth { .. }),
+                        "{status} {body} must not disable the credential: {error:?}"
+                    );
+                }
+            }
+        }
+        // A message-only Arrearage on a 403 parks as well.
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"message":"Arrearage: account balance is negative"}}"#
+                ),
+                now,
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        // Control: the same statuses without arrears stay auth failures.
+        for status in [401, 403] {
+            assert!(matches!(
+                classify_error(
+                    StatusCode::from_u16(status).unwrap(),
+                    &HeaderMap::new(),
+                    Bytes::from_static(br#"{"error":{"code":"invalid_api_key"}}"#),
+                    now,
+                ),
+                UpstreamError::Auth { .. }
+            ));
+        }
+    }
+
     #[test]
     fn an_unresolved_reference_hides_behind_no_bearer_spelling() {
         for value in [

@@ -125,11 +125,22 @@ impl ProviderAdapter for Adapter {
             AuthMaterial::None => "anon".into(),
             _ => panic!("expected bearer or anonymous auth"),
         };
-        self.calls
-            .lock()
-            .unwrap()
-            .push((dep.id.clone(), token.clone()));
-        Ok(Request::post(dep.base_url.clone()).body(Bytes::new())?)
+        // Static deployment headers travel with the request as the real
+        // adapters send them (`OpenAiCompat::build_request` extends the
+        // request with `dep.headers`).
+        let mut request = Request::post(dep.base_url.clone()).body(Bytes::new())?;
+        request.headers_mut().extend(dep.headers.clone());
+        self.calls.lock().unwrap().push((
+            dep.id.clone(),
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map_or(token, |sent| {
+                    sent.trim_start_matches("Bearer ").to_owned().into()
+                }),
+        ));
+        Ok(request)
     }
 
     async fn parse_response(
@@ -4128,6 +4139,104 @@ async fn an_error_summary_masks_the_token_the_request_was_sent_with() {
     }
 }
 
+/// A deployment may authenticate through a static `Authorization` header on
+/// an `auth = "none"` credential. That header is what was sent, so an error
+/// body echoing its key must be masked like a bearer token would be, at both
+/// places a leg's summary is built: the recorded leg and the repair path.
+#[tokio::test]
+async fn an_error_summary_masks_the_key_sent_in_a_deployment_header() {
+    let key = "live-HEADER-KEY-77";
+    for repair in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        let (mut executor, adapter, _, _server) = fixture_full_billing(
+            Vec::new(),
+            false,
+            [Some(1024); 3],
+            &[("model", &[0])],
+            Default::default(),
+            Default::default(),
+            false,
+            Some(path.clone()),
+            [None; 3],
+            [None; 3],
+            [Billing::Billed, Billing::Billed, Billing::Billed],
+        )
+        .await;
+        // dep0 authenticates by header only: no named credential and the
+        // key in `headers`, the combination the config loader allows for
+        // `auth = "none"`.
+        {
+            let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+            cfg.deployments[0].credential = "".into();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+            );
+            cfg.deployments[0].headers = headers;
+        }
+        // The executor is rebuilt the way the fixture builds it, with the
+        // edited config. dep1 and dep2 keep their named credentials; dep0
+        // now has none.
+        let executor = rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            Some(&path),
+        );
+        adapter.echo_auth_error.store(true, Ordering::Relaxed);
+        if repair {
+            // The rejected send is repaired and resent (the resend fails the
+            // same way), so the rejected leg's summary is built on the
+            // repair path. Repairing without cooling dep0 itself.
+            *adapter.cool_on_repair.lock().unwrap() = Some(Arc::new(DeploymentLimits::new(
+                llmux_types::QuotaSpec::default(),
+            )));
+        }
+        let error = executor
+            .execute(request())
+            .await
+            .err()
+            .expect("an echoed-key 400 fails the request");
+        assert!(
+            matches!(
+                error,
+                GatewayError::Client(UpstreamError::BadRequest { .. })
+            ),
+            "repair={repair}: {error:?}"
+        );
+        let wire = adapter.wire_calls.load(Ordering::Relaxed);
+        drop(executor);
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let legs = lines[0]["legs"]
+            .as_array()
+            .expect("the failed request is logged");
+        assert_eq!(legs.len(), if repair { 2 } else { 1 }, "repair={repair}");
+        let logged = legs
+            .iter()
+            .map(|leg| serde_json::to_string(&leg["error_summary"]).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(wire, if repair { 2 } else { 1 }, "repair={repair}");
+        assert!(
+            !logged.contains(key),
+            "repair={repair}: the header key must be masked in {logged}"
+        );
+        assert!(
+            logged.contains("Incorrect API key: <masked>"),
+            "repair={repair}: {logged}"
+        );
+    }
+}
+
 /// A free leg's fixed token window is a ceiling: a free-only request that
 /// needs more tokens than the leg's whole free allowance is refused before
 /// any upstream call, even when the window is empty.
@@ -4182,6 +4291,188 @@ async fn a_free_only_request_larger_than_the_free_leg_token_cap_never_reaches_up
         adapter.calls.lock().unwrap().is_empty(),
         "and before a request is even built on the free credential"
     );
+}
+
+fn credential() -> Arc<dyn CredentialSource> {
+    Arc::new(Credential {
+        refreshes: AtomicUsize::new(0),
+        fail: false,
+        stale: AtomicBool::new(false),
+        dead: AtomicBool::new(false),
+        label: std::sync::OnceLock::new(),
+    })
+}
+
+/// Rebuilds the fixture's executor over an edited config: `Executor::new`
+/// recomputes bindings (shared windows, limits) from the config it is given.
+fn rebuild(
+    executor: Executor,
+    adapter: Arc<Adapter>,
+    credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>>,
+    log: Option<&std::path::Path>,
+) -> Executor {
+    let log = log.map(|path| crate::RequestLog::open(path).unwrap());
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter);
+    let cfg = executor.cfg.clone();
+    Executor::new(cfg, &registry, &credentials, log).unwrap()
+}
+
+/// Two bindings of one route (same credential, URL, upstream model and
+/// quota) share one set of route-local windows. When one binding is billed
+/// and the other free, the shared token windows must be the free binding's
+/// hard ceiling: a free-only request larger than the whole allowance is
+/// refused before any upstream call, even though the billed binding, built
+/// first, would have admitted it on an idle soft window.
+#[tokio::test]
+async fn a_shared_route_window_is_hard_when_a_free_binding_uses_it() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        },
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        // dep0 (billed) is built first and owns the shared windows; dep1
+        // is the free binding on the same route.
+        [Billing::Billed, Billing::Free, Billing::Billed],
+    )
+    .await;
+    assert!(
+        std::ptr::eq(
+            executor.bindings[0].limits.as_ref(),
+            executor.bindings[1].limits.as_ref()
+        ),
+        "the two bindings share one route-local window set"
+    );
+    let error = executor
+        .execute(GatewayRequest {
+            est_input_tokens: 2_000,
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a request twice the free allowance is refused");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        0,
+        "an oversized free request is refused before the upstream is called"
+    );
+}
+
+/// A free leg whose allowance is not stated is not advertised to free-only
+/// traffic, so it must not define that request's context limit either: a
+/// free-only request too long for the eligible free leg is
+/// `ContextLengthExceeded` (so middle-out truncation can shrink it), not
+/// `AllCandidatesExhausted` because an unusable wider leg happened to fit.
+#[tokio::test]
+async fn a_free_leg_without_an_allowance_does_not_hide_the_context_limit() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        // dep0: free, 1,000 tokens. dep1: free, 10,000 tokens.
+        [Some(1_000), Some(10_000), None],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+    )
+    .await;
+    // dep0 states its allowance (a fixed token cap on its own quota); dep1
+    // states none, so free-only traffic cannot use it. The two legs share a
+    // credential, so the rebuilt executor keeps the fixture's sources.
+    let executor = {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+        rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            None,
+        )
+    };
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(2_000, None)
+        })
+        .await
+        .err()
+        .expect("a free-only request no eligible leg fits is refused");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: false,
+                ..
+            }
+        ),
+        "the eligible leg's limit is reported, not exhaustion: {error:?}"
+    );
+    // With middle-out allowed the same request is reported as truncatable
+    // to the eligible leg's limit.
+    let error = executor
+        .execute(GatewayRequest {
+            context_overflow: Some(ContextOverflow::MiddleOut),
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(2_000, None)
+        })
+        .await
+        .err()
+        .expect("the middle-out request is still too long");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
 }
 
 /// A free-only request's `billed_allow` exception reaches the billed leg

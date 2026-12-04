@@ -474,6 +474,40 @@ mod tests {
         );
     }
 
+    /// A usage object that states only the input count leaves the output
+    /// count absent, not zero: a reported `0` is a real measurement that
+    /// lets spend settlement refund the output reservation, and repeated
+    /// partially reported responses would then overspend the allowance.
+    #[test]
+    fn a_usage_object_without_an_output_count_reports_no_output_count() {
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":100}});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            json!({"input_tokens":100}),
+            "JSON usage keeps the absent counter absent"
+        );
+        // The converse holds too: a stated zero is kept as a zero, and an
+        // output-only report states no input count.
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"completion_tokens":0,"prompt_tokens":100}});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            json!({"input_tokens":100,"output_tokens":0}),
+            "a reported zero stays a zero"
+        );
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"completion_tokens":7}});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            json!({"output_tokens":7}),
+            "an output-only report states no input count"
+        );
+    }
+
     #[tokio::test]
     async fn messages_conversion_reads_responses_cache_write_tokens() {
         let upstream = json!({"input_tokens":10000,"output_tokens":500,

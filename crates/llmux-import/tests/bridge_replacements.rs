@@ -463,6 +463,93 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
     );
 }
 
+/// A reviewed secondary's billing must agree with the other legs the same
+/// credential imports. With the Morph connection also serving a plain
+/// `morph/*` step, that step is billed at import (no Morph leg is free by
+/// model scope alone), and a secondary hard-marked `free` would make the
+/// loader's `consistent_free_billing` check refuse the whole import.
+/// The secondary follows its siblings: billed here, free when
+/// `--morph-ultra` vouches for the account.
+#[test]
+fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
+    let mut root = cfpd_fixture();
+    root["combos"].as_array_mut().unwrap().push(json!({
+        "name":"morph-flash","models":["morph/morph-dsv41flash"]
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&dir.path().join("secrets")),
+        &ImportOptions {
+            openrouter_replacements: true,
+            ..Default::default()
+        },
+    )
+    .expect("the import itself writes the config");
+    let config = RuntimeConfig::load(&out)
+        .map_err(|error| error.to_string())
+        .expect("an export whose Morph credential also serves a plain Morph step still loads");
+    let billing = |model: &str, upstream: &str| {
+        let entry = config
+            .model_names
+            .get(model)
+            .unwrap_or_else(|| panic!("{model} is imported"));
+        config.models[*entry]
+            .deployments
+            .iter()
+            .map(|i| &config.deployments[i.0 as usize])
+            .find(|dep| dep.upstream_model.as_ref() == upstream)
+            .map(|dep| dep.billing)
+    };
+    let sibling = billing("morph-flash", "morph-dsv41flash");
+    let secondary = billing("kimi-k3.1-pro", "morph-kimik31");
+    assert_eq!(
+        sibling,
+        Some(Billing::Billed),
+        "a plain Morph step is billed at import"
+    );
+    assert_eq!(
+        secondary, sibling,
+        "the secondary reads its credential's supply the same way as its sibling"
+    );
+
+    // With `--morph-ultra` vouching for the account every Morph leg is free,
+    // the secondary included.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&dir.path().join("secrets")),
+        &ImportOptions {
+            openrouter_replacements: true,
+            morph_ultra: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&out).unwrap();
+    let billing = |model: &str, upstream: &str| {
+        let entry = config.model_names.get(model).unwrap();
+        config.models[*entry]
+            .deployments
+            .iter()
+            .map(|i| &config.deployments[i.0 as usize])
+            .find(|dep| dep.upstream_model.as_ref() == upstream)
+            .map(|dep| dep.billing)
+    };
+    assert_eq!(
+        billing("morph-flash", "morph-dsv41flash"),
+        Some(Billing::Free)
+    );
+    assert_eq!(
+        billing("kimi-k3.1-pro", "morph-kimik31"),
+        Some(Billing::Free)
+    );
+}
+
 #[test]
 fn kimi_secondary_is_opt_in_and_needs_reviewed_keyed_morph() {
     // Reviewed secondary routes are gated on --openrouter-replacements: flag
