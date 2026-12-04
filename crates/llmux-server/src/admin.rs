@@ -213,7 +213,6 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         state.catalog.live(),
         &state.credit_ledgers,
         leg_state,
-        state_path.clone(),
         Some(state_path),
     )
     .await

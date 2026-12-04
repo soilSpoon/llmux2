@@ -214,7 +214,6 @@ async fn app_with_state(
         catalog.live(),
         &credit_ledgers,
         leg_state,
-        leg_state_path,
         leg_state_write_path,
     )
     .await?;
@@ -256,18 +255,16 @@ async fn app_with_state(
     Ok((router, state))
 }
 
-/// `leg_state_path` is the resolved runtime leg state file: the one
-/// `leg_state` was read from. `leg_state_write_path` is the file the
-/// gateway writes a runtime park row to: the same file when the build knows
-/// the config file's directory, or a configured `server.leg_state_path`.
-/// Neither has to exist yet: the first spent-balance 402 creates it.
+/// `leg_state_write_path` is the file the gateway writes a runtime park row
+/// to: the resolved leg state file when the build knows the config file's
+/// directory, or a configured `server.leg_state_path`. It does not have to
+/// exist yet: the first spent-balance 402 creates it.
 async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
     live: Arc<LiveModels>,
     credit_ledgers: &llmux_core::CreditLedgers,
     leg_state: LegStateFile,
-    leg_state_path: std::path::PathBuf,
     leg_state_write_path: Option<std::path::PathBuf>,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents);
