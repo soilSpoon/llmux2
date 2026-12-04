@@ -94,6 +94,10 @@ pub struct RoutedResponse {
     pub deployment: Arc<str>,
     pub attempts: usize,
     pub response: GatewayResponse,
+    /// For a stream, settles the serving leg's spend ledger once the
+    /// stream's usage is known. A complete response is settled before it
+    /// leaves the route.
+    pub settle: Option<Box<dyn FnOnce(&request_log::TokenUsage) + Send>>,
 }
 
 #[derive(Debug)]
@@ -1390,6 +1394,7 @@ impl Executor {
                     });
             if let Ok(RoutedResponse {
                 response: GatewayResponse::Stream(events),
+                settle,
                 ..
             }) = &mut result
             {
@@ -1414,6 +1419,7 @@ impl Executor {
                     latency_ms,
                     candidate_selection,
                     quota_remaining,
+                    settle: settle.take(),
                 };
                 let inner = std::mem::replace(events, Box::pin(stream::empty()));
                 *events = Box::pin(request_log::UsageCaptureStream::new(inner, pending));

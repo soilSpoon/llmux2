@@ -761,8 +761,10 @@ impl WindowGuard<'_> {
                     let take = last.1.min(left);
                     last.1 -= take;
                     left -= take;
+                    let empty = last.1 == 0;
+                    drop(last);
                     used.total -= take;
-                    if last.1 == 0 {
+                    if empty {
                         used.entries.pop_back();
                     }
                 }
