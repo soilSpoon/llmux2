@@ -338,23 +338,8 @@ pub async fn verify_runtime_config(
             }
         };
         let canonical = canonical.get(&deployment.idx).cloned().unwrap_or_default();
-        // The leg state row's `free_until` stands in when the config states
-        // none: the same rule the gateway applies.
         let from_state = leg_state.and_then(|state| state.leg(deployment.id.as_ref()));
-        let effective = match llmux_types::leg_free_until(deployment, from_state) {
-            Some(until) if deployment.free_until.is_none() => Deployment {
-                free_until: Some(until),
-                free_until_source: Some(Arc::from(format!(
-                    "leg state: {}",
-                    from_state
-                        .and_then(|row| row.free_until_source.as_deref())
-                        .unwrap_or("unknown")
-                ))),
-                ..deployment.clone()
-            },
-            _ => deployment.clone(),
-        };
-        legs.push(row(&effective, canonical, evidence, now));
+        legs.push(row(deployment, canonical, evidence, now, from_state));
     }
     VerifyReport {
         generated_at: rfc3339(now),
@@ -804,12 +789,28 @@ fn row(
     canonical_model: Arc<str>,
     evidence: Evidence,
     now: SystemTime,
+    state_row: Option<&llmux_types::LegRow>,
 ) -> VerifyRow {
+    // The leg state row's `free_until` is the offer's end when the config
+    // states none: the same rule the gateway applies (`leg_free_until`).
+    let free_until = llmux_types::leg_free_until(deployment, state_row);
+    let free_until_source = if deployment.free_until.is_some() {
+        deployment.free_until_source.as_deref().map(str::to_string)
+    } else {
+        state_row
+            .and_then(|row| row.free_until_source.as_deref())
+            .map(|source| format!("leg state: {source}"))
+    };
     // The gateway closes a leg at `now >= end`; the verifier judges the
     // same instant the same way, so the two never disagree at the boundary.
     // Serving free after the configured expiry means the promotion was
     // extended or the expiry metadata is stale; either way, not an end.
-    let expired = effective_expiry(deployment).is_some_and(|expires| now >= expires);
+    let expired = match (deployment.expires_at, free_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+    .is_some_and(|expires| now >= expires);
     let classification = match evidence.classification {
         Classification::StillFree if expired => Classification::PromoExtended,
         other => other,
@@ -820,10 +821,10 @@ fn row(
     let closed_by_config = deployment.expires_at.is_some_and(|end| now >= end);
     let free_status = if deployment.billing == Billing::Free
         && !closed_by_config
-        && deployment.free_until.is_some_and(|end| now >= end)
+        && free_until.is_some_and(|end| now >= end)
     {
         FreeStatus::FreeExpiredStillActive
-    } else if deployment.free_until.is_none() && deployment.expires_at.is_none() {
+    } else if free_until.is_none() && deployment.expires_at.is_none() {
         FreeStatus::Unknown
     } else {
         FreeStatus::Ok
@@ -843,8 +844,8 @@ fn row(
         observed_at: evidence.observed_at.map(rfc3339),
         probed_at: evidence.probed_at.map(rfc3339),
         expires_at: deployment.expires_at.map(rfc3339),
-        free_until: deployment.free_until.map(rfc3339),
-        free_until_source: deployment.free_until_source.as_deref().map(str::to_string),
+        free_until: free_until.map(rfc3339),
+        free_until_source,
         free_status,
         reason: evidence.reason,
     }
@@ -926,7 +927,7 @@ mod tests {
     #[test]
     fn free_until_equal_to_now_is_lapsed_like_the_gateway() {
         let leg = leg(None, Some(now()));
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.free_status, FreeStatus::FreeExpiredStillActive);
         assert_eq!(row.classification, Classification::PromoExtended);
     }
@@ -935,7 +936,7 @@ mod tests {
     #[test]
     fn free_until_one_instant_ahead_is_still_open() {
         let leg = leg(None, Some(now() + Duration::from_secs(1)));
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.free_status, FreeStatus::Ok);
         assert_eq!(row.classification, Classification::StillFree);
     }
@@ -949,7 +950,7 @@ mod tests {
             Some(now() - Duration::from_secs(60)),
             Some(now() - Duration::from_secs(60)),
         );
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.free_status, FreeStatus::Ok, "{row:?}");
     }
 
@@ -985,7 +986,7 @@ mod tests {
     #[test]
     fn expires_at_equal_to_now_is_expired_like_the_gateway() {
         let leg = leg(Some(now()), None);
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.classification, Classification::PromoExtended);
     }
 
