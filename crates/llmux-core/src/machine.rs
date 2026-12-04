@@ -180,42 +180,7 @@ impl State {
                     self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
                 }
-            }
-            (P::Build, E::Built(Built::Other)) => {
-                self.phase = P::Gate;
-                Effect::Admit
-            }
-            (P::Gate, E::Gate { permit: false }) => Effect::Skip { unavailable: true },
-            (P::Gate, E::Gate { permit: true }) => {
-                self.attempts += 1;
-                self.phase = P::Send;
-                Effect::Send
-            }
-            (P::Send, E::Result(Outcome::Success)) => {
-                self.phase = P::Done;
-                Effect::Respond
-            }
-            (P::Send, E::Result(Outcome::StaleClientVersion)) => {
-                if !self.refreshed {
-                    self.refreshed = true;
-                    self.refresh_for_build = false;
-                    self.refresh_for_version = true;
-                    self.phase = P::Refresh;
-                    return Effect::Refresh;
-                }
-                Effect::Apply {
-                    outcome: Outcome::NotProvisioned,
-                    stop_groups: false,
-                }
-            }
-            (P::Send, E::Result(Outcome::Refreshable { can_refresh })) => {
-                if can_refresh && !self.refreshed {
-                    self.refreshed = true;
-                    self.refresh_for_build = false;
-                    self.refresh_for_version = false;
-                    return self.go(P::Refresh, Effect::Refresh);
-                }
-                Effect::Apply {
+                E::Built(Built::Auth) => Effect::Apply {
                     outcome: Outcome::AuthFatal,
                     stop_groups: false,
                 },
@@ -246,9 +211,20 @@ impl State {
             },
             P::Send => match event {
                 E::Result(Outcome::Success) => self.go(P::Done, Effect::Respond),
+                E::Result(Outcome::StaleClientVersion) if !self.refreshed => {
+                    self.refreshed = true;
+                    self.refresh_for_build = false;
+                    self.refresh_for_version = true;
+                    self.go(P::Refresh, Effect::Refresh)
+                }
+                E::Result(Outcome::StaleClientVersion) => Effect::Apply {
+                    outcome: Outcome::NotProvisioned,
+                    stop_groups: false,
+                },
                 E::Result(Outcome::Refreshable { can_refresh: true }) if !self.refreshed => {
                     self.refreshed = true;
                     self.refresh_for_build = false;
+                    self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
                 }
                 E::Result(Outcome::Refreshable { .. }) => Effect::Apply {
