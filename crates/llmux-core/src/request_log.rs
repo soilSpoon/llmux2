@@ -490,7 +490,7 @@ fn mask_markers(text: &str) -> String {
             let after = at + "bearer".len();
             let skipped = text[after..]
                 .chars()
-                .take_while(char::is_whitespace)
+                .take_while(|ch| ch.is_whitespace())
                 .map(char::len_utf8)
                 .sum::<usize>();
             if skipped == 0 {

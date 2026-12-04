@@ -288,6 +288,19 @@ pub struct DeploymentInventory {
     pub fallback: bool,
 }
 
+impl DeploymentInventory {
+    /// The instant a leg stops serving: the earlier of `expires_at` and
+    /// `free_until`, matching [`llmux_types::effective_expiry`] for the
+    /// runtime deployment.
+    pub fn effective_expiry(&self) -> Option<SystemTime> {
+        match (self.expires_at, self.free_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+}
+
 impl ConfigInventory {
     /// Whether a free leg states an allowance, read from the same three
     /// places the router reads: the leg's quota, its credential's, or its
