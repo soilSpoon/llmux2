@@ -454,7 +454,7 @@ pub fn free_until_from_metadata(entry: &Value) -> Option<FreeUntil> {
     let direct = FREE_UNTIL_FIELDS.iter().find_map(|field| {
         entry
             .get(field)
-            .and_then(|value| parse_provider_date(value))
+            .and_then(parse_provider_date)
             .map(|free_until| FreeUntil {
                 free_until,
                 source: field,

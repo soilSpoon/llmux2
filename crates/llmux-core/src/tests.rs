@@ -4611,9 +4611,9 @@ async fn refresh_cut_off_by_request_deadline_does_not_disable_credential() {
 /// lapsed is never selected even though `expires_at` is unset or later.
 #[tokio::test]
 async fn free_until_in_the_past_is_never_selected() {
-    let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
     {
-        let cfg = Arc::get_mut(&executor.cfg).expect("fixture owns its config");
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[0].free_until = Some(SystemTime::now() - Duration::from_secs(60));
         cfg.deployments[1].billing = Billing::Free;
     }
@@ -4633,9 +4633,9 @@ async fn free_until_in_the_past_is_never_selected() {
 /// never extends the leg past `expires_at`, and vice versa.
 #[tokio::test]
 async fn effective_expiry_is_the_earlier_of_free_until_and_expires_at() {
-    let (executor, _adapter, _credential, _server) = fixture(vec![], false).await;
+    let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
     {
-        let cfg = Arc::get_mut(&executor.cfg).expect("fixture owns its config");
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         // dep0: free_until later than an already-past expires_at.
         let past = SystemTime::now() - Duration::from_secs(60);
         cfg.deployments[0].expires_at = Some(past);
@@ -4657,9 +4657,9 @@ async fn effective_expiry_is_the_earlier_of_free_until_and_expires_at() {
 #[tokio::test]
 async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant() {
     let future = SystemTime::now() + Duration::from_secs(3600);
-    let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
     {
-        let cfg = Arc::get_mut(&executor.cfg).expect("fixture owns its config");
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[1].free_until = Some(future);
         cfg.deployments[1].priority_boost = Some(-1);
         cfg.deployments[1].priority_boost_until = Some(future);
@@ -4675,10 +4675,10 @@ async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant(
         vec![("dep1".into(), "0".into())]
     );
 
-    let (executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
     let lapsed = SystemTime::now() - Duration::from_secs(1);
     {
-        let cfg = Arc::get_mut(&executor.cfg).expect("fixture owns its config");
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[1].free_until = Some(lapsed);
         cfg.deployments[1].priority_boost = Some(-1);
         cfg.deployments[1].priority_boost_until = Some(lapsed);
