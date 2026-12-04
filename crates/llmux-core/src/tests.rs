@@ -5152,6 +5152,36 @@ async fn a_restart_before_the_reset_keeps_the_park() {
 }
 
 #[tokio::test]
+async fn a_restart_on_a_row_without_window_start_parks_for_a_recheck() {
+    // A hand-written `[[ledger]]` row carries `used` but not when its
+    // window started, so a restart cannot tell whether the reset has
+    // passed. The park then lasts one re-check interval, never until a
+    // reset that may be a day away, and it is not the kind a tick releases.
+    let now = SystemTime::now();
+    let file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
+    assert_eq!(file.ledger[0].window_start, None);
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    let recheck = now + Duration::from_secs(6 * 3600);
+    let parked = executor
+        .budget_parked_until("dep0", now)
+        .expect("parked at startup");
+    assert!(
+        parked.abs_diff(recheck) <= Duration::from_secs(1),
+        "parked until {parked:?}, expected the re-check at {recheck:?}"
+    );
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.ledger_tick(now), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    let parked = executor
+        .budget_parked_until("dep0", now)
+        .expect("the tick does not release a re-check park");
+    assert!(parked.abs_diff(recheck) <= Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn a_request_ledger_counts_requests_not_tokens() {
     // CanTrust-style: 10 requests a day. Each completed request costs one,
     // whatever its token count.
