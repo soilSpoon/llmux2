@@ -1214,6 +1214,94 @@ observed_at = 2026-12-04T00:00:00Z
     }
 
     #[test]
+    fn a_second_balance_park_after_the_first_expired_keeps_the_free_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let first_end = t0 + Duration::from_secs(3_600);
+        let free_until = t0 + Duration::from_secs(86_400);
+        // The leg was active with a known end to its free window.
+        let mut active = LegRow::parked("dep", ParkReason::Balance402, None, t0);
+        active.state = LegState::Active;
+        active.reason = None;
+        active.free_until = Some(free_until);
+        active.free_until_source = Some("expiration_date".into());
+        LegStateFile::extend_park(&path, active).unwrap();
+        // The first spent-balance 402 parks it; the free window stays.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(first_end), t0),
+        )
+        .unwrap();
+        // The park expires and the leg takes requests again; the gateway
+        // parks it a second time, later. The row is already a balance_402
+        // park, so this is the same-state, same-reason path.
+        let second_end = first_end + Duration::from_secs(7_200);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(second_end), first_end),
+        )
+        .unwrap();
+        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        assert_eq!(row.parked_until, Some(second_end));
+        assert_eq!(
+            row.free_until,
+            Some(free_until),
+            "the free window is a fact about the leg"
+        );
+        assert_eq!(row.free_until_source.as_deref(), Some("expiration_date"));
+    }
+
+    #[test]
+    fn an_untimed_park_is_not_shortened_by_a_timed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // A manual park with no end: until the recovery signal, however
+        // long that takes.
+        let untimed = LegRow::parked("dep", ParkReason::Manual, None, t0);
+        LegStateFile::extend_park(&path, untimed).unwrap();
+        // A shorter, timed balance park arrives.
+        let timed = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(timed), t0),
+        )
+        .unwrap();
+        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until, None,
+            "an untimed park is the longest park: it must not become a timed one"
+        );
+    }
+
+    #[test]
+    fn a_shorter_balance_park_does_not_replace_a_longer_manual_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let manual_end = t0 + Duration::from_secs(86_400);
+        let balance_end = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Manual, Some(manual_end), t0),
+        )
+        .unwrap();
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(balance_end), t0),
+        )
+        .unwrap();
+        let row = LegStateFile::load(&path).unwrap().leg("dep").unwrap();
+        assert_eq!(row.parked_until, Some(manual_end), "the longer park stays");
+        assert_eq!(
+            row.reason,
+            Some(ParkReason::Manual),
+            "the row still says why it is parked until then"
+        );
+    }
+
+    #[test]
     fn extending_a_park_never_shortens_it_and_keeps_the_other_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("llmux-leg-state.toml");

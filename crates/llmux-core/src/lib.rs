@@ -2488,3 +2488,79 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
         _ => dep.priority,
     }
 }
+
+/// The spent-balance writer gives up on a lock another writer holds
+/// instead of waiting for it, and writes the row when the lock is free.
+#[cfg(test)]
+mod balance_spent_writer_tests {
+    use super::BalanceSpentWriter;
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    fn writer(dir: &tempfile::TempDir) -> (BalanceSpentWriter, std::path::PathBuf) {
+        let path = dir.path().join("llmux-leg-state.toml");
+        (BalanceSpentWriter { path: path.clone() }, path)
+    }
+
+    #[test]
+    fn record_writes_the_park_row_when_the_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        let row = LegStateFile::load(&path)
+            .unwrap()
+            .leg("cantrust-tencent-hy3")
+            .unwrap();
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.parked_until, Some(until));
+        assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+    }
+
+    #[test]
+    fn record_gives_up_when_another_writer_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        // The state file exists, so an unwanted rewrite would be visible.
+        std::fs::write(&path, "# held\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.path().join("llmux-leg-state.toml.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        // `record` on its own thread: the assertion is that it returns at
+        // all within the bound, not that the test harness waited forever.
+        let started = Instant::now();
+        let recording = std::thread::spawn(move || {
+            let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+            writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        });
+        let gave_up = recording.join().is_ok();
+        // Release the lock so a `record` that is still waiting ends.
+        drop(lock);
+        let waited = started.elapsed();
+        assert!(
+            gave_up && waited < Duration::from_secs(10),
+            "record waited {waited:?} on a lock another writer holds"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the file is unchanged"
+        );
+        assert!(
+            LegStateFile::load(&path)
+                .unwrap()
+                .leg("cantrust-tencent-hy3")
+                .is_none(),
+            "no row was written"
+        );
+    }
+}
