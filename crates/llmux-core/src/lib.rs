@@ -141,6 +141,14 @@ impl RouteTrace {
 
 type HttpClient = llmux_types::HttpClient;
 
+/// What a built attempt sends: the upstream request and the credential it
+/// carries. The credential travels with the request so the request log masks
+/// an error body with the secrets that were on the wire.
+struct BuiltRequest {
+    upstream: Request<Bytes>,
+    auth: AuthMaterial,
+}
+
 struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
@@ -1506,22 +1514,22 @@ impl Executor {
         })
     }
 
-    /// Builds the upstream request and returns it with the credential it
-    /// was built with. The caller keeps that material for the request log's
+    /// Builds the upstream request together with the credential it was
+    /// built with. The caller keeps that material for the request log's
     /// redaction: an error body is masked with the secrets that were sent,
     /// not with whatever the credential source answers later.
     async fn build_request(
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-    ) -> Result<(Request<Bytes>, AuthMaterial), BuildError> {
+    ) -> Result<BuiltRequest, BuildError> {
         let auth = binding
             .auth
             .as_ref()
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
-        let request = binding.adapter.build_request(req, dep, &auth).await?;
-        Ok((request, auth))
+        let upstream = binding.adapter.build_request(req, dep, &auth).await?;
+        Ok(BuiltRequest { upstream, auth })
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1549,11 +1557,14 @@ impl Executor {
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-        upstream: Request<Bytes>,
+        built: BuiltRequest,
         needed: u64,
-        sent_auth: &AuthMaterial,
         trace: &mut RouteTrace,
     ) -> Result<GatewayResponse, GatewayError> {
+        let BuiltRequest {
+            upstream,
+            auth: sent_auth,
+        } = built;
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -1617,7 +1628,7 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
-                                    &request_log::auth_secrets(sent_auth),
+                                    &request_log::auth_secrets(&sent_auth),
                                 ),
                             });
                             upstream = Request::from_parts(parts, repaired);

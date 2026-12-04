@@ -16,9 +16,8 @@ use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
+use crate::BuiltRequest;
 use crate::GatewayError;
-use bytes::Bytes;
-use http::Request;
 use llmux_types::{
     AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
     GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
@@ -152,7 +151,7 @@ struct Attempt<'a> {
     permit: Option<Permit>,
     /// The build result, kept until the send so a late failure can be told
     /// apart from a request the gateway could not build at all.
-    built: Option<Result<Result<Request<Bytes>, BuildError>, tokio::time::error::Elapsed>>,
+    built: Option<Result<Result<BuiltRequest, BuildError>, tokio::time::error::Elapsed>>,
     attempt_request: Option<GatewayRequest>,
     /// The credential the request was built with, i.e. the one sent. Kept
     /// so the request log masks an error body with the secrets that were
@@ -646,11 +645,11 @@ impl Executor {
         )
         .await;
         // The credential the request was built with is the one on the wire;
-        // keep it for the log's redaction even when the build failed.
-        if let Ok(Ok((_, auth))) = &built {
-            attempt.sent_auth = auth.clone();
+        // keep it for the log's redaction.
+        if let Ok(Ok(built)) = &built {
+            attempt.sent_auth = built.auth.clone();
         }
-        attempt.built = Some(built.map(|result| result.map(|(request, _)| request)));
+        attempt.built = Some(built);
         Ok(Event::Built(match &attempt.built {
             Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
             // No usable credential material: a request built on it can never
@@ -732,15 +731,14 @@ impl Executor {
         // no leg.
         let sent = matches!(built, Ok(Ok(_)));
         attempt.result = match built {
-            Ok(Ok(upstream)) => timeout_at(
+            Ok(Ok(built)) => timeout_at(
                 attempt.attempt_deadline,
                 self.attempt(
                     attempt.attempt_request.as_ref().expect("attempt request"),
                     attempt.dep,
                     attempt.binding,
-                    upstream,
+                    built,
                     plan.needed,
-                    &attempt.sent_auth,
                     trace,
                 ),
             )

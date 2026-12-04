@@ -4100,6 +4100,8 @@ async fn an_error_summary_masks_the_token_the_request_was_sent_with() {
             ),
             "{swap}: {error:?}"
         );
+        // The writer thread drains on drop; the record is on disk after it.
+        drop(executor);
         let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
