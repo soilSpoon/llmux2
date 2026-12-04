@@ -1116,10 +1116,12 @@ impl Expander<'_> {
                 // would hide them from free-only traffic.
                 deployment["billing"] = match step.get("billing").and_then(Value::as_str) {
                     Some("free") => "free".into(),
-                    _ => if policy::billed(c, &model, self.policy) {
-                        "billed".into()
-                    } else {
-                        "free".into()
+                    _ => {
+                        if policy::billed(c, &model, self.policy) {
+                            "billed".into()
+                        } else {
+                            "free".into()
+                        }
                     },
                 };
                 if bridge.is_some() {

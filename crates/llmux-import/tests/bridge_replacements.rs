@@ -419,8 +419,8 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
         .collect();
     assert_eq!(deps.len(), 2);
     // morph-kimik31 is free supply: it must carry the free marker so
-    // free-only traffic can reach it, and free-first ordering puts it ahead
-    // of the billed numes leg.
+    // free-only traffic can reach it. The reviewed route is appended after
+    // the declared numes leg and keeps that position.
     let morph = deps
         .iter()
         .find(|dep| dep.upstream_model.as_ref() == "morph-kimik31")
@@ -439,7 +439,7 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
             .position(|dep| dep.upstream_model.as_ref() == upstream)
             .unwrap()
     };
-    assert!(position("morph-kimik31") < position("moonshotai/kimi-k3.1-pro"));
+    assert!(position("morph-kimik31") > position("moonshotai/kimi-k3.1-pro"));
     // The unreachable cfpd leg emits nothing; no seeded cfpd models.
     assert!(!config
         .model_names
