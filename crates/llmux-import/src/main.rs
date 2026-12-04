@@ -29,6 +29,7 @@ fn run() -> Result<(), String> {
     let mut scan_page_url = None;
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
+    let mut scan_configured = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -101,10 +102,11 @@ fn run() -> Result<(), String> {
             Some("--scan-page-url") => &mut scan_page_url,
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
+            Some("--scan-configured") => &mut scan_configured,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -114,7 +116,13 @@ fn run() -> Result<(), String> {
         *target = Some(PathBuf::from(args.next().ok_or("missing argument value")?));
     }
     if let Some(provider) = scan_free {
-        return scan_free_candidates(&provider, scan_page_url, scan_probe_base, scan_key_file);
+        return scan_free_candidates(
+            &provider,
+            scan_page_url,
+            scan_probe_base,
+            scan_key_file,
+            scan_configured,
+        );
     }
     if let Some(config) = verify_free {
         return verify_free_legs(
@@ -175,6 +183,7 @@ fn scan_free_candidates(
     page_url: Option<PathBuf>,
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    configured_file: Option<PathBuf>,
 ) -> Result<(), String> {
     use llmux_import::discovery;
     let provider = provider
@@ -220,7 +229,7 @@ fn scan_free_candidates(
                     adapter,
                     url,
                 },
-                Vec::new(),
+                configured_ids(configured_file.as_deref())?,
             )
         }
     };
@@ -241,6 +250,23 @@ fn scan_free_candidates(
         );
     }
     Ok(())
+}
+
+/// One upstream model id per line; blank lines and `#` comments are
+/// ignored. These are the ids the operator's config already routes, so a
+/// free id missing from the file is an adoption candidate, not an adoption.
+fn configured_ids(path: Option<&std::path::Path>) -> Result<Vec<String>, String> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let text =
+        fs::read_to_string(path).map_err(|_| "could not read --scan-configured".to_string())?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect())
 }
 
 fn verify_free_legs(

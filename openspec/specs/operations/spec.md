@@ -810,6 +810,17 @@ report every row `unknown` and SHALL NOT be advertised as free from
 metadata. A provider-stated free expiry (`expiration_date`, `retires_on`)
 SHALL be reported with the row when present.
 
+A row the provider reports `free` whose id is not in the operator's
+configured ids (`--scan-configured`, one upstream id per line) SHALL be
+reported as an `adoption candidate`: its output line SHALL contain those
+words and the scan SHALL NOT report any model as adopted. Adding a model or
+an upgrade pair stays an operator config change.
+
+A 402 answer to a probe SHALL park the leg and SHALL be reported with one of
+two reasons: `subscription_only` when the body mentions a subscription (any
+letter case), otherwise `balance_402`. A `subscription_only` model SHALL NOT
+be advertised or adopted. This classification SHALL NOT change routing.
+
 A catalog of a shape the adapter does not know SHALL yield no candidates and
 one log line naming the provider, the URL host and the top-level JSON keys;
 it SHALL NOT log the response body or any part of the URL query. A public
@@ -865,6 +876,24 @@ reports each model `free` or `billed` from the provider's own signal.
 WHEN the catalog of a provider whose free offer is an account-level quota
 carries a `quota_multiplier` greater than zero
 THEN every row is `unknown`; it is neither `free` nor `billed`.
+
+#### Scenario: Free but not configured is an adoption candidate
+
+WHEN a provider's catalog reports an id `free` and the id is not among the
+operator's configured ids
+THEN the output line contains `adoption candidate` and no line says the
+model was adopted.
+
+#### Scenario: Subscription-only 402
+
+WHEN a probe answers 402 with a body that mentions a subscription
+THEN the reason is `subscription_only` and the leg is parked, not
+advertised and not adopted.
+
+#### Scenario: Balance 402
+
+WHEN a probe answers 402 with a body that does not mention a subscription
+THEN the reason is `balance_402` and the leg is parked.
 
 #### Scenario: Unknown response shape
 

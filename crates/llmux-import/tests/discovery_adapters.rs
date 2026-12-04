@@ -674,3 +674,61 @@ fn a_free_id_the_operator_has_not_configured_is_an_adoption_candidate() {
     let billed = rows.iter().find(|row| row.id == "free/hy4-flash").unwrap();
     assert!(!billed.adoption_candidate && !billed.id.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_output_names_an_unconfigured_free_id_an_adoption_candidate() {
+    use axum::response::Json;
+    use llmux_testkit::TestServer;
+
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async {
+            Json(json!({"object": "list", "data": [
+                {"id": "vendor/configured:free"},
+                {"id": "vendor/new-free:free"},
+                {"id": "vendor/paid"}
+            ]}))
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let configured = dir.path().join("configured.txt");
+    std::fs::write(&configured, "# already routed\nvendor/configured:free\n").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-configured")
+        .arg(&configured)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = |id: &str| {
+        stdout
+            .lines()
+            .find(|line| line.contains(&format!("candidate {id}\t")))
+            .unwrap_or_else(|| panic!("no line for {id} in:\n{stdout}"))
+            .to_string()
+    };
+    let new_free = line("vendor/new-free:free");
+    assert!(new_free.contains("verdict=free"), "{new_free}");
+    assert!(new_free.contains("adoption candidate"), "{new_free}");
+    assert!(new_free.contains("listed=false"), "{new_free}");
+    let configured_line = line("vendor/configured:free");
+    assert!(configured_line.contains("listed=true"), "{configured_line}");
+    assert!(
+        !configured_line.contains("adoption candidate"),
+        "{configured_line}"
+    );
+    let paid = line("vendor/paid");
+    assert!(paid.contains("verdict=billed"), "{paid}");
+    assert!(!paid.contains("adoption candidate"), "{paid}");
+    // The scan proposes; it never says a model was adopted.
+    assert!(!stdout.contains("adopted"), "{stdout}");
+}

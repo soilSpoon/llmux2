@@ -62,6 +62,43 @@ pub enum ProbeOutcome {
     Unknown,
 }
 
+/// Why a billed probe parks a leg instead of ending it. Both kinds are
+/// park-only: the free offer is unavailable to this key right now, which is
+/// not proof that the model is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkReason {
+    /// The 402 body mentions a subscription: the model needs a plan this
+    /// key does not have. Never advertised, never adopted.
+    SubscriptionOnly,
+    /// A 402 with no mention of a subscription: balance or credit.
+    Balance402,
+}
+
+impl ParkReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SubscriptionOnly => "subscription_only",
+            Self::Balance402 => "balance_402",
+        }
+    }
+}
+
+/// Park reason of an HTTP answer, or `None` when it is not a billing park.
+/// Only a 402 parks for billing; the word "subscription" anywhere in the
+/// error text, in any case, makes it [`ParkReason::SubscriptionOnly`].
+pub fn park_reason_for(status: StatusCode, bytes: &[u8]) -> Option<ParkReason> {
+    if status != StatusCode::PAYMENT_REQUIRED {
+        return None;
+    }
+    let body = serde_json::from_slice::<Value>(bytes).ok();
+    let text = body.as_ref().map(error_text).unwrap_or_default();
+    Some(if text.contains("subscription") {
+        ParkReason::SubscriptionOnly
+    } else {
+        ParkReason::Balance402
+    })
+}
+
 /// Machine-readable probe evidence. `detail` preserves the scan-facing human
 /// reason; callers emitting durable reports should use the normalized fields
 /// instead because provider messages are uncontrolled text.
@@ -71,6 +108,8 @@ pub struct ProbeReport {
     pub cost: Option<f64>,
     pub error_class: Option<String>,
     pub http_status: Option<u16>,
+    /// Set when the answer is a billing park (a 402): which kind.
+    pub park_reason: Option<ParkReason>,
     detail: String,
 }
 
@@ -82,11 +121,24 @@ impl ProbeReport {
         http_status: Option<u16>,
         detail: String,
     ) -> Self {
+        Self::with_park_reason(outcome, cost, error_class, http_status, None, detail)
+    }
+
+    /// `new` plus the park reason a billing answer carries.
+    fn with_park_reason(
+        outcome: ProbeOutcome,
+        cost: Option<f64>,
+        error_class: Option<&str>,
+        http_status: Option<u16>,
+        park_reason: Option<ParkReason>,
+        detail: String,
+    ) -> Self {
         Self {
             outcome,
             cost,
             error_class: error_class.map(str::to_string),
             http_status,
+            park_reason,
             detail,
         }
     }
@@ -403,11 +455,12 @@ fn classify(status: StatusCode, bytes: &[u8]) -> ProbeReport {
         || code.contains("billing")
         || code.contains("payment")
     {
-        ProbeReport::new(
+        ProbeReport::with_park_reason(
             ProbeOutcome::Billed,
             None,
             Some(billing_error_class(status, &code)),
             Some(status.as_u16()),
+            park_reason_for(status, bytes),
             detail,
         )
     } else if status == StatusCode::NOT_FOUND
@@ -600,6 +653,33 @@ pub struct CatalogRow {
     pub verdict: CatalogVerdict,
     /// Provider-stated free expiry (`expiration_date`, `retires_on`), if any.
     pub free_until: Option<String>,
+    /// The provider says free and the operator's config does not list the
+    /// id: a candidate to adopt, never adopted by the scan itself.
+    pub adoption_candidate: bool,
+}
+
+impl CatalogRow {
+    /// Evidence text; an adoption candidate is named as one.
+    pub fn evidence(&self) -> &'static str {
+        if self.adoption_candidate {
+            "adoption candidate"
+        } else {
+            "in catalog"
+        }
+    }
+}
+
+/// Mark free rows the operator has not configured as adoption candidates.
+/// A free verdict alone is not a candidate once the id is configured;
+/// billed and unknown rows never are.
+pub fn with_adoption_state(rows: Vec<CatalogRow>, configured: &[String]) -> Vec<CatalogRow> {
+    rows.into_iter()
+        .map(|mut row| {
+            row.adoption_candidate =
+                row.verdict == CatalogVerdict::Free && !configured.iter().any(|c| c == &row.id);
+            row
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,6 +837,7 @@ pub fn classify_catalog(body: &Value, adapter: &ProviderAdapter) -> Vec<CatalogR
             id: id.to_string(),
             verdict: classify_row(row, adapter, &decisions),
             free_until,
+            adoption_candidate: false,
         });
     }
     out
@@ -921,14 +1002,14 @@ pub async fn scan_catalog(
         eprintln!("{}", unknown_shape_note(provider, url, &body));
         return Ok(Vec::new());
     }
-    let rows = classify_catalog(&body, adapter);
+    let rows = with_adoption_state(classify_catalog(&body, adapter), known);
     Ok(rows
         .into_iter()
         .map(|row| {
-            let evidence = match &row.free_until {
-                Some(until) => format!("{provider} catalog {:?} free_until={until}", adapter.kind),
-                None => format!("{provider} catalog {:?}", adapter.kind),
-            };
+            let mut evidence = format!("{provider} catalog {:?} {}", adapter.kind, row.evidence());
+            if let Some(until) = &row.free_until {
+                evidence.push_str(&format!(" free_until={until}"));
+            }
             ScanRow {
                 listed: known.iter().any(|k| k == &row.id),
                 id: row.id,
