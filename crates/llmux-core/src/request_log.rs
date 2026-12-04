@@ -488,13 +488,16 @@ fn mask_markers(text: &str) -> String {
         // of whitespace (a space, several, or a tab), is.
         let token_start = if lower[at..].starts_with("bearer") {
             let after = at + "bearer".len();
-            match text[after..].chars().next() {
-                Some(ch) if ch.is_whitespace() => after + ch.len_utf8(),
-                _ => {
-                    scan = at + 1;
-                    continue;
-                }
+            let skipped = text[after..]
+                .chars()
+                .take_while(char::is_whitespace)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if skipped == 0 {
+                scan = at + 1;
+                continue;
             }
+            after + skipped
         } else {
             match MARKERS
                 .iter()
@@ -512,6 +515,10 @@ fn mask_markers(text: &str) -> String {
             .take_while(|ch| ch.is_ascii_graphic())
             .map(char::len_utf8)
             .sum::<usize>();
+        if token_len == 0 {
+            scan = token_start;
+            continue;
+        }
         out.push_str(&text[rest_start..token_start]);
         out.push_str("<masked>");
         rest_start = token_start + token_len;
@@ -821,6 +828,16 @@ mod tests {
         // A lone `Bearer` with nothing after it is left alone.
         assert_eq!(mask_secret_fragments("Bearer", &[]), "Bearer");
         assert_eq!(mask_secret_fragments("Bearer ", &[]), "Bearer ");
+        assert_eq!(
+            mask_secret_fragments("Bearer   ", &[]),
+            "Bearer   ",
+            "a scheme with nothing after it masks nothing"
+        );
+        assert_eq!(
+            mask_secret_fragments("Bearer  file:/run/secrets/key", &[]),
+            "Bearer  <masked>",
+            "the scheme's own marker is not masked a second time"
+        );
     }
 
     #[test]
