@@ -65,7 +65,7 @@ name = "gemini-3.8-flash"
 
 [[budget_guards]]
 id = "guard"
-credential = "synthetic-client"
+credential = "upstream-upstream"
 usage_url = "https://example.com/usage"
 internal_budget_usd = 1.0
 deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
