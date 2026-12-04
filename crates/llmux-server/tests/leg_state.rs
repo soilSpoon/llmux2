@@ -418,7 +418,10 @@ async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park(
     // No `server.leg_state_path`: the resolved path is the default, next to
     // the config. Nothing is written there before startup.
     let text = config(&a.url(), &b.url(), &dir.path().join("unused.toml"))
-        .replace(r#"leg_state_path = ".*""#, "");
+        .lines()
+        .filter(|line| !line.contains("leg_state_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!text.contains("leg_state_path"));
     std::fs::write(&path, text).unwrap();
     let default = dir.path().join("llmux-leg-state.toml");
