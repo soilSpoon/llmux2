@@ -6147,13 +6147,21 @@ async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
     let tracker = fake_tracker("7", None);
     *adapter.tracker.lock().unwrap() = Some(tracker.clone());
     let response = executor.execute(request()).await.unwrap();
+    let now = Instant::now();
+    let cool: Vec<_> = (0..3)
+        .map(|i| executor.bindings[i].limits.cooldown_until(now).is_some())
+        .collect();
     assert_eq!(
         response.deployment.as_ref(),
         "dep1",
-        "calls {:?} attempts {} refreshes {}",
+        "calls {:?} attempts {} refreshes {} cooldown {:?} np {:?}",
         adapter.calls.lock().unwrap(),
         response.attempts,
-        tracker.refreshes.load(Ordering::Relaxed)
+        tracker.refreshes.load(Ordering::Relaxed),
+        cool,
+        (0..3)
+            .map(|i| executor.bindings[i].limits.not_provisioned())
+            .collect::<Vec<_>>()
     );
     // dep0's single refusal plus dep1's success: no retry was sent to dep0.
     assert_eq!(response.attempts, 2);
