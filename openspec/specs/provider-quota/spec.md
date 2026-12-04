@@ -15,6 +15,8 @@ Upstream failures SHALL classify into three classes with distinct handling:
 
 - `RateLimited` — transient per-model or per-minute limits; cools the
   deployment only, honoring a `Retry-After` hint else exponential backoff.
+  An HTTP 200 whose body carries an error with an overload marker and no
+  explicit status is rate limited; an explicit status in the body still wins.
 - `QuotaExhausted` — a billing-period or quota-window exhaustion; cools the
   quota scope (below) until the reported or derived reset.
 - `NotProvisioned` — the credential's plan does not cover the model (e.g.
@@ -125,6 +127,7 @@ parser behavior rather than current provider evidence:
 | Antigravity | 429 RESOURCE_EXHAUSTED | QuotaExhausted (family) | weekly window end |
 | Credit relays | `insufficient_credits` / 402 credits | QuotaExhausted (account) | unknown; park to quota_max |
 | IteraCompute | "capacity temporarily exhausted" | RateLimited | backoff |
+| freemodel and other OpenAI-compatible | HTTP 200 whose body carries an error with an overload marker (`overloaded_error`, `empty_answer`) and no explicit status | RateLimited | backoff, following `Retry-After` when present |
 | runcrate (free tier) | 429 code `free_allowance_used`, any case/separator | QuotaExhausted (workspace) | `error.free_tier.resets_at`, else next Monday 00:00 UTC |
 | OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, plus `metadata.retry_after_seconds` or standard `Retry-After` | QuotaExhausted (free window) | stated seconds, up to `quota_max`; generic reset headers stay transient |
 | OrcaRouter (free tier) | 429 code `free_rate_limited`, `metadata.reason: err_free_rate`, without either window-end value | RateLimited | backoff, keeping any generic reset hint |

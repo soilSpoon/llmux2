@@ -522,9 +522,25 @@ cache. xtask tests SHALL run in the coverage job rather than again in check.
 ### Requirement: Rust benchmark tools
 
 The non-default `llmux-bench` workspace member SHALL provide `mock-upstream`,
-`compare-gateways`, and `live-reliability` subcommands. `cargo xtask bench` SHALL
-delegate to the release benchmark binary without depending on benchmark or
-gateway crates. Benchmark tests SHALL use local fake upstreams, not providers.
+`copy-census`, `compare-gateways`, and `live-reliability` subcommands.
+`cargo xtask bench` SHALL delegate to the release benchmark binary without
+depending on benchmark or gateway crates. Benchmark tests SHALL use local fake
+upstreams, not providers.
+
+#### Scenario: Copy allocation census
+
+WHEN running `copy-census`
+THEN the harness SHALL use in-process loopback servers and a process-wide
+benchmark allocator, reject any option, and report gross allocator requests and
+bytes for paired direct and via-gateway batches plus isolated admission-parse
+and provider-build cases. Allocator bytes SHALL NOT be reported as memcpy
+counts.
+
+#### Scenario: Optional PSS measurement
+
+WHEN `mock-upstream` runs where `/proc/self/smaps_rollup` is unavailable
+THEN it SHALL still run the latency measurements and report the incremental
+PSS row as `n/a` instead of failing; on Linux it SHALL measure PSS.
 
 #### Scenario: Comparable fixed-rate measurements
 
@@ -789,14 +805,50 @@ THEN regeneration proceeds without making that model available again.
 
 `llmux-import --scan-free PROVIDER` SHALL list candidate free-model ids
 discovered for a connected provider. The scan SHALL use a per-provider
-adapter (promotion markers on the provider's models page); an unsupported
-provider name SHALL fail with a nonzero exit. Each output row SHALL report
-the candidate id, whether the id is already in the provider's reviewed free
-map (`listed`), and a verdict, so an operator can tell a genuinely new free
+adapter chosen from a provider table (data, not code paths): an unsupported
+provider name SHALL fail with a nonzero exit whose error names every
+provider that has an adapter. Each output row SHALL report the candidate
+id, whether the id is already in the provider's reviewed free map
+(`listed`), and a verdict, so an operator can tell a genuinely new free
 model from one already deployed.
 
+For a provider whose adapter reads a model catalog (`/models`, pricing or
+plan metadata) the scan SHALL make exactly one metadata GET and no chat
+completion. It SHALL decide free, billed or unknown from the provider's own
+signal alone: the free id suffix (`:free`, `-free`), a boolean free flag
+(`isFree`, `is_free`, `free_tier` with its allowance not paused,
+`pricing.free`), input and output cost both zero, a `tier` of `free`, or
+`allowFree` with both token rates zero and the row not a decision model.
+A row whose signal is absent or not of the expected type SHALL be
+`unknown`, never `free` or `billed`; a provider with no per-model free
+signal (an account-level free quota, such as a quota multiplier) SHALL
+report every row `unknown` and SHALL NOT be advertised as free from
+metadata. A provider-stated free expiry (`expiration_date`, `retires_on`)
+SHALL be reported with the row when present.
+
+A row the provider reports `free` whose id is not in the operator's
+configured ids (`--scan-configured`, one upstream id per line) SHALL be
+reported as an `adoption candidate`: its output line SHALL contain those
+words and the scan SHALL NOT report any model as adopted. Adding a model or
+an upgrade pair stays an operator config change.
+
+A 402 answer to a probe SHALL park the leg and SHALL be reported with one of
+two reasons: `subscription_only` when the body mentions a subscription (any
+letter case), otherwise `balance_402`. A `subscription_only` model SHALL NOT
+be advertised or adopted. This classification SHALL NOT change routing.
+
+A catalog of a shape the adapter does not know SHALL yield no candidates and
+one log line naming the provider, the URL host and the top-level JSON keys;
+it SHALL NOT log the response body or any part of the URL query. A public
+catalog SHALL be read without the key; a key-only catalog SHALL refuse to
+run without a key rather than send an anonymous request.
+
+The Experiential adapter keeps the promotion-marker page and the probe
+below; no other provider SHALL be probed.
+
 Without `--scan-key-file` the scan SHALL make no authenticated upstream
-call and every verdict SHALL be `unverified`. With a key it SHALL probe
+call and every verdict SHALL be `unverified`. With a key the Experiential
+adapter SHALL probe
 each candidate with a minimal chat completion and classify by the
 response's `usage.cost`: zero or less is `free`, positive is `billed`,
 a model-not-found answer is `unavailable`. A quota or rate-limit class
@@ -828,6 +880,42 @@ free model is parked rather than treated as billed or removed.
 WHEN `--scan-free` runs without `--scan-key-file`
 THEN candidates are reported with `verdict=unverified` and no upstream
 request is made.
+
+#### Scenario: Catalog provider is read without a chat call
+
+WHEN `--scan-free` names a provider whose adapter reads a model catalog
+THEN the scan sends one metadata GET, sends no chat completion, and
+reports each model `free` or `billed` from the provider's own signal.
+
+#### Scenario: Provider with no per-model signal is never free
+
+WHEN the catalog of a provider whose free offer is an account-level quota
+carries a `quota_multiplier` greater than zero
+THEN every row is `unknown`; it is neither `free` nor `billed`.
+
+#### Scenario: Free but not configured is an adoption candidate
+
+WHEN a provider's catalog reports an id `free` and the id is not among the
+operator's configured ids
+THEN the output line contains `adoption candidate` and no line says the
+model was adopted.
+
+#### Scenario: Subscription-only 402
+
+WHEN a probe answers 402 with a body that mentions a subscription
+THEN the reason is `subscription_only` and the leg is parked, not
+advertised and not adopted.
+
+#### Scenario: Balance 402
+
+WHEN a probe answers 402 with a body that does not mention a subscription
+THEN the reason is `balance_402` and the leg is parked.
+
+#### Scenario: Unknown response shape
+
+WHEN a provider's catalog is JSON without a `data` or `models` list
+THEN the scan reports no candidates and logs the provider, the host and
+the top-level keys, and the body is not logged.
 
 ### Requirement: Free-leg lifecycle verification
 
@@ -1020,6 +1108,19 @@ WHEN a configured free leg with an `expires_at` in the past is still served
 free by buyer traffic or a budgeted probe
 THEN its row reports `classification = "promo_extended"` rather than
 `still_free`, so stale expiry metadata or a real extension can be reviewed.
+
+#### Scenario: Lapsed free offer still active
+
+WHEN a configured free leg has a `free_until` that the gateway treats as
+passed (`now >= free_until`, the same boundary as its expiry gate) and the
+leg is not already closed by its configured `expires_at`
+THEN its row reports `free_status = "free_expired_still_active"` and the
+verifier exits with `FREE_EXPIRED_STILL_ACTIVE` instead of `0`, because the
+gateway is still routing to a leg whose announced free period has ended.
+
+WHEN the leg's configured `expires_at` has itself passed
+THEN the gateway already skips that leg, so its row SHALL NOT report
+`free_expired_still_active` whatever its `free_until`.
 
 ### Requirement: Reviewed free-tier conditions
 

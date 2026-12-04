@@ -1,3 +1,4 @@
+use llmux_import::verify_free::{rfc3339, FreeStatus};
 use std::{env, fs, path::PathBuf};
 
 fn run() -> Result<(), String> {
@@ -29,6 +30,7 @@ fn run() -> Result<(), String> {
     let mut scan_page_url = None;
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
+    let mut scan_configured = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -101,10 +103,11 @@ fn run() -> Result<(), String> {
             Some("--scan-page-url") => &mut scan_page_url,
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
+            Some("--scan-configured") => &mut scan_configured,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -114,7 +117,13 @@ fn run() -> Result<(), String> {
         *target = Some(PathBuf::from(args.next().ok_or("missing argument value")?));
     }
     if let Some(provider) = scan_free {
-        return scan_free_candidates(&provider, scan_page_url, scan_probe_base, scan_key_file);
+        return scan_free_candidates(
+            &provider,
+            scan_page_url,
+            scan_probe_base,
+            scan_key_file,
+            scan_configured,
+        );
     }
     if let Some(config) = verify_free {
         return verify_free_legs(
@@ -175,6 +184,7 @@ fn scan_free_candidates(
     page_url: Option<PathBuf>,
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    configured_file: Option<PathBuf>,
 ) -> Result<(), String> {
     use llmux_import::discovery;
     let provider = provider
@@ -205,7 +215,24 @@ fn scan_free_candidates(
                 .collect();
             (discovery::ScanPlan::Experlabs { page, base }, known)
         }
-        other => return Err(format!("--scan-free has no adapter for provider {other:?}")),
+        // Every other provider is read from its model catalog by the
+        // provider's own free signal; `--scan-page-url` overrides the
+        // catalog URL for tests and for a moved endpoint.
+        other => {
+            let (name, adapter) = discovery::provider_table()
+                .into_iter()
+                .find(|(name, _)| *name == other)
+                .ok_or_else(|| discovery::unsupported_provider_error(other))?;
+            let url = url_of(page_url, adapter.url)?;
+            (
+                discovery::ScanPlan::Catalog {
+                    provider: name,
+                    adapter,
+                    url,
+                },
+                configured_ids(configured_file.as_deref())?,
+            )
+        }
     };
     let client = discovery::client()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -218,12 +245,47 @@ fn scan_free_candidates(
             .verdict
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
+        // A 402 parks the leg; name which kind so the operator can tell a
+        // subscription-only model from an empty balance.
+        let park = row
+            .park_reason
+            .map(|reason| format!("\tpark={}", reason.code()))
+            .unwrap_or_default();
+        // FREE_UNTIL is the offer's end from provider metadata, or
+        // `unknown` when the provider gave none.
+        let free_until = row
+            .free_until
+            .map(|until| {
+                format!(
+                    "{} ({})",
+                    rfc3339(until),
+                    row.free_until_source.unwrap_or("?")
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
         println!(
-            "candidate {}\tlisted={}\tverdict={}\tevidence={}",
-            row.id, row.listed, verdict, row.evidence
+            "candidate {}\tlisted={}\tverdict={}{park}\tfree_until={}\tevidence={}",
+            row.id, row.listed, verdict, free_until, row.evidence
         );
     }
     Ok(())
+}
+
+/// One upstream model id per line; blank lines and `#` comments are
+/// ignored. These are the ids the operator's config already routes, so a
+/// free id missing from the file is an adoption candidate, not an adoption.
+fn configured_ids(path: Option<&std::path::Path>) -> Result<Vec<String>, String> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let text =
+        fs::read_to_string(path).map_err(|_| "could not read --scan-configured".to_string())?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect())
 }
 
 fn verify_free_legs(
@@ -259,6 +321,23 @@ fn verify_free_legs(
         return Err(format!(
             "free-limit ledger past 90% with an active leg: {}",
             scopes.join(", ")
+        ));
+    }
+    // A free leg still enabled after the free offer's announced end is a
+    // contradiction the operator must resolve: the table is still printed,
+    // but the run fails so a timer or CI check notices.
+    let lapsed = report
+        .legs
+        .iter()
+        .filter(|row| row.free_status == FreeStatus::FreeExpiredStillActive)
+        .count();
+    if lapsed > 0 {
+        // `main` exits with `process::exit`, which does not flush a piped
+        // stdout; the table is the evidence, so flush it before the error.
+        use std::io::Write as _;
+        std::io::stdout().flush().ok();
+        return Err(format!(
+            "FREE_EXPIRED_STILL_ACTIVE: {lapsed} free leg(s) are enabled after their free end"
         ));
     }
     Ok(())

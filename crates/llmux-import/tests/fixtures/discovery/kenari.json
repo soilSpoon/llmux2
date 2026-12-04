@@ -1,0 +1,27 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "hy4-flash",
+   "pricing": {
+    "free": false,
+    "prompt": "0.000001",
+    "completion": "0.000002"
+   }
+  },
+  {
+   "id": "ernie-5-5-flash-preview:free",
+   "pricing": {
+    "free": true,
+    "prompt": "0",
+    "completion": "0"
+   }
+  },
+  {
+   "id": "glm-4-7-flash:free",
+   "pricing": {
+    "free": true
+   }
+  }
+ ]
+}

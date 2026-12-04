@@ -293,6 +293,8 @@ async fn fixture_full(
             expires_at: expiry[i as usize],
             priority_boost: boost[i as usize].map(|(priority, _)| priority),
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         })
         .collect();
@@ -1444,6 +1446,138 @@ async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
     assert!(retry_after.is_some_and(|wait| wait > Duration::from_secs(2)));
 }
 
+/// Response → outcome → park → recovery, one row per upstream answer.
+///
+/// | # | Upstream answer | Core outcome | Parked after the answer | Scope | Served next request | Served once the park ends |
+/// |---|-----------------|--------------|-------------------------|-------|---------------------|---------------------------|
+/// | 1 | Runcrate 529 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 2 | OrcaRouter 429 with window end `QuotaExhausted` | `QuotaExhausted` | `dep0`+`dep1`, until the reset | credential | `dep2` | `dep0` |
+/// | 3 | OrcaRouter 429 without window end `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+/// | 4 | Google 503 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 5 | Google 40s `Timeout` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 6 | freemodel 200 `overloaded_error` → `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+///
+/// `dep0` and `dep1` are one upstream route (same provider, credential, base
+/// URL, model and quota), so they share one `DeploymentLimits`; whatever
+/// parks one parks both, and `dep2` (another credential) serves meanwhile.
+/// The scope column is what `cooldown_scope` reports for the route.
+///
+/// Rows 1, 4 and 5 are the control: an answer that parks nothing keeps the
+/// same leg selected, so the table shows the fix is row 6's park and not an
+/// accident of the fixture.
+#[tokio::test]
+async fn response_outcome_recovery_table() {
+    let cooldown = |executor: &Executor, idx: usize| {
+        let now = Instant::now();
+        executor.bindings[idx]
+            .limits
+            .cooldown_until(now)
+            .map(|end| end - now)
+    };
+    let served = |adapter: &Adapter| call_order(adapter).pop().unwrap();
+    let elapse = |duration: Duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    };
+    let reset_in = |seconds: u64| SystemTime::now() + Duration::from_secs(seconds);
+    let server = |status: u16| {
+        vec![UpstreamError::Server {
+            status: StatusCode::from_u16(status).unwrap(),
+            body: Bytes::new(),
+        }]
+    };
+    let limited = || vec![UpstreamError::RateLimited { retry_after: None }];
+    let rows: [Vec<UpstreamError>; 6] = [
+        server(529), // 1
+        vec![UpstreamError::QuotaExhausted {
+            reset_at: Some(reset_in(4)),
+        }], // 2
+        limited(),   // 3
+        server(503), // 4
+        vec![UpstreamError::Timeout], // 5
+        limited(),   // 6
+    ];
+    // What each row parks: the longest cooldown on the dep0+dep1 route after
+    // the first request, and the scope `cooldown_scope` reports for it.
+    let parked: [Option<(Duration, &'static str)>; 6] = [
+        None,
+        Some((Duration::from_secs(4), "credential")),
+        Some((Duration::from_secs(1), "deployment")),
+        None,
+        None,
+        Some((Duration::from_secs(1), "deployment")),
+    ];
+    for (row, errors) in rows.into_iter().enumerate() {
+        // `_server` must stay bound for the row's scope: dropping the fixture
+        // aborts its loopback server and every leg then fails with `Connect`.
+        let (executor, adapter, _, _server) = fixture(errors, false).await;
+        let parked = parked[row];
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} first request: {err:?}", row + 1));
+        let after_first = match parked {
+            Some((wait, scope)) => {
+                for idx in [0, 1] {
+                    let parked = cooldown(&executor, idx)
+                        .unwrap_or_else(|| panic!("row {} parks dep{idx}", row + 1));
+                    assert!(
+                        parked <= wait && parked > Duration::ZERO,
+                        "row {} parks dep{idx} for {parked:?}, at most {wait:?}",
+                        row + 1
+                    );
+                    assert_eq!(
+                        executor.bindings[idx].limits.cooldown_scope(Instant::now()),
+                        Some(scope),
+                        "row {} dep{idx} scope",
+                        row + 1
+                    );
+                }
+                assert!(
+                    cooldown(&executor, 2).is_none(),
+                    "row {} leaves dep2 alone",
+                    row + 1
+                );
+                cooldown(&executor, 0).unwrap()
+            }
+            None => {
+                for idx in [0, 1, 2] {
+                    assert!(
+                        executor.bindings[idx]
+                            .limits
+                            .cooldown_until(Instant::now())
+                            .is_none(),
+                        "row {} parks nothing (dep{idx})",
+                        row + 1
+                    );
+                }
+                Duration::ZERO
+            }
+        };
+        // The next request: a parked route is skipped as a whole, so the
+        // other credential's leg answers. An unparked dep0 is simply retried.
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} next request: {err:?}", row + 1));
+        assert_eq!(
+            served(&adapter),
+            if parked.is_some() { "dep2" } else { "dep0" },
+            "row {} next request",
+            row + 1
+        );
+        // Once the park ends the same leg is selected again, with no operator
+        // and no config change.
+        elapse(after_first + Duration::from_millis(100)).await;
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} recovery request: {err:?}", row + 1));
+        assert_eq!(served(&adapter), "dep0", "row {} recovery", row + 1);
+    }
+}
+
 #[tokio::test]
 async fn repeated_rate_limits_lengthen_cooldown_until_a_success() {
     let limited = || UpstreamError::RateLimited { retry_after: None };
@@ -1629,6 +1763,8 @@ async fn fixture_shared_group(
                 expires_at: None,
                 priority_boost: None,
                 priority_boost_until: None,
+                free_until: None,
+                free_until_source: None,
                 billing: Billing::Billed,
             }
         })
@@ -2441,6 +2577,8 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
         expires_at: None,
         priority_boost: None,
         priority_boost_until: None,
+        free_until: None,
+        free_until_source: None,
         billing: Billing::Billed,
     }
 }
@@ -5512,5 +5650,94 @@ async fn request_log_names_every_candidate_skip_reason() {
             "free_only": false,
             "skip_reasons": {"expired": 1, "unsupported_conversion": 2},
         })
+    );
+}
+
+/// `free_until` is provenance only: the leg is still gated by one instant,
+/// the earlier of `free_until` and `expires_at`, so a leg whose free offer
+/// lapsed is never selected even though `expires_at` is unset or later.
+#[tokio::test]
+async fn free_until_in_the_past_is_never_selected() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+        cfg.deployments[1].billing = Billing::Free;
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep0",
+        "a lapsed free offer must be skipped"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// The earlier of the two dates wins: a `free_until` ahead of `expires_at`
+/// never extends the leg past `expires_at`, and vice versa.
+#[tokio::test]
+async fn effective_expiry_is_the_earlier_of_free_until_and_expires_at() {
+    let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        // dep0: free_until later than an already-past expires_at.
+        let past = SystemTime::now() - Duration::from_secs(60);
+        cfg.deployments[0].expires_at = Some(past);
+        cfg.deployments[0].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+        // dep1: expires_at later than an already-past free_until.
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        cfg.deployments[1].free_until = Some(past);
+        // dep2: both in the future, stays eligible.
+        cfg.deployments[2].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        cfg.deployments[2].free_until = Some(SystemTime::now() + Duration::from_secs(1800));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+}
+
+/// A near `free_until` promotes the leg through the existing boost fields
+/// and the promotion stops at the instant, when the leg also stops being
+/// eligible.
+#[tokio::test]
+async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant() {
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].free_until = Some(future);
+        cfg.deployments[1].priority_boost = Some(-1);
+        cfg.deployments[1].priority_boost_until = Some(future);
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "boosted before the instant"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    let lapsed = SystemTime::now() - Duration::from_secs(1);
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].free_until = Some(lapsed);
+        cfg.deployments[1].priority_boost = Some(-1);
+        cfg.deployments[1].priority_boost_until = Some(lapsed);
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_ne!(
+        response.deployment.as_ref(),
+        "dep1",
+        "lapsed free_until is parked"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
     );
 }

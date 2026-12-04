@@ -277,6 +277,8 @@ pub struct DeploymentInventory {
     pub expires_at: Option<SystemTime>,
     pub priority_boost: Option<i32>,
     pub priority_boost_until: Option<SystemTime>,
+    pub free_until: Option<SystemTime>,
+    pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
 }
 
@@ -412,7 +414,7 @@ impl RuntimeConfig {
                     && dep.billing.eligible(true, owned_subscription)
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
-                    && dep.expires_at.is_none_or(|end| now < end)
+                    && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             })
         })
     }
@@ -813,6 +815,8 @@ struct RawDeployment {
     expires_at: Option<toml::value::Datetime>,
     priority_boost: Option<i32>,
     priority_boost_until: Option<toml::value::Datetime>,
+    free_until: Option<toml::value::Datetime>,
+    free_until_source: Option<String>,
     #[serde(default)]
     billing: Billing,
 }
@@ -947,6 +951,11 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) = free_until_pair(
+                    &id,
+                    deployment.free_until,
+                    deployment.free_until_source.clone(),
+                )?;
                 inventory_deployments.push(DeploymentInventory {
                     id,
                     credential,
@@ -959,6 +968,8 @@ impl RawConfig {
                     expires_at,
                     priority_boost: deployment.priority_boost,
                     priority_boost_until,
+                    free_until,
+                    free_until_source,
                     billing: deployment.billing,
                 });
             }
@@ -1721,6 +1732,8 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) =
+                    free_until_pair(&id, dep.free_until, dep.free_until_source.clone())?;
                 if dep.priority_boost.is_some() && priority_boost_until.is_none() {
                     return Err(invalid(&format!(
                         "deployment {id} priority_boost requires priority_boost_until"
@@ -1747,6 +1760,8 @@ impl RawConfig {
                     max_context: dep.max_context.or(model.capabilities.max_context),
                     nonstream_max_output_tokens: dep.nonstream_max_output_tokens,
                     expires_at,
+                    free_until,
+                    free_until_source,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
                     billing: dep.billing,
@@ -2260,6 +2275,35 @@ fn expiry(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, 
 
 fn boost_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, ConfigError> {
     rfc3339(deployment, "priority_boost_until", stamp)
+}
+
+fn free_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, ConfigError> {
+    rfc3339(deployment, "free_until", stamp)
+}
+
+/// A free end date and the source that announced it, parsed as one unit
+/// because each is meaningless without the other: a date with no source
+/// cannot be traced, and a source with no date describes nothing.
+fn free_until_pair(
+    deployment: &str,
+    stamp: Option<toml::value::Datetime>,
+    source: Option<String>,
+) -> Result<(Option<SystemTime>, Option<Arc<str>>), ConfigError> {
+    match (stamp, source) {
+        (Some(stamp), Some(source)) if !source.trim().is_empty() => {
+            Ok((Some(free_until(deployment, stamp)?), Some(source.into())))
+        }
+        (Some(_), Some(_)) => Err(invalid(&format!(
+            "deployment {deployment} free_until_source must be nonempty"
+        ))),
+        (Some(_), None) => Err(invalid(&format!(
+            "deployment {deployment} free_until requires free_until_source"
+        ))),
+        (None, Some(_)) => Err(invalid(&format!(
+            "deployment {deployment} free_until_source requires free_until"
+        ))),
+        (None, None) => Ok((None, None)),
+    }
 }
 
 /// Fixed quota windows must meter a positive amount over a positive span; a
@@ -2950,6 +2994,76 @@ billing = "billed"
             assert!(
                 RuntimeConfig::parse(&base.replace("upstream_model = \"upstream\"", bad)).is_err(),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_until_and_its_source_are_required_together() {
+        let base = config(REQUIRED);
+        let with = |fields: &str| {
+            RuntimeConfig::parse(&base.replace(
+                "upstream_model = \"upstream\"",
+                &format!("{fields}\nupstream_model = \"upstream\""),
+            ))
+        };
+        let both =
+            with("free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"")
+                .expect("date and source together");
+        assert_eq!(
+            both.deployments[0].free_until_source.as_deref(),
+            Some("kilo:expiration_date")
+        );
+        for (fields, why) in [
+            (
+                "free_until = 2030-01-01T00:00:00Z",
+                "a date without a source",
+            ),
+            (
+                "free_until_source = \"kilo:expiration_date\"",
+                "a source without a date",
+            ),
+            (
+                "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \" \"",
+                "a blank source",
+            ),
+        ] {
+            assert!(with(fields).is_err(), "{why} must be rejected");
+        }
+    }
+
+    #[test]
+    fn free_until_parses_as_metadata_and_bad_timestamps_are_rejected() {
+        let base = config(REQUIRED);
+        let parsed = RuntimeConfig::parse(&base.replace(
+            "upstream_model = \"upstream\"",
+            "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\"",
+        ))
+        .expect("RFC 3339 free_until");
+        let free_until = parsed.deployments[0].free_until.expect("free_until is set");
+        assert_eq!(
+            free_until
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_893_456_000
+        );
+        assert!(
+            RuntimeConfig::parse(&base).unwrap().deployments[0]
+                .free_until
+                .is_none(),
+            "an omitted free_until is unknown, never a default date"
+        );
+        for value in ["\"soon\"", "2030-01-01", "\"2030-01-01 00:00:00\""] {
+            assert!(
+                RuntimeConfig::parse(&base.replace(
+                    "upstream_model = \"upstream\"",
+                    &format!(
+                        "free_until = {value}\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\""
+                    ),
+                ))
+                .is_err(),
+                "accepted free_until = {value}"
             );
         }
     }

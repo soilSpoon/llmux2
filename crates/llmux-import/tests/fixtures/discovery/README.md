@@ -1,0 +1,32 @@
+# Discovery fixtures
+
+One file per provider, shaped like the provider's model-metadata response.
+Tests load them through `adapter_from_fixture`; keep ids stable.
+
+| File | Source | Verified |
+| --- | --- | --- |
+| `openrouter.json` | `GET https://openrouter.ai/api/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `kilo.json` | `GET https://ai-gateway.kilo.ai/api/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `apinex.json` | `GET https://apinex.bond/api/public/models` (public, no key), full list | yes, 2026-12-04 |
+| `respan.json` | `GET https://api.respan.ai/api/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `orcarouter.json` | `GET https://api.orcarouter.ai/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `iteracompute.json` | `GET https://api.iteracompute.com/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `cantrust.json` | `GET https://api.cantrustai.xyz/api/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `runcrate.json` | `GET https://api.runcrate.ai/v1/models` (public, no key), rows trimmed | yes, 2026-12-04; one invented row `zai-org/paused-example` with `free_allowance.paused=true` (not seen live) |
+| `numes.json` | **shape unverified**: `api.numes.ai/api/v1/models` answers 401 without a key; OpenRouter-compatible shape assumed | no |
+| `kenari.json` | **shape unverified**: signal `pricing.free` per work order section C; envelope assumed OpenAI-style | no |
+| `100milionseek.json` | **shape unverified**: signal `quota_multiplier` per work order section C; host could not be resolved | no |
+
+No fixture was taken with a real key, and no model was called. Model names in
+the fixtures are public catalog entries, not credentials.
+`quota_multiplier` on 100milionseek is the multiplier applied to the free
+daily quota; it is never a paid signal.
+
+## Apinex decision models
+
+`free/drex-v2.0` has `allowFree=true` and zero rates like the ten working
+free chat models, and its own `tags` are empty, so nothing on that row alone
+marks it as a non-chat model. Its paid twin `drex-v2.0` carries the
+`decision` tag. The adapter therefore excludes a `free/<id>` row when the
+same catalog has `<id>` tagged `decision`. **Marker unverified**: whether
+Apinex tags every decision model this way is not confirmed.
