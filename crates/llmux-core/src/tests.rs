@@ -5821,7 +5821,16 @@ async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
     *adapter.tracker.lock().unwrap() = Some(tracker.clone());
     let response = executor.execute(request()).await.unwrap();
     assert_eq!(response.deployment.as_ref(), "dep1");
-    assert_eq!(response.attempts, 1);
+    // dep0's single refusal plus dep1's success: no retry was sent to dep0.
+    assert_eq!(response.attempts, 2);
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(served, ["dep0", "dep1"]);
     assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
     assert!(executor.bindings[0].limits.not_provisioned());
     assert!(!executor.bindings[1].limits.not_provisioned());
@@ -5854,7 +5863,17 @@ async fn client_version_refusal_that_persists_after_refresh_parks_the_leg() {
     *adapter.tracker.lock().unwrap() = Some(tracker.clone());
     let response = executor.execute(request()).await.unwrap();
     assert_eq!(response.deployment.as_ref(), "dep1");
-    assert_eq!(response.attempts, 2);
+    // dep0 was refused, retried once with the new value and refused again,
+    // then dep1 served: three attempts in all.
+    assert_eq!(response.attempts, 3);
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(served, ["dep0", "dep0", "dep1"]);
     assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
     assert!(executor.bindings[0].limits.not_provisioned());
 }
