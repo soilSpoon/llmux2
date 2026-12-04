@@ -263,7 +263,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                         && inventory.free_leg_states_an_allowance(dep)
                         && dep.effective_expiry().is_none_or(|end| {
                             end.duration_since(UNIX_EPOCH)
-                                .is_some_and(|age| age.as_nanos() > reference)
+                                .is_ok_and(|age| age.as_nanos() > reference)
                         })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);

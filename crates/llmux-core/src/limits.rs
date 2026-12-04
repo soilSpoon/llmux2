@@ -1775,7 +1775,10 @@ mod tests {
         })
         .pop()
         .unwrap();
-        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let limits = Arc::new(DeploymentLimits::with_shared(
+            QuotaSpec::default(),
+            &[window],
+        ));
         assert!(
             limits.admit(200_000_000).is_none(),
             "200 cents of estimated tokens never fit a 100-cent allowance"
@@ -1839,7 +1842,10 @@ mod tests {
         })
         .pop()
         .unwrap();
-        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let limits = Arc::new(DeploymentLimits::with_shared(
+            QuotaSpec::default(),
+            &[window],
+        ));
         let first = limits.admit(1_000_000).expect("one dollar fits");
         // Cross the two-second boundary.
         tokio::time::advance(Duration::from_secs(3)).await;

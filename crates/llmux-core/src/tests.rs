@@ -4199,14 +4199,16 @@ async fn a_stream_cut_short_of_its_completion_keeps_the_spend_reservation() {
         r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#.to_owned(),
     ];
     let mut events = crate::request_log::SettleStream::new(
-        Box::pin(futures_util::stream::iter(
-            input
-                .into_iter()
-                .map(|data| Ok(SseEvent { event: None, data }))
-                .chain(futures_util::stream::once(async {
-                    Err(UpstreamError::StreamBroken { bytes_sent: 40 })
-                })),
-        )),
+        Box::pin(
+            futures_util::stream::iter(
+                input
+                    .into_iter()
+                    .map(|data| Ok(SseEvent { event: None, data })),
+            )
+            .chain(futures_util::stream::once(async {
+                Err(UpstreamError::StreamBroken { bytes_sent: 40 })
+            })),
+        ),
         Some(settle),
     );
     assert!(events.next().await.unwrap().is_ok());
