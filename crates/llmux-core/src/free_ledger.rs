@@ -125,14 +125,18 @@ impl Ledger {
     }
 
     /// Park every covered leg until `until` (or until a recovery signal when
-    /// `None`) with `reason`. A park already set for longer is kept.
+    /// `None`) with `reason`. A park already set for longer is kept, with
+    /// its own reason: a shorter park arriving later changes nothing.
     pub fn park_all(&self, reason: ParkReason, until: Option<SystemTime>) -> usize {
         let until = epoch_nanos(llmux_types::park_until(until));
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
         for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
-            slot.fetch_max(until, Ordering::Relaxed);
-            *stored = Some(reason);
+            // `fetch_max` returns the previous value; equal means it was
+            // already parked until then (or longer, which it keeps).
+            if slot.fetch_max(until, Ordering::Relaxed) <= until {
+                *stored = Some(reason);
+            }
         }
         covered.len()
     }
@@ -435,10 +439,15 @@ mod tests {
         assert_eq!(tokens.reason_on("dep9", now), None);
         // After the reset the slot has lapsed and no reason is in force.
         assert_eq!(tokens.reason_on("dep0", dec(25)), None);
-        // A later 402 park never shortens the longer park already set.
+        // A later 402 park that would end sooner never shortens the park
+        // already set, and does not relabel it.
+        tokens.park_all(ParkReason::Balance402, Some(dec(20)));
+        assert_eq!(a.load(Ordering::Relaxed), until);
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
+        // A park that ends later replaces it, with its reason.
         let far = dec(30);
         tokens.park_all(ParkReason::Balance402, Some(far));
-        assert_eq!(a.load(Ordering::Relaxed), until);
+        assert_eq!(a.load(Ordering::Relaxed), epoch_nanos(far));
         assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Balance402));
     }
 

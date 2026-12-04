@@ -5229,7 +5229,7 @@ async fn the_ledger_never_enables_a_credential_a_human_switched_off() {
     let routed = executor.execute(request()).await.unwrap();
     assert_ne!(routed.deployment.as_ref(), "dep2");
     // A 90% park on a disabled leg does not enable it either.
-    assert!(executor.charge_ledger("dep0", 0) == false);
+    assert!(!executor.charge_ledger("dep0", 0));
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
 }
 
