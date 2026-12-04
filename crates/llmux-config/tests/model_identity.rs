@@ -1020,6 +1020,18 @@ fn parse_variant_upgrade(
     request: &str,
     supply: &str,
 ) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    parse_variant_upgrade_selection(
+        request,
+        supply,
+        r#"supply_deployments = ["variant-supply"]"#,
+    )
+}
+
+fn parse_variant_upgrade_selection(
+    request: &str,
+    supply: &str,
+    selection: &str,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
     std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
     let input = format!(
         r#"[server]
@@ -1037,6 +1049,7 @@ upstream_model = "{supply}"
 [[model_upgrades]]
 request = "{request}"
 supply = "{supply}"
+{selection}
 "#
     );
     RuntimeConfig::parse(&input)
@@ -1110,4 +1123,88 @@ fn variant_substitution_still_rejects_other_versions_snapshots_families_and_tier
             "{request} -> {supply}: {error}"
         );
     }
+}
+
+// A variant pair never falls back to every supply deployment: the operator
+// names the legs, so an unpriced supply is not opened by sharing the model.
+#[test]
+fn variant_substitution_requires_named_supply_legs() {
+    for selection in ["", "supply_deployments = []"] {
+        let error = parse_variant_upgrade_selection("acme-4.1-fast", "acme-4.1", selection)
+            .err()
+            .unwrap_or_else(|| panic!("an unscoped variant pair must be rejected"));
+        assert!(error.to_string().contains("supply_deployments"), "{error}");
+    }
+}
+
+// The same-variant supply is chosen before the substitute when both exist.
+#[test]
+fn same_variant_supply_is_ordered_before_the_substitute() {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "acme-4.1-fast"
+[[models.deployments]]
+id = "exact-fast"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://exact.example/v1"
+upstream_model = "acme-4.1-fast"
+[[models]]
+name = "acme-4.1"
+[[models.deployments]]
+id = "base"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://base.example/v1"
+upstream_model = "acme-4.1"
+[[model_upgrades]]
+request = "acme-4.1-fast"
+supply = "acme-4.1"
+supply_deployments = ["base"]
+"#;
+    let config = RuntimeConfig::parse(input)
+        .unwrap_or_else(|error| panic!("a variant upgrade must parse: {error}"));
+    let request = config.model_names["acme-4.1-fast"];
+    let candidates: Vec<String> = config
+        .deployment_candidates(request)
+        .map(|idx| config.deployments[idx.0 as usize].id.to_string())
+        .collect();
+    assert_eq!(candidates, ["exact-fast", "base"]);
+    assert_eq!(upgrade_ids(&config, "acme-4.1-fast"), ["base"]);
+}
+
+#[test]
+fn approved_deepseek_upgrade_pairs_still_pass() {
+    let input = deepseek_config(
+        r#"
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4-flash-0731"
+supply_deployments = ["dahl-0731-free"]
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash"
+supply_deployments = ["apinex-41-free"]
+[[model_upgrades]]
+request = "deepseek-v4-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+[[model_upgrades]]
+request = "deepseek-v4.1-flash"
+supply = "deepseek-v4.1-flash-1017"
+supply_deployments = ["packet-1017-free"]
+"#,
+    );
+    let config = parse_deepseek_upgrades(&input)
+        .unwrap_or_else(|error| panic!("approved DeepSeek upgrades must parse: {error}"));
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4-flash"),
+        ["dahl-0731-free", "apinex-41-free", "packet-1017-free"]
+    );
+    assert_eq!(
+        upgrade_ids(&config, "deepseek-v4.1-flash"),
+        ["packet-1017-free"]
+    );
 }
