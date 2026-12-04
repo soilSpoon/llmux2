@@ -159,20 +159,28 @@ fn read_traffic(path: &PathBuf, window: &Window) -> Result<Traffic, String> {
             continue;
         }
         for leg in record.legs {
-            if leg.outcome == "routed" && leg.status == Some(200) {
-                *traffic.served.entry(leg.deployment).or_default() += 1;
-            } else if leg.outcome != "routed" {
-                *traffic.errored.entry(leg.deployment).or_default() += 1;
-                // `outcome` is the error class the runtime assigned; the
-                // detail only narrows it (invalid_auth under auth,
-                // client_version under not_provisioned) and replaces a
-                // generic class such as `error`.
-                let class = match leg.error_detail {
-                    Some(detail) if leg.outcome == "error" => detail,
-                    _ => leg.outcome,
-                };
-                traffic.last_error.insert(leg.deployment.clone(), class);
+            let LogLeg {
+                deployment,
+                outcome,
+                status,
+                error_detail,
+            } = leg;
+            if outcome == "routed" && status == Some(200) {
+                *traffic.served.entry(deployment).or_default() += 1;
+                continue;
             }
+            if outcome == "routed" {
+                continue;
+            }
+            *traffic.errored.entry(deployment.clone()).or_default() += 1;
+            // `outcome` is the error class the runtime assigned; the detail
+            // only narrows it (invalid_auth under auth, client_version under
+            // not_provisioned) and replaces a generic class such as `error`.
+            let class = match error_detail {
+                Some(detail) if outcome == "error" => detail,
+                _ => outcome,
+            };
+            traffic.last_error.insert(deployment, class);
         }
     }
     Ok(traffic)
