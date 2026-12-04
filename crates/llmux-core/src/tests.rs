@@ -5126,8 +5126,8 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
     // The ledger row "first" is found by credential for dep0 and dep1. A
     // leg with no credential is not metered by it, and a leg on another
     // credential is metered only when it names the row as its shared family.
-    let (mut executor, adapter, server) =
-        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
+    let state = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0);
+    let (mut executor, adapter, server) = fixture_with_leg_state(state.clone(), &[]).await;
     let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
     cfg.deployments[1].credential = "".into();
     cfg.deployments[2].shared_quota = Some("first".into());
@@ -5162,7 +5162,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
         &credentials,
         None,
         None,
-        Some(Default::default()),
+        Some(state.clone()),
     )
     .unwrap();
     let _ = server;
