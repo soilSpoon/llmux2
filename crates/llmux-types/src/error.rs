@@ -14,6 +14,13 @@ pub enum UpstreamError {
     /// until its own provider window resets.
     #[error("deployment quota exhausted")]
     DeploymentQuotaExhausted { reset_at: Option<SystemTime> },
+    /// A 402 from the provider: the credential cannot pay for this request.
+    /// `subscription_only` is true when the body says the model needs a
+    /// subscription; such a leg is never revived by a periodic re-check.
+    /// Without it the balance ran out and the free-limit ledger (G6)
+    /// re-checks the credential on a timer. Counts as `QuotaExhausted`.
+    #[error("balance spent")]
+    BalanceSpent { subscription_only: bool },
     /// The credential is valid but the provider does not provision API
     /// access for this deployment (for example a plan without an API
     /// allowance). Retrying can never succeed until the config or the
@@ -57,9 +64,9 @@ impl UpstreamError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::RateLimited { .. } => ErrorKind::RateLimited,
-            Self::QuotaExhausted { .. } | Self::DeploymentQuotaExhausted { .. } => {
-                ErrorKind::QuotaExhausted
-            }
+            Self::QuotaExhausted { .. }
+            | Self::DeploymentQuotaExhausted { .. }
+            | Self::BalanceSpent { .. } => ErrorKind::QuotaExhausted,
             Self::NotProvisioned => ErrorKind::NotProvisioned,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,
