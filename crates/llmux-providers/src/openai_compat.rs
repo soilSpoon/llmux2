@@ -3235,34 +3235,41 @@ mod tests {
         };
         let overloaded =
             Bytes::from_static(br#"{"error":{"code":"empty_answer","type":"overloaded_error"}}"#);
-        let rows: [(&str, StatusCode, &HeaderMap, Bytes, fn(&UpstreamError) -> bool); 7] = [
+        /// What a row expects: the variant and the hint it must carry.
+        #[derive(Debug, PartialEq)]
+        enum Expected {
+            Server(u16),
+            QuotaUntil(SystemTime),
+            Limited(Option<Duration>),
+        }
+        let rows: [(&str, StatusCode, &HeaderMap, Bytes, Expected); 7] = [
             (
                 "Runcrate 529 Free capacity is full right now",
                 StatusCode::from_u16(529).unwrap(),
                 &plain,
                 Bytes::from_static(br#"{"error":{"message":"Free capacity is full right now"}}"#),
-                |e| matches!(e, UpstreamError::Server { status, .. } if status.as_u16() == 529),
+                Expected::Server(529),
             ),
             (
                 "OrcaRouter 429 free_rate_limited/err_free_rate, retry_after_seconds 37",
                 StatusCode::TOO_MANY_REQUESTS,
                 &plain,
                 orca(r#","retry_after_seconds":37"#),
-                |e| matches!(e, UpstreamError::QuotaExhausted { reset_at: Some(reset) } if *reset == now + Duration::from_secs(37)),
+                Expected::QuotaUntil(now + Duration::from_secs(37)),
             ),
             (
                 "OrcaRouter 429 free_rate_limited/err_free_rate, Retry-After 3",
                 StatusCode::TOO_MANY_REQUESTS,
                 &retry_after,
                 orca(""),
-                |e| matches!(e, UpstreamError::QuotaExhausted { reset_at: Some(reset) } if *reset == now + Duration::from_secs(3)),
+                Expected::QuotaUntil(now + Duration::from_secs(3)),
             ),
             (
                 "OrcaRouter 429 free_rate_limited/err_free_rate, no window end",
                 StatusCode::TOO_MANY_REQUESTS,
                 &plain,
                 orca(""),
-                |e| matches!(e, UpstreamError::RateLimited { retry_after: None }),
+                Expected::Limited(None),
             ),
             (
                 "Google 503 high demand",
@@ -3271,30 +3278,41 @@ mod tests {
                 Bytes::from_static(
                     br#"[{"error":{"code":503,"message":"The model is overloaded. Please try again later.","status":"UNAVAILABLE"}}]"#,
                 ),
-                |e| matches!(e, UpstreamError::Server { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE),
+                Expected::Server(503),
             ),
             (
                 "freemodel 200 empty_answer/overloaded_error",
                 StatusCode::OK,
                 &plain,
                 overloaded.clone(),
-                |e| matches!(e, UpstreamError::RateLimited { retry_after: None }),
+                Expected::Limited(None),
             ),
             (
                 "freemodel 200 empty_answer/overloaded_error with Retry-After 3",
                 StatusCode::OK,
                 &retry_after,
                 overloaded.clone(),
-                |e| matches!(e, UpstreamError::RateLimited { retry_after: Some(wait) } if wait == Duration::from_secs(3)),
+                Expected::Limited(Some(Duration::from_secs(3))),
             ),
         ];
+        /// The row's expectation, read off one classified error.
+        fn actual(error: &UpstreamError) -> Expected {
+            match error {
+                UpstreamError::Server { status, .. } => Expected::Server(status.as_u16()),
+                UpstreamError::QuotaExhausted { reset_at } => {
+                    Expected::QuotaUntil(reset_at.expect("a stated reset"))
+                }
+                UpstreamError::RateLimited { retry_after } => Expected::Limited(*retry_after),
+                other => panic!("unexpected classification: {other:?}"),
+            }
+        }
         for (name, status, headers, body, expected) in rows {
             let error = if status == StatusCode::OK {
                 embedded_error(&body, headers, now, None).expect("a 200 error body")
             } else {
-                classify_error(status, headers, body, now)
+                classify_error(status, headers, body.clone(), now)
             };
-            assert!(expected(&error), "{name}: {error:?}");
+            assert_eq!(actual(&error), expected, "{name}: {error:?}");
             // The SSE frame form of the same answer classifies the same way.
             if status == StatusCode::OK {
                 let frame = stream_frame_error(
@@ -3303,8 +3321,9 @@ mod tests {
                     now,
                     Some(now),
                 );
-                assert!(
-                    matches!(frame, Some(ref e) if expected(e)),
+                assert_eq!(
+                    frame.as_ref().map(actual),
+                    Some(expected),
                     "{name} stream: {frame:?}"
                 );
             }

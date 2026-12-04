@@ -1444,14 +1444,19 @@ async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
 
 /// Response → outcome → park → recovery, one row per upstream answer.
 ///
-/// | # | Upstream answer | Core outcome | Parked after the answer | Served next request | Served once the park ends |
-/// |---|-----------------|--------------|-------------------------|---------------------|---------------------------|
-/// | 1 | Runcrate 529 `Server` | `Transient` | nothing | `dep0` | `dep0` |
-/// | 2 | OrcaRouter 429 with window end `QuotaExhausted` | `QuotaExhausted` | `dep0`+`dep1` (one credential), until the reset | `dep2` | `dep0` |
-/// | 3 | OrcaRouter 429 without window end `RateLimited` | `Limited` | `dep0`, backoff | `dep1` | `dep0` |
-/// | 4 | Google 503 `Server` | `Transient` | nothing | `dep0` | `dep0` |
-/// | 5 | Google 40s `Timeout` | `Transient` | nothing | `dep0` | `dep0` |
-/// | 6 | freemodel 200 `overloaded_error` → `RateLimited` | `Limited` | `dep0`, backoff | `dep1` | `dep0` |
+/// | # | Upstream answer | Core outcome | Parked after the answer | Scope | Served next request | Served once the park ends |
+/// |---|-----------------|--------------|-------------------------|-------|---------------------|---------------------------|
+/// | 1 | Runcrate 529 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 2 | OrcaRouter 429 with window end `QuotaExhausted` | `QuotaExhausted` | `dep0`+`dep1`, until the reset | credential | `dep2` | `dep0` |
+/// | 3 | OrcaRouter 429 without window end `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+/// | 4 | Google 503 `Server` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 5 | Google 40s `Timeout` | `Transient` | nothing | — | `dep0` | `dep0` |
+/// | 6 | freemodel 200 `overloaded_error` → `RateLimited` | `Limited` | `dep0`+`dep1`, backoff | deployment | `dep2` | `dep0` |
+///
+/// `dep0` and `dep1` are one upstream route (same provider, credential, base
+/// URL, model and quota), so they share one `DeploymentLimits`; whatever
+/// parks one parks both, and `dep2` (another credential) serves meanwhile.
+/// The scope column is what `cooldown_scope` reports for the route.
 ///
 /// Rows 1, 4 and 5 are the control: an answer that parks nothing keeps the
 /// same leg selected, so the table shows the fix is row 6's park and not an
@@ -1465,7 +1470,7 @@ async fn response_outcome_recovery_table() {
             .cooldown_until(now)
             .map(|end| end - now)
     };
-    let served = |adapter: &Adapter| call_order(adapter).last().unwrap().clone();
+    let served = |adapter: &Adapter| call_order(adapter).pop().unwrap();
     let elapse = |duration: Duration| async move {
         tokio::time::pause();
         tokio::time::advance(duration).await;
@@ -1489,72 +1494,83 @@ async fn response_outcome_recovery_table() {
         vec![UpstreamError::Timeout], // 5
         limited(),   // 6
     ];
-    // What each row parks: the cooldown on dep0 after the first request, and
-    // whether dep1 (same credential "first") is parked with it.
-    let parked: [Option<(Duration, bool)>; 6] = [
+    // What each row parks: the longest cooldown on the dep0+dep1 route after
+    // the first request, and the scope `cooldown_scope` reports for it.
+    let parked: [Option<(Duration, &'static str)>; 6] = [
         None,
-        Some((Duration::from_secs(4), true)),
-        Some((Duration::from_secs(1), false)),
+        Some((Duration::from_secs(4), "credential")),
+        Some((Duration::from_secs(1), "deployment")),
         None,
         None,
-        Some((Duration::from_secs(1), false)),
+        Some((Duration::from_secs(1), "deployment")),
     ];
     for (row, errors) in rows.into_iter().enumerate() {
-        let (executor, adapter, _, _) = fixture(errors, false).await;
+        // `_server` must stay bound for the row's scope: dropping the fixture
+        // aborts its loopback server and every leg then fails with `Connect`.
+        let (executor, adapter, _, _server) = fixture(errors, false).await;
         let parked = parked[row];
-        executor.execute(request()).await.unwrap();
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} first request: {err:?}", row + 1));
         let after_first = match parked {
-            Some((wait, credential)) => {
-                let dep0 = cooldown(&executor, 0).expect("row parks dep0");
+            Some((wait, scope)) => {
+                for idx in [0, 1] {
+                    let parked = cooldown(&executor, idx)
+                        .unwrap_or_else(|| panic!("row {} parks dep{idx}", row + 1));
+                    assert!(
+                        parked <= wait && parked > Duration::ZERO,
+                        "row {} parks dep{idx} for {parked:?}, at most {wait:?}",
+                        row + 1
+                    );
+                    assert_eq!(
+                        executor.bindings[idx].limits.cooldown_scope(Instant::now()),
+                        Some(scope),
+                        "row {} dep{idx} scope",
+                        row + 1
+                    );
+                }
                 assert!(
-                    dep0 <= wait && dep0 > Duration::ZERO,
-                    "row {} parks dep0 for {dep0:?}, at most {wait:?}",
+                    cooldown(&executor, 2).is_none(),
+                    "row {} leaves dep2 alone",
                     row + 1
                 );
-                assert_eq!(
-                    cooldown(&executor, 1).is_some(),
-                    credential,
-                    "row {} dep1 credential park",
-                    row + 1
-                );
-                dep0
+                cooldown(&executor, 0).unwrap()
             }
             None => {
-                assert!(
-                    executor.bindings[0]
-                        .limits
-                        .cooldown_until(Instant::now())
-                        .is_none(),
-                    "row {} parks nothing",
-                    row + 1
-                );
+                for idx in [0, 1, 2] {
+                    assert!(
+                        executor.bindings[idx]
+                            .limits
+                            .cooldown_until(Instant::now())
+                            .is_none(),
+                        "row {} parks nothing (dep{idx})",
+                        row + 1
+                    );
+                }
                 Duration::ZERO
             }
         };
-        // The next request: a parked dep0 is skipped; when the credential is
-        // parked with it, dep1 goes too. An unparked dep0 is simply retried.
-        executor.execute(request()).await.unwrap();
-        let next = match parked {
-            None => "dep0",
-            Some((_, false)) => "dep1",
-            Some((_, true)) => "dep2",
-        };
+        // The next request: a parked route is skipped as a whole, so the
+        // other credential's leg answers. An unparked dep0 is simply retried.
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} next request: {err:?}", row + 1));
         assert_eq!(
-            served(&adapter).as_ref(),
-            next,
+            served(&adapter),
+            if parked.is_some() { "dep2" } else { "dep0" },
             "row {} next request",
             row + 1
         );
         // Once the park ends the same leg is selected again, with no operator
         // and no config change.
         elapse(after_first + Duration::from_millis(100)).await;
-        executor.execute(request()).await.unwrap();
-        assert_eq!(
-            served(&adapter).as_ref(),
-            "dep0",
-            "row {} recovery",
-            row + 1
-        );
+        executor
+            .execute(request())
+            .await
+            .unwrap_or_else(|err| panic!("row {} recovery request: {err:?}", row + 1));
+        assert_eq!(served(&adapter), "dep0", "row {} recovery", row + 1);
     }
 }
 
