@@ -706,11 +706,13 @@ pub struct Balance402Answer {
     pub body: Vec<u8>,
 }
 
-/// The 402 balance answers already recorded in the runtime leg state file
+/// The 402 balance answers recorded in the runtime leg state file
 /// (`llmux-leg-state.toml`, #292): one answer per leg row that is `parked`
-/// with `reason = "balance_402"`. The server parks a free-marked leg there
-/// when the provider answers it with 402 `insufficient_balance`, so the scan
-/// needs no probe and no new input format to learn about it.
+/// with `reason = "balance_402"`. This reads such a row; nothing writes one
+/// yet. No code on `main` parks a leg as `balance_402` in that file: it is
+/// planned as a separate PR after #301. Until it lands, a real state file
+/// holds no `balance_402` row, so `--leg-state` changes no verdict. The scan
+/// still sends no probe and needs no new input format.
 ///
 /// | Leg state row | Becomes a 402 answer |
 /// | --- | --- |
@@ -728,8 +730,8 @@ pub fn balance_402_answers(leg_state: &llmux_types::LegStateFile) -> Vec<Balance
         .map(|row| Balance402Answer {
             id: row.id.clone(),
             status: StatusCode::PAYMENT_REQUIRED,
-            // A body that `park_reason_for` reads as `Balance402`: the file
-            // already holds the classification, not the provider's text.
+            // A body that `park_reason_for` reads as `Balance402`: the row
+            // holds the classification, not the provider's text.
             body: br#"{"error":{"message":"insufficient balance"}}"#.to_vec(),
         })
         .collect()
@@ -1005,14 +1007,17 @@ pub enum ScanPlan {
         adapter: ProviderAdapter,
         url: String,
         /// Text of the runtime leg state file the operator gave with
-        /// `--leg-state`; `None` when none was given.
+        /// `--leg-state`; `None` when none was given. Until a writer for
+        /// `balance_402` rows lands (after #301), the file has none and this
+        /// changes no verdict.
         leg_state: Option<String>,
     },
 }
 
 impl ScanPlan {
     /// Give the plan the text of the runtime leg state file. Its `parked`
-    /// `balance_402` rows become 402 answers for the catalog scan.
+    /// `balance_402` rows become 402 answers for the catalog scan. No code
+    /// writes such a row yet (planned after #301), so today there are none.
     pub fn with_leg_state(&mut self, leg_state: &str) -> &mut Self {
         if let Self::Catalog {
             leg_state: slot, ..
