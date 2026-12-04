@@ -2335,6 +2335,94 @@ mod tests {
     }
 
     #[test]
+    fn static_keys_refuse_unresolved_secret_references() {
+        // A `file:`/`env:` reference that was never resolved by the config
+        // loader must not be sent as a bearer token: it is a config error.
+        for key in [
+            "file:/run/secrets/key",
+            "file:relative/key",
+            "env:MY_KEY",
+            "FILE:/run/secrets/key",
+        ] {
+            assert!(
+                matches!(
+                    StaticKey::bearer(key),
+                    Err(BuildError::InvalidAuth)
+                ),
+                "{key}"
+            );
+            assert!(
+                matches!(
+                    StaticKey::header(header::AUTHORIZATION, &format!("Bearer {key}")),
+                    Err(BuildError::InvalidAuth)
+                ),
+                "{key}"
+            );
+        }
+        // A resolved secret that merely contains the word is still accepted.
+        assert!(StaticKey::bearer("sk-file:env").is_ok());
+        // An empty bearer prefix with a raw reference is refused too.
+        assert!(matches!(
+            apply_auth(
+                &mut HeaderMap::new(),
+                &AuthMaterial::Bearer("file:/run/secrets/key".into()),
+                header::AUTHORIZATION,
+                "Bearer "
+            ),
+            Err(BuildError::InvalidAuth)
+        ));
+    }
+
+    #[test]
+    fn classifies_client_version_and_arrearage_without_calling_them_auth() {
+        // Fixed table rows: 426 is a client-version refusal (the leg is
+        // parked, the credential is fine), and Alibaba's 400 `Arrearage` is
+        // an account in arrears (credential quota, refills at 00:00 UTC).
+        // Neither may be reported as `auth`, which would disable the key.
+        let now = SystemTime::UNIX_EPOCH;
+        let classify = |status: u16, body: &[u8]| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::from_static(body),
+                now,
+            )
+        };
+        let upgrade = br#"{"error":{"code":"lane_version_unsupported","message":"please upgrade your app"}}"#;
+        assert!(matches!(classify(426, upgrade), UpstreamError::ClientVersion));
+        assert!(!matches!(classify(426, upgrade), UpstreamError::Auth { .. }));
+        for field in ["code", "type"] {
+            for marker in ["Arrearage", "arrearage", "ARREARAGE"] {
+                let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
+                assert!(
+                    matches!(
+                        classify(400, body.as_bytes()),
+                        UpstreamError::QuotaExhausted { .. }
+                    ),
+                    "{body}"
+                );
+                assert!(!matches!(
+                    classify(400, body.as_bytes()),
+                    UpstreamError::BadRequest { .. } | UpstreamError::Auth { .. }
+                ));
+            }
+        }
+        // A message-only Arrearage still parks the credential.
+        assert!(matches!(
+            classify(
+                400,
+                br#"{"error":{"message":"Arrearage: account balance is negative"}}"#
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        // A plain 401 remains an auth failure.
+        assert!(matches!(
+            classify(401, br#"{"error":{"code":"invalid_api_key"}}"#),
+            UpstreamError::Auth { refreshable: true }
+        ));
+    }
+
+    #[test]
     fn parses_bounded_durations_and_rejects_malformed_values() {
         for (value, millis) in [
             ("1s", 1000),

@@ -4417,4 +4417,44 @@ external_models = ["DeepSeek V4.1 Flash"]
         let loopback = GUARD.replace("https://api.example.com", "http://127.0.0.1:9");
         assert!(RuntimeConfig::parse(&budget_guard_config(&loopback)).is_ok());
     }
+
+    #[test]
+    fn free_named_leg_marked_billed_is_refused() {
+        // A Morph free-plan leg (plan-included, no per-token charge) must not
+        // be registered as `billed`: free_only traffic would never reach it
+        // and the doctor would report a billed contradiction. Free-named
+        // legs are only accepted when they declare `billing = "free"`.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let leg = |billing: &str| {
+            format!(
+                r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-ultra"
+[[models.deployments]]
+id = "morph-leg"
+credential = "morph"
+provider = "openai_compat"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-ultra"
+billing = "{billing}"
+"#
+            )
+        };
+        let error = RuntimeConfig::parse(&leg("billed")).unwrap_err();
+        assert!(
+            error.to_string().contains("free"),
+            "free-named leg marked billed must be refused: {error}"
+        );
+        assert!(RuntimeConfig::parse(&leg("free")).is_ok());
+    }
 }

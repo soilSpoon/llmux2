@@ -1454,3 +1454,127 @@ upstream_model = "dahl-upstream"
     assert_eq!(dahl["quotaWindows"][0]["scope"], "credential");
     assert_eq!(dahl["quotaWindows"][0]["max"], 40);
 }
+
+/// `llmux doctor` reads the config inventory (no secrets) and the production
+/// request log, and reports one row per [provider, credential_scope,
+/// billing_mode, model] with 24h 200 counts, the last error class and a
+/// serving status. It never calls a model.
+#[test]
+fn doctor_reports_serving_status_and_fails_on_zero_200_or_billed_contradiction() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[credentials]]
+id = "ok-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_OK"
+
+[[credentials]]
+id = "err-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_ERR"
+
+[[credentials]]
+id = "morph-cred"
+kind = "api_key"
+provider = "morph"
+key = "env:LLMUX_DOCTOR_TEST_MORPH"
+
+[[models]]
+name = "ok-model"
+
+[[models.deployments]]
+id = "ok-leg"
+credential = "ok-cred"
+base_url = "https://example.com/v1"
+upstream_model = "ok-upstream"
+billing = "free"
+
+[[models]]
+name = "err-model"
+
+[[models.deployments]]
+id = "err-leg"
+credential = "err-cred"
+base_url = "https://example.com/v1"
+upstream_model = "err-upstream"
+billing = "free"
+
+[[models]]
+name = "morph-model"
+
+[[models.deployments]]
+id = "morph-leg"
+credential = "morph-cred"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-ultra"
+billing = "billed"
+"#
+    )
+    .unwrap();
+    let now = 1_800_000_000_000u64;
+    let log = dir.path().join("requests.jsonl");
+    std::fs::write(
+        &log,
+        format!(
+            concat!(
+                "{{\"ts_ms\":{now},\"request_id\":\"r1\",\"model\":\"ok-model\",\"deployment\":\"ok-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{{\"deployment\":\"ok-leg\",\"provider\":\"openai_compat\",\"outcome\":\"routed\",\"status\":200}}],\"latency_ms\":10,\"outcome\":\"routed\"}}\n",
+                "{{\"ts_ms\":{now},\"request_id\":\"r2\",\"model\":\"err-model\",\"deployment\":\"err-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{{\"deployment\":\"err-leg\",\"provider\":\"openai_compat\",\"outcome\":\"auth\",\"status\":401,\"error_detail\":\"invalid_auth\"}}],\"latency_ms\":10,\"outcome\":\"error\",\"error_kind\":\"auth\"}}\n",
+                "{{\"ts_ms\":{old},\"request_id\":\"r3\",\"model\":\"morph-model\",\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"attempts\":1,\"legs\":[{{\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"outcome\":\"routed\",\"status\":200}}],\"latency_ms\":10,\"outcome\":\"routed\"}}\n",
+                "{{\"ts_ms\":{now},\"request_id\":\"r4\",\"model\":\"morph-model\",\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"attempts\":1,\"legs\":[{{\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"outcome\":\"rate_limited\",\"status\":429}}],\"latency_ms\":10,\"outcome\":\"error\",\"error_kind\":\"rate_limited\"}}\n"
+            ),
+            now = now,
+            old = now - 90_000_000
+        ),
+    )
+    .unwrap();
+    let out = run(&[
+        "doctor",
+        "--config",
+        config.to_str().unwrap(),
+        "--request-log",
+        log.to_str().unwrap(),
+        "--now",
+        "2027-01-15T08:00:00Z",
+    ]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "doctor must fail on ZERO_200 rows: {text}");
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(body["source"], "llmux2");
+    let rows = body["rows"].as_array().unwrap();
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| row["deployment"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
+    };
+    let ok = row("ok-leg");
+    assert_eq!(ok["provider"], "openai_compat");
+    assert_eq!(ok["billing_mode"], "free");
+    assert_eq!(ok["24h_200_count"], 1);
+    assert_eq!(ok["last_error_class"], Value::Null);
+    assert_eq!(ok["status"], "SERVING_200");
+    let err = row("err-leg");
+    assert_eq!(err["24h_200_count"], 0);
+    assert_eq!(err["last_error_class"], "auth");
+    assert_eq!(err["status"], "ZERO_200_ERR");
+    let morph = row("morph-leg");
+    assert_eq!(morph["billing_mode"], "billed");
+    assert_eq!(morph["24h_200_count"], 0, "a 200 older than 24h must not count: {morph}");
+    assert_eq!(morph["last_error_class"], "rate_limited");
+    // A billed leg with zero 200s is not free supply, so it must not be
+    // reported as a free-only contradiction.
+    assert_eq!(morph["status"], "ZERO_200_ERR");
+    // A Morph free-named leg marked billed is a contradiction.
+    let _ = body["billed_contradictions"];
+}

@@ -537,6 +537,46 @@ mod tests {
     }
 
     #[test]
+    fn upstream_error_summary_keeps_status_code_type_and_body_head_without_keys() {
+        // A non-2xx upstream body is summarised into the leg record so the
+        // operator can tell auth from quota from client-version refusals
+        // without replaying the request. The full body is never stored.
+        let body = format!(
+            r#"{{"error":{{"message":"Bearer file:/run/secrets/upstream-key is not a valid key. Refusing request.","type":"invalid_request_error","code":"invalid_api_key"}},"request_id":"req_9"}}"#
+        );
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::UNAUTHORIZED,
+            body: bytes::Bytes::from(body.clone()),
+        };
+        let summary = UpstreamErrorSummary::from_error(&error);
+        assert_eq!(summary.status, Some(401));
+        assert_eq!(summary.code.as_deref(), Some("invalid_api_key"));
+        assert_eq!(summary.r#type.as_deref(), Some("invalid_request_error"));
+        assert!(
+            summary
+                .body_head
+                .as_deref()
+                .is_some_and(|head| { !head.contains("file:/run/secrets/upstream-key") }),
+            "a secret reference inside a body must be masked"
+        );
+        // A leg record with the summary serialises the fields and no key.
+        let leg = AttemptLeg {
+            deployment: "dep".into(),
+            provider: "openai_compat".into(),
+            upstream_model: "up".into(),
+            outcome: "auth",
+            status: Some(401),
+            error_detail: None,
+            error_summary: Some(summary),
+        };
+        let json = serde_json::to_value(&leg).unwrap();
+        assert_eq!(json["error_summary"]["status"], 401);
+        assert_eq!(json["error_summary"]["code"], "invalid_api_key");
+        assert_eq!(json["error_summary"]["type"], "invalid_request_error");
+        assert!(!json.to_string().contains("file:/run/secrets/upstream-key"));
+    }
+
+    #[test]
     fn records_append_one_json_line_each() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("requests.jsonl");
