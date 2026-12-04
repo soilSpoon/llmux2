@@ -760,7 +760,10 @@ pub fn rfc3339(stamp: SystemTime) -> String {
 mod tests {
     use super::{probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus};
     use llmux_types::{Billing, Deployment, DeploymentIdx, ProviderKind};
-    use std::{sync::Arc, time::Duration, SystemTime};
+    use std::{
+        sync::Arc,
+        time::{Duration, SystemTime},
+    };
 
     const NOW: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
 
