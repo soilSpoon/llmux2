@@ -1032,9 +1032,10 @@ fn record_sent_attempt(
             }),
             upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
             provider_error_code: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => {
-                    binding.adapter.provider_error_code(&attempt.dep, error)
-                }
+                GatewayError::Client(error) => attempt
+                    .binding
+                    .adapter
+                    .provider_error_code(&attempt.dep, error),
                 _ => None,
             }),
         });

@@ -1531,9 +1531,7 @@ fn classify_error_details(
         // there. The buyer's request is well-formed (the same body is
         // acceptable elsewhere), so the leg is skipped and the next
         // candidate is tried instead of ending the request.
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::NOT_FOUND => {
-            UpstreamError::ProviderRejected { status, body }
-        }
+        422 | 404 => UpstreamError::ProviderRejected { status, body },
         500..=599 => UpstreamError::Server { status, body },
         400..=499 => UpstreamError::BadRequest { status, body },
         _ => bad_gateway(),
