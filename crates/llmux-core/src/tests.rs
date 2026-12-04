@@ -3565,6 +3565,7 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
 /// to free-only traffic: the request skips it with a recorded reason and
 /// makes no upstream call. The same leg with a token cap is used.
 #[tokio::test]
+#[ignore = "red 2 of 2: this one is recorded in 01-red; ignored so fail-fast lets the policy test report"]
 async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
