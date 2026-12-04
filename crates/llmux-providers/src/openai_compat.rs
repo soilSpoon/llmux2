@@ -1097,19 +1097,19 @@ fn classify_error_details(
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
         _ if not_provisioned => UpstreamError::NotProvisioned,
-        // A 402 is usually the credential's balance, not a quota window,
-        // and the free-limit ledger parks it (G6): "subscription"
-        // (case-insensitive, anywhere in the body) means the model needs a
-        // subscription and no re-check will revive it; any other balance 402
-        // is re-checked after `server.ledger_recheck_secs`. A 402 that names
-        // a quota window rather than a balance (`insufficient_quota`, a
-        // spend or hard limit, or a quota message) is the plan's allowance
-        // and keeps the cooldown with its reset hint.
-        402 if quota_window_402(code, kind, &message) => UpstreamError::QuotaExhausted {
-            reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
-        },
-        402 => UpstreamError::BalanceSpent {
+        // A 402 whose code or message says the balance is spent (not a
+        // quota window) is `BalanceSpent`, and the free-limit ledger parks
+        // the credential (G6): "subscription" (case-insensitive, anywhere
+        // in the body) means the model needs a subscription and no
+        // re-check will revive it; any other balance 402 is re-checked
+        // after `server.ledger_recheck_secs`. Every other 402 (a plan's
+        // quota, a free-usage or daily allowance, a spend limit) keeps the
+        // quota cooldown with its reset hint.
+        402 if spent_balance_402(code, kind, &message) => UpstreamError::BalanceSpent {
             subscription_only: llmux_types::subscription_only_402(&body),
+        },
+        402 => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
         },
         429 if quota
             || free_allowance
@@ -1322,24 +1322,24 @@ fn cloudflare_error(body: &[u8]) -> Option<(i64, String)> {
 /// Provider-reported resets are authoritative and outrank generic retry hints:
 /// a daily quota resets at the next 00:00 UTC, a monthly quota on the first
 /// day of the next month at 00:00 UTC.
-/// Whether a 402 reports a quota window (the plan's allowance, which
-/// refills and keeps the cooldown) rather than a spent balance (which the
-/// free-limit ledger re-checks). The balance codes `insufficient_balance`,
-/// `credits_exhausted` and `credit_balance_too_low` are not windows.
-fn quota_window_402(code: &str, kind: &str, message: &str) -> bool {
-    const WINDOW_CODES: [&str; 7] = [
-        "insufficient_quota",
-        "quota_exceeded",
-        "quota_exhausted",
-        "spend_limit_exceeded",
-        "billing_hard_limit_reached",
-        "billing_not_active",
-        "usage_limit_reached",
+/// Whether a 402 reports a spent balance (which the free-limit ledger
+/// re-checks) rather than a quota window (the plan's or free tier's
+/// allowance, which refills and keeps the cooldown). Only an explicit
+/// balance code or message counts, so a 402 that names a quota, a usage or
+/// free allowance, or a spend limit stays on the quota path.
+fn spent_balance_402(code: &str, kind: &str, message: &str) -> bool {
+    const BALANCE_CODES: [&str; 5] = [
+        "insufficient_balance",
+        "credit_balance_too_low",
+        "credits_exhausted",
+        "insufficient_credits",
+        "balance_depleted",
     ];
-    WINDOW_CODES.contains(&code)
-        || WINDOW_CODES.contains(&kind)
-        || message.contains("quota")
-        || message.contains("spend limit")
+    BALANCE_CODES.contains(&code)
+        || BALANCE_CODES.contains(&kind)
+        || message.contains("insufficient balance")
+        || message.contains("not enough credits")
+        || message.contains("balance is too low")
 }
 
 fn quota_reset(
@@ -2239,6 +2239,8 @@ mod tests {
             r#"{"error":{"code":"spend_limit_exceeded","message":"monthly spend limit reached"}}"#,
             r#"{"error":{"message":"quota"}}"#,
             r#"{"error":{"type":"insufficient_quota"}}"#,
+            // OpenCode's free-tier allowance is a daily window, not a balance.
+            r#"{"error":{"type":"FreeUsageLimitError","message":"opencode: [FreeUsageLimitError] free usage limit reached"}}"#,
         ] {
             assert!(
                 matches!(
