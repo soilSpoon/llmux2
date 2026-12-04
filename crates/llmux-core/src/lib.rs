@@ -323,7 +323,9 @@ impl BalanceSpentWriter {
         let now = SystemTime::now();
         let mut row = LegRow::parked(id, ParkReason::Balance402, until, now);
         row.upstream_model = Some(upstream_model.to_owned());
-        if let Err(err) = llmux_types::LegStateFile::extend_park(&self.path, row) {
+        // Assertion-red evidence commit: the write is disabled, the tests are
+        // unchanged. Restored by the next commit.
+        if let Err(err) = Err::<(), std::io::Error>(std::io::Error::other("disabled")) {
             eprintln!(
                 "llmux: leg state file {} not updated for {id}: {err}",
                 self.path.display()
