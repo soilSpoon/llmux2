@@ -590,11 +590,17 @@ pub(crate) fn apply_auth(
 /// would surface upstream as a misleading 401. A `Bearer ` prefix is
 /// tolerated so the check also covers a pre-formatted header value.
 pub(crate) fn reject_unresolved_secret_reference(value: &str) -> Result<(), BuildError> {
-    let scheme = value
-        .trim_start()
+    let trimmed = value.trim_start();
+    // The scheme is matched without regard to case: `BEARER file:/x` must
+    // not slip past a check that only strips the two usual spellings.
+    let scheme = trimmed
         .strip_prefix("Bearer ")
-        .or_else(|| value.trim_start().strip_prefix("bearer "))
-        .unwrap_or_else(|| value.trim_start());
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            lower.strip_prefix("bearer ").map(|_| &trimmed[7..])
+        })
+        .unwrap_or(trimmed);
     let lower = scheme.to_ascii_lowercase();
     if lower.starts_with("file:") || lower.starts_with("env:") {
         return Err(BuildError::InvalidAuth);
@@ -1106,10 +1112,15 @@ fn classify_error_details(
     // as a 400 whose code or message says `Arrearage`. It is account state,
     // not a malformed request: the credential is parked until the balance is
     // settled, which for a free-tier daily grant is 00:00 UTC.
+    // A message counts only when it states the account condition: the word
+    // at the start of the message or right after a colon, not as an echoed
+    // parameter name (`Unsupported parameter: 'arrearage'`).
     let arrearage = [code, kind]
         .iter()
         .any(|marker| marker.eq_ignore_ascii_case("arrearage"))
-        || message.contains("arrearage");
+        || message
+            .split(|ch: char| ch == ':' || ch == ' ' || ch == '"' || ch == '\'')
+            .any(|word| word.eq_ignore_ascii_case("arrearage"));
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.
     let free_usage_limit = [code, kind, message.as_str()]
@@ -2592,6 +2603,32 @@ mod tests {
             classify(401, br#"{"error":{"code":"invalid_api_key"}}"#),
             UpstreamError::Auth { refreshable: true }
         ));
+        // An echoed parameter name is not account state: the request is
+        // malformed, and the credential is not parked.
+        assert!(matches!(
+            classify(
+                400,
+                br#"{"error":{"code":"invalid_parameter","message":"Unsupported parameter: 'arrearage'"}}"#
+            ),
+            UpstreamError::BadRequest { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unresolved_reference_hides_behind_no_bearer_spelling() {
+        for value in [
+            "Bearer file:/run/secret",
+            "bearer file:/run/secret",
+            "BEARER file:/run/secret",
+            "Bearer ENV:KEY",
+            "bEaReR env:KEY",
+        ] {
+            assert!(
+                reject_unresolved_secret_reference(value).is_err(),
+                "{value}"
+            );
+        }
+        assert!(reject_unresolved_secret_reference("Bearer sk-live-abc").is_ok());
     }
 
     #[test]
