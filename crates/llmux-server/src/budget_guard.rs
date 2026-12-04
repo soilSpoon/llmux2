@@ -752,6 +752,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -820,6 +821,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -885,6 +887,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -933,6 +936,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -974,6 +978,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1008,6 +1013,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1029,6 +1035,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1041,6 +1048,7 @@ mod tests {
             RuntimeConfig::parse(&config("https://usage.example/api/v1/account/usage")).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1133,6 +1141,7 @@ priority = 2
             RuntimeConfig::parse(&config(usage_url)).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1223,6 +1232,7 @@ priority = 2
             RuntimeConfig::parse(&config("https://usage.example/api/v1/account/usage")).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1354,6 +1364,7 @@ priority = 2
             .unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1400,7 +1411,7 @@ priority = 2
     }
 
     async fn swap_config(state: &AppState, config: &str) {
-        let rebuilt = app_with_state(RuntimeConfig::parse(config).unwrap(), None, devin())
+        let rebuilt = app_with_state(RuntimeConfig::parse(config).unwrap(), None, devin(), None)
             .await
             .unwrap()
             .1;
@@ -1435,6 +1446,7 @@ priority = 2
             RuntimeConfig::parse(&config_for(url, None)).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1477,7 +1489,7 @@ priority = 2
             "upstream_model = \"other\"\npriority = 2",
             "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
         );
-        let state = app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin())
+        let state = app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin(), None)
             .await
             .unwrap()
             .1;

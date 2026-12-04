@@ -312,7 +312,7 @@ mod version_tracker {
             // reload after it) forever.
             const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
             let refreshed = match tokio::time::timeout(FEED_TIMEOUT, tracker.refresh()).await {
-                (Ok(result)) => result,
+                Ok(result) => result,
                 Err(_) => Err(TrackerError::Unavailable),
             };
             match refreshed {
@@ -438,7 +438,7 @@ async fn app_with_state(
         catalog.live(),
         &credit_ledgers,
         leg_state,
-        tracker,
+        tracker.clone(),
     )
     .await?;
     let dashboard = config
