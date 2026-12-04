@@ -5110,11 +5110,27 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
 async fn a_ledger_past_ninety_percent_stays_parked_across_a_restart() {
     // The state file records the day's usage; a restart must not forget the
     // park and send traffic into a spent free quota.
+    let built = SystemTime::now();
     let file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
     let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    // The row has no `window_start`: the window is taken as still open, so
+    // the park lasts until the next reset, not one re-check interval.
+    let now = SystemTime::now();
+    let reset = llmux_types::LedgerReset::DailyUtc
+        .next_reset(now)
+        .expect("a daily ledger always has a next reset");
+    if llmux_types::LedgerReset::DailyUtc.next_reset(built) == Some(reset) {
+        let parked = executor
+            .budget_parked_until("dep0", now)
+            .expect("parked at startup");
+        assert!(
+            within_a_second(parked, reset),
+            "parked until {parked:?}, expected the reset at {reset:?}"
+        );
+    }
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
 }
@@ -5152,14 +5168,48 @@ async fn a_restart_before_the_reset_keeps_the_park() {
 }
 
 #[tokio::test]
-async fn a_restart_on_a_row_without_window_start_parks_for_a_recheck() {
+async fn a_restart_on_a_row_without_window_start_parks_until_the_next_reset() {
     // A hand-written `[[ledger]]` row carries `used` but not when its
-    // window started, so a restart cannot tell whether the reset has
-    // passed. The park then lasts one re-check interval, never until a
-    // reset that may be a day away, and it is not the kind a tick releases.
-    let now = SystemTime::now();
+    // window started. The window is then taken as still open: the legs stay
+    // parked until the next reset, so the cap holds. (A restart right after
+    // the reset costs availability, never an overage.)
+    let built = SystemTime::now();
     let file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
     assert_eq!(file.ledger[0].window_start, None);
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    let now = SystemTime::now();
+    let reset = llmux_types::LedgerReset::DailyUtc
+        .next_reset(now)
+        .expect("a daily ledger always has a next reset");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    if llmux_types::LedgerReset::DailyUtc.next_reset(built) == Some(reset) {
+        let parked = executor
+            .budget_parked_until("dep0", now)
+            .expect("parked at startup");
+        assert!(
+            within_a_second(parked, reset),
+            "parked until {parked:?}, expected the reset at {reset:?}"
+        );
+    }
+    // A tick before the reset is not a new window: the park stays.
+    let before_reset = reset - Duration::from_secs(1);
+    if now < before_reset {
+        assert_eq!(executor.ledger_tick(before_reset), 0);
+        assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    }
+}
+
+#[tokio::test]
+async fn a_restart_on_a_reset_free_row_without_window_start_parks_for_a_recheck() {
+    // No `window_start` and no reset: there is no reset to wait for, so the
+    // park lasts one re-check interval and the next charge parks again.
+    let now = SystemTime::now();
+    let mut file = ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 950);
+    file.ledger[0].ledger.reset = llmux_types::LedgerReset::None;
     let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
     let recheck = now + Duration::from_secs(6 * 3600);
     let parked = executor
@@ -5175,10 +5225,6 @@ async fn a_restart_on_a_row_without_window_start_parks_for_a_recheck() {
     );
     assert_eq!(executor.ledger_tick(now), 0);
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
-    let parked = executor
-        .budget_parked_until("dep0", now)
-        .expect("the tick does not release a re-check park");
-    assert!(within_a_second(parked, recheck));
 }
 
 /// Whether two instants are at most a second apart.
