@@ -2761,6 +2761,7 @@ credential = "off"
 base_url = "http://127.0.0.1:1/v1"
 upstream_model = "up"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 "#
             .to_owned(),
             // Every free leg states an allowance: the ledger only lets a free
