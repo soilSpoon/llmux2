@@ -65,6 +65,12 @@ impl ProviderAdapter for Adapter {
         &self.kind
     }
 
+    fn version_tracker(
+        &self,
+    ) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
+        self.tracker.lock().unwrap().clone()
+    }
+
     fn observe_limits(&self, _: &HeaderMap) -> Option<LimitObservation> {
         self.observed.lock().unwrap().take()
     }
