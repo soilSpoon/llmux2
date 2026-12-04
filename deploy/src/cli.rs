@@ -456,7 +456,7 @@ fn execute(action: Action) -> Result<()> {
     match action {
         Action::Guard => deployment.guard()?,
         // Handled above, before the deploy lock.
-        Action::Alert { .. } | Action::Reload { .. } => {},
+        Action::Alert { .. } | Action::Reload { .. } => {}
         Action::Status => println!("{}", serde_json::to_string_pretty(&deployment.status()?)?),
         Action::Deploy {
             binary,
