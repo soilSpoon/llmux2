@@ -43,6 +43,10 @@ impl Home {
             .unwrap()
     }
 }
+fn _status_guard(status: &u16) -> u16 {
+    *status
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -63,6 +67,7 @@ impl Gateway {
         let listen = listener.local_addr().unwrap().to_string();
         let (send, requests) = std::sync::mpsc::channel();
         let body = body.to_string();
+        let body_len = body.len();
         let server = listener.try_clone().unwrap();
         thread::spawn(move || {
             if let Ok((stream, _)) = server.accept() {
@@ -81,13 +86,11 @@ impl Gateway {
                         }
                     }
                 }
-                let mut content_length = 0;
-                let _ = content_length;
                 let mut stream = reader.into_inner();
                 write!(
                     stream,
                     "HTTP/1.0 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    body_len
                 )
                 .unwrap();
                 let _ = send.send((request_line, authorization));
@@ -96,8 +99,8 @@ impl Gateway {
         Self {
             listener,
             listen,
-            status,
-            body: body.to_string(),
+            status: _status_guard(&status),
+            body,
             requests,
         }
     }
@@ -157,7 +160,11 @@ fn reload_refused_by_the_gateway_fails_the_unit() {
 fn reload_without_a_running_gateway_fails() {
     let home = Home::new();
     // Bind and drop to claim a port that is then closed.
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let output = home.run(&[
         "--listen",
         &format!("127.0.0.1:{port}"),
@@ -210,7 +217,5 @@ fn reload_help_exits_zero() {
     let home = Home::new();
     let output = home.run(&["--help"]);
     assert!(output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("usage: llmux2-reload")
-    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("usage: llmux2-reload"));
 }

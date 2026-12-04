@@ -24,7 +24,10 @@ fn exec_start_binary(name: &str) -> String {
         .find(|line| line.starts_with("ExecStart="))
         .unwrap_or_else(|| panic!("{name} has no ExecStart="));
     let words: Vec<&str> = line["ExecStart=".len()..].split_whitespace().collect();
-    assert!(words.len() >= 2, "{name} ExecStart passes no arguments: {line}");
+    assert!(
+        words.len() >= 2,
+        "{name} ExecStart passes no arguments: {line}"
+    );
     words[0].to_string()
 }
 
@@ -57,10 +60,7 @@ fn timer_value(timer: &str, key: &str) -> String {
         .lines()
         .find(|line| line.starts_with(key))
         .unwrap_or_else(|| panic!("{timer} has no {key} in [Timer]"));
-    line[key.len()..]
-        .trim_start_matches('=')
-        .trim()
-        .to_string()
+    line[key.len()..].trim_start_matches('=').trim().to_string()
 }
 
 #[test]
