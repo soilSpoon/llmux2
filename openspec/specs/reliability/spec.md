@@ -180,6 +180,50 @@ THEN each cooled deployment reports `cooldown_scope: "credential"`,
 distinguishing the shared reset from a per-deployment backoff, and a parked
 deployment reports `not_provisioned: true`.
 
+### Requirement: Runtime leg state file
+
+The gateway SHALL read one runtime leg state file (`llmux-leg-state.toml`
+next to the active config, or `server.leg_state_path` when set) at startup
+and again on every `/admin/reload`. A `[[leg]]` row with `state = "parked"`
+SHALL park that deployment until its `parked_until`, or until its recovery
+signal when `parked_until` is omitted; a park in this file is the same park
+the budget guard sets, so routing, `deployment_available` and the retry
+hint SHALL agree on it. The state file is the source of truth for runtime
+parks; a deployment's config `expires_at` remains a compatible input that
+closes the leg on its own. Unknown keys in the file SHALL be rejected, and
+a malformed file SHALL refuse the reload instead of loading as "no park".
+The file SHALL never enable a deployment the config disables: a recovery
+row for a config-disabled credential or an expired deployment leaves it
+closed. `state = "candidate"` rows SHALL NOT park or adopt anything; they
+record a free-correction candidate (`reason = "correction_to_free"`) or a
+new free variant outside the allowed substitution range (`reason =
+"out_of_substitution_range"`) so a later, reviewed step can act on them.
+`[[ledger]]` rows SHALL carry the free-limit ledger shape (`id`, `cap`,
+`unit`, `reset`, `free_until`, `used`) that the free-limit ledger reads.
+
+#### Scenario: A parked leg is skipped after reload
+
+WHEN the state file marks a deployment `parked` and `/admin/reload` runs
+THEN requests for its model are routed to another deployment and
+`budget_parked_until` reports the park, with no redeploy.
+
+#### Scenario: A recovery row revives the leg
+
+WHEN the parked row is removed and `/admin/reload` runs
+THEN the deployment is selected again.
+
+#### Scenario: A typo cannot un-park a leg
+
+WHEN the file contains an unknown key
+THEN the reload is rejected with `invalid_leg_state` and routing keeps the
+previously loaded state.
+
+#### Scenario: Config-disabled legs stay disabled
+
+WHEN the config disables a credential or expires a deployment and the state
+file has no park for it
+THEN the deployment is not selected after reload.
+
 ### Requirement: Rate-limit avoidance
 
 The gateway SHALL reduce 429s proactively: secure additional paths, pace

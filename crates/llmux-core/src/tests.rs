@@ -318,6 +318,7 @@ async fn fixture_full(
             end_user_from_body: false,
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
+            leg_state_path: None,
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -1652,6 +1653,7 @@ async fn fixture_shared_group(
             end_user_from_body: false,
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
+            leg_state_path: None,
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
