@@ -251,11 +251,13 @@ fn scan_free_candidates(
                 .map_err(|e| e.to_string())
                 .and_then(|text| {
                     llmux_types::LegStateFile::parse(&text)
-                        .map(|_| text)
+                        .map(|(file, _)| (text, file))
                         .map_err(|e| e.to_string())
                 }) {
-                Ok(text) => {
-                    leg_state = llmux_types::LegStateFile::parse(&text).ok();
+                Ok((text, file)) => {
+                    // Unknown-key warnings are printed where the text is
+                    // parsed for the scan (`ScanPlan::run`), once per key.
+                    leg_state = Some(file);
                     plan.with_leg_state(&text)
                 }
                 Err(err) => {

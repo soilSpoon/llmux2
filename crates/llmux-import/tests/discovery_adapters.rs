@@ -974,7 +974,7 @@ fn verdict(row: &discovery::ScanRow) -> String {
 }
 
 fn balance_answers(text: &str) -> Vec<discovery::Balance402Answer> {
-    let file = llmux_types::LegStateFile::parse(text).unwrap();
+    let (file, _warnings) = llmux_types::LegStateFile::parse(text).unwrap();
     discovery::balance_402_answers(&file, std::time::SystemTime::now())
 }
 
@@ -1130,6 +1130,46 @@ async fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() 
         .unwrap();
     assert!(flash.contains("verdict=free"), "{flash}");
     assert!(flash.contains("no-402-evidence"), "{flash}");
+}
+
+/// A balance_402 park row that also carries an unknown key (`parked_untill`,
+/// a typo). The known keys keep their meaning; the typo is only warned about.
+fn leg_state_fixture_with_unknown_key(name: &str) -> String {
+    leg_state_fixture(name).replace("parked_until", "parked_untill")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_warns_once_per_unknown_leg_state_key_and_keeps_the_402_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(
+        &leg_state,
+        leg_state_fixture_with_unknown_key("cantrust-balance-402"),
+    )
+    .unwrap();
+    let out = scan_cli("cantrust", &[("--leg-state", leg_state)]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.contains(
+            "warning: leg state file: [[leg]] row \"tencent/hy3\" has unknown key parked_untill (ignored)"
+        ),
+        "{stderr}"
+    );
+    // The row is still the park it says it is: a park with no known end is
+    // 402 evidence for its id.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=billed"), "{hy3}");
+    assert!(hy3.contains("park=balance_402"), "{hy3}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1200,10 +1200,20 @@ impl ScanPlan {
                 url,
                 leg_state,
             } => {
-                let answers = leg_state
-                    .as_deref()
-                    .and_then(|text| llmux_types::LegStateFile::parse(text).ok())
-                    .map(|file| balance_402_answers(&file, SystemTime::now()));
+                // The reader returns the file and its unknown-key warnings;
+                // the answers come from the file alone, and each warning is
+                // one line, as the server reports one per key at startup.
+                let answers = leg_state.as_deref().and_then(|text| {
+                    match llmux_types::LegStateFile::parse(text) {
+                        Ok((file, warnings)) => {
+                            for warning in &warnings {
+                                eprintln!("warning: {warning}");
+                            }
+                            Some(balance_402_answers(&file, SystemTime::now()))
+                        }
+                        Err(_) => None,
+                    }
+                });
                 scan_catalog(
                     client,
                     provider,
