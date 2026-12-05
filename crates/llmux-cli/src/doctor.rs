@@ -13,6 +13,13 @@
 //!   disabled credential, expired) — supply that is connected but hidden.
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
+//! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
+//!   the class its provider's metadata states for the model. Registered
+//!   free, it is advertised as free supply and can only answer a billing
+//!   error; registered billed, free-only routing never chooses it.
+//! - `ADVERTISED_NO_FREE_LEG`: a model name a free-only key's list
+//!   advertises that has no free leg for it. A name the key may serve on a
+//!   billed leg through `billed_allow` has supply and is not named.
 //!
 //! The exit code is 2 when any row is not `SERVING_200`, so a cron job can
 //! fail loudly; 0 when everything served, 1 for usage or input errors.
@@ -98,6 +105,10 @@ pub enum Status {
     /// configuration does not have.
     #[serde(rename = "ADVERTISED_NO_FREE_LEG")]
     AdvertisedNoFreeLeg,
+    /// A leg's `billing` contradicts the class its provider's metadata
+    /// states for the model: supply advertised or hidden on a wrong word.
+    #[serde(rename = "BILLING_DISAGREES_WITH_PROVIDER")]
+    BillingDisagreesWithProvider,
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +244,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 .push(dep);
         }
     }
+    let disagreements = inventory.billing_disagreements();
     let rows: Vec<Row> = groups
         .into_iter()
         .map(
@@ -272,7 +284,15 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                         })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);
-                let status = if count_200_24h > 0 {
+                // A wrong billing word is a config fault whatever the traffic
+                // was: the traffic statuses would call it healthy, idle or
+                // erroneous and hide the cause.
+                let billing_disagrees = disagreements
+                    .iter()
+                    .any(|row| ids.iter().any(|id| id == row.deployment.as_ref()));
+                let status = if billing_disagrees {
+                    Status::BillingDisagreesWithProvider
+                } else if count_200_24h > 0 {
                     Status::Serving200
                 } else if free_marked && !free_only_eligible {
                     // Free supply that free-only traffic cannot reach is hidden
@@ -299,51 +319,37 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
             },
         )
         .collect();
-    // A name is advertised to a free-only key when a free-only policy's
-    // lists admit it and it has a free leg the key could use. A name whose
-    // legs are all billed is advertised only by an explicit `models` entry
-    // naming it: that entry promises free supply the configuration does not
-    // have, so the doctor gives the name a row of its own.
-    let mut advertised: Vec<Row> = Vec::new();
-    for model in &inventory.models {
-        let structurally_free = model.deployments.iter().any(|dep| {
-            !dep.fallback
-                && dep.billing == Billing::Free
-                && inventory
-                    .credentials
-                    .get(dep.credential.as_deref().unwrap_or_default())
-                    .is_none_or(|credential| !credential.disabled)
-        });
-        if structurally_free {
-            continue;
-        }
-        let offered = inventory.free_only_policies.iter().any(|policy| {
-            policy.allows(&model.name)
-                && !policy.models.is_empty()
-                && policy
-                    .models
-                    .iter()
-                    .any(|pattern| pattern.as_str() == model.name.as_ref())
-        });
-        if offered {
-            advertised.push(Row {
-                provider: "-".to_owned(),
-                credential_scope: "-".to_owned(),
-                billing_mode: "-",
-                model: model.name.to_string(),
-                deployments: model
-                    .deployments
-                    .iter()
-                    .map(|dep| dep.id.to_string())
-                    .collect(),
-                count_200_24h: 0,
-                error_count_24h: 0,
-                free_only_eligible: false,
-                last_error_class: None,
-                status: Status::AdvertisedNoFreeLeg,
-            });
-        }
-    }
+    // A name a free-only key's list advertises with no free leg for it
+    // promises supply the configuration does not have, so the doctor gives
+    // the name a row of its own. The inventory computes the set the same
+    // way the server's catalog offers names.
+    let advertised: Vec<Row> = inventory
+        .advertised_without_free_leg_at(
+            UNIX_EPOCH
+                + std::time::Duration::from_nanos(
+                    now.unix_timestamp_nanos()
+                        .try_into()
+                        .expect("the report's time is after 1970 and before 2262"),
+                ),
+        )
+        .into_iter()
+        .map(|model| Row {
+            provider: "-".to_owned(),
+            credential_scope: "-".to_owned(),
+            billing_mode: "-",
+            model: model.name.to_string(),
+            deployments: model
+                .deployments
+                .iter()
+                .map(|dep| dep.to_string())
+                .collect(),
+            count_200_24h: 0,
+            error_count_24h: 0,
+            free_only_eligible: false,
+            last_error_class: None,
+            status: Status::AdvertisedNoFreeLeg,
+        })
+        .collect();
     let unhealthy = rows
         .iter()
         .chain(advertised.iter())

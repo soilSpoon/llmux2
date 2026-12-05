@@ -11,8 +11,9 @@ pub use model_identity::{
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
-    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, FixedUnit, NousState,
-    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
+    CatalogVerdict, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
+    DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -268,12 +269,131 @@ pub struct ConfigInventory {
     pub free_only_policies: Vec<FreeOnlyListPolicy>,
 }
 
+/// A leg whose `billing` contradicts the class its provider's own metadata
+/// states for its model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BillingDisagreement {
+    pub deployment: Arc<str>,
+    /// The provider key of the metadata table (`apinex`, `kenari`, ...).
+    pub provider: &'static str,
+    pub upstream_model: Arc<str>,
+    /// What the provider's metadata says the model is.
+    pub verdict: CatalogVerdict,
+    /// What the config registers the leg as.
+    pub billing: Billing,
+}
+
+/// A model name a free-only key's list advertises that has no leg the key
+/// could use without the list naming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvertisedWithoutFreeLeg {
+    pub name: Arc<str>,
+    pub deployments: Vec<Arc<str>>,
+}
+
+impl ConfigInventory {
+    /// Every leg whose `billing` contradicts the class
+    /// [`llmux_types::known_tiers`] settles for its provider and upstream
+    /// id: free capacity that is not free, which free-only routing chooses
+    /// and skips, or free capacity registered billed, which it never
+    /// chooses. A model no row settles is never named: an unknown class is
+    /// not a contradiction.
+    pub fn billing_disagreements(&self) -> Vec<BillingDisagreement> {
+        self.models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .filter_map(|dep| {
+                let verdict = llmux_types::known_tiers::billing_disagreement(
+                    &dep.base_url,
+                    &dep.upstream_model,
+                    dep.billing,
+                )?;
+                Some(BillingDisagreement {
+                    deployment: Arc::clone(&dep.id),
+                    provider: llmux_types::known_tiers::provider_for_base_url(&dep.base_url)
+                        .unwrap_or("-"),
+                    upstream_model: Arc::clone(&dep.upstream_model),
+                    verdict,
+                    billing: dep.billing,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a leg is free supply a free-only request could use, as far
+    /// as the config can tell: marked free, not fallback, not a catch-all,
+    /// on a credential the config does not disable, not expired, and
+    /// stating an allowance (free-only traffic skips a free leg whose
+    /// allowance is unknown). A runtime park or cooldown is not visible
+    /// here; the server's catalog applies it.
+    fn is_free_leg(&self, dep: &DeploymentInventory, now: SystemTime) -> bool {
+        dep.billing == Billing::Free
+            && !dep.fallback
+            && dep.upstream_model.as_ref() != "*"
+            && self
+                .credentials
+                .get(dep.credential.as_deref().unwrap_or_default())
+                .is_none_or(|credential| !credential.disabled)
+            && dep.effective_expiry().is_none_or(|end| now < end)
+            && self.free_leg_states_an_allowance(dep)
+    }
+
+    /// Every model name a free-only key's list advertises that has no free
+    /// leg for it. It follows the server's `/v1/models`: an empty `models`
+    /// list offers only the names that have a free leg, so it advertises
+    /// nothing without one; a `models` entry (exact or glob) offers the
+    /// name whether or not a free leg exists; a name in `billed_allow` is
+    /// supply the key may use on purpose and is not advertised without it.
+    pub fn advertised_without_free_leg(&self) -> Vec<AdvertisedWithoutFreeLeg> {
+        self.advertised_without_free_leg_at(SystemTime::now())
+    }
+
+    /// [`Self::advertised_without_free_leg`] at `now`, for a report that
+    /// names its reference time.
+    pub fn advertised_without_free_leg_at(&self, now: SystemTime) -> Vec<AdvertisedWithoutFreeLeg> {
+        self.models
+            .iter()
+            .filter(|model| {
+                let has_free_leg = model
+                    .deployments
+                    .iter()
+                    .any(|dep| self.is_free_leg(dep, now));
+                let has_billed_leg = model
+                    .deployments
+                    .iter()
+                    .any(|dep| dep.billing == Billing::Billed);
+                !has_free_leg
+                    && self.free_only_policies.iter().any(|policy| {
+                        policy.allows(&model.name)
+                            && !policy.models.is_empty()
+                            && !(has_billed_leg
+                                && policy
+                                    .billed_allow
+                                    .iter()
+                                    .any(|id| id.as_str() == &*model.name))
+                    })
+            })
+            .map(|model| AdvertisedWithoutFreeLeg {
+                name: Arc::clone(&model.name),
+                deployments: model
+                    .deployments
+                    .iter()
+                    .map(|dep| Arc::clone(&dep.id))
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
 /// The part of a free-only key's policy that decides which model names
 /// its catalog offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FreeOnlyListPolicy {
     pub models: Vec<String>,
     pub blocked: Vec<String>,
+    /// Exact names the key may serve on a billed leg (`billed_allow`): the
+    /// one way a free-only key uses a billed leg on purpose.
+    pub billed_allow: Vec<String>,
 }
 
 impl KeyPolicy {
@@ -1142,6 +1262,7 @@ impl RawConfig {
                 .map(|policy| FreeOnlyListPolicy {
                     models: policy.models.clone().unwrap_or_default(),
                     blocked: policy.blocked.clone().unwrap_or_default(),
+                    billed_allow: policy.billed_allow.clone().unwrap_or_default(),
                 })
                 .collect(),
         })
@@ -5035,5 +5156,150 @@ billing = "billed"
             4,
             "listing changes nothing: every model is still loaded"
         );
+    }
+
+    /// The production shape of WO-SUPPLY-REPAIR L: a leg whose `billing`
+    /// says free while the provider's own metadata says the model needs a
+    /// subscription. It was the only free leg of its model, so the name was
+    /// advertised and every free-only request skipped it (534 requests).
+    #[test]
+    fn a_leg_whose_billing_contradicts_the_provider_metadata_is_named() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "gemini-3.1-pro-preview"
+[[models.deployments]]
+id = "apinex-free-gemini"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/gemini-3.1-pro"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "agrees-billed"
+[[models.deployments]]
+id = "apinex-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/hy4"
+billing = "billed"
+
+[[models]]
+name = "unknown-signal"
+[[models.deployments]]
+id = "elsewhere"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "free/anything"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        let names: Vec<_> = disagreements
+            .iter()
+            .map(|row| (row.deployment.as_ref(), row.verdict, row.billing))
+            .collect();
+        assert_eq!(
+            names,
+            [(
+                "apinex-free-gemini",
+                CatalogVerdict::SubscriptionOnly,
+                Billing::Free
+            )],
+            "a leg the table does not know, and a leg that agrees with it, are not named"
+        );
+        let row = &disagreements[0];
+        assert_eq!(row.provider, "apinex");
+        assert_eq!(row.upstream_model.as_ref(), "free/gemini-3.1-pro");
+    }
+
+    /// The same rule for a model the provider metadata calls paid: a leg
+    /// registered free would be advertised as free supply and can only
+    /// answer a billing error.
+    #[test]
+    fn a_paid_model_registered_free_is_named() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "hy4-flash"
+[[models.deployments]]
+id = "kenari-hy4-flash-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        assert_eq!(disagreements.len(), 1, "{disagreements:?}");
+        assert_eq!(
+            disagreements[0].deployment.as_ref(),
+            "kenari-hy4-flash-free"
+        );
+        assert_eq!(disagreements[0].verdict, CatalogVerdict::Billed);
+        assert_eq!(disagreements[0].billing, Billing::Free);
+    }
+
+    /// A free leg that states no allowance is skipped by free-only traffic,
+    /// as the server's catalog and the doctor count it. A name whose only
+    /// free leg is such a leg is advertised by its list with no supply.
+    #[test]
+    fn a_free_leg_without_a_stated_allowance_is_not_a_free_leg() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["no-allowance"]
+free_only = true
+
+[[models]]
+name = "no-allowance"
+[[models.deployments]]
+id = "no-allowance-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "no-allowance-upstream"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["no-allowance"]);
+    }
+
+    /// A leg the provider table knows no class for is never a disagreement:
+    /// an unknown signal is not a contradiction.
+    #[test]
+    fn an_unknown_provider_signal_is_not_a_disagreement() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "gemma"
+[[models.deployments]]
+id = "google-gemma"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+upstream_model = "gemma-4-26b-a4b-it"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        assert!(inventory.billing_disagreements().is_empty());
     }
 }
