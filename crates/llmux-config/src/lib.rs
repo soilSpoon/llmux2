@@ -325,7 +325,6 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 pub struct CredentialInventory {
-pub struct CredentialInventory {
     pub provider: ProviderKind,
     pub quota: QuotaSpec,
     pub disabled: bool,
