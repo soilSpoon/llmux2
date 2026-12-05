@@ -765,7 +765,14 @@ fn documented_provider_error_code(dep: &Deployment, error: &UpstreamError) -> Op
     let read_code = |value: &serde_json::Value| -> Option<String> {
         let error = value.get("error")?;
         let raw = match table {
-            DocumentedErrorTable::DashScope | DocumentedErrorTable::Numes => error.get("code"),
+            // DashScope and Numes document `code`; a body that carries the
+            // documented value in `type` instead (OpenAI-compatible shape)
+            // is read too, so a request-level code is never mistaken for an
+            // undocumented refusal.
+            DocumentedErrorTable::DashScope | DocumentedErrorTable::Numes => error
+                .get("code")
+                .filter(|code| code.is_string())
+                .or_else(|| error.get("type")),
             DocumentedErrorTable::Groq
             | DocumentedErrorTable::Dahl
             | DocumentedErrorTable::DeepSeek => error
