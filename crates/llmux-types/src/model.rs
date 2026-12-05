@@ -465,6 +465,23 @@ mod tests {
         assert_eq!(spec.park_at(1), 1, "90 percent of one cent rounds up");
         assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
         assert_eq!(QuotaSpec::default().park_at(1), 1);
+        // The floor holds for every percentage, including one that scales
+        // the cap to nothing: a positive cap always keeps room for the
+        // last unit.
+        let none = QuotaSpec {
+            park_at_percent: 0,
+            ..QuotaSpec::default()
+        };
+        assert_eq!(
+            none.park_at(100),
+            1,
+            "zero percent of a positive cap is one unit, not none"
+        );
+        assert_eq!(
+            none.park_at(0),
+            0,
+            "a zero cap parks at zero at zero percent"
+        );
     }
 
     /// A free leg is advertised to free-only traffic only when its
