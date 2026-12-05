@@ -110,6 +110,18 @@ pub struct FreeQuotaLedger {
     /// When the offer stops being free; omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub free_until: Option<SystemTime>,
+    /// What the account must have for the offer to apply (for example
+    /// "Apinex: $7 or more in lifetime top-ups"). An account-level fact:
+    /// it is recorded on the account's ledger row, never on a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_requirement: Option<String>,
+    /// Whether the account meets `account_requirement`. `None` means not
+    /// confirmed: the cap is then not enforced (fail closed, like an
+    /// unpublished cap) and the account's legs are not advertised free
+    /// until it is. `Some(true)` enforces the cap; `Some(false)` leaves
+    /// the offer closed for this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_eligible: Option<bool>,
 }
 
 /// Routing state of one leg.
@@ -394,6 +406,26 @@ impl LegStateFile {
         Self::extend_park_all(path, vec![row])
     }
 
+    /// Drop the rows named in `ids` from the file at `path`: a dropped row
+    /// is a recovery (the leg is active again, with no park and no free
+    /// window). One lock, one read, one write; nothing is written when no
+    /// named row is there. A file that does not parse is an error, never
+    /// overwritten.
+    pub fn drop_legs(path: &std::path::Path, ids: &[String]) -> std::io::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let before = file.leg.len();
+        file.leg.retain(|row| !ids.iter().any(|id| id == &row.id));
+        let dropped = before - file.leg.len();
+        if dropped > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(dropped)
+    }
+
     /// [`extend_park`](Self::extend_park) for several rows at once: one
     /// lock, one read, one write. The rows are merged in the order given.
     pub fn extend_park_all(path: &std::path::Path, rows: Vec<LegRow>) -> std::io::Result<()> {
@@ -590,6 +622,12 @@ pub struct FreeCap {
     pub free_until: Option<SystemTime>,
     /// Where the cap comes from (provider document, measured response).
     pub source: &'static str,
+    /// What the account must have for the offer to apply at all (a top-up
+    /// total, a plan). An account-level fact, never a model fact: the
+    /// ledger records whether the account meets it, and until it is
+    /// confirmed the cap is not enforced and the account's legs are not
+    /// advertised free. `None` when the offer needs nothing.
+    pub account_requirement: Option<&'static str>,
 }
 
 /// Share of a cap at which a leg parks with `quota_90`.
@@ -609,6 +647,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "100milionseek docs: Free 100,000,000 tokens per account per day, 00:00 UTC",
+        account_requirement: None,
     },
     // New accounts: 50 requests/day, 00:00 UTC. After Rp10,000 of top-ups:
     // 1,000 requests/day and 10 rpm, same reset. One row per account grade.
@@ -619,6 +658,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Kenari pricing: free tier 50 requests/day for new accounts, 00:00 UTC",
+        account_requirement: None,
     },
     FreeCap {
         scope: "kenari-topped-up",
@@ -627,6 +667,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Kenari pricing: after Rp10,000 top-ups 1,000 requests/day at 10 rpm, 00:00 UTC",
+        account_requirement: None,
     },
     // "$0.01 per request" is a price, not a cap: 10,000 free requests a day
     // at that price, answered with 429 `daily_limit_reached` past it.
@@ -637,6 +678,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "CanTrust /api/models: tier=free models cost $0.01 per request; past the daily limit 429 daily_limit_reached",
+        account_requirement: None,
     },
     // "25M free tokens daily — after $7 or more in top-ups" (banner). The
     // work order records 10M+10M for the free plan; the two add up, so the
@@ -648,6 +690,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Apinex banner: free tokens daily for accounts with $7 or more in top-ups; work order 2026-12-04 lists the free plan as 10M+10M",
+        account_requirement: Some("Apinex: free daily tokens open only for accounts with $7 or more in lifetime top-ups; our account top-up total is unconfirmed (user checking)"),
     },
     // Google Free Tier RPM/RPD are not published per model; the ledger
     // fails closed: no cap is enforced until an operator supplies one.
@@ -658,6 +701,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Google AI Studio Free Tier docs do not publish per-model RPM/RPD: no cap enforced (fail-closed, operator sets one)",
+        account_requirement: None,
     },
 ];
 
@@ -948,6 +992,8 @@ mod tests {
                     unit: LedgerUnit::Tokens,
                     reset: LedgerReset::DailyUtc,
                     free_until: Some(free_until),
+                    account_requirement: None,
+                    account_eligible: None,
                 },
                 used: 12_000,
                 window_start: None,
@@ -1073,6 +1119,8 @@ observed_at = 2026-12-04T00:00:00Z
                 unit: LedgerUnit::Tokens,
                 reset: LedgerReset::DailyUtc,
                 free_until: Some(observed),
+                account_requirement: None,
+                account_eligible: None,
             },
             used: 0,
             window_start: Some(1),
@@ -1450,6 +1498,8 @@ observed_at = 2026-12-04T00:00:00Z
                     unit: LedgerUnit::Requests,
                     reset: LedgerReset::WeeklyUtc { weekday: 1 },
                     free_until: None,
+                    account_requirement: None,
+                    account_eligible: None,
                 },
                 used: 0,
                 window_start: None,
@@ -1643,6 +1693,8 @@ observed_at = 2026-12-04T00:00:00Z
                 unit: LedgerUnit::Tokens,
                 reset: LedgerReset::DailyUtc,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
             },
             used: 950,
             window_start: None,
@@ -1724,5 +1776,41 @@ observed_at = 2026-12-04T00:00:00Z
                 subscription_only: true
             }
         ));
+    }
+
+    /// A dropped row is a recovery: the leg is active again. Rows not named
+    /// stay, nothing is written when nothing matches, and a malformed file
+    /// is never overwritten.
+    #[test]
+    fn dropping_a_leg_row_recovers_the_leg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_342_400);
+        LegStateFile::extend_park_all(
+            &path,
+            vec![
+                LegRow::parked("numes-a", ParkReason::Gone, None, now),
+                LegRow::parked("numes-b", ParkReason::Gone, None, now),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            LegStateFile::drop_legs(&path, &["numes-a".into()]).unwrap(),
+            1
+        );
+        let (file, _) = LegStateFile::read_strict(&path).unwrap();
+        assert_eq!(file.leg.len(), 1);
+        assert_eq!(file.leg[0].id, "numes-b");
+        // Nothing to drop: no row, no error, and the file is unchanged.
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            LegStateFile::drop_legs(&path, &["numes-a".into()]).unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A malformed file is an error and stays as it is.
+        std::fs::write(&path, "not = [toml").unwrap();
+        assert!(LegStateFile::drop_legs(&path, &["numes-b".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = [toml");
     }
 }

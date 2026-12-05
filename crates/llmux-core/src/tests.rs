@@ -4,8 +4,9 @@ use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
 use llmux_types::ErrorKind;
 use llmux_types::{
-    AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities, ContextOverflow,
-    InboundFormat, LimitObservation, ProviderKind, RequestId, SseEvent,
+    AuthError, AuthMaterial, Billing, BuildError, CanonicalModel, Capabilities,
+    ClientVersionTracker, ContextOverflow, InboundFormat, LimitObservation, ProviderKind,
+    RequestId, SseEvent,
 };
 use std::{collections::VecDeque, sync::Mutex};
 
@@ -16,6 +17,9 @@ struct Credential {
     stale: AtomicBool,
     /// `current()` fails even after a successful refresh (a dead credential).
     dead: AtomicBool,
+    /// Set by a test that wants the token to read like a key: the refresh
+    /// count is appended to it instead of being the whole token.
+    label: std::sync::OnceLock<&'static str>,
 }
 
 #[async_trait]
@@ -27,7 +31,12 @@ impl CredentialSource for Credential {
             return Err(AuthError::Unavailable);
         }
         Ok(AuthMaterial::Bearer(
-            self.refreshes.load(Ordering::Relaxed).to_string().into(),
+            format!(
+                "{}{}",
+                self.label.get().unwrap_or(&""),
+                self.refreshes.load(Ordering::Relaxed)
+            )
+            .into(),
         ))
     }
 
@@ -56,12 +65,23 @@ struct Adapter {
     park_on_repair: Mutex<Option<Arc<AtomicU64>>>,
     wire_calls: Arc<AtomicUsize>,
     wire_model: Mutex<Option<Arc<str>>>,
+    tracker: Mutex<Option<Arc<dyn llmux_types::ClientVersionTracker>>>,
+    /// When set, a non-2xx answer becomes a 400 whose body echoes the bearer
+    /// token the last build used, as an upstream that rejects a key does.
+    echo_auth_error: AtomicBool,
+    /// A test seam run when the upstream's answer is parsed, i.e. after the
+    /// request was sent and before its leg is summarised.
+    on_parse: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait]
 impl ProviderAdapter for Adapter {
     fn kind(&self) -> &ProviderKind {
         &self.kind
+    }
+
+    fn version_tracker(&self) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
+        self.tracker.lock().unwrap().clone()
     }
 
     fn observe_limits(&self, _: &HeaderMap) -> Option<LimitObservation> {
@@ -105,11 +125,22 @@ impl ProviderAdapter for Adapter {
             AuthMaterial::None => "anon".into(),
             _ => panic!("expected bearer or anonymous auth"),
         };
-        self.calls
-            .lock()
-            .unwrap()
-            .push((dep.id.clone(), token.clone()));
-        Ok(Request::post(dep.base_url.clone()).body(Bytes::new())?)
+        // Static deployment headers travel with the request as the real
+        // adapters send them (`OpenAiCompat::build_request` extends the
+        // request with `dep.headers`).
+        let mut request = Request::post(dep.base_url.clone()).body(Bytes::new())?;
+        request.headers_mut().extend(dep.headers.clone());
+        self.calls.lock().unwrap().push((
+            dep.id.clone(),
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map_or(token, |sent| {
+                    sent.trim_start_matches("Bearer ").to_owned().into()
+                }),
+        ));
+        Ok(request)
     }
 
     async fn parse_response(
@@ -118,8 +149,26 @@ impl ProviderAdapter for Adapter {
         _: &Deployment,
         _: Response<Incoming>,
     ) -> Result<GatewayResponse, UpstreamError> {
+        if let Some(hook) = self.on_parse.lock().unwrap().take() {
+            hook();
+        }
         if let Some(error) = self.errors.lock().unwrap().pop_front() {
             return Err(error);
+        }
+        if self.echo_auth_error.load(Ordering::Relaxed) {
+            let token = self
+                .calls
+                .lock()
+                .unwrap()
+                .last()
+                .map(|(_, token)| token.to_string())
+                .unwrap_or_default();
+            return Err(UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                body: Bytes::from(format!(
+                    r#"{{"error":{{"message":"Incorrect API key: {token}"}}}}"#
+                )),
+            });
         }
         if req.stream {
             let mut events: Vec<_> = self
@@ -227,6 +276,37 @@ async fn fixture_full(
     expiry: [Option<SystemTime>; 3],
     boost: [Option<(i32, SystemTime)>; 3],
 ) -> Fixture {
+    fixture_full_billing(
+        errors,
+        refresh_fails,
+        max_context,
+        models,
+        shared_quota,
+        second_quota,
+        split_routes,
+        request_log,
+        expiry,
+        boost,
+        [Billing::Billed; 3],
+    )
+    .await
+}
+
+/// `billing[i]` sets dep i's billing; the rest is `fixture_full`.
+#[allow(clippy::too_many_arguments)]
+async fn fixture_full_billing(
+    errors: Vec<UpstreamError>,
+    refresh_fails: bool,
+    max_context: [Option<u32>; 3],
+    models: &[(&str, &[u32])],
+    shared_quota: llmux_types::QuotaSpec,
+    second_quota: llmux_types::QuotaSpec,
+    split_routes: bool,
+    request_log: Option<std::path::PathBuf>,
+    expiry: [Option<SystemTime>; 3],
+    boost: [Option<(i32, SystemTime)>; 3],
+    billing: [Billing; 3],
+) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
     let wire_calls = Arc::new(AtomicUsize::new(0));
@@ -253,12 +333,16 @@ async fn fixture_full(
         park_on_repair: Mutex::new(None),
         wire_calls,
         wire_model: Mutex::new(None),
+        tracker: Mutex::new(None),
+        echo_auth_error: AtomicBool::new(false),
+        on_parse: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
         fail: refresh_fails,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        label: std::sync::OnceLock::new(),
     });
     let deployments = (0..3)
         .map(|i| Deployment {
@@ -295,7 +379,7 @@ async fn fixture_full(
             priority_boost_until: boost[i as usize].map(|(_, until)| until),
             free_until: None,
             free_until_source: None,
-            billing: Billing::Billed,
+            billing: billing[i as usize],
         })
         .collect();
     let cfg = RuntimeConfig {
@@ -322,6 +406,7 @@ async fn fixture_full(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
@@ -364,6 +449,7 @@ async fn fixture_full(
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
         budget_guards: Box::new([]),
+        free_allowance_unknown: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -379,6 +465,7 @@ async fn fixture_full(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }),
         ),
     ]);
@@ -1180,6 +1267,57 @@ async fn exhausted_transient_errors_return_last_error() {
     ));
 }
 
+/// AI Horde shape (WO-SUPPLY-REPAIR, 2026-12-04 reading): anonymous, prio 0,
+/// so every request first collects a run of 503s. A 503 is a transient
+/// server answer: it parks nothing and the same request moves on to the
+/// next leg instead of retrying the refusing one. The fixture's errors are
+/// served in call order, so two 503s refuse the first two legs and the
+/// request finishes on the third; no leg is tried twice. The refusing legs
+/// stay eligible for the next request (no park), so recovery is automatic.
+#[tokio::test]
+async fn a_503_from_the_first_leg_lets_the_same_request_finish_on_the_next_leg() {
+    let (executor, adapter, _, _server) = fixture(
+        vec![
+            UpstreamError::Server {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: Bytes::new(),
+            },
+            UpstreamError::Server {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: Bytes::new(),
+            },
+        ],
+        false,
+    )
+    .await;
+    let result = executor.execute(request()).await;
+    assert!(result.is_ok(), "{:?}", result.as_ref().err());
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(
+        calls,
+        ["dep0", "dep1", "dep2"],
+        "each 503 moves the same request to the next leg; none is retried"
+    );
+    // Nothing is parked: the refusing leg is selected again next time.
+    let calls = adapter.calls.lock().unwrap().len();
+    executor.execute(request()).await.unwrap();
+    let after: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(calls)
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(after, ["dep0"], "a 503 leaves the refusing leg eligible");
+}
+
 #[tokio::test]
 async fn exhaustion_after_transient_then_quota_returns_limits() {
     let (executor, _, _, _server) = fixture(
@@ -1730,12 +1868,16 @@ async fn fixture_shared_group(
         park_on_repair: Mutex::new(None),
         wire_calls,
         wire_model: Mutex::new(None),
+        tracker: Mutex::new(None),
+        echo_auth_error: AtomicBool::new(false),
+        on_parse: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
         fail: false,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        label: std::sync::OnceLock::new(),
     });
     let deployments = (0..3)
         .map(|i| {
@@ -1793,6 +1935,7 @@ async fn fixture_shared_group(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
@@ -1838,6 +1981,7 @@ async fn fixture_shared_group(
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
         budget_guards: Box::new([]),
+        free_allowance_unknown: Box::new([]),
     };
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -1853,6 +1997,7 @@ async fn fixture_shared_group(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }),
         ),
     ]);
@@ -1902,6 +2047,78 @@ async fn shared_quota_binds_legs_on_one_scope_to_one_window() {
         .map(|(dep, _)| dep.to_string())
         .collect();
     assert_eq!(calls, ["dep0", "dep2"]);
+}
+
+/// Apinex shape (WO-SUPPLY-REPAIR, Revenue Analyst reading 2026-12-04): 23
+/// free legs on one key (`apinex-key`) share one `[[shared_quotas]]`
+/// family. gemini-3.1-pro's 402s (108 of 134) parked every other model on
+/// the key. The reading attributed that to the shared family; this test
+/// pins what the config actually does. A 402 is a credential-scope quota
+/// refusal: it parks the leg and every peer on the same credential, and
+/// does not touch a peer that merely shares the family.
+#[tokio::test]
+async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
+    let (executor, adapter, _, _server) = fixture_shared_group(
+        &[("a", &[0]), ("b", &[1]), ("c", &[2])],
+        &[(
+            "apinex-free",
+            llmux_types::QuotaSpec {
+                rpm: Some(1),
+                ..Default::default()
+            },
+        )],
+        // dep0 and dep1 share only the family; dep0's 402 reaches dep1
+        // only if a refusal parks the whole family.
+        [Some("apinex-free"), Some("apinex-free"), None],
+        ["first", "second", "second"],
+        ["gemini-3.1-pro", "gpt-6-luna", "mimo"],
+        std::array::from_fn(|_| Default::default()),
+        None,
+    )
+    .await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::QuotaExhausted { reset_at: None });
+    let first = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await;
+    assert!(
+        matches!(first, Err(GatewayError::AllCandidatesExhausted { .. })),
+        "{:?}",
+        first.err()
+    );
+    // dep1: same family as the exhausted dep0, different credential. The
+    // family window is not spent by a refusal, so the sibling is still
+    // attempted. A family-wide park would change this to 0 calls.
+    let second = executor
+        .execute(GatewayRequest {
+            model: "b".into(),
+            ..request()
+        })
+        .await;
+    assert!(second.is_ok(), "{:?}", second.as_ref().err());
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep0", "dep1"]);
+    // dep2: no family, same credential as dep1 (never refused). It is
+    // served, which shows the second call was not parked by key either.
+    let third = executor
+        .execute(GatewayRequest {
+            model: "c".into(),
+            ..request()
+        })
+        .await;
+    assert!(third.is_ok(), "{:?}", third.as_ref().err());
 }
 
 #[tokio::test]
@@ -2583,6 +2800,100 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
     }
 }
 
+/// The config alone decides whether a free leg states an allowance; the
+/// executor's predicate is this function. A leg bound to a credit pool
+/// spends against the pool's budget, so a pool with a budget is a stated
+/// allowance and a pool without one is not.
+#[test]
+fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
+    let mut leg = route_leg(0, "first", "org", 0);
+    leg.billing = Billing::Free;
+    leg.shared_quota = Some("coding".into());
+    let config = |pools: HashMap<Arc<str>, llmux_config::CreditPool>| RuntimeConfig {
+        model_allowed_keys: Default::default(),
+        credential_disabled: Default::default(),
+        server: llmux_config::ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_keys: Box::new([]),
+            key_policies: Box::new([]),
+            deny: Box::new([]),
+            request_timeout: Duration::from_secs(5),
+            max_request_bytes: 32 * 1024 * 1024,
+            request_body_memory_bytes: 1024 * 1024,
+            request_body_spool_dir: std::path::PathBuf::from("/tmp/llmux-core-test-spool"),
+            request_body_spool_budget_bytes: 512 * 1024 * 1024,
+            shutdown_timeout: Duration::from_secs(60),
+            drain_grace: Duration::from_secs(2),
+            expose_routing_headers: true,
+            dashboard_key: None,
+            request_log: None,
+            end_user_header: None,
+            end_user_salt: None,
+            end_user_from_body: false,
+            remote_images: llmux_config::RemoteImages::Allow,
+            max_image_bytes: None,
+            leg_state_path: None,
+            client_version_state_dir: None,
+            ledger_recheck: Duration::from_secs(6 * 3600),
+        },
+        routing: llmux_config::RoutingConfig {
+            max_attempts: 4,
+            fallback_on: Box::new([ErrorKind::RateLimited, ErrorKind::QuotaExhausted]),
+        },
+        cooldown: llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        api_keys: HashMap::new(),
+        shared_quotas: HashMap::new(),
+        credit_pools: pools,
+        subscription_guards: HashMap::new(),
+        credential_quotas: HashMap::new(),
+        credential_meta: HashMap::new(),
+        oauth: HashMap::new(),
+        nous: HashMap::new(),
+        dahl: HashMap::new(),
+        autoclaw: HashMap::new(),
+        acp_agents: HashMap::new(),
+        catch_all: None,
+        catch_all_exclude: Vec::new(),
+        model_names: HashMap::new(),
+        models: Box::new([]),
+        deployments: Box::new([]),
+        model_upgrade_deployments: HashMap::new(),
+        exact_first_upgrade_requests: Default::default(),
+        budget_guards: Box::new([]),
+        free_allowance_unknown: Box::new([]),
+    };
+    let future = SystemTime::UNIX_EPOCH + Duration::from_secs(4_077_264_000);
+    let pool = |budget: Option<u64>| llmux_config::CreditPool {
+        name: "coding".into(),
+        budget_micros: budget,
+        reserve_micros_per_request: 1000,
+        reset_at: Some(future),
+        valid_until: Some(future),
+    };
+    assert!(
+        free_allowance_stated_for(
+            &config(HashMap::from([("coding".into(), pool(Some(1_000)))])),
+            &leg,
+        ),
+        "a pool with a budget is the leg's spend cap"
+    );
+    assert!(
+        !free_allowance_stated_for(
+            &config(HashMap::from([("coding".into(), pool(None))])),
+            &leg
+        ),
+        "a pool without a budget blocks the request and states no allowance"
+    );
+    assert!(
+        !free_allowance_stated_for(&config(HashMap::new()), &leg),
+        "a group that names no pool and no shared quota states nothing"
+    );
+}
+
 /// Without a named credential, static headers are what pick the upstream
 /// account: legs that authenticate as different accounts keep separate
 /// observed budgets, while legs with the same headers share one. Even under
@@ -2606,6 +2917,7 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
     let quota_groups = super::SharedQuotaGroups {
         quotas: &HashMap::new(),
         credits: &HashMap::new(),
+        free_routes: &[],
     };
     let limits: Vec<_> = deps
         .iter()
@@ -3818,6 +4130,614 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
     );
 }
 
+/// A free leg whose allowance the config does not state is not advertised
+/// to free-only traffic: the request skips it with a recorded reason and
+/// makes no upstream call. The same leg with a token cap is used.
+#[tokio::test]
+async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, _adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+    )
+    .await;
+
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a free leg with no stated allowance must not be advertised");
+    assert!(matches!(
+        &error,
+        GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+    ));
+    drop(executor);
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]["candidate_selection"]["skip_reasons"],
+        serde_json::json!({"free_allowance_unknown": 1})
+    );
+
+    // With a token cap the same free leg is advertised and serves the request.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        },
+        Default::default(),
+        false,
+        Some(path),
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+    )
+    .await;
+    let response = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .expect("a capped free leg serves free-only traffic");
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
+/// The request log masks an upstream error body with the credential the
+/// request was sent with, not with whatever the credential source answers
+/// when the summary is written. A token that expired or was rotated between
+/// the send and the response must not let the sent token through in plain
+/// text.
+#[tokio::test]
+async fn an_error_summary_masks_the_token_the_request_was_sent_with() {
+    for swap in ["rotated", "expired"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        let (executor, adapter, credential, _server) = fixture_full_billing(
+            Vec::new(),
+            false,
+            [None; 3],
+            &[("model", &[0])],
+            Default::default(),
+            Default::default(),
+            false,
+            Some(path.clone()),
+            [None; 3],
+            [None; 3],
+            [Billing::Billed, Billing::Billed, Billing::Billed],
+        )
+        .await;
+        adapter.echo_auth_error.store(true, Ordering::Relaxed);
+        // The sent token is `live-SENT-KEY-0` (the label plus the refresh
+        // count), and the answer is parsed only after the swap below.
+        let _ = credential.label.set("live-SENT-KEY-");
+        assert_eq!(credential.refreshes.load(Ordering::Relaxed), 0);
+        let swapped = credential.clone();
+        *adapter.on_parse.lock().unwrap() = Some(Box::new(move || match swap {
+            "rotated" => {
+                swapped.refreshes.store(7, Ordering::Relaxed);
+            }
+            _ => swapped.dead.store(true, Ordering::Relaxed),
+        }));
+        let error = executor
+            .execute(request())
+            .await
+            .err()
+            .expect("an echoed-key 400 fails the request");
+        assert!(
+            matches!(
+                error,
+                GatewayError::Client(UpstreamError::BadRequest { .. })
+            ),
+            "{swap}: {error:?}"
+        );
+        // The writer thread drains on drop; the record is on disk after it.
+        drop(executor);
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let summary = lines[0]["legs"][0]["error_summary"]
+            .as_object()
+            .expect("the failed leg carries an error summary");
+        let logged = serde_json::to_string(summary).unwrap();
+        let sent = adapter.calls.lock().unwrap()[0].1.to_string();
+        assert_eq!(
+            sent, "live-SENT-KEY-0",
+            "the request was sent with this token"
+        );
+        assert!(
+            !logged.contains(&sent),
+            "{swap}: the sent token must be masked in {logged}"
+        );
+        assert!(
+            logged.contains("Incorrect API key: <masked>"),
+            "{swap}: {logged}"
+        );
+        assert!(logged.contains("<masked>"), "{swap}: {logged}");
+    }
+}
+
+/// A deployment may authenticate through a static `Authorization` header on
+/// an `auth = "none"` credential. That header is what was sent, so an error
+/// body echoing its key must be masked like a bearer token would be, at both
+/// places a leg's summary is built: the recorded leg and the repair path.
+#[tokio::test]
+async fn an_error_summary_masks_the_key_sent_in_a_deployment_header() {
+    let key = "live-HEADER-KEY-77";
+    for repair in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        let (mut executor, adapter, _, _server) = fixture_full_billing(
+            Vec::new(),
+            false,
+            [Some(1024); 3],
+            &[("model", &[0])],
+            Default::default(),
+            Default::default(),
+            false,
+            Some(path.clone()),
+            [None; 3],
+            [None; 3],
+            [Billing::Billed, Billing::Billed, Billing::Billed],
+        )
+        .await;
+        // dep0 authenticates by header only: no named credential and the
+        // key in `headers`, the combination the config loader allows for
+        // `auth = "none"`.
+        {
+            let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+            cfg.deployments[0].credential = "".into();
+            // The config loader marks every deployment header value
+            // sensitive (`validate_deployment_header`); the built request
+            // carries that flag, which is what redaction reads.
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap();
+            value.set_sensitive(true);
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::AUTHORIZATION, value);
+            cfg.deployments[0].headers = headers;
+        }
+        // The executor is rebuilt the way the fixture builds it, with the
+        // edited config. dep1 and dep2 keep their named credentials; dep0
+        // now has none.
+        let executor = rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            Some(&path),
+        );
+        adapter.echo_auth_error.store(true, Ordering::Relaxed);
+        if repair {
+            // The rejected send is repaired and resent (the resend fails the
+            // same way), so the rejected leg's summary is built on the
+            // repair path. Repairing without cooling dep0 itself.
+            *adapter.cool_on_repair.lock().unwrap() = Some(Arc::new(DeploymentLimits::new(
+                llmux_types::QuotaSpec::default(),
+            )));
+        }
+        let error = executor
+            .execute(request())
+            .await
+            .err()
+            .expect("an echoed-key 400 fails the request");
+        assert!(
+            matches!(
+                error,
+                GatewayError::Client(UpstreamError::BadRequest { .. })
+            ),
+            "repair={repair}: {error:?}"
+        );
+        let wire = adapter.wire_calls.load(Ordering::Relaxed);
+        drop(executor);
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let legs = lines[0]["legs"]
+            .as_array()
+            .expect("the failed request is logged");
+        assert_eq!(legs.len(), if repair { 2 } else { 1 }, "repair={repair}");
+        let logged = legs
+            .iter()
+            .map(|leg| serde_json::to_string(&leg["error_summary"]).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(wire, if repair { 2 } else { 1 }, "repair={repair}");
+        assert!(
+            !logged.contains(key),
+            "repair={repair}: the header key must be masked in {logged}"
+        );
+        assert!(
+            logged.contains("Incorrect API key: <masked>"),
+            "repair={repair}: {logged}"
+        );
+    }
+}
+
+/// A free leg's fixed token window is a ceiling: a free-only request that
+/// needs more tokens than the leg's whole free allowance is refused before
+/// any upstream call, even when the window is empty.
+#[tokio::test]
+async fn a_free_only_request_larger_than_the_free_leg_token_cap_never_reaches_upstream() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        },
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+    )
+    .await;
+    let error = executor
+        .execute(GatewayRequest {
+            est_input_tokens: 2_000,
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a request twice the free allowance is refused");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        0,
+        "an oversized free request is refused before the upstream is called"
+    );
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "and before a request is even built on the free credential"
+    );
+}
+
+fn credential() -> Arc<dyn CredentialSource> {
+    Arc::new(Credential {
+        refreshes: AtomicUsize::new(0),
+        fail: false,
+        stale: AtomicBool::new(false),
+        dead: AtomicBool::new(false),
+        label: std::sync::OnceLock::new(),
+    })
+}
+
+/// Rebuilds the fixture's executor over an edited config: `Executor::new`
+/// recomputes bindings (shared windows, limits) from the config it is given.
+fn rebuild(
+    executor: Executor,
+    adapter: Arc<Adapter>,
+    credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>>,
+    log: Option<&std::path::Path>,
+) -> Executor {
+    let log = log.map(|path| crate::RequestLog::open(path).unwrap());
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter);
+    let cfg = executor.cfg.clone();
+    Executor::new(cfg, &registry, &credentials, log).unwrap()
+}
+
+/// Two bindings of one route (same credential, URL, upstream model and
+/// quota) share one set of route-local windows. When one binding is billed
+/// and the other free, the shared token windows must be the free binding's
+/// hard ceiling: a free-only request larger than the whole allowance is
+/// refused before any upstream call, even though the billed binding, built
+/// first, would have admitted it on an idle soft window.
+#[tokio::test]
+async fn a_shared_route_window_is_hard_when_a_free_binding_uses_it() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        },
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        // dep0 (billed) is built first and owns the shared windows; dep1
+        // is the free binding on the same route.
+        [Billing::Billed, Billing::Free, Billing::Billed],
+    )
+    .await;
+    assert!(
+        std::ptr::eq(
+            executor.bindings[0].limits.as_ref(),
+            executor.bindings[1].limits.as_ref()
+        ),
+        "the two bindings share one route-local window set"
+    );
+    let error = executor
+        .execute(GatewayRequest {
+            est_input_tokens: 2_000,
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a request twice the free allowance is refused");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        adapter.wire_calls.load(Ordering::Relaxed),
+        0,
+        "an oversized free request is refused before the upstream is called"
+    );
+}
+
+/// A free leg whose allowance is not stated is not advertised to free-only
+/// traffic, so it must not define that request's context limit either: a
+/// free-only request too long for the eligible free leg is
+/// `ContextLengthExceeded` (so middle-out truncation can shrink it), not
+/// `AllCandidatesExhausted` because an unusable wider leg happened to fit.
+#[tokio::test]
+async fn a_free_leg_without_an_allowance_does_not_hide_the_context_limit() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        // dep0: free, 1,000 tokens. dep1: free, 10,000 tokens.
+        [Some(1_000), Some(10_000), None],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+    )
+    .await;
+    // dep0 states its allowance (a fixed token cap on its own quota); dep1
+    // states none, so free-only traffic cannot use it. The two legs share a
+    // credential, so the rebuilt executor keeps the fixture's sources.
+    let executor = {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+        rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            None,
+        )
+    };
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(2_000, None)
+        })
+        .await
+        .err()
+        .expect("a free-only request no eligible leg fits is refused");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: false,
+                ..
+            }
+        ),
+        "the eligible leg's limit is reported, not exhaustion: {error:?}"
+    );
+    // With middle-out allowed the same request is reported as truncatable
+    // to the eligible leg's limit.
+    let error = executor
+        .execute(GatewayRequest {
+            context_overflow: Some(ContextOverflow::MiddleOut),
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(2_000, None)
+        })
+        .await
+        .err()
+        .expect("the middle-out request is still too long");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+/// A free-only request's retry hint comes from the legs it can actually
+/// use. A free sibling with no stated allowance is kept out of admission
+/// by the same predicate as the context limit, so an uncapped idle sibling
+/// must not contribute an immediate recovery instant: with the eligible
+/// leg's fixed allowance spent, the hint is that leg's reset, not zero.
+#[tokio::test]
+async fn a_free_leg_without_an_allowance_does_not_shorten_the_retry_hint() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        // dep0: free, states a fixed token cap. dep1: free, states none.
+        [None, None, None],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+    )
+    .await;
+    let executor = {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+        rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            None,
+        )
+    };
+    // Spend the eligible leg's whole allowance with one request.
+    executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(1_000, None)
+        })
+        .await
+        .expect("the capped free leg serves the first request");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+    // The next request does not fit the spent allowance. The sibling is
+    // idle and uncapped, but free-only traffic cannot use it, so it
+    // contributes no instant and the hint is the spent leg's reset.
+    let Err(GatewayError::AllCandidatesExhausted { retry_after, .. }) = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(1, None)
+        })
+        .await
+    else {
+        panic!("expected exhaustion");
+    };
+    assert!(
+        retry_after.is_some_and(|wait| !wait.is_zero()),
+        "the hint is the eligible leg's reset, not the idle sibling's now: {retry_after:?}"
+    );
+}
+
+/// A free-only request's `billed_allow` exception reaches the billed leg
+/// although the key is free-only and the billed leg states no allowance:
+/// the fail-closed rule keeps a free offer from being advertised, and a
+/// billed leg makes no free offer.
+#[tokio::test]
+async fn a_billed_allow_exception_reaches_the_billed_leg_of_a_free_only_request() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+    )
+    .await;
+    let response = executor
+        .execute_attributed_with_billing(
+            GatewayRequest {
+                free_only: true,
+                owned_subscription: false,
+                ..request()
+            },
+            None,
+            true,
+        )
+        .await
+        .expect("a billed_allow exception reaches the billed leg");
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn request_log_names_the_admission_window_that_zeroed_attempts() {
     let dir = tempfile::tempdir().unwrap();
@@ -3961,6 +4881,56 @@ async fn request_log_records_stream_usage_after_completion() {
     );
 }
 
+/// The request log records the usage a stream reported even when the
+/// stream ends without a completion marker: the log describes what was
+/// observed. Only the spend settlement waits for completion (pinned by
+/// `a_stream_cut_short_of_its_completion_keeps_the_spend_reservation`).
+#[tokio::test]
+async fn request_log_records_the_usage_of_a_stream_cut_short_of_its_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [Some(1024); 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    // Anthropic opens with a usage block; the stream then ends before any
+    // `message_delta` states completion.
+    adapter.stream_events.lock().unwrap().push_back(SseEvent {
+        event: Some("message_start".into()),
+        data:
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}"#
+                .into(),
+    });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert!(events.iter().all(Result::is_ok));
+    drop(executor);
+
+    let line = std::fs::read_to_string(&path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(record["usage"]["input_tokens"], 3);
+    assert_eq!(record["usage"]["output_tokens"], 0);
+}
+
 #[tokio::test]
 async fn request_log_records_nested_responses_stream_usage() {
     let dir = tempfile::tempdir().unwrap();
@@ -4055,6 +5025,80 @@ async fn request_log_merges_split_anthropic_stream_usage() {
 }
 
 #[tokio::test]
+async fn a_stream_settles_its_spend_estimate_with_logging_off() {
+    use std::sync::{Arc, Mutex};
+    let settled: Arc<Mutex<Vec<crate::request_log::TokenUsage>>> = Arc::default();
+    let sink = Arc::clone(&settled);
+    let settle: crate::limits::SettleHook =
+        Box::new(move |usage: &crate::request_log::TokenUsage| {
+            sink.lock().unwrap().push(usage.clone());
+        });
+    let mut step = 0usize;
+    let inner: llmux_types::BoxStream<'static, Result<SseEvent, UpstreamError>> = Box::pin(
+        futures_util::stream::poll_fn(move |_cx| {
+            step += 1;
+            match step {
+                // The closing chunk of an OpenAI stream carries both the
+                // finish reason and the final usage; a stream that states
+                // no completion keeps its reservation (the test below).
+                1 => std::task::Poll::Ready(Some(Ok(SseEvent {
+                    event: None,
+                    data: r#"{"choices":[{"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":31,"completion_tokens":8}}"#
+                        .into(),
+                }))),
+                _ => std::task::Poll::Ready(None),
+            }
+        }),
+    );
+    let mut events = crate::request_log::SettleStream::new(inner, Some(settle));
+    assert!(events.next().await.unwrap().is_ok());
+    assert!(events.next().await.is_none());
+    // The hook is consumed once, with the usage the stream reported.
+    assert_eq!(settled.lock().unwrap().len(), 1);
+    assert_eq!(settled.lock().unwrap()[0].input_tokens, Some(31));
+    assert_eq!(settled.lock().unwrap()[0].output_tokens, Some(8));
+}
+
+#[tokio::test]
+async fn a_stream_cut_short_of_its_completion_keeps_the_spend_reservation() {
+    use std::sync::{Arc, Mutex};
+    let settled = Arc::new(Mutex::new(0usize));
+    let sink = Arc::clone(&settled);
+    let settle: crate::limits::SettleHook =
+        Box::new(move |_usage: &crate::request_log::TokenUsage| {
+            *sink.lock().unwrap() += 1;
+        });
+    // Anthropic opens with a usage block whose output count is zero; the
+    // stream then breaks before `message_delta` reports the real count.
+    let input = [
+        r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#.to_owned(),
+    ];
+    let mut events = crate::request_log::SettleStream::new(
+        Box::pin(
+            futures_util::stream::iter(
+                input
+                    .into_iter()
+                    .map(|data| Ok(SseEvent { event: None, data })),
+            )
+            .chain(futures_util::stream::once(async {
+                Err(UpstreamError::StreamBroken { bytes_sent: 40 })
+            })),
+        ),
+        Some(settle),
+    );
+    assert!(events.next().await.unwrap().is_ok());
+    assert!(matches!(
+        events.next().await,
+        Some(Err(UpstreamError::StreamBroken { bytes_sent: 40 }))
+    ));
+    assert_eq!(
+        *settled.lock().unwrap(),
+        0,
+        "a cut-short stream must not settle"
+    );
+}
+
+#[tokio::test]
 async fn request_log_writes_stream_record_on_first_upstream_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
@@ -4091,6 +5135,7 @@ async fn request_log_writes_stream_record_on_first_upstream_error() {
         latency_ms: 0,
         candidate_selection: None,
         quota_remaining: None,
+        settle: None,
     };
     let mut events = crate::request_log::UsageCaptureStream::new(inner, pending);
 
@@ -4997,6 +6042,7 @@ async fn fixture_with_leg_state_full(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
         (
@@ -5006,6 +6052,7 @@ async fn fixture_with_leg_state_full(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }),
         ),
     ]);
@@ -5198,6 +6245,7 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
             fail: false,
             stale: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            label: std::sync::OnceLock::new(),
         }) as Arc<dyn CredentialSource>
     };
     let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
@@ -5294,6 +6342,8 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 unit,
                 reset: llmux_types::LedgerReset::DailyUtc,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
             },
             used,
             window_start: None,
@@ -5584,6 +6634,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
         (
@@ -5593,6 +6644,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
     ]);
@@ -5901,4 +6953,150 @@ async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant(
         *adapter.calls.lock().unwrap(),
         vec![("dep0".into(), "0".into())]
     );
+}
+
+/// A tracker whose source is a value the test moves by hand: `refresh()`
+/// hands out whatever the source holds now, exactly as a feed-backed tracker
+/// would after re-reading it.
+struct FakeTracker {
+    header: &'static str,
+    value: Mutex<Option<Arc<str>>>,
+    source: Mutex<Option<&'static str>>,
+    refreshes: AtomicUsize,
+}
+
+#[async_trait]
+impl ClientVersionTracker for FakeTracker {
+    fn header(&self) -> &'static str {
+        self.header
+    }
+
+    fn current(&self) -> Option<Arc<str>> {
+        self.value.lock().unwrap().clone()
+    }
+
+    async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+        self.refreshes.fetch_add(1, Ordering::Relaxed);
+        match *self.source.lock().unwrap() {
+            Some(value) => {
+                let value: Arc<str> = value.into();
+                *self.value.lock().unwrap() = Some(value.clone());
+                Ok(Some(value))
+            }
+            None => Err(llmux_types::TrackerError::Unavailable),
+        }
+    }
+}
+
+fn fake_tracker(initial: &'static str, source: Option<&'static str>) -> Arc<FakeTracker> {
+    Arc::new(FakeTracker {
+        header: "x-client-version",
+        value: Mutex::new(Some(initial.into())),
+        source: Mutex::new(source),
+        refreshes: AtomicUsize::new(0),
+    })
+}
+
+#[tokio::test]
+async fn client_version_refusal_refreshes_tracker_once_and_recovers() {
+    // The upstream refuses the lane version (426). The executor re-reads the
+    // tracker, sends the new value once, and the retry succeeds. The tracker
+    // is consulted exactly once and the leg is never parked.
+    let (executor, adapter, credential, _server) =
+        fixture(vec![UpstreamError::ClientVersion], false).await;
+    let tracker = fake_tracker("7", Some("8"));
+    *adapter.tracker.lock().unwrap() = Some(tracker.clone());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(response.attempts, 2);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+    assert_eq!(tracker.current().as_deref(), Some("8"));
+    // A version refresh never touches the credential.
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 0);
+    assert!(!executor.bindings[0].limits.not_provisioned());
+}
+
+#[tokio::test]
+async fn client_version_refusal_with_unavailable_source_parks_the_leg() {
+    // The source cannot be re-read: no retry is sent, the leg parks and the
+    // request moves on to the next candidate. dep1 serves another upstream
+    // model: legs of one route share a ledger, and a park on it would take
+    // dep1 down with dep0, which is not this test's subject.
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::ClientVersion],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let tracker = fake_tracker("7", None);
+    *adapter.tracker.lock().unwrap() = Some(tracker.clone());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "{:?}",
+        adapter.calls.lock().unwrap()
+    );
+    // dep0's single refusal plus dep1's success: no retry was sent to dep0.
+    assert_eq!(response.attempts, 2);
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(served, ["dep0", "dep1"]);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+    assert!(executor.bindings[0].limits.not_provisioned());
+    assert!(!executor.bindings[1].limits.not_provisioned());
+    // The parked leg is skipped without an attempt or a second refresh.
+    let served = adapter.calls.lock().unwrap().len();
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(adapter.calls.lock().unwrap().len(), served + 1);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn client_version_refusal_that_persists_after_refresh_parks_the_leg() {
+    // The tracker hands out a new value but the upstream still refuses: one
+    // retry only, then the leg parks and the request moves on.
+    let (executor, adapter, _, _server) = fixture_full(
+        vec![UpstreamError::ClientVersion, UpstreamError::ClientVersion],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let tracker = fake_tracker("7", Some("8"));
+    *adapter.tracker.lock().unwrap() = Some(tracker.clone());
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    // dep0 was refused, retried once with the new value and refused again,
+    // then dep1 served: three attempts in all.
+    assert_eq!(response.attempts, 3);
+    let served: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(served, ["dep0", "dep0", "dep1"]);
+    assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
+    assert!(executor.bindings[0].limits.not_provisioned());
 }

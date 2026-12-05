@@ -87,6 +87,28 @@ pub trait ProviderAdapter: Send + Sync + 'static {
         None
     }
 
+    /// The client-identity tracker this adapter stamps on every request, when
+    /// the provider insists on a current app marker. The executor re-reads it
+    /// once when the upstream refuses the client version (HTTP 426).
+    fn version_tracker(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::client_version::ClientVersionTracker>> {
+        None
+    }
+
+    /// The same adapter with a client-identity tracker. The default ignores
+    /// the tracker: only an adapter whose provider insists on a current app
+    /// marker takes one.
+    fn with_version_tracker(
+        self: std::sync::Arc<Self>,
+        _tracker: std::sync::Arc<dyn crate::client_version::ClientVersionTracker>,
+    ) -> std::sync::Arc<dyn ProviderAdapter>
+    where
+        Self: Sized + Send + Sync + 'static,
+    {
+        self
+    }
+
     /// Provider-side request id found in response `headers`, then in the
     /// response body's `id`/`request_id` when the body is the provider's
     /// own payload. Adapters that synthesize the body must override this
