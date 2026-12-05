@@ -164,6 +164,12 @@ pub enum ParkReason {
     Balance402,
     /// A 402 whose body says the model needs a subscription.
     SubscriptionOnly,
+    /// The credential's key answered a fatal auth error (401, or a 403 that
+    /// speaks about the key). Parked in this file, not switched off in
+    /// config: a redeploy keeps the park, and one auth success ends it.
+    /// The cause of the rejection is not recorded here, because the
+    /// response body is not logged (R3 logs it without the key).
+    Auth,
     /// The account has not checked in for the current day; the day's free
     /// allowance is closed until it does.
     CheckinRequired,
@@ -194,6 +200,8 @@ pub enum RecoverySignal {
     LaterFreeUntil,
     /// The account checked in for the current day.
     CheckinConfirmed,
+    /// A request on the credential was authenticated (one success).
+    AuthSucceeded,
     /// Nothing revives it automatically; an operator or a config change
     /// must.
     Operator,
@@ -209,6 +217,7 @@ impl ParkReason {
             Self::Quota90 => RecoverySignal::LedgerReset,
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
+            Self::Auth => RecoverySignal::AuthSucceeded,
             Self::SubscriptionOnly => RecoverySignal::Operator,
             Self::CheckinRequired => RecoverySignal::CheckinConfirmed,
             Self::Allowance => RecoverySignal::Operator,
@@ -968,6 +977,7 @@ mod tests {
             (ParkReason::Quota90, RecoverySignal::LedgerReset),
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
+            (ParkReason::Auth, RecoverySignal::AuthSucceeded),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
             (
                 ParkReason::CheckinRequired,
@@ -1213,6 +1223,34 @@ observed_at = 2026-12-04T00:00:00Z
             )],
             ledger: Vec::new(),
         }
+    }
+
+    /// WO-SUPPLY-REPAIR (1): a credential whose key answered a fatal auth
+    /// error is parked in the state file with reason `auth`, so a redeploy
+    /// does not reopen it. The row says why and when it was seen, which a
+    /// config `disabled = true` never could.
+    #[test]
+    fn an_auth_park_is_recorded_with_its_reason_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let until = seen + Duration::from_secs(6 * 3_600);
+        let mut row = LegRow::parked("openrouter-gemma-26b", ParkReason::Auth, Some(until), seen);
+        row.upstream_model = Some("google/gemma-4-26b-a4b-it:free".into());
+        LegStateFile::extend_park(&path, row).unwrap();
+        // A redeploy is a new process reading the same file.
+        let (loaded, warnings) = LegStateFile::load_with_warnings(&path).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let row = loaded.leg("openrouter-gemma-26b").unwrap();
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Auth));
+        assert_eq!(row.parked_until, Some(until));
+        assert_eq!(row.observed_at, seen);
+        // The reason names its recovery signal: one auth success.
+        assert_eq!(
+            row.reason.unwrap().recovery_signal(),
+            RecoverySignal::AuthSucceeded
+        );
     }
 
     #[test]

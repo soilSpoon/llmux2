@@ -184,6 +184,12 @@ struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
     disabled: Arc<AtomicBool>,
+    /// `disabled = true` on this leg's credential in config: a person's
+    /// standing decision. Kept apart from `disabled`, which the admin API
+    /// and auth failures write, so the two never stand in for each other.
+    config_disabled: bool,
+    /// Shared with the executor's admin override for the credential.
+    admin_enabled: Arc<AtomicBool>,
     /// End of a budget-guard park as nanoseconds since the Unix epoch; 0 is
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
@@ -260,8 +266,14 @@ impl Binding {
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
-    /// Disabled by config or the admin API, or closed by an account trip.
+    /// Disabled by config, by the admin API or by an auth failure, or
+    /// closed by an account trip. Config stands apart: no runtime path sets
+    /// or clears it, and only the admin API's explicit re-enable overrides
+    /// it until the next reload.
     fn closed(&self) -> bool {
+        if self.config_disabled && !self.admin_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
         self.disabled.load(Ordering::Relaxed)
             || self.trip.as_ref().is_some_and(|trip| trip.is_tripped())
     }
@@ -328,7 +340,7 @@ pub struct Executor {
     credentials: HashMap<Arc<str>, Arc<AtomicBool>>,
     /// Credentials an admin explicitly re-enabled since this executor was
     /// built. Kept apart from the routing flag, which auth failures also set.
-    admin_enabled: HashMap<Arc<str>, AtomicBool>,
+    admin_enabled: HashMap<Arc<str>, Arc<AtomicBool>>,
     /// Account trips of owned subscriptions, by credential id.
     trips: HashMap<Arc<str>, Arc<trip::AccountTrip>>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
@@ -358,7 +370,9 @@ pub struct Executor {
 /// at a time, so this is the most that can wait for it.
 pub const BALANCE_SPENT_QUEUE: usize = 64;
 
-type ParkRow = (String, String, Option<SystemTime>);
+/// A park row to write: the deployment id, its upstream model, when the
+/// park ends, and why the leg is parked.
+type ParkRow = (String, String, Option<SystemTime>, ParkReason);
 
 /// Writes a park row spends on its lock before it gives up. A row that
 /// loses its first write is queued once more; the second loss is final.
@@ -624,9 +638,25 @@ impl BalanceSpentWriter {
     /// retried once; a row given up after that is reported on stderr by
     /// that task, one line per row.
     fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        self.submit(id, upstream_model, until, ParkReason::Balance402);
+    }
+
+    /// Queue an auth park row: the credential's key was refused, so the
+    /// leg is parked until a re-check, and the row says so.
+    fn record_auth(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        self.submit(id, upstream_model, until, ParkReason::Auth);
+    }
+
+    fn submit(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        until: Option<SystemTime>,
+        reason: ParkReason,
+    ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            (id.to_owned(), upstream_model.to_owned(), until),
+            (id.to_owned(), upstream_model.to_owned(), until, reason),
         );
     }
 
@@ -637,13 +667,8 @@ impl BalanceSpentWriter {
     fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
         let rows: Vec<_> = batch
             .iter()
-            .map(|(id, upstream_model, until)| {
-                let mut row = llmux_types::LegRow::parked(
-                    id,
-                    llmux_types::ParkReason::Balance402,
-                    *until,
-                    SystemTime::now(),
-                );
+            .map(|(id, upstream_model, until, reason)| {
+                let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
                 row.upstream_model = Some(upstream_model.clone());
                 row
             })
@@ -997,6 +1022,7 @@ impl Executor {
         };
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
+        let mut admin_flags = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
         // Deployments that reach the same upstream route draw on one provider limit.
         let mut shared_limits = Vec::<(&Deployment, Arc<DeploymentLimits>)>::new();
         // Legs bound to one named shared quota draw on one set of windows.
@@ -1052,14 +1078,14 @@ impl Executor {
                 )
             })
             .collect();
-        // A credential starts disabled when the config says so or when its
-        // owned subscription's trip file survives from an earlier trip.
+        // A credential starts disabled when its owned subscription's trip
+        // file survives from an earlier trip. A config `disabled = true` is
+        // not seeded here: it is read from `config_disabled` on every check,
+        // so no later write to the flag can stand in for it.
         let starts_disabled = |id: &Arc<str>| {
-            cfg.credential_disabled.contains(id)
-                || cfg
-                    .subscription_guards
-                    .get(id)
-                    .is_some_and(|guard| guard.tripped())
+            cfg.subscription_guards
+                .get(id)
+                .is_some_and(|guard| guard.tripped())
         };
         // A route whose bindings disagree on billing reads its route-local
         // windows as the free binding's ceiling; see `shared_limits`.
@@ -1099,6 +1125,17 @@ impl Executor {
                     adapter,
                     auth,
                     disabled,
+                    config_disabled: credential
+                        .is_some_and(|id| cfg.credential_disabled.contains(id)),
+                    admin_enabled: credential.map_or_else(
+                        || Arc::new(AtomicBool::new(false)),
+                        |id| {
+                            admin_flags
+                                .entry(id.clone())
+                                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                                .clone()
+                        },
+                    ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
@@ -1268,10 +1305,7 @@ impl Executor {
             cfg,
             bindings,
             orders,
-            admin_enabled: disabled
-                .keys()
-                .map(|id| (id.clone(), AtomicBool::new(false)))
-                .collect(),
+            admin_enabled: admin_flags,
             credentials: disabled,
             trips,
             devin_catalog: Arc::new(LiveModels::default()),
@@ -1555,6 +1589,40 @@ impl Executor {
         )
     }
 
+    /// Park every leg on `credential` after its key was refused: a fatal
+    /// auth answer on one leg says the credential, not the leg, is closed.
+    /// The park lives in the leg state file with reason `auth` and ends at a
+    /// re-check (`ledger_recheck`, 6h by default), so a redeploy starts with
+    /// the credential still parked and one auth success ends the park. A
+    /// credential the config disables gets no row: it is already closed by a
+    /// person's decision, and no runtime state is kept for it. Returns how
+    /// many legs the park covers.
+    pub fn park_credential_auth(&self, credential: &str) -> usize {
+        if self.cfg.credential_disabled.contains(credential) {
+            return 0;
+        }
+        let until = SystemTime::now() + self.ledger_recheck;
+        let writer = self.balance_spent_writer();
+        let mut parked = 0;
+        for dep in self.cfg.deployments.iter() {
+            if dep.credential.as_ref() != credential {
+                continue;
+            }
+            self.park_deployment(&dep.id, ParkReason::Auth, Some(until));
+            if let Some(writer) = &writer {
+                // The configured model when it names one; a catch-all leg
+                // (`*`) records none rather than the literal `*`.
+                let model = match dep.upstream_model.as_ref() {
+                    "*" => "",
+                    model => model,
+                };
+                writer.record_auth(&dep.id, model, Some(until));
+            }
+            parked += 1;
+        }
+        parked
+    }
+
     /// Park every leg on `credential` after a 402. Without a subscription
     /// marker the legs park with `balance_402` for `ledger_recheck` (6h by
     /// default): the park lapses by itself then, which releases the legs for
@@ -1615,11 +1683,23 @@ impl Executor {
         Some(ledger.needs_checkin())
     }
 
-    /// Whether the credential is disabled in routing; `None` for unknown ids.
+    /// Whether the credential is closed in routing: by config, by the
+    /// admin API, by an auth failure or by an account trip. `None` for
+    /// unknown ids. This is one answer about routing and does not say which
+    /// of those closed it; `credential_config_disabled` and
+    /// `credential_admin_enabled` do.
     pub fn credential_disabled(&self, id: &str) -> Option<bool> {
-        self.credentials
-            .get(id)
-            .map(|flag| flag.load(Ordering::Relaxed))
+        let flag = self.credentials.get(id)?;
+        Some(
+            self.cfg.credential_disabled.contains(id) && !self.credential_admin_enabled(id)
+                || flag.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Whether config says `disabled = true` for the credential: a person's
+    /// standing decision, which no runtime path revokes.
+    pub fn credential_config_disabled(&self, id: &str) -> bool {
+        self.cfg.credential_disabled.contains(id)
     }
 
     /// Whether the admin API re-enabled this credential since load and has
@@ -3033,7 +3113,12 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let started = Instant::now();
         writer
-            .write_batch(&[("cantrust-tencent-hy3".into(), "tencent/hy3".into(), None)])
+            .write_batch(&[(
+                "cantrust-tencent-hy3".into(),
+                "tencent/hy3".into(),
+                None,
+                ParkReason::Balance402,
+            )])
             .expect_err("a write under a lock another writer holds fails");
         let waited = started.elapsed();
         drop(lock);

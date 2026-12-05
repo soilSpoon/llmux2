@@ -2046,3 +2046,83 @@ billing = "billed"
     let report = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(!report.contains("ADVERTISED_NO_FREE_LEG"), "{report}");
 }
+
+/// WO-SUPPLY-REPAIR (2): a credential a person switched off in config is
+/// not idle supply and not a runtime park. The doctor names it as switched
+/// off by hand, and says whether its legs are free supply, which is what
+/// makes them a candidate to switch back on.
+#[test]
+fn doctor_names_a_leg_a_person_switched_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[credentials]]
+id = "openrouter-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_OPENROUTER_KEY"
+disabled = true
+
+[[credentials]]
+id = "live-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_LIVE_KEY"
+
+[[models]]
+name = "gemma-4-26b-a4b-it"
+[[models.deployments]]
+id = "openrouter-gemma-26b"
+credential = "openrouter-key"
+provider = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "google/gemma-4-26b-a4b-it:free"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "served-by-live-key"
+[[models.deployments]]
+id = "live-leg"
+credential = "live-key"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "served"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#,
+    )
+    .unwrap();
+    let out = run(&["doctor", "--config", config.to_str().unwrap()]);
+    let report = serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout))
+        .unwrap_or_else(|err| panic!("doctor prints a report ({err})"));
+    let rows = report["rows"].as_array().unwrap();
+    let switched_off: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["status"] == "MANUALLY_DISABLED")
+        .collect();
+    assert_eq!(switched_off.len(), 1, "{rows:?}");
+    assert_eq!(switched_off[0]["model"], "gemma-4-26b-a4b-it");
+    assert_eq!(
+        switched_off[0]["deployments"],
+        serde_json::json!(["openrouter-gemma-26b"])
+    );
+    assert_eq!(
+        switched_off[0]["credential_scope"], "openrouter-key",
+        "the row names what was switched off"
+    );
+    assert_eq!(
+        switched_off[0]["free_only_eligible"], true,
+        "the legs are free supply: switching the credential back on is a recovery candidate"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["model"] == "served-by-live-key" && row["status"] == "ZERO_200_IDLE"),
+        "a leg on an enabled credential keeps its traffic status: {rows:?}"
+    );
+    assert_eq!(out.status.code(), Some(2), "{report}");
+}
