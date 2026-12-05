@@ -406,7 +406,7 @@ impl ParkLane {
             // Everything queued so far goes under one lock: the file is
             // read and written once per batch, not once per answer.
             let mut batch = vec![first];
-            while let Some(row) = receiver.try_recv() {
+            while let Ok(row) = receiver.try_recv() {
                 batch.push(row);
             }
             writer.write_batch(&batch);
