@@ -5957,7 +5957,7 @@ async fn n_503_then_ok(executor: &mut Executor, adapter: &Arc<Adapter>, n: usize
         .errors
         .lock()
         .unwrap()
-        .extend(std::iter::repeat_n(service_unavailable(), n));
+        .extend((0..n).map(|_| service_unavailable()));
     let routed = executor.execute(request()).await.unwrap();
     assert!(
         adapter.errors.lock().unwrap().is_empty(),
@@ -5973,7 +5973,7 @@ async fn all_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
         .errors
         .lock()
         .unwrap()
-        .extend(std::iter::repeat_n(service_unavailable(), 4));
+        .extend((0..4).map(|_| service_unavailable()));
     let _ = executor.execute(request()).await;
     adapter.errors.lock().unwrap().clear();
 }
@@ -6011,7 +6011,10 @@ async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     executor.set_leg_state_path(path.clone());
     // One below the threshold, in one request.
     let n = FREE_5XX_PARK_AFTER as usize - 1;
-    assert_eq!(n_503_then_ok(&mut executor, &adapter, n).await, "dep0");
+    assert_eq!(
+        n_503_then_ok(&mut executor, &adapter, n).await,
+        Arc::from("dep0")
+    );
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
     super::park_writes_idle(&path).await;
@@ -6042,7 +6045,10 @@ async fn a_success_resets_the_consecutive_5xx_count_of_a_free_leg() {
     // the second request would be the fourth answer and park the leg.
     let n = FREE_5XX_PARK_AFTER as usize - 1;
     for _ in 0..3 {
-        assert_eq!(n_503_then_ok(&mut executor, &adapter, n).await, "dep0");
+        assert_eq!(
+            n_503_then_ok(&mut executor, &adapter, n).await,
+            Arc::from("dep0")
+        );
         assert_eq!(
             executor.leg_state("dep0"),
             Some(LegState::Active),
@@ -6119,7 +6125,7 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
         .errors
         .lock()
         .unwrap()
-        .extend(std::iter::repeat_n(service_unavailable(), 4));
+        .extend((0..4).map(|_| service_unavailable()));
     let refused = executor.execute(free_only).await;
     assert!(
         matches!(refused, Err(GatewayError::AllCandidatesExhausted { .. })),
