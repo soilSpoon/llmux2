@@ -3094,6 +3094,7 @@ mod balance_spent_writer_tests {
                 "cantrust-tencent-hy3".into(),
                 "tencent/hy3".into(),
                 Some(until),
+                ParkReason::Balance402,
             )])
             .unwrap();
         let file = LegStateFile::load(&path).unwrap();
@@ -3167,7 +3168,10 @@ mod balance_spent_writer_tests {
         let mut dropped = 0;
         for i in 0..rows {
             let id = format!("leg-{i}");
-            if lane.submit(&path, (id, "model".into(), Some(until))) {
+            if lane.submit(
+                &path,
+                (id, "model".into(), Some(until), ParkReason::Balance402),
+            ) {
                 queued += 1;
             } else {
                 dropped += 1;

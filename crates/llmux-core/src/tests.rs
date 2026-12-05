@@ -7116,7 +7116,7 @@ fn state_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
 #[tokio::test]
 async fn a_fatal_auth_answer_parks_the_credential_in_the_state_file() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut executor, _adapter, _server) = fixture_full(
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
         vec![UpstreamError::Auth { refreshable: false }],
         false,
         [None; 3],
