@@ -36,6 +36,7 @@ fn config(a: &str, b: &str, leg_state_path: &std::path::Path) -> String {
 client_keys = ["env:LLMUX_LEG_STATE_CLIENT"]
 dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
 leg_state_path = "{}"
+leg_state_poll_interval = "1s"
 [[credentials]]
 id = "key"
 kind = "api_key"
@@ -264,4 +265,75 @@ async fn a_leg_the_config_disables_stays_disabled_after_recovery() {
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(chat(&client, &gateway).await, "from-b");
+}
+
+/// (3a) The runtime leg state file is re-read on its own, on a timer, with
+/// no reload and no redeploy: a park or a recovery written by discovery
+/// applies within one poll. A poll never rebuilds the executor, so ledger
+/// usage counted in memory is kept.
+#[tokio::test]
+async fn the_leg_state_file_applies_on_its_own_within_one_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // Park leg-a: the next poll applies it, without /admin/reload.
+    std::fs::write(&state_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-b" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-b", "the park did not apply without a reload");
+
+    // Recover (drop the row): the next poll returns the request to leg-a.
+    std::fs::write(&state_path, "").unwrap();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-a" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-a", "the recovery did not apply without a reload");
+}
+
+/// A poll that reads a malformed state file changes nothing: the previous
+/// parks stay, and the error is reported, not applied as "no park".
+#[tokio::test]
+async fn a_malformed_leg_state_file_changes_nothing_on_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
+    std::fs::write(&state_path, parked("leg-a")).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-b");
+
+    std::fs::write(&state_path, "[[leg]\nid = \"leg-a\"\nstate = \").unwrap();
+    // Longer than one poll: the bad file must not un-park leg-a.
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
 }
