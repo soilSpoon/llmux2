@@ -668,8 +668,8 @@ mod tests {
         let server = llmux_testkit::TestServer::start(
             Router::new()
                 .route("/releases/latest-mac.yml", get(feed.clone()))
-                .route("/DeepAI-Code-0.3.56.dmg", get(bundle("8")))
-                .route("/DeepAI-Code-0.3.57.dmg", get(bundle("9"))),
+                .route("/releases/DeepAI-Code-0.3.56.dmg", get(bundle("8")))
+                .route("/releases/DeepAI-Code-0.3.57.dmg", get(bundle("9"))),
         )
         .await
         .unwrap();
@@ -728,10 +728,9 @@ mod tests {
                             let bundles = Arc::clone(&bundles);
                             async move {
                                 bundles.fetch_add(1, Ordering::Relaxed);
-                                let mut bundle = vec![0u8; 1024];
-                                bundle
-                                    .extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
-                                axum::body::Bytes::from(bundle)
+                                axum::body::Bytes::from_static(
+                                    br#"..."X-DeepAI-Code-Theos":"8"..."#,
+                                )
                             }
                         }
                     }),
