@@ -2284,7 +2284,8 @@ mod tests {
     /// without a table keeps every 400 terminal.
     #[test]
     fn refine_rejection_splits_a_400_by_the_documented_code_table() {
-        let dashscope = dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let dashscope =
+            dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
         let unknown_host = dashscope_log_deployment("https://mlz37.example.net/v1");
         let bad_request = |body: &[u8]| UpstreamError::BadRequest {
             status: StatusCode::BAD_REQUEST,
@@ -2293,7 +2294,10 @@ mod tests {
         // Not in Alibaba's documented table: Arrearage. (The classifier turns
         // the exact word into a quota error first; a paraphrase lands here.)
         assert!(matches!(
-            refine_rejection(&dashscope, bad_request(br#"{"error":{"code":"SomethingElse","message":"x"}}"#)),
+            refine_rejection(
+                &dashscope,
+                bad_request(br#"{"error":{"code":"SomethingElse","message":"x"}}"#)
+            ),
             UpstreamError::ProviderRejected {
                 status: StatusCode::BAD_REQUEST,
                 ..
@@ -2301,14 +2305,20 @@ mod tests {
         ));
         // Documented request-level code: the buyer's request is wrong.
         assert!(matches!(
-            refine_rejection(&dashscope, bad_request(br#"{"error":{"code":"InvalidParameter"}}"#)),
+            refine_rejection(
+                &dashscope,
+                bad_request(br#"{"error":{"code":"InvalidParameter"}}"#)
+            ),
             UpstreamError::BadRequest {
                 status: StatusCode::BAD_REQUEST,
                 ..
             }
         ));
         assert!(matches!(
-            refine_rejection(&dashscope, bad_request(br#"{"error":{"type":"invalid_request_error"}}"#)),
+            refine_rejection(
+                &dashscope,
+                bad_request(br#"{"error":{"type":"invalid_request_error"}}"#)
+            ),
             UpstreamError::BadRequest {
                 status: StatusCode::BAD_REQUEST,
                 ..
@@ -2317,7 +2327,10 @@ mod tests {
         // A host without a table: no evidence either way, so the 400 stays
         // terminal rather than hiding a real request defect behind a failover.
         assert!(matches!(
-            refine_rejection(&unknown_host, bad_request(br#"{"error":{"code":"whatever"}}"#)),
+            refine_rejection(
+                &unknown_host,
+                bad_request(br#"{"error":{"code":"whatever"}}"#)
+            ),
             UpstreamError::BadRequest {
                 status: StatusCode::BAD_REQUEST,
                 ..
@@ -2328,7 +2341,6 @@ mod tests {
             refine_rejection(&dashscope, UpstreamError::Timeout),
             UpstreamError::Timeout
         ));
-    }
     }
 
     /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
