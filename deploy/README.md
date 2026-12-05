@@ -99,7 +99,7 @@ blocks deployment and lists the transitions. After reviewing them, rerun with
 one `--ack-billing-change LEG:FROM:TO` per change (for example,
 `--ack-billing-change workers-20b:free:billed`). The acknowledgments must
 match the transitions in that run. Missing `billing` means `billed`;
-`owned_subscription` is a distinct class. New and removed IDs do not count as
+`included` and `owned_subscription` are distinct classes. New and removed IDs do not count as
 changes. An unreadable or invalid billing baseline blocks deployment even with
 acknowledgments. With no running slot, first install and recovery have no live
 baseline to compare.
