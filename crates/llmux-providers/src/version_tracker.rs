@@ -632,7 +632,6 @@ mod tests {
         use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let bundles = Arc::new(AtomicUsize::new(0));
-        let bundles_in_route = Arc::clone(&bundles);
         // The release the download names: 56, then 57 after the 426.
         let release = Arc::new(AtomicUsize::new(56));
         let release_in_route = Arc::clone(&release);
@@ -657,16 +656,32 @@ mod tests {
                 .route("/download", get(download.clone()).head(download))
                 .route(
                     "/DeepAI-Code-56.dmg",
-                    get(|| async {
-                        bundles_in_route.fetch_add(1, Ordering::Relaxed);
-                        axum::body::Bytes::from_static(br#"..."X-DeepAI-Code-Theos":"8"..."#)
+                    get({
+                        let bundles = Arc::clone(&bundles);
+                        move || {
+                            let bundles = Arc::clone(&bundles);
+                            async move {
+                                bundles.fetch_add(1, Ordering::Relaxed);
+                                axum::body::Bytes::from_static(
+                                    br#"..."X-DeepAI-Code-Theos":"8"..."#,
+                                )
+                            }
+                        }
                     }),
                 )
                 .route(
                     "/DeepAI-Code-57.dmg",
-                    get(|| async {
-                        bundles_in_route.fetch_add(1, Ordering::Relaxed);
-                        axum::body::Bytes::from_static(br#"..."X-DeepAI-Code-Theos":"9"..."#)
+                    get({
+                        let bundles = Arc::clone(&bundles);
+                        move || {
+                            let bundles = Arc::clone(&bundles);
+                            async move {
+                                bundles.fetch_add(1, Ordering::Relaxed);
+                                axum::body::Bytes::from_static(
+                                    br#"..."X-DeepAI-Code-Theos":"9"..."#,
+                                )
+                            }
+                        }
                     }),
                 ),
         )
