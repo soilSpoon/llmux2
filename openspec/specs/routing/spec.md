@@ -813,9 +813,12 @@ the limit as truncatable.
 The same rule SHALL cover the retry hint. The legs considered when
 `AllCandidatesExhausted` names a `retry_after` SHALL be exactly the legs a
 later free-only request could use, so a free leg with no stated allowance
-contributes no recovery instant even when it is idle and uncapped. An
-idle ineligible leg SHALL NOT shorten the hint below the reset of an
-eligible leg whose allowance is spent.
+contributes no recovery instant even when it is idle and uncapped, and even
+when a budget guard has parked it: once that park ends the leg is still
+unreachable for free-only traffic, so a hint naming the park's reset would
+send the client into a retry refused the same way. An idle ineligible leg
+SHALL NOT shorten the hint below the reset of an eligible leg whose
+allowance is spent.
 
 #### Scenario: Idle free leg without an allowance does not shorten the hint
 
@@ -823,6 +826,14 @@ WHEN a free-only key's eligible free leg has spent its fixed token
 allowance and a free sibling with no stated allowance is idle
 THEN the exhausted request's `retry_after` is the eligible leg's reset, not
 zero, and no request is sent to the sibling.
+
+#### Scenario: Parked free leg without an allowance gives no retry hint
+
+WHEN a free-only key's only fitting free leg states no allowance and a
+budget guard has parked it
+THEN the request is exhausted with no retry hint, before and after the park
+ends, and never as `context_length_exceeded` because the billed legs are
+narrower.
 
 #### Scenario: Billed-only model hidden from a free-only key
 
