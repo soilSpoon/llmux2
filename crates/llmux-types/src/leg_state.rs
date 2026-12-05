@@ -146,6 +146,10 @@ pub enum ParkReason {
     Balance402,
     /// A 402 whose body says the model needs a subscription.
     SubscriptionOnly,
+    /// A free leg answered 5xx again and again: parked for a fixed time,
+    /// then a candidate again.
+    #[serde(rename = "server_5xx")]
+    Server5xx,
     /// A USD allowance guard (not the free ledger) closed the leg.
     Allowance,
     /// An operator parked it by hand.
@@ -171,6 +175,9 @@ pub enum RecoverySignal {
     CredentialRecheck,
     /// A later `free_until` appeared.
     LaterFreeUntil,
+    /// The park's own `parked_until` passed: the leg is a candidate again
+    /// by itself, with no signal from outside the leg.
+    ParkExpired,
     /// Nothing revives it automatically; an operator or a config change
     /// must.
     Operator,
@@ -187,6 +194,7 @@ impl ParkReason {
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
             Self::SubscriptionOnly => RecoverySignal::Operator,
+            Self::Server5xx => RecoverySignal::ParkExpired,
             Self::Allowance => RecoverySignal::Operator,
             Self::Manual => RecoverySignal::Operator,
             // Candidates are not parked; nothing "revives" them, adoption
@@ -908,6 +916,7 @@ mod tests {
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
+            (ParkReason::Server5xx, RecoverySignal::ParkExpired),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
@@ -1372,6 +1381,37 @@ observed_at = 2026-12-04T00:00:00Z
             row.reason,
             Some(ParkReason::Manual),
             "the row still says why it is parked until then"
+        );
+    }
+
+    #[test]
+    fn a_shorter_server_5xx_park_does_not_replace_a_longer_manual_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let manual_end = t0 + Duration::from_secs(86_400);
+        let auto_end = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Manual, Some(manual_end), t0),
+        )
+        .unwrap();
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Server5xx, Some(auto_end), t0),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until,
+            Some(manual_end),
+            "a late 5xx answer must not shorten a manual park"
+        );
+        assert_eq!(
+            row.reason,
+            Some(ParkReason::Manual),
+            "the row still says an operator parked it until then"
         );
     }
 
