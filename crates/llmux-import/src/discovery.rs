@@ -12,6 +12,11 @@
 use bytes::Bytes;
 use http::{header, request::Builder, HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
+/// The settled model classes live in `llmux-types` so the config inventory,
+/// the doctor and CI read the same table the discovery does.
+pub use llmux_types::known_tiers::{
+    known_model_tier, CatalogVerdict, KnownModelTier, KNOWN_MODEL_TIERS,
+};
 use llmux_types::{http_client, is_https_or_loopback_http, HttpClient};
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime};
@@ -716,117 +721,6 @@ pub fn with_adoption_state(rows: Vec<CatalogRow>, configured: &[String]) -> Vec<
             row
         })
         .collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CatalogVerdict {
-    Free,
-    Billed,
-    /// The model needs a plan (a subscription) this key does not have: the
-    /// provider says so in its own metadata (`allowFree == false`). It
-    /// leaves the free advertisement but is never parked and never ended:
-    /// a key with the plan can use it.
-    SubscriptionOnly,
-    /// The signal is absent or the row does not carry it: never advertised.
-    Unknown,
-}
-
-/// A model's class as the provider's own metadata states it, where that
-/// is known (WO-SUPPLY-REPAIR follow-up, Chief of Staff db97cfa6). The
-/// catalog signal alone mis-advertises a model whose price or plan changed
-/// under it, so a row here decides the verdict after the catalog signal.
-/// Account eligibility (top-ups, account count) is not a model fact and
-/// never goes here: it is the ledger's account-level field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KnownModelTier {
-    pub provider: &'static str,
-    pub id: &'static str,
-    pub verdict: CatalogVerdict,
-}
-
-/// One row per model whose class the provider's metadata settles. ids are
-/// the provider's catalog ids, verbatim.
-pub const KNOWN_MODEL_TIERS: &[KnownModelTier] = &[
-    // CanTrust /api/models: `claude-fable-5.1` is paid (50% off), and the
-    // superseded `claude-haiku-4.5` is not listed. Both were wired as free
-    // and answered 402.
-    KnownModelTier {
-        provider: "cantrust",
-        id: "anthropic/claude-fable-5.1",
-        verdict: CatalogVerdict::Billed,
-    },
-    KnownModelTier {
-        provider: "cantrust",
-        id: "anthropic/claude-haiku-4.5",
-        verdict: CatalogVerdict::Billed,
-    },
-    // Apinex /api/public/models: `allowFree == false` means subscription
-    // only. These ten were wired as free and answered 402 (135 failures).
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/hy4-flash",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/mimo-v2.6-pro",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/hy4",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/claude-sonnet-4.6",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/claude-opus-4.6",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/gemini-3.1-pro",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/kimi-k2.8",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/mimo-v2.6-flash",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/minimax-m3",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    KnownModelTier {
-        provider: "apinex",
-        id: "free/muse-spark-1.3",
-        verdict: CatalogVerdict::SubscriptionOnly,
-    },
-    // Kenari pricing: `hy4-flash` has `pricing.free == false`.
-    KnownModelTier {
-        provider: "kenari",
-        id: "hy4-flash",
-        verdict: CatalogVerdict::Billed,
-    },
-];
-
-/// The known class of a model id at a provider, when the provider's
-/// metadata settles it.
-pub fn known_model_tier(provider: &str, id: &str) -> Option<CatalogVerdict> {
-    KNOWN_MODEL_TIERS
-        .iter()
-        .find(|row| row.provider == provider && row.id == id)
-        .map(|row| row.verdict)
 }
 
 /// One probe answer to apply to a catalog row: the HTTP status and body the

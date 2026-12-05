@@ -14,6 +14,7 @@
 //! not in this repository. This lint runs on the configs that are.
 
 use llmux_config::ConfigInventory;
+use llmux_types::Billing;
 
 /// What a config fails the lint for. Empty when it passes.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +42,15 @@ pub fn lint(config: &str, inventory: &ConfigInventory) -> Vec<Finding> {
             kind: Kind::BillingDisagrees,
             detail: format!(
                 "deployment {} ({} {}) is registered {} but the provider metadata says {}",
-                row.deployment, row.provider, row.upstream_model, row.billing, row.verdict
+                row.deployment,
+                row.provider,
+                row.upstream_model,
+                match row.billing {
+                    Billing::Free => "free",
+                    Billing::Billed => "billed",
+                    Billing::OwnedSubscription => "owned_subscription",
+                },
+                row.verdict
             ),
         });
     }

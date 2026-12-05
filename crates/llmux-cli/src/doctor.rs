@@ -233,6 +233,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 .push(dep);
         }
     }
+    let disagreements = inventory.billing_disagreements();
     let rows: Vec<Row> = groups
         .into_iter()
         .map(
@@ -272,7 +273,15 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                         })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);
-                let status = if count_200_24h > 0 {
+                // A wrong billing word is a config fault whatever the traffic
+                // was: the traffic statuses would call it healthy, idle or
+                // erroneous and hide the cause.
+                let billing_disagrees = disagreements
+                    .iter()
+                    .any(|row| ids.iter().any(|id| id == row.deployment.as_ref()));
+                let status = if billing_disagrees {
+                    Status::BillingDisagreesWithProvider
+                } else if count_200_24h > 0 {
                     Status::Serving200
                 } else if free_marked && !free_only_eligible {
                     // Free supply that free-only traffic cannot reach is hidden
@@ -299,51 +308,32 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
             },
         )
         .collect();
-    // A name is advertised to a free-only key when a free-only policy's
-    // lists admit it and it has a free leg the key could use. A name whose
-    // legs are all billed is advertised only by an explicit `models` entry
-    // naming it: that entry promises free supply the configuration does not
-    // have, so the doctor gives the name a row of its own.
-    let mut advertised: Vec<Row> = Vec::new();
-    for model in &inventory.models {
-        let structurally_free = model.deployments.iter().any(|dep| {
-            !dep.fallback
-                && dep.billing == Billing::Free
-                && inventory
-                    .credentials
-                    .get(dep.credential.as_deref().unwrap_or_default())
-                    .is_none_or(|credential| !credential.disabled)
-        });
-        if structurally_free {
-            continue;
-        }
-        let offered = inventory.free_only_policies.iter().any(|policy| {
-            policy.allows(&model.name)
-                && !policy.models.is_empty()
-                && policy
-                    .models
-                    .iter()
-                    .any(|pattern| pattern.as_str() == model.name.as_ref())
-        });
-        if offered {
-            advertised.push(Row {
-                provider: "-".to_owned(),
-                credential_scope: "-".to_owned(),
-                billing_mode: "-",
-                model: model.name.to_string(),
-                deployments: model
-                    .deployments
-                    .iter()
-                    .map(|dep| dep.id.to_string())
-                    .collect(),
-                count_200_24h: 0,
-                error_count_24h: 0,
-                free_only_eligible: false,
-                last_error_class: None,
-                status: Status::AdvertisedNoFreeLeg,
-            });
-        }
-    }
+    // A name a free-only key's list advertises with no free leg for it
+    // promises supply the configuration does not have, so the doctor gives
+    // the name a row of its own. The inventory computes the set the same
+    // way the server's catalog offers names.
+    let advertised: Vec<Row> = inventory
+        .advertised_without_free_leg_at(
+            UNIX_EPOCH + time::Duration::nanoseconds(now.unix_timestamp_nanos()),
+        )
+        .into_iter()
+        .map(|model| Row {
+            provider: "-".to_owned(),
+            credential_scope: "-".to_owned(),
+            billing_mode: "-",
+            model: model.name.to_string(),
+            deployments: model
+                .deployments
+                .iter()
+                .map(|dep| dep.id.to_string())
+                .collect(),
+            count_200_24h: 0,
+            error_count_24h: 0,
+            free_only_eligible: false,
+            last_error_class: None,
+            status: Status::AdvertisedNoFreeLeg,
+        })
+        .collect();
     let unhealthy = rows
         .iter()
         .chain(advertised.iter())
