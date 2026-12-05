@@ -1258,6 +1258,14 @@ fn classify_error_details(
         {
             UpstreamError::ClientVersion
         }
+        // An account in arrears is quota state whatever status carries it.
+        // Some gateways answer 401 or 403 with the Arrearage code; read
+        // before the status-only auth arms, which would disable the key
+        // instead of parking it until the balance settles.
+        401 | 403 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw)
+                .or_else(|| Some(next_utc_midnight(now))),
+        },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the

@@ -117,6 +117,14 @@ impl FileClientVersionTracker {
         if value.is_empty() {
             return Err(TrackerError::Unavailable);
         }
+        // The version is sent as an HTTP header. A value a header cannot
+        // carry (an internal newline or other control byte) would make every
+        // request's header conversion fail and fall back to the deployment's
+        // stale configured value, so it is no observation: the last known
+        // working version stays.
+        if http::HeaderValue::from_str(&value).is_err() {
+            return Err(TrackerError::Unavailable);
+        }
         Ok(value)
     }
 
