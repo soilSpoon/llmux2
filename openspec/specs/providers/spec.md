@@ -233,6 +233,22 @@ WHEN an upstream reports `usage` with `prompt_tokens` and no
 THEN the converted usage has `input_tokens` and no `output_tokens` key, and
 the request is settled as cost-unknown rather than as a zero-output request.
 
+This rule SHALL hold for every conversion direction. The native `anthropic`
+adapter converts a Messages response to chat usage for a chat request, and
+SHALL keep each counter's presence in that direction too: `prompt_tokens`
+is stated only when the response states `input_tokens`, `completion_tokens`
+only when it states `output_tokens`, and `total_tokens` only when both are
+stated. A stream's final `message_delta` that states no output count SHALL
+keep the count the `message_start` reported rather than reset it.
+
+#### Scenario: Native Messages response states no output count
+
+WHEN a chat request is served by the native `anthropic` adapter and the
+response's `usage` states `input_tokens` but no `output_tokens`
+THEN the converted chat usage has `prompt_tokens`, no `completion_tokens`
+and no `total_tokens`, and the output reservation is kept rather than
+refunded.
+
 ### Requirement: Freebuff via Codebuff Chat Completions
 
 A deployment with a `freebuff` API key credential SHALL use the Codebuff

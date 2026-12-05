@@ -810,6 +810,20 @@ THEN the request fails as `context_length_exceeded` with limit 1000 and no
 upstream is called, and the same request with middle-out allowed reports
 the limit as truncatable.
 
+The same rule SHALL cover the retry hint. The legs considered when
+`AllCandidatesExhausted` names a `retry_after` SHALL be exactly the legs a
+later free-only request could use, so a free leg with no stated allowance
+contributes no recovery instant even when it is idle and uncapped. An
+idle ineligible leg SHALL NOT shorten the hint below the reset of an
+eligible leg whose allowance is spent.
+
+#### Scenario: Idle free leg without an allowance does not shorten the hint
+
+WHEN a free-only key's eligible free leg has spent its fixed token
+allowance and a free sibling with no stated allowance is idle
+THEN the exhausted request's `retry_after` is the eligible leg's reset, not
+zero, and no request is sent to the sibling.
+
 #### Scenario: Billed-only model hidden from a free-only key
 
 WHEN every deployment of a model is billed and the key has no exception for it
