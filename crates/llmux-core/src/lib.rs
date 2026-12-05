@@ -400,10 +400,16 @@ impl ParkLane {
             lanes: park_lanes(),
         };
         loop {
-            let Some((id, upstream_model, until)) = receiver.blocking_recv() else {
+            let Some(first) = receiver.blocking_recv() else {
                 return;
             };
-            writer.write(&id, &upstream_model, until);
+            // Everything queued so far goes under one lock: the file is
+            // read and written once per batch, not once per answer.
+            let mut batch = vec![first];
+            while let Some(row) = receiver.try_recv() {
+                batch.push(row);
+            }
+            writer.write_batch(&batch);
             let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
             if receiver.is_empty() {
                 *self.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
@@ -411,6 +417,37 @@ impl ParkLane {
                 return;
             }
         }
+    }
+}
+
+/// Resolves when no park row for the leg state file at `path` is waiting
+/// or being written, i.e. every row queued before this call is in the file
+/// (or has been dropped or given up, each of which is reported on stderr).
+///
+/// This is the completion signal the server tests wait on before they
+/// read the file or assert that it was not touched. It is bounded: the
+/// writer gives up on a lock within `PARK_LOCK_WAIT` per batch, so a
+/// waiting test cannot wait longer than that plus the file work.
+#[doc(hidden)]
+pub async fn park_writes_idle(path: &std::path::Path) {
+    let lanes = park_lanes();
+    let lane = lanes.lane(path);
+    loop {
+        {
+            let draining = lane.draining.lock().unwrap_or_else(|err| err.into_inner());
+            let idle = !*draining
+                && lane
+                    .receiver
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .is_some();
+            if idle {
+                // `draining` is still held, so no `submit` can start a task
+                // before this check is done.
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 
@@ -436,16 +473,28 @@ impl BalanceSpentWriter {
         );
     }
 
-    /// The file work of [`record`](Self::record), on a blocking thread.
-    fn write(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
-        use llmux_types::{LegRow, ParkReason};
-        let now = SystemTime::now();
-        let mut row = LegRow::parked(id, ParkReason::Balance402, until, now);
-        row.upstream_model = Some(upstream_model.to_owned());
-        if let Err(err) = llmux_types::LegStateFile::extend_park(&self.path, row) {
+    /// The file work of [`record`](Self::record), on a blocking thread:
+    /// every row of the batch under one lock, one read and one write.
+    fn write_batch(&self, batch: &[ParkRow]) {
+        let rows: Vec<_> = batch
+            .iter()
+            .map(|(id, upstream_model, until)| {
+                let mut row = llmux_types::LegRow::parked(
+                    id,
+                    llmux_types::ParkReason::Balance402,
+                    *until,
+                    SystemTime::now(),
+                );
+                row.upstream_model = Some(upstream_model.clone());
+                row
+            })
+            .collect();
+        let ids: Vec<&str> = batch.iter().map(|(id, _, _)| id.as_str()).collect();
+        if let Err(err) = llmux_types::LegStateFile::extend_park_all(&self.path, rows) {
             eprintln!(
-                "llmux: leg state file {} not updated for {id}: {err}",
-                self.path.display()
+                "llmux: leg state file {} not updated for {}: {err}",
+                self.path.display(),
+                ids.join(", ")
             );
         }
     }
@@ -2662,7 +2711,11 @@ mod balance_spent_writer_tests {
         let dir = tempfile::tempdir().unwrap();
         let (writer, path) = writer(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
-        writer.write("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        writer.write_batch(&[(
+            "cantrust-tencent-hy3".into(),
+            "tencent/hy3".into(),
+            Some(until),
+        )]);
         let file = LegStateFile::load(&path).unwrap();
         let row = file.leg("cantrust-tencent-hy3").unwrap();
         assert_eq!(row.reason, Some(ParkReason::Balance402));
@@ -2679,7 +2732,7 @@ mod balance_spent_writer_tests {
         let before = std::fs::read(&path).unwrap();
         let lock = hold_lock(&dir);
         let started = Instant::now();
-        writer.write("cantrust-tencent-hy3", "tencent/hy3", None);
+        writer.write_batch(&[("cantrust-tencent-hy3".into(), "tencent/hy3".into(), None)]);
         let waited = started.elapsed();
         drop(lock);
         assert!(
@@ -2760,6 +2813,55 @@ mod balance_spent_writer_tests {
         writer.record("late", "model", Some(until));
         let file = wait_loaded(&path, "late").await;
         assert!(file.leg("late").is_some());
+    }
+
+    /// Rows queued while the lock is held are written in one batch once
+    /// it is released: the lock is taken once for the whole queue, and
+    /// `park_writes_idle` returns only after every row is in the file.
+    #[tokio::test]
+    async fn a_batch_queued_behind_a_held_lock_lands_under_one_lock_and_flush_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        for i in 0..20 {
+            writer.record(&format!("leg-{i}"), "model", Some(until));
+        }
+        // A drain task is waiting on the lock; the flush must not return
+        // while it is.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), super::park_writes_idle(&path))
+                .await
+                .is_err(),
+            "flush returned while rows were still waiting"
+        );
+        assert!(
+            !path.exists(),
+            "nothing was written while the lock was held"
+        );
+        drop(lock);
+        super::park_writes_idle(&path).await;
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg.len(), 20, "every queued row landed");
+        assert_eq!(
+            file.leg("leg-7").unwrap().upstream_model.as_deref(),
+            Some("model")
+        );
+    }
+
+    /// `park_writes_idle` on a file nothing was ever queued for returns at
+    /// once: the server tests call it before the first 402 too.
+    #[tokio::test]
+    async fn flush_on_an_untouched_file_returns_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never-written.toml");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), super::park_writes_idle(&path))
+                .await
+                .is_ok()
+        );
+        assert!(!path.exists());
     }
 
     fn lane_is_draining(lane: &super::ParkLane) -> bool {

@@ -131,45 +131,34 @@ fn parked(id: &str) -> String {
     format!("[[leg]]\nid = \"{id}\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n")
 }
 
-/// The leg state file at `path` once the row for `id` is parked as a spent
-/// balance. The gateway records that park off the request's thread, so the
-/// row can land just after the response: wait for it, with a bound,
-/// instead of reading the file in the same instant. The row may already
-/// exist as `active`, so its presence alone is not the signal.
+/// The leg state file at `path` once its park-row writer is done, with
+/// the row for `id` parked as a spent balance. The gateway records that
+/// park off the request's thread, so the row can land just after the
+/// response; every answer queues its row before the response is sent, so
+/// waiting for the writer to be idle is waiting for the row.
 async fn park_row(path: &std::path::Path, id: &str) -> llmux_types::LegStateFile {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Ok(state) = llmux_types::LegStateFile::load(path) {
-            let parked = state.leg(id).is_some_and(|row| {
-                row.state == llmux_types::LegState::Parked
-                    && row.reason == Some(llmux_types::ParkReason::Balance402)
-            });
-            if parked {
-                return state;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no row for {id} in {} after 5s",
-            path.display()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    llmux_core::park_writes_idle(path).await;
+    let state = llmux_types::LegStateFile::load(path)
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    let row = state
+        .leg(id)
+        .unwrap_or_else(|| panic!("no row for {id} in {}", path.display()));
+    assert_eq!(row.state, llmux_types::LegState::Parked, "{row:?}");
+    assert_eq!(
+        row.reason,
+        Some(llmux_types::ParkReason::Balance402),
+        "{row:?}"
+    );
+    state
 }
 
-/// How long a test waits before it asserts that the writer wrote nothing.
-/// The writer is bounded on both ends: one task per file drains a bounded
-/// queue, and each row waits at most `PARK_LOCK_WAIT` for the lock before
-/// it gives up. A write that is going to happen has landed, and one that
-/// is going to give up has given up, `PARK_LOCK_WAIT` after the response;
-/// the margin covers the file work itself. This is a bound, not a
-/// completion signal: the server tests are integration tests and cannot
-/// reach the writer's lane.
-async fn writer_has_had_its_chance() {
-    tokio::time::sleep(
-        llmux_types::leg_state::PARK_LOCK_WAIT + std::time::Duration::from_millis(500),
-    )
-    .await;
+/// Waits for the gateway's park-row writer to finish with this file
+/// before a test asserts that it wrote nothing. Every 402 answer queues
+/// its row before the response is sent, so once no row is waiting or
+/// being written, the writer is done: a regression that schedules a write
+/// is caught, not raced.
+async fn writer_has_had_its_chance(state_path: &std::path::Path) {
+    llmux_core::park_writes_idle(state_path).await;
 }
 
 #[tokio::test]
@@ -529,9 +518,9 @@ async fn a_402_that_mentions_a_subscription_writes_no_balance_402_row() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     // Still a quota cooldown (the request is refused), but never recorded
-    // as a spent balance: the model needs a plan, not a top-up. The writer
-    // runs off the request's thread, so give it time to not write.
-    writer_has_had_its_chance().await;
+    // as a spent balance: the model needs a plan, not a top-up. Wait for
+    // the writer to be done before asserting that it wrote nothing.
+    writer_has_had_its_chance(&state_path).await;
     assert!(
         !state_path.exists(),
         "a subscription-only 402 writes no balance_402 row"
@@ -646,8 +635,8 @@ async fn a_spent_balance_402_leaves_a_broken_leg_state_file_as_it_was() {
     .await;
     // The request keeps its answer: the writer is never fatal to it.
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    // The writer runs off the request's thread: give it time to (not) write.
-    writer_has_had_its_chance().await;
+    // Wait for the writer to be done before asserting it wrote nothing.
+    writer_has_had_its_chance(&state_path).await;
     assert_eq!(std::fs::read_to_string(&state_path).unwrap(), broken);
 }
 

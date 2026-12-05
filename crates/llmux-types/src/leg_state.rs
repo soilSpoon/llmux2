@@ -391,10 +391,21 @@ impl LegStateFile {
     /// under one exclusive lock on `path.lock` (load, upsert, write), so
     /// neither write can replace the other's row.
     pub fn extend_park(path: &std::path::Path, row: LegRow) -> std::io::Result<()> {
+        Self::extend_park_all(path, vec![row])
+    }
+
+    /// [`extend_park`](Self::extend_park) for several rows at once: one
+    /// lock, one read, one write. The rows are merged in the order given.
+    pub fn extend_park_all(path: &std::path::Path, rows: Vec<LegRow>) -> std::io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         // The lock lives as long as this binding, through the write.
         let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
-        Self::merge_park(&mut file, row);
+        for row in rows {
+            Self::merge_park(&mut file, row);
+        }
         crate::persist::atomic_write(path, file.to_toml().as_bytes())
     }
 
