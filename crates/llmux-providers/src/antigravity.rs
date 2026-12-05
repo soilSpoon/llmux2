@@ -546,6 +546,41 @@ mod tests {
         assert_eq!(body["model"], "gemini-3-flash");
         assert_eq!(body["choices"][0]["message"]["content"], "same-model");
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            body["usage"],
+            json!({"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}),
+            "every counter present is converted"
+        );
+    }
+
+    /// A usage object that states only the input count leaves the output
+    /// count absent, not zero. Spend settlement reads the converted usage
+    /// and keeps the output reservation when the output counter is absent;
+    /// a converted `0` is taken as a measured zero and refunds it, so
+    /// repeated partially reported responses would overspend the allowance.
+    #[test]
+    fn a_usage_metadata_without_an_output_count_reports_no_output_count() {
+        let mut collected = Collected::new();
+        apply_payload(
+            &mut collected,
+            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100}}}"#,
+        );
+        let body = completion("gemini-3-flash", &collected);
+        let usage = &body["usage"];
+        assert_eq!(
+            usage["prompt_tokens"], 100,
+            "the stated input count is converted"
+        );
+        assert_eq!(
+            usage.get("completion_tokens"),
+            None,
+            "an absent output count is not converted to a measured zero"
+        );
+        assert_eq!(
+            usage.get("total_tokens"),
+            None,
+            "an absent total count stays absent"
+        );
     }
 
     #[tokio::test]
