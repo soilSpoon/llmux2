@@ -5212,7 +5212,7 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
         );
         let row = &disagreements[0];
         assert_eq!(row.provider, "apinex");
-        assert_eq!(row.upstream_model, "free/gemini-3.1-pro");
+        assert_eq!(row.upstream_model.as_ref(), "free/gemini-3.1-pro");
     }
 
     /// The same rule for a model the provider metadata calls paid: a leg
@@ -5235,7 +5235,10 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
         let inventory = ConfigInventory::parse(config).expect("the config loads");
         let disagreements = inventory.billing_disagreements();
         assert_eq!(disagreements.len(), 1, "{disagreements:?}");
-        assert_eq!(disagreements[0].deployment, "kenari-hy4-flash-free");
+        assert_eq!(
+            disagreements[0].deployment.as_ref(),
+            "kenari-hy4-flash-free"
+        );
         assert_eq!(disagreements[0].verdict, CatalogVerdict::Billed);
         assert_eq!(disagreements[0].billing, Billing::Free);
     }
