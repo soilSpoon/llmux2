@@ -815,6 +815,106 @@ mod tests {
         assert!(T::lane_from_bundle(b"X-DeepAI-Code-Theos: [1,2]").is_none());
     }
 
+    /// (D2-4) The lane tracker also reads the proof helper's bytes from the
+    /// release bundle. When a release changes those bytes, the change is
+    /// recorded with the lane, before any 426 arrives.
+    #[tokio::test]
+    async fn a_changed_helper_is_recorded_with_the_lane() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // The release the feed names: 0 = 0.3.56 (helper v1), 1 = 0.3.57
+        // (helper v2). The lane stays "8" in both.
+        let release = Arc::new(AtomicU8::new(0));
+        let feed_release = Arc::clone(&release);
+        let bundle_release = Arc::clone(&release);
+        let bundle = |helper: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
+            bytes.extend_from_slice(HELPER_NAME);
+            bytes.push(0);
+            bytes.extend_from_slice(helper);
+            bytes
+        };
+        let server = llmux_testkit::TestServer::start(
+            Router::new()
+                .route(
+                    "/latest-mac.yml",
+                    get(move || {
+                        let release = Arc::clone(&feed_release);
+                        async move {
+                            let version = if release.load(Ordering::Relaxed) == 0 {
+                                "0.3.56"
+                            } else {
+                                "0.3.57"
+                            };
+                            (
+                                [(http::header::CONTENT_TYPE, "text/yaml")],
+                                format!(
+                                    "version: {version}\nfiles:\n  - url: DeepAI-Code-{version}.dmg\n"
+                                ),
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/DeepAI-Code-0.3.56.dmg",
+                    get(move || {
+                        let _ = &bundle_release;
+                        let bytes = bundle(b"PROOF-HELPER-V1");
+                        async move { axum::body::Bytes::from(bytes) }
+                    }),
+                )
+                .route(
+                    "/DeepAI-Code-0.3.57.dmg",
+                    get(|| async { axum::body::Bytes::from(bundle(b"PROOF-HELPER-V2")) }),
+                ),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deepai_code.json");
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            VersionSource::Lane {
+                feed: format!("{}/latest-mac.yml", server.url()),
+            },
+        );
+        tracker.refresh().await.unwrap();
+        let first: TrackedVersion = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(first.helper_sha256.is_some(), "the helper is hashed");
+        assert!(first.helper_changed_from.is_none(), "no prior helper");
+
+        // A later release changes the helper's bytes but keeps the lane.
+        release.store(1, Ordering::Relaxed);
+        let lane = tracker.refresh().await.unwrap();
+        assert_eq!(lane.as_deref(), Some("8"), "the lane is unchanged");
+        let second: TrackedVersion =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_ne!(
+            first.helper_sha256, second.helper_sha256,
+            "the helper changed"
+        );
+        assert_eq!(
+            second.helper_changed_from.as_deref(),
+            first.helper_sha256.as_deref(),
+            "the change is recorded with the release that changed it"
+        );
+        // Same release again: the recorded change is kept and nothing is read.
+        tracker.refresh().await.unwrap();
+        let third: TrackedVersion = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(third.helper_changed_from, second.helper_changed_from);
+    }
+
+    /// A bundle without the helper yields no hash: nothing is invented.
+    #[test]
+    fn a_bundle_without_the_helper_yields_no_hash() {
+        use FileClientVersionTracker as T;
+        assert!(T::helper_sha256_from_bundle(br#""X-DeepAI-Code-Theos":"8""#).is_none());
+        assert!(T::helper_sha256_from_bundle(b"t3-resource-monitor").is_none());
+    }
+
     /// (D1-d-ii) When the source cannot be read the last known lane stays
     /// and the refusal is not retried: `refresh()` fails, which parks the leg.
     #[tokio::test]
