@@ -100,17 +100,20 @@ impl Ledger {
         used: u64,
         recheck: Duration,
     ) -> Self {
-        Self::at(scope, ledger, used, recheck, None, SystemTime::now())
+        Self::at(scope, ledger, used, recheck, None, None, SystemTime::now())
     }
 
     /// `window_start` is when the window that `used` belongs to started;
-    /// `None` means it is not known and `now` is taken.
+    /// `None` means it is not known and `now` is taken. `checked_in_window`
+    /// is the window the account's last confirmed check-in belongs to;
+    /// `None` when it has not checked in for the open window.
     pub fn at(
         scope: impl Into<String>,
         ledger: &llmux_types::FreeQuotaLedger,
         used: u64,
         recheck: Duration,
         window_start: Option<u64>,
+        checked_in_window: Option<u64>,
         now: SystemTime,
     ) -> Self {
         let window_start_known = window_start.is_some();
@@ -135,7 +138,7 @@ impl Ledger {
             account_requirement: ledger.account_requirement.clone(),
             account_eligible: ledger.account_eligible,
             daily_checkin_required: ledger.daily_checkin_required,
-            checked_in_window: Mutex::new(None),
+            checked_in_window: Mutex::new(checked_in_window),
             used: AtomicU64::new(used),
             window_start: Mutex::new(secs),
             recheck,

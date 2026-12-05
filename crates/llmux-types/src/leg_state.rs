@@ -969,6 +969,10 @@ mod tests {
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
+            (
+                ParkReason::CheckinRequired,
+                RecoverySignal::CheckinConfirmed,
+            ),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
