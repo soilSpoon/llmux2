@@ -1627,11 +1627,13 @@ impl Executor {
     /// The park lives in the leg state file with reason `auth` and ends at a
     /// re-check (`ledger_recheck`, 6h by default), so a redeploy starts with
     /// the credential still parked and one auth success ends the park. A
-    /// credential the config disables gets no row: it is already closed by a
-    /// person's decision, and no runtime state is kept for it. Returns how
-    /// many legs the park covers.
+    /// credential the config disables, which no admin re-enabled, gets no
+    /// row: it never runs, so there is nothing to record. Returns how many
+    /// legs the park covers.
     pub fn park_credential_auth(&self, credential: &str) -> usize {
-        if self.cfg.credential_disabled.contains(credential) {
+        if self.cfg.credential_disabled.contains(credential)
+            && !self.credential_admin_enabled(credential)
+        {
             return 0;
         }
         let until = SystemTime::now() + self.ledger_recheck;
