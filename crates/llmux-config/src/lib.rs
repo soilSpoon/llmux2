@@ -5036,4 +5036,107 @@ billing = "billed"
             "listing changes nothing: every model is still loaded"
         );
     }
+
+    /// The production shape of WO-SUPPLY-REPAIR L: a leg whose `billing`
+    /// says free while the provider's own metadata says the model needs a
+    /// subscription. It was the only free leg of its model, so the name was
+    /// advertised and every free-only request skipped it (534 requests).
+    #[test]
+    fn a_leg_whose_billing_contradicts_the_provider_metadata_is_named() {
+        let config = r#"
+[[models]]
+name = "gemini-3.1-pro-preview"
+[[models.deployments]]
+id = "apinex-free-gemini"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/gemini-3.1-pro"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "agrees-billed"
+[[models.deployments]]
+id = "apinex-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/hy4"
+billing = "billed"
+
+[[models]]
+name = "unknown-signal"
+[[models.deployments]]
+id = "elsewhere"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "free/anything"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        let names: Vec<_> = disagreements
+            .iter()
+            .map(|row| (row.deployment.as_ref(), row.verdict, row.billing))
+            .collect();
+        assert_eq!(
+            names,
+            [(
+                "apinex-free-gemini",
+                CatalogVerdict::SubscriptionOnly,
+                Billing::Free
+            )],
+            "a leg the table does not know, and a leg that agrees with it, are not named"
+        );
+        let row = &disagreements[0];
+        assert_eq!(row.provider, "apinex");
+        assert_eq!(row.upstream_model, "free/gemini-3.1-pro");
+    }
+
+    /// The same rule for a model the provider metadata calls paid: a leg
+    /// registered free would be advertised as free supply and can only
+    /// answer a billing error.
+    #[test]
+    fn a_paid_model_registered_free_is_named() {
+        let config = r#"
+[[models]]
+name = "fable"
+[[models.deployments]]
+id = "cantrust-fable-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://api.cantrustai.xyz/api/models"
+upstream_model = "anthropic/claude-fable-5.1"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        assert_eq!(disagreements.len(), 1, "{disagreements:?}");
+        assert_eq!(disagreements[0].deployment, "cantrust-fable-free");
+        assert_eq!(disagreements[0].verdict, CatalogVerdict::Billed);
+        assert_eq!(disagreements[0].billing, Billing::Free);
+    }
+
+    /// A leg the provider table knows no class for is never a disagreement:
+    /// an unknown signal is not a contradiction.
+    #[test]
+    fn an_unknown_provider_signal_is_not_a_disagreement() {
+        let config = r#"
+[[models]]
+name = "gemma"
+[[models.deployments]]
+id = "google-gemma"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+upstream_model = "gemma-4-26b-a4b-it"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        assert!(inventory.billing_disagreements().is_empty());
+    }
 }

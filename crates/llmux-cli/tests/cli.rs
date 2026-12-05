@@ -1903,3 +1903,146 @@ free_only = true
         "{report}"
     );
 }
+
+/// WO-SUPPLY-REPAIR L/M: a leg registered free whose provider metadata says
+/// the model needs a subscription. It was advertised as the only free leg of
+/// its model, so free-only requests kept choosing it and skipping.
+#[test]
+fn doctor_names_a_leg_whose_billing_contradicts_its_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    let leg = |leg: &str, upstream: &str, billing: &str, extra: &str| {
+        format!(
+            r#"[[models]]
+name = "{leg}"
+[[models.deployments]]
+id = "{leg}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "{upstream}"
+billing = "{billing}"
+{extra}
+"#
+        )
+    };
+    let allowance = r#"quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#;
+    std::fs::write(
+        &config,
+        format!(
+            r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+{}
+{}
+"#,
+            leg(
+                "gemini-subscription-only",
+                "free/gemini-3.1-pro",
+                "free",
+                allowance
+            ),
+            leg("hy4-agrees", "free/hy4", "billed", "")
+        ),
+    )
+    .unwrap();
+    let out = run(&["doctor", "--config", config.to_str().unwrap()]);
+    let report = serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout))
+        .unwrap_or_else(|err| panic!("doctor prints a report ({err})"));
+    let rows = report["rows"].as_array().unwrap();
+    let named: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["status"] == "BILLING_DISAGREES_WITH_PROVIDER")
+        .collect();
+    assert_eq!(named.len(), 1, "{rows:?}");
+    assert_eq!(named[0]["model"], "gemini-subscription-only");
+    assert_eq!(
+        named[0]["deployments"],
+        serde_json::json!(["gemini-subscription-only"])
+    );
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    // A leg that agrees with the provider keeps its traffic-based status.
+    assert!(
+        rows.iter()
+            .any(|row| row["model"] == "hy4-agrees" && row["status"] == "ZERO_200_IDLE"),
+        "{rows:?}"
+    );
+}
+
+/// A free-only key's `models` list may name a billed-only model through a
+/// glob. The server advertises it and has no free leg to serve it, so the
+/// doctor names it as it names an exact entry.
+#[test]
+fn doctor_flags_a_glob_advertised_name_with_no_free_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_DOCTOR_TEST_KEY"
+models = ["billed-*"]
+free_only = true
+
+[[models]]
+name = "billed-only"
+[[models.deployments]]
+id = "billed-only-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "billed-only-upstream"
+billing = "billed"
+"#,
+    )
+    .unwrap();
+    let out = run(&["doctor", "--config", config.to_str().unwrap()]);
+    let report = serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout))
+        .unwrap_or_else(|err| panic!("doctor prints a report ({err})"));
+    let flagged: Vec<&Value> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["status"] == "ADVERTISED_NO_FREE_LEG")
+        .collect();
+    assert_eq!(flagged.len(), 1, "{report}");
+    assert_eq!(flagged[0]["model"], "billed-only", "{flagged:?}");
+    assert_eq!(out.status.code(), Some(2), "{report}");
+}
+
+/// `billed_allow` is the one way a free-only key may use a billed leg on
+/// purpose. The name is then advertised with supply the key can use, so it
+/// is not a name with no free leg.
+#[test]
+fn doctor_does_not_flag_a_name_a_free_only_key_may_bill() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_DOCTOR_TEST_KEY"
+models = ["billed-only"]
+free_only = true
+billed_allow = ["billed-only"]
+
+[[models]]
+name = "billed-only"
+[[models.deployments]]
+id = "billed-only-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "billed-only-upstream"
+billing = "billed"
+"#,
+    )
+    .unwrap();
+    let out = run(&["doctor", "--config", config.to_str().unwrap()]);
+    let report = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!report.contains("ADVERTISED_NO_FREE_LEG"), "{report}");
+}
