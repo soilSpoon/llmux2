@@ -37,6 +37,10 @@ pub(crate) enum Outcome {
     Refreshable {
         can_refresh: bool,
     },
+    /// The upstream refused the client version (HTTP 426): the leg's tracker
+    /// is re-read once, then the request is sent again with the new value.
+    /// No tracker, a failed re-read or a second refusal parks the leg.
+    StaleClientVersion,
     AuthFatal,
     Limited {
         fallback: bool,
@@ -96,11 +100,21 @@ pub(crate) struct State {
     pub phase: Phase,
     pub attempts: u32,
     pub max_attempts: u32,
-    pub refreshed: bool,
+    /// One credential refresh per candidate: a dead key is re-read once.
+    pub credential_refreshed: bool,
+    /// One version-tracker refresh per candidate: a refused lane value is
+    /// re-read once. The two are budgeted separately so a credential refresh
+    /// already spent on the build cannot silence a later version refusal, nor
+    /// the reverse.
+    pub version_refreshed: bool,
     /// The refresh came from a build-time auth failure: a successful refresh
     /// rebuilds before re-admission so a credential that stays dead is never
     /// charged a second admission.
     pub refresh_for_build: bool,
+    /// The refresh came from a client-version refusal: it re-reads the
+    /// version tracker instead of the credential, and a failed re-read parks
+    /// the leg rather than disabling the credential.
+    pub refresh_for_version: bool,
 }
 
 impl State {
@@ -109,16 +123,20 @@ impl State {
             phase: Phase::Select,
             attempts: 0,
             max_attempts,
-            refreshed: false,
+            credential_refreshed: false,
+            version_refreshed: false,
             refresh_for_build: false,
+            refresh_for_version: false,
         }
     }
 
     /// Starts a new deployment candidate.
     pub fn select(&mut self) {
         self.phase = Phase::Select;
-        self.refreshed = false;
+        self.credential_refreshed = false;
+        self.version_refreshed = false;
         self.refresh_for_build = false;
+        self.refresh_for_version = false;
     }
 
     fn exhausted(&self) -> bool {
@@ -160,9 +178,10 @@ impl State {
                 E::Built(Built::Unsupported) => Effect::Incompatible,
                 // No usable credential material: one refresh may recover it
                 // before the candidate is given up.
-                E::Built(Built::Auth) if !self.refreshed => {
-                    self.refreshed = true;
+                E::Built(Built::Auth) if !self.credential_refreshed => {
+                    self.credential_refreshed = true;
                     self.refresh_for_build = true;
+                    self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
                 }
                 E::Built(Built::Auth) => Effect::Apply {
@@ -196,9 +215,22 @@ impl State {
             },
             P::Send => match event {
                 E::Result(Outcome::Success) => self.go(P::Done, Effect::Respond),
-                E::Result(Outcome::Refreshable { can_refresh: true }) if !self.refreshed => {
-                    self.refreshed = true;
+                E::Result(Outcome::StaleClientVersion) if !self.version_refreshed => {
+                    self.version_refreshed = true;
                     self.refresh_for_build = false;
+                    self.refresh_for_version = true;
+                    self.go(P::Refresh, Effect::Refresh)
+                }
+                E::Result(Outcome::StaleClientVersion) => Effect::Apply {
+                    outcome: Outcome::NotProvisioned,
+                    stop_groups: false,
+                },
+                E::Result(Outcome::Refreshable { can_refresh: true })
+                    if !self.credential_refreshed =>
+                {
+                    self.credential_refreshed = true;
+                    self.refresh_for_build = false;
+                    self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
                 }
                 E::Result(Outcome::Refreshable { .. }) => Effect::Apply {
@@ -227,13 +259,28 @@ impl State {
                 | E::Refreshed(_) => invalid(P::Send, event),
             },
             P::Refresh => match event {
+                // The attempts cap binds here as it does at `Select` and
+                // `Admit`: a refresh that used the last attempt to get
+                // here must not start another build, admission or send.
+                E::Refreshed(true) if self.exhausted() => Effect::StopGroups,
                 // A build-time refresh rebuilds first: the gate re-admits the
                 // deployment against the current quota report only once the
-                // refreshed credential can actually build a request.
-                E::Refreshed(true) if self.refresh_for_build => self.go(P::Build, Effect::Build),
+                // refreshed credential can actually build a request. A
+                // version refresh rebuilds for the same reason and one more:
+                // the tracked value is stamped into the request at build, so
+                // a retry without a rebuild sends the refused header again.
+                E::Refreshed(true) if self.refresh_for_build || self.refresh_for_version => {
+                    self.go(P::Build, Effect::Build)
+                }
                 E::Refreshed(true) => self.go(P::Admit, Effect::Admit),
                 E::Refreshed(false) => Effect::Apply {
-                    outcome: Outcome::AuthFatal,
+                    // A version tracker that cannot be re-read says nothing about
+                    // the credential: the leg parks, the key stays enabled.
+                    outcome: if self.refresh_for_version {
+                        Outcome::NotProvisioned
+                    } else {
+                        Outcome::AuthFatal
+                    },
                     stop_groups: false,
                 },
                 E::Ineligible
@@ -271,8 +318,10 @@ mod tests {
             phase,
             attempts,
             max_attempts: 3,
-            refreshed,
+            credential_refreshed: refreshed,
+            version_refreshed: refreshed,
             refresh_for_build: false,
+            refresh_for_version: false,
         }
     }
 
@@ -493,11 +542,106 @@ mod tests {
                 P::Build,
                 1,
             ),
+            // The attempts cap also binds a refresh: with the budget spent, a
+            // successful refresh must not start another build, admission or
+            // send.
+            (
+                State {
+                    max_attempts: 1,
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::StopGroups,
+                P::Refresh,
+                1,
+            ),
+            (
+                State {
+                    max_attempts: 1,
+                    refresh_for_build: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::StopGroups,
+                P::Refresh,
+                1,
+            ),
+            (
+                State {
+                    max_attempts: 1,
+                    ..at(P::Refresh, 1, true)
+                },
+                E::Refreshed(true),
+                F::StopGroups,
+                P::Refresh,
+                1,
+            ),
+            // A refresh that still has an attempt left goes on as before.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
+                1,
+            ),
             (
                 at(P::Refresh, 1, true),
                 E::Refreshed(false),
                 F::Apply {
                     outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
+                P::Refresh,
+                1,
+            ),
+            // The two refresh budgets are separate: a credential refresh
+            // already spent does not silence a later version refusal ...
+            (
+                State {
+                    credential_refreshed: true,
+                    ..at(P::Send, 1, false)
+                },
+                E::Result(Outcome::StaleClientVersion),
+                F::Refresh,
+                P::Refresh,
+                1,
+            ),
+            // ... and a version refresh already spent does not silence a
+            // later refreshable credential error.
+            (
+                State {
+                    version_refreshed: true,
+                    ..at(P::Send, 1, false)
+                },
+                E::Result(Outcome::Refreshable { can_refresh: true }),
+                F::Refresh,
+                P::Refresh,
+                1,
+            ),
+            // A refreshed version value reaches upstream only through a
+            // rebuilt request.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
+                1,
+            ),
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(false),
+                F::Apply {
+                    outcome: Outcome::NotProvisioned,
                     stop_groups: false,
                 },
                 P::Refresh,
@@ -529,6 +673,29 @@ mod tests {
             state.step(E::Result(Outcome::Transient));
         }
         assert_eq!(state.attempts, 2);
+    }
+
+    /// With one attempt allowed, a client-version refusal on the only send
+    /// spends the budget. The refresh that follows may succeed, but it must
+    /// not start a second send: the machine stops the group loop as it does
+    /// at `Select` and `Admit` when the budget is already spent.
+    #[test]
+    fn a_spent_attempt_budget_stops_a_version_refresh_instead_of_resending() {
+        let mut state = State::new(1);
+        assert_eq!(state.step(E::Eligible), F::Admit);
+        state.step(E::Admit { permit: true });
+        state.step(E::Built(Built::Other));
+        assert_eq!(state.step(E::Gate { permit: true }), F::Send);
+        assert_eq!(
+            state.step(E::Result(Outcome::StaleClientVersion)),
+            F::Refresh
+        );
+        assert_eq!(
+            state.step(E::Refreshed(true)),
+            F::StopGroups,
+            "a successful refresh must not lead to a second upstream send"
+        );
+        assert_eq!((state.phase, state.attempts), (P::Refresh, 1));
     }
 
     #[test]
