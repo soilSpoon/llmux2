@@ -541,6 +541,12 @@ client release. The upstream gates on the advertised client version and
 answers a stale version with a 200 carrying only an unsupported-version
 notice, so the UA moves with the real client line.
 
+The client version MAY be tracked from a configured release feed (a URL
+and the JSON path of the version field) and kept in a per-header state
+file. A feed value that is empty or whitespace only SHALL be a failed
+refresh: the last known value stays in use and is never replaced by an
+empty string.
+
 The upstream stream ends at EOF without a `data: [DONE]` frame. The adapter
 SHALL treat EOF on a clean SSE event boundary as end-of-stream and EOF with
 bytes still pending in an incomplete event as stream-broken.

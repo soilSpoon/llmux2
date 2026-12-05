@@ -16,12 +16,11 @@ use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
+use crate::BuiltRequest;
 use crate::GatewayError;
-use bytes::Bytes;
-use http::Request;
 use llmux_types::{
-    Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
-    GatewayResponse, SpooledBody, Support, UpstreamError,
+    AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -152,8 +151,13 @@ struct Attempt<'a> {
     permit: Option<Permit>,
     /// The build result, kept until the send so a late failure can be told
     /// apart from a request the gateway could not build at all.
-    built: Option<Result<Result<Request<Bytes>, BuildError>, tokio::time::error::Elapsed>>,
+    built: Option<Result<Result<BuiltRequest, BuildError>, tokio::time::error::Elapsed>>,
     attempt_request: Option<GatewayRequest>,
+    /// The credential the request was built with, i.e. the one sent. Kept
+    /// so the request log masks an error body with the secrets that were
+    /// actually on the wire, even if the credential expires or rotates
+    /// before the answer is summarised.
+    sent_auth: AuthMaterial,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
 }
@@ -419,6 +423,17 @@ impl Executor {
         if !plan.billing_eligible(dep.billing) {
             return Some(Prefiltered("free_only_billed"));
         }
+        // A free leg whose allowance is not stated — no token or spend cap,
+        // or an expiry already passed — is not advertised to free-only
+        // traffic: its free offer could end mid-request and bill the
+        // account. The leg stays in the config and keeps serving billed
+        // traffic.
+        if plan.req.free_only
+            && dep.billing == Billing::Free
+            && !self.free_allowance_known(DeploymentIdx(idx as u32), SystemTime::now())
+        {
+            return Some(Prefiltered("free_allowance_unknown"));
+        }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
             return Some(Prefiltered("terminal_quota_billed"));
         }
@@ -450,6 +465,7 @@ impl Executor {
             permit: None,
             built: None,
             attempt_request: None,
+            sent_auth: AuthMaterial::None,
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
         };
@@ -623,13 +639,17 @@ impl Executor {
         }
         let request = attempt.attempt_request.as_ref().expect("attempt request");
         attempt.attempt_deadline = plan.deadline.min(Instant::now() + attempt.dep.timeout);
-        attempt.built = Some(
-            timeout_at(
-                attempt.attempt_deadline,
-                Self::build_request(request, attempt.dep, attempt.binding),
-            )
-            .await,
-        );
+        let built = timeout_at(
+            attempt.attempt_deadline,
+            Self::build_request(request, attempt.dep, attempt.binding),
+        )
+        .await;
+        // The credential the request was built with is the one on the wire;
+        // keep it for the log's redaction.
+        if let Ok(Ok(built)) = &built {
+            attempt.sent_auth = built.auth.clone();
+        }
+        attempt.built = Some(built);
         Ok(Event::Built(match &attempt.built {
             Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
             // No usable credential material: a request built on it can never
@@ -711,13 +731,13 @@ impl Executor {
         // no leg.
         let sent = matches!(built, Ok(Ok(_)));
         attempt.result = match built {
-            Ok(Ok(upstream)) => timeout_at(
+            Ok(Ok(built)) => timeout_at(
                 attempt.attempt_deadline,
                 self.attempt(
                     attempt.attempt_request.as_ref().expect("attempt request"),
                     attempt.dep,
                     attempt.binding,
-                    upstream,
+                    built,
                     plan.needed,
                     trace,
                 ),
@@ -751,17 +771,33 @@ impl Executor {
         if !state.machine.refresh_for_build {
             drop(attempt.permit.take());
         }
-        let refreshed = match attempt.binding.auth.as_ref() {
-            Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
-                Ok(result) => result.is_ok(),
-                // The request ran out of time, not the credential: a refresh
-                // cut off here may still finish (Dahl rotation runs detached),
-                // so do not latch the credential disabled.
-                Err(_) => {
-                    return Err(GatewayError::Client(UpstreamError::Timeout));
-                }
-            },
-            None => false,
+        // A client-version refusal re-reads the leg's version tracker (a
+        // public feed, never a model call); a credential refresh re-reads the
+        // key.
+        let refreshed = if state.machine.refresh_for_version {
+            match attempt.binding.adapter.version_tracker() {
+                Some(tracker) => match timeout_at(plan.deadline, tracker.refresh()).await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(TrackerError::Unconfigured)) | Ok(Err(TrackerError::Unavailable)) => {
+                        false
+                    }
+                    Err(_) => return Err(GatewayError::Client(UpstreamError::Timeout)),
+                },
+                None => false,
+            }
+        } else {
+            match attempt.binding.auth.as_ref() {
+                Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
+                    Ok(result) => result.is_ok(),
+                    // The request ran out of time, not the credential: a refresh
+                    // cut off here may still finish (Dahl rotation runs detached),
+                    // so do not latch the credential disabled.
+                    Err(_) => {
+                        return Err(GatewayError::Client(UpstreamError::Timeout));
+                    }
+                },
+                None => false,
+            }
         };
         Ok(Event::Refreshed(refreshed))
     }
@@ -871,8 +907,19 @@ impl Executor {
         else {
             unreachable!("respond follows success")
         };
-        if matches!(response, GatewayResponse::Complete { .. }) {
+        let complete = matches!(response, GatewayResponse::Complete { .. });
+        let settle = (!complete).then(|| attempt.permit.as_ref().and_then(Permit::settle_hook));
+        if complete {
             attempt.binding.limits.succeeded();
+            let usage = match &response {
+                GatewayResponse::Complete { body, .. } => request_log::usage_from_body(body),
+                _ => None,
+            };
+            if let (Some(settle), Some(usage)) =
+                (attempt.permit.as_ref().and_then(Permit::settle_hook), usage)
+            {
+                settle(&usage);
+            }
         }
         Ok(RoutedResponse {
             deployment: attempt.dep.id.clone(),
@@ -881,6 +928,7 @@ impl Executor {
                 Some(permit) => hold_permit(response, permit),
                 None => response,
             },
+            settle: settle.flatten(),
         })
     }
 
@@ -926,8 +974,18 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),
         },
+        Err(GatewayError::Client(UpstreamError::ClientVersion)) => {
+            // One re-read of the version tracker and one retry with the new
+            // value; a refusal that persists parks the leg below.
+            Outcome::StaleClientVersion
+        }
         Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
+        // The deployment refused the request as sent to it. The request
+        // is fine, so the leg is left for this request and the next
+        // candidate is tried; nothing is parked, since the refusal may be
+        // specific to this request's shape.
+        Err(GatewayError::Client(UpstreamError::ProviderRejected { .. })) => Outcome::Transient,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }
             | UpstreamError::Timeout
@@ -965,8 +1023,31 @@ fn record_sent_attempt(
                 GatewayError::Client(error) => request_log::upstream_error_detail(error),
                 _ => None,
             }),
+            error_summary: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
+                    error,
+                    &request_log::auth_secrets(attempt_secrets(attempt)),
+                ),
+                _ => None,
+            }),
+            upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
+            provider_error_code: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => attempt
+                    .binding
+                    .adapter
+                    .provider_error_code(attempt.dep, error),
+                _ => None,
+            }),
         });
     }
+}
+
+/// The secret values of the credential the attempt was sent with, for
+/// redaction from the request log. It is the material the request was
+/// built with, never a fresh read: a credential that expired or rotated
+/// since the send must not let the sent token through unmasked.
+fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> &'a AuthMaterial {
+    &attempt.sent_auth
 }
 
 impl Executor {
