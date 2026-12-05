@@ -255,7 +255,7 @@ fn account_daily_quota_rows_are_free_and_keep_the_deduction_multiplier() {
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     assert_eq!(
         id_list(&ids),
-        ["jev-1.13-free", "some-model"],
+        ["some-model", "jev-1.13-free"],
         "got {rows:?}"
     );
     assert!(
