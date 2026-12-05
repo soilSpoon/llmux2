@@ -310,7 +310,7 @@ fn malformed_bodies_are_unknown_and_never_free() {
     // neither free nor billed, and a row without a string id is skipped.
     // (An id without the free suffix is a genuine `billed` for a suffix
     // adapter, so those adapters are not part of this table.)
-    let signalless: [(&[&str], Value); 9] = [
+    let signalless: [(&[&str], Value); 8] = [
         (&["kilo", "iteracompute"], json!({"data": [{"id": "a"}]})),
         (&["kilo"], json!({"data": [{"id": "a", "isFree": "true"}]})),
         (&["cantrust"], json!({"data": [{"id": "a"}]})),
