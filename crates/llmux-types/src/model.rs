@@ -292,6 +292,11 @@ pub enum Billing {
     #[default]
     Billed,
     Free,
+    /// Capacity already paid for as a flat rate (a plan, a subscription, or a
+    /// benefit allowance): one more request adds no cost, but the plan's own
+    /// limits and expiry still apply. Free-only requests may use it like a
+    /// free leg.
+    Included,
     /// Capacity of a subscription the operator owns (a flat-rate plan, not
     /// metered spend). It is not free: probes and plain free-only requests
     /// never reach it. Only a free-only key that opts in with
@@ -302,10 +307,11 @@ pub enum Billing {
 
 impl Billing {
     /// Whether a leg billed this way may serve a request. Free-only requests
-    /// see free legs, plus owned-subscription legs when their key opted in.
+    /// see free and included legs, plus owned-subscription legs when their
+    /// key opted in.
     pub fn eligible(self, free_only: bool, owned_subscription: bool) -> bool {
         match self {
-            Self::Free => true,
+            Self::Free | Self::Included => true,
             Self::Billed => !free_only,
             Self::OwnedSubscription => !free_only || owned_subscription,
         }

@@ -768,10 +768,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         })
         .map(|id| {
             // `free` only when the model has at least one non-fallback leg and
-            // every non-fallback leg is marked free; a missing marker is billed.
-            // Billed fallback legs never fire under the probe's
-            // x-llmux-free-only requests, so they do not gate sweeping, but a
-            // fallback-only model has no usable free leg and must not be swept.
+            // every non-fallback leg is marked free or included; a missing
+            // marker is billed. Billed fallback legs never fire under the
+            // probe's x-llmux-free-only requests, so they do not gate
+            // sweeping, but a fallback-only model has no usable free leg and
+            // must not be swept.
             let billing = match active.config.model_names.get(id) {
                 Some(&index) => {
                     let mut saw_usable_free = false;
@@ -781,7 +782,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         if dep.fallback {
                             continue;
                         }
-                        if dep.billing == Billing::Free {
+                        if dep.billing.eligible(true, false) {
                             saw_usable_free = true;
                         } else {
                             all_free = false;
