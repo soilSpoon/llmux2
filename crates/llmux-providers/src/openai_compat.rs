@@ -2240,6 +2240,97 @@ mod tests {
         assert_eq!(adapter.provider_error_code(&dep, &error), None);
     }
 
+    /// G: a 422 and a 404 without a model-lookup code are the deployment
+    /// refusing the request, not the buyer's mistake.
+    #[test]
+    fn unprocessable_and_plain_404_are_the_deployment_refusing_the_request() {
+        let now = SystemTime::UNIX_EPOCH;
+        let classify = |status: u16, body: &[u8]| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body),
+                now,
+            )
+        };
+        assert!(matches!(
+            classify(422, br#"{"error":{"code":"invalid_input","message":"input is not valid for this endpoint"}}"#),
+            UpstreamError::ProviderRejected {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify(404, br#"{"error":{"message":"no such route"}}"#),
+            UpstreamError::ProviderRejected {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }
+        ));
+        // A 404 whose code is a model lookup stays a model-not-found, so the
+        // leg is still recorded as not having the model.
+        assert!(matches!(
+            classify(404, br#"{"error":{"code":"model_not_found"}}"#),
+            UpstreamError::ModelNotFound {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }
+        ));
+    }
+
+    /// G: on a host with a documented error table, a 400 whose code the table
+    /// does not list is the deployment refusing the request; a documented
+    /// request-level code stays the buyer's and ends the request. A host
+    /// without a table keeps every 400 terminal.
+    #[test]
+    fn refine_rejection_splits_a_400_by_the_documented_code_table() {
+        let dashscope = dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let unknown_host = dashscope_log_deployment("https://mlz37.example.net/v1");
+        let bad_request = |body: &[u8]| UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::copy_from_slice(body),
+        };
+        // Not in Alibaba's documented table: Arrearage. (The classifier turns
+        // the exact word into a quota error first; a paraphrase lands here.)
+        assert!(matches!(
+            refine_rejection(&dashscope, bad_request(br#"{"error":{"code":"SomethingElse","message":"x"}}"#)),
+            UpstreamError::ProviderRejected {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // Documented request-level code: the buyer's request is wrong.
+        assert!(matches!(
+            refine_rejection(&dashscope, bad_request(br#"{"error":{"code":"InvalidParameter"}}"#)),
+            UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        assert!(matches!(
+            refine_rejection(&dashscope, bad_request(br#"{"error":{"type":"invalid_request_error"}}"#)),
+            UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // A host without a table: no evidence either way, so the 400 stays
+        // terminal rather than hiding a real request defect behind a failover.
+        assert!(matches!(
+            refine_rejection(&unknown_host, bad_request(br#"{"error":{"code":"whatever"}}"#)),
+            UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // A non-400 is never refined.
+        assert!(matches!(
+            refine_rejection(&dashscope, UpstreamError::Timeout),
+            UpstreamError::Timeout
+        ));
+    }
+    }
+
     /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
     /// and puts the distinct cause in `metadata.reason`; the message is
     /// localized, so only that field is stable.

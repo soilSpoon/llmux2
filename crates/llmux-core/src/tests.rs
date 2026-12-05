@@ -1318,7 +1318,7 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
         ),
         (
             "422",
-            UpstreamError::BadRequest {
+            UpstreamError::ProviderRejected {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 body: body(),
             },
