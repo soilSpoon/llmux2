@@ -876,15 +876,17 @@ mod tests {
         // (helper v2). The lane stays "8" in both.
         let release = Arc::new(AtomicU8::new(0));
         let feed_release = Arc::clone(&release);
-        let bundle_release = Arc::clone(&release);
-        let bundle = |helper: &[u8]| {
+        // The bundle bytes for a helper: the lane constant, then the helper's
+        // name, a NUL and the helper's bytes. A plain fn so no closure is
+        // moved into the route handlers.
+        fn bundle(helper: &[u8]) -> Vec<u8> {
             let mut bytes = Vec::new();
             bytes.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
             bytes.extend_from_slice(crate::version_lane::HELPER_NAME);
             bytes.push(0);
             bytes.extend_from_slice(helper);
             bytes
-        };
+        }
         let server = llmux_testkit::TestServer::start(
             Router::new()
                 .route(
@@ -909,11 +911,7 @@ mod tests {
                 )
                 .route(
                     "/DeepAI-Code-0.3.56.dmg",
-                    get(move || {
-                        let _ = &bundle_release;
-                        let bytes = bundle(b"PROOF-HELPER-V1");
-                        async move { axum::body::Bytes::from(bytes) }
-                    }),
+                    get(|| async { axum::body::Bytes::from(bundle(b"PROOF-HELPER-V1")) }),
                 )
                 .route(
                     "/DeepAI-Code-0.3.57.dmg",
