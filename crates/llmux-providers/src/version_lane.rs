@@ -129,7 +129,9 @@ impl FileClientVersionTracker {
                     version = Some(value.trim().trim_matches('"').to_owned());
                 }
             } else if in_files {
-                if let Some(value) = trimmed.strip_prefix("url:") {
+                // `  - url: name.dmg` (a list item) or `    url: name.dmg`.
+                let field = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+                if let Some(value) = field.strip_prefix("url:") {
                     if bundle.is_none() {
                         bundle = Some(value.trim().trim_matches('"').to_owned());
                     }
