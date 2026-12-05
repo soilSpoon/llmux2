@@ -194,6 +194,10 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// Set when the live park slot holds an auth park: the credential's key
+    /// was refused. Such a leg is closed, not waiting; it names no instant
+    /// for a client to retry at.
+    auth_parked: AtomicBool,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -220,8 +224,12 @@ impl Binding {
             .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
         match self.budget_parked_until(wall) {
-            Some(until) => ready.max(now + until.duration_since(wall).unwrap_or_default()),
-            None => ready,
+            // An auth park is a closed credential, not a wait: it lends no
+            // instant to the retry hint, as a disabled credential did not.
+            Some(until) if !self.park_is_auth() => {
+                ready.max(now + until.duration_since(wall).unwrap_or_default())
+            }
+            _ => ready,
         }
     }
 
@@ -264,6 +272,18 @@ impl Binding {
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
         let until = self.budget_parked_until.load(Ordering::Relaxed);
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
+    }
+
+    /// Whether the live park is an auth park. Read only while a park is
+    /// live: once the slot is empty the flag means nothing, and it is
+    /// cleared here so a later park is not mistaken for an auth park.
+    fn park_is_auth(&self) -> bool {
+        let auth = self.auth_parked.load(Ordering::Relaxed);
+        if auth && self.budget_parked_until(SystemTime::now()).is_none() {
+            self.auth_parked.store(false, Ordering::Relaxed);
+            return false;
+        }
+        auth
     }
 
     /// Disabled by config, by the admin API or by an auth failure, or
@@ -1137,6 +1157,7 @@ impl Executor {
                         },
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
+                    auth_parked: AtomicBool::new(false),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -1187,6 +1208,9 @@ impl Executor {
                     binding
                         .budget_parked_until
                         .store(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+                    binding
+                        .auth_parked
+                        .store(row.reason == Some(ParkReason::Auth), Ordering::Relaxed);
                 }
             }
         }
@@ -1485,6 +1509,11 @@ impl Executor {
                 self.bindings[idx]
                     .budget_parked_until
                     .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                if reason == ParkReason::Auth {
+                    self.bindings[idx]
+                        .auth_parked
+                        .store(true, Ordering::Relaxed);
+                }
                 true
             }
             None => false,
@@ -1503,6 +1532,7 @@ impl Executor {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
+                binding.auth_parked.store(false, Ordering::Relaxed);
                 was > 0 && !binding.closed()
             }
             None => false,
