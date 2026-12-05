@@ -418,9 +418,11 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
         .map(|i| &config.deployments[i.0 as usize])
         .collect();
     assert_eq!(deps.len(), 2);
-    // morph-kimik31 is free supply: it must carry the free marker so
-    // free-only traffic can reach it. The reviewed route is appended after
-    // the declared numes leg and keeps that position.
+    // morph-kimik31 takes the billing the policy gives every Morph leg on
+    // the credential (billed at import: no Morph leg is free by model
+    // scope alone, an operator marks the account's plan in the config). The
+    // reviewed route is appended after the declared numes leg and keeps
+    // that position.
     let morph = deps
         .iter()
         .find(|dep| dep.upstream_model.as_ref() == "morph-kimik31")
@@ -429,7 +431,7 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
         .iter()
         .find(|dep| dep.upstream_model.as_ref() == "moonshotai/kimi-k3.1-pro")
         .unwrap();
-    assert_eq!(morph.billing, Billing::Free);
+    assert_eq!(morph.billing, Billing::Billed);
     assert_eq!(morph.base_url.host(), Some("api.morphllm.com"));
     assert_eq!(morph.credential.as_ref(), "upstream-morph");
     assert_eq!(numes.base_url.host(), Some("api.numes.ai"));
@@ -467,9 +469,9 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
 /// credential imports. With the Morph connection also serving a plain
 /// `morph/*` step, that step is billed at import (no Morph leg is free by
 /// model scope alone), and a secondary hard-marked `free` would make the
-/// loader's `consistent_free_billing` check refuse the whole import.
-/// The secondary follows its siblings: billed here, free when
-/// `--morph-ultra` vouches for the account.
+/// loader's `consistent_free_billing` check refuse the whole import. The
+/// secondary follows its siblings: it takes the importer policy's verdict
+/// for the credential, and an operator marks the plan free in the config.
 #[test]
 fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     let mut root = cfpd_fixture();
@@ -515,8 +517,9 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
         "the secondary reads its credential's supply the same way as its sibling"
     );
 
-    // With `--morph-ultra` vouching for the account every Morph leg is free,
-    // the secondary included.
+    // `--morph-ultra` narrows the credential to the plan's models; it does
+    // not mark a leg free (that is the operator's call in the config), so
+    // the secondary still reads the same way as its sibling.
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.toml");
     llmux_import::import_with_options(
@@ -542,11 +545,11 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     };
     assert_eq!(
         billing("morph-flash", "morph-dsv41flash"),
-        Some(Billing::Free)
+        Some(Billing::Billed)
     );
     assert_eq!(
         billing("kimi-k3.1-pro", "morph-kimik31"),
-        Some(Billing::Free)
+        Some(Billing::Billed)
     );
 }
 
