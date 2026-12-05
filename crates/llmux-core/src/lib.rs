@@ -2770,9 +2770,11 @@ mod balance_spent_writer_tests {
         // Hold the lock so nothing can be written while the queue fills.
         let _lock = hold_lock(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
-        // The drain task may already have taken the first row off the
-        // queue (it cannot write it: the lock is held), so one more than
-        // the capacity can be accepted; never more.
+        // The drain task may have taken rows off the queue before it
+        // blocked on the lock: the first one in its hand and whatever it
+        // moved into its batch. So at most one row plus two queue's worth
+        // (its batch and the queue itself) are ever accepted unwritten;
+        // every row past that is dropped.
         let rows = BALANCE_SPENT_QUEUE + 5;
         let mut queued = 0;
         let mut dropped = 0;
@@ -2784,8 +2786,13 @@ mod balance_spent_writer_tests {
                 dropped += 1;
             }
         }
+        let in_flight_bound = 2 * BALANCE_SPENT_QUEUE + 1;
         assert!(
-            (BALANCE_SPENT_QUEUE..=BALANCE_SPENT_QUEUE + 1).contains(&queued),
+            queued <= in_flight_bound,
+            "queued {queued} rows, more than the {in_flight_bound} that can be in flight"
+        );
+        assert!(
+            (BALANCE_SPENT_QUEUE..=in_flight_bound).contains(&queued),
             "queued {queued} rows for a queue of {BALANCE_SPENT_QUEUE}"
         );
         assert_eq!(dropped, rows - queued, "rows past the bound are dropped");
