@@ -1389,3 +1389,59 @@ async fn fetch_json(client: &HttpClient, url: &str) -> Result<Value, String> {
     let text = fetch_text(client, url).await?;
     serde_json::from_str(&text).map_err(|e| format!("{url}: not JSON: {e}"))
 }
+
+/// Whether `provider` was read less than `min_interval` seconds ago, per
+/// the read-time file [`record_scan_read`] writes. A missing or malformed
+/// file means "not read recently": the provider is read, never starved by
+/// a bad state file.
+pub fn scan_skipped_for_interval(
+    path: &std::path::Path,
+    provider: &str,
+    min_interval: u64,
+    now: SystemTime,
+) -> Result<bool, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(false);
+    };
+    let Ok(times) = toml::from_str::<toml::Value>(&text) else {
+        return Ok(false);
+    };
+    let Some(last) = times
+        .get(provider)
+        .and_then(toml::Value::as_integer)
+        .and_then(|secs| u64::try_from(secs).ok())
+    else {
+        return Ok(false);
+    };
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    Ok(now.saturating_sub(last) < min_interval)
+}
+
+/// Write `provider`'s read time under its key, keeping every other
+/// provider's time. Written whole, through a sibling temporary file, so a
+/// run that dies mid-write never leaves a truncated file.
+pub fn record_scan_read(
+    path: &std::path::Path,
+    provider: &str,
+    now: SystemTime,
+) -> Result<(), String> {
+    let mut times: toml::Table = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+    let secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    times.insert(
+        provider.to_owned(),
+        toml::Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX)),
+    );
+    let text = toml::to_string(&times).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}

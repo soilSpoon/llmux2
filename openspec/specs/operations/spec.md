@@ -501,6 +501,34 @@ request path SHALL stay overhead-free: one atomic read per request, no locks.
 WHEN the new config fails validation
 THEN the reload reports the error and the old config keeps serving.
 
+### Requirement: The runtime leg state file is re-read while running
+
+The server SHALL re-read the runtime leg state file (`server.leg_state_path`)
+on a timer when `server.leg_state_poll_interval_secs` is set, and SHALL NOT
+rebuild the executor on that re-read. A `[[leg]]` row that is `parked`, a row
+dropped or turned `active`, SHALL change routing within one poll. The poll
+SHALL apply only what the file may set without a rebuild: a park and its
+recovery. A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
+only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
+be reported on stderr; a missing file SHALL be an empty state. With the key
+unset the server SHALL read the file at start and on reload only.
+
+#### Scenario: A park applies without a reload
+
+WHEN the state file gains a `parked` row for a leg and one poll interval passes
+THEN requests no longer route to that leg, and no `/admin/reload` was called.
+
+#### Scenario: A dropped row is a recovery
+
+WHEN a leg is parked by the state file and the row is removed from the file
+THEN the next poll releases that leg from the file's park, and a park the
+budget guard or a spent balance installed on the same leg stays.
+
+#### Scenario: A half-written file changes nothing
+
+WHEN a poll reads a state file that is not valid TOML or not a valid leg state file
+THEN routing is unchanged and the error is written to stderr.
+
 ### Requirement: Fast feedback loops
 
 CI/CD and tests SHALL stay fast: only needed steps, no unnecessary work, since
