@@ -518,8 +518,11 @@ boundaries.
 
 A leg MAY stop short of a fixed window's `max` by a `park_at_percent`
 below 100, so a window whose crossing bills the account is not spent to
-the last unit. The park point SHALL never be zero while `max` is positive:
-90 percent of a one-cent spend window parks at one cent, not none.
+the last unit. The park point SHALL never be zero while `max` is positive,
+whatever the percentage: 90 percent of a one-cent spend window parks at
+one cent, not none, and a `park_at_percent` of 0 parks a positive cap at
+its first unit rather than closing a window that still has room. A `max`
+of 0 parks at 0.
 
 A leg's own fixed windows are normally soft: a request larger than the whole
 window is admitted to an idle leg rather than refused, so an undersized
