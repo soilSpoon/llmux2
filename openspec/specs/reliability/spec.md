@@ -399,7 +399,9 @@ as `<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
 both the whole header value and the bare token treated as secrets, so an
 upstream that echoes the key without its scheme in a 400 or 500 body does
 not place it in the log in plain text, also when the body carries the key
-with JSON string escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case).
+with JSON string escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case),
+whether the body is JSON or not, so a backslash the credential holds is
+masked as a literal character too.
 A body carrying no secret SHALL be
 summarised unchanged.
 
