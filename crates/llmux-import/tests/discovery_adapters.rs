@@ -1331,3 +1331,119 @@ async fn a_free_row_demoted_by_a_402_answer_carries_the_marker() {
         hy3.evidence
     );
 }
+
+// ---- WO-SUPPLY-REPAIR follow-up (Chief of Staff db97cfa6): provider
+// metadata decides the model's class where it is known. The catalog signal
+// alone mis-advertises a model whose price or plan changed under it.
+
+/// CanTrust: `claude-fable-5.1` is a paid model the provider still lists
+/// as free; wiring it as free answered 402 (86 failures). The known table
+/// bills it whatever the catalog row says.
+#[test]
+fn cantrust_fable_5_1_is_never_advertised_free() {
+    let mut body = catalog("cantrust");
+    for entry in body["data"].as_array_mut().unwrap() {
+        if entry["id"] == "anthropic/claude-fable-5.1" {
+            entry["tier"] = json!("free");
+        }
+    }
+    let rows = discovery::classify_catalog(&body, &adapter("cantrust"));
+    assert_eq!(
+        row(&rows, "anthropic/claude-fable-5.1").verdict,
+        CatalogVerdict::Billed
+    );
+    assert!(!row(&rows, "anthropic/claude-fable-5.1").adoption_candidate);
+}
+
+/// Apinex: the ten `allowFree=false` rows the operator wired as free are
+/// subscription-only. They leave the free advertisement (402, 135
+/// failures) but are not parked: a key with a subscription can use them.
+#[test]
+fn apinex_subscription_only_models_leave_the_free_advertisement() {
+    let rows = rows("apinex");
+    let subscription_only = [
+        "free/hy4-flash",
+        "free/mimo-v2.6-pro",
+        "free/hy4",
+        "free/claude-sonnet-4.6",
+        "free/claude-opus-4.6",
+        "free/gemini-3.1-pro",
+        "free/kimi-k2.8",
+        "free/mimo-v2.6-flash",
+        "free/minimax-m3",
+        "free/muse-spark-1.3",
+    ];
+    for id in subscription_only {
+        assert_eq!(
+            row(&rows, id).verdict,
+            CatalogVerdict::SubscriptionOnly,
+            "{id}"
+        );
+        assert!(!row(&rows, id).adoption_candidate, "{id}");
+    }
+    assert!(!free_ids("apinex").iter().any(|id| id == "free/hy4-flash"));
+}
+
+/// CanTrust: the free models not yet wired are adoption candidates, and
+/// `claude-haiku-5.5` is the first one (the only free haiku while DeepAI is
+/// blocked).
+#[test]
+fn cantrust_unwired_free_models_are_adoption_candidates_haiku_5_5_first() {
+    let body = json!({"models": [
+        {"id": "anthropic/claude-haiku-5.5", "tier": "free", "pricing": {"inputPerMToken": 0.3, "outputPerMToken": 1.5}},
+        {"id": "deepseek/deepseek-v4.1-flash", "tier": "free"},
+        {"id": "z-ai/glm-5.3-flash", "tier": "free"},
+        {"id": "openai/gpt-6-luna", "tier": "free"},
+        {"id": "xiaomi/mimo-v2.6-flash", "tier": "free"},
+        {"id": "tencent/hy3", "tier": "free"},
+        {"id": "anthropic/claude-fable-5.1", "tier": "free"},
+    ]});
+    let rows = discovery::with_adoption_state(
+        discovery::classify_catalog(&body, &adapter("cantrust")),
+        &["deepseek/deepseek-v4.1-flash".to_string()],
+    );
+    let candidates: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.adoption_candidate)
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            "anthropic/claude-haiku-5.5",
+            "z-ai/glm-5.3-flash",
+            "openai/gpt-6-luna",
+            "xiaomi/mimo-v2.6-flash",
+            "tencent/hy3"
+        ]
+    );
+    assert!(!candidates.contains(&"anthropic/claude-fable-5.1"));
+}
+
+/// Kenari: `hy4-flash` has `pricing.free == false`; it is billed, and the
+/// ledger's `:free` rows are the only ones under the free tier's caps.
+#[test]
+fn kenari_hy4_flash_is_billed() {
+    let rows = rows("kenari");
+    assert_eq!(row(&rows, "hy4-flash").verdict, CatalogVerdict::Billed);
+    assert_eq!(
+        id_list(&free_ids("kenari")),
+        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
+    );
+}
+
+/// The known table is provider-scoped: an id another provider lists is
+/// judged by that provider's own signal.
+#[test]
+fn known_model_classes_are_provider_scoped() {
+    let body = json!({"data": [{"id": "hy4-flash", "pricing": {"free": true}}]});
+    let other = ProviderAdapter {
+        url: "https://example.test/api/v1/models",
+        kind: AdapterKind::PricingFree,
+        free_suffix: "",
+        flag: "",
+        public: true,
+    };
+    let rows = discovery::classify_catalog(&body, &other);
+    assert_eq!(row(&rows, "hy4-flash").verdict, CatalogVerdict::Free);
+}
