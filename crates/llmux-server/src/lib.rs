@@ -79,6 +79,9 @@ struct Active {
 
 struct AppState {
     active: arc_swap::ArcSwap<Active>,
+    /// The runtime leg state file the running routes were built from; the
+    /// poll loop re-reads it.
+    leg_state_path: Option<std::path::PathBuf>,
     spool: SpoolStore,
     dashboard: Option<dashboard::Dashboard>,
     config_path: Option<std::path::PathBuf>,
@@ -224,7 +227,72 @@ async fn app_with(
         Arc::new(budget_guard::HttpUsageSource::new()),
     );
     ledger::spawn(Arc::downgrade(&state));
+    leg_state_poll::spawn(Arc::downgrade(&state));
     Ok(router)
+}
+
+/// The runtime leg state file, re-read while running (work order
+/// 4898150f item 3a). The file is the server's own state, apart from the
+/// TOML config: a park, a recovery or a billing correction written by
+/// discovery reaches routing within one poll, with no reload and no
+/// redeploy. Only what the file may set without a rebuild is applied (see
+/// [`llmux_core::Executor::sync_leg_state`]); a ledger row still needs a
+/// reload. A malformed file changes nothing and is reported once, so a
+/// half-written file never un-parks a leg.
+mod leg_state_poll {
+    use super::AppState;
+    use llmux_types::LegStateFile;
+    use std::{path::Path, sync::Arc};
+
+    /// Read the file and apply it to the running routes. The file is a few
+    /// hundred bytes, so it is parsed on every poll rather than fingerprinted
+    /// by size and mtime, which miss a same-length write within one clock
+    /// tick. `Err` is a malformed or unreadable file: nothing is applied.
+    /// A missing file is an empty state and does recover legs.
+    pub(crate) fn poll(executor: &llmux_core::Executor, path: &Path) -> Result<usize, String> {
+        let (file, unknown) = LegStateFile::read_strict(path)?;
+        for warning in super::leg_state_warnings(path, &unknown) {
+            eprintln!("llmux-server: {warning}");
+        }
+        Ok(executor.sync_leg_state(&file))
+    }
+
+    /// Runs until the app state is dropped. The period is
+    /// `server.leg_state_poll_interval`; with it unset the loop only waits
+    /// for the reload wake-up, so the file is still read at start and on
+    /// `/admin/reload`.
+    pub(crate) fn spawn(state: std::sync::Weak<AppState>) {
+        tokio::spawn(async move {
+            let Some(app) = state.upgrade() else { return };
+            let wake = Arc::clone(&app.budget_wake);
+            let Some(path) = app.leg_state_path.clone() else {
+                return;
+            };
+            drop(app);
+            loop {
+                let Some(app) = state.upgrade() else { return };
+                let period = app.active.load().config.server.leg_state_poll_interval;
+                let executor = Arc::clone(&app.active.load().executor);
+                drop(app);
+                match period {
+                    Some(period) => {
+                        tokio::select! {
+                            () = tokio::time::sleep(period) => {}
+                            () = wake.notified() => {}
+                        }
+                    }
+                    None => wake.notified().await,
+                }
+                match poll(&executor, &path) {
+                    Ok(0) => {}
+                    Ok(changed) => {
+                        eprintln!("llmux-server: leg state file applied legs_changed={changed}");
+                    }
+                    Err(err) => eprintln!("llmux-server: leg state file not applied: {err}"),
+                }
+            }
+        });
+    }
 }
 
 async fn app_with_state(
@@ -268,6 +336,7 @@ async fn app_with_state(
         .then(dashboard::Dashboard::new);
     budget_guard::close_allowance_guards(&config, &executor);
     let state = Arc::new(AppState {
+        leg_state_path: Some(leg_state_path.clone()),
         active: arc_swap::ArcSwap::from_pointee(Active {
             config,
             executor: Arc::new(executor),
