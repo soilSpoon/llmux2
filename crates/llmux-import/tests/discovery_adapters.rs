@@ -1438,6 +1438,7 @@ fn kenari_hy4_flash_is_billed() {
 fn known_model_classes_are_provider_scoped() {
     let body = json!({"data": [{"id": "hy4-flash", "pricing": {"free": true}}]});
     let other = ProviderAdapter {
+        provider: "",
         url: "https://example.test/api/v1/models",
         kind: AdapterKind::PricingFree,
         free_suffix: "",
@@ -1446,4 +1447,69 @@ fn known_model_classes_are_provider_scoped() {
     };
     let rows = discovery::classify_catalog(&body, &other);
     assert_eq!(row(&rows, "hy4-flash").verdict, CatalogVerdict::Free);
+}
+
+/// numes: the `:free` set is compared with the previous observation. An id
+/// that disappeared is a `gone` park (no announcement, no other signal);
+/// the same id back is a recovery (the row is dropped). Model calls: none.
+#[test]
+fn numes_free_ids_that_disappeared_park_and_returning_ones_recover() {
+    let previous: Vec<String> = ["a:free", "b:free", "c:free"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let observed: Vec<String> = ["b:free", "c:free", "d:free"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let changes = discovery::diff_free_ids(&previous, &observed);
+    assert_eq!(
+        changes,
+        vec![
+            discovery::FreeIdsChange::Added("d:free".into()),
+            discovery::FreeIdsChange::Removed("a:free".into())
+        ]
+    );
+    // Unchanged: nothing.
+    assert!(discovery::diff_free_ids(&previous, &previous).is_empty());
+
+    // The removed id becomes a `gone` park row; when it is back, the row
+    // is dropped and the leg is active again.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_342_400);
+    let removed: Vec<llmux_types::LegRow> = changes
+        .iter()
+        .filter_map(|change| match change {
+            discovery::FreeIdsChange::Removed(id) => Some(llmux_types::LegRow::parked(
+                id.clone(),
+                llmux_types::ParkReason::Gone,
+                None,
+                now,
+            )),
+            _ => None,
+        })
+        .collect();
+    llmux_types::LegStateFile::extend_park_all(&path, removed).unwrap();
+    let (file, _) = llmux_types::LegStateFile::read_strict(&path).unwrap();
+    assert_eq!(file.leg[0].id, "a:free");
+    assert_eq!(file.leg[0].reason, Some(llmux_types::ParkReason::Gone));
+    let back: Vec<String> = ["a:free", "b:free", "c:free", "d:free"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let recovered: Vec<String> = discovery::diff_free_ids(&observed, &back)
+        .into_iter()
+        .filter_map(|change| match change {
+            discovery::FreeIdsChange::Added(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recovered, ["a:free"]);
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &recovered).unwrap(),
+        1
+    );
+    let (file, _) = llmux_types::LegStateFile::read_strict(&path).unwrap();
+    assert!(file.leg.is_empty());
 }

@@ -146,17 +146,17 @@ fn deepai_code_state_path() -> std::path::PathBuf {
 
 type DeepAiCodeTracker = Arc<llmux_providers::version_tracker::FileClientVersionTracker>;
 
-/// The DeepAI Code tracker reads the public release: `HEAD` on the download
-/// names the app version, and a new version's bundle carries the lane. No
-/// credential, no model call, nothing hard-coded. Other providers have the
-/// same interface (`VersionSource`) with no source wired.
+/// The DeepAI Code tracker reads the public release feed (electron-updater's
+/// `latest-mac.yml`): it names the app version, and a new version's bundle
+/// carries the lane. No credential, no model call, nothing hard-coded. Other
+/// providers have the same interface (`VersionSource`) with no source wired.
 fn deepai_code_tracker() -> DeepAiCodeTracker {
     Arc::new(
         llmux_providers::version_tracker::FileClientVersionTracker::new(
             provider::DEEPAI_CODE_LANE_HEADER,
             deepai_code_state_path(),
             llmux_providers::version_tracker::VersionSource::Lane {
-                download: provider::DEEPAI_CODE_DOWNLOAD.into(),
+                feed: provider::DEEPAI_CODE_RELEASE_FEED.into(),
             },
         ),
     )
@@ -284,10 +284,10 @@ mod version_tracker {
     /// file another process (a scheduled job) replaced. Returns the line to
     /// log, if any.
     pub(super) async fn tick(tracker: &DeepAiCodeTracker) -> Option<String> {
-        // The daily poll runs outside any request deadline, so a download
-        // that never answers must not hold the poller forever. A release
-        // bundle is fetched only when the app version changed (see
-        // `refresh_lane`); otherwise the poll is one HEAD.
+        // The daily poll runs outside any request deadline, so a feed or
+        // bundle that never answers must not hold the poller forever. The
+        // release bundle is fetched only when the app version changed (see
+        // `refresh_lane`); otherwise the poll is one small GET.
         const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
         let refreshed = match tokio::time::timeout(FEED_TIMEOUT, tracker.refresh()).await {
             Ok(result) => result,
@@ -325,16 +325,11 @@ mod version_tracker {
         use llmux_providers::version_tracker::{FileClientVersionTracker, VersionSource};
         use llmux_types::ClientVersionTracker as _;
 
-        fn tracker(
-            path: std::path::PathBuf,
-            download: impl Into<String>,
-        ) -> super::DeepAiCodeTracker {
+        fn tracker(path: std::path::PathBuf, feed: impl Into<String>) -> super::DeepAiCodeTracker {
             std::sync::Arc::new(FileClientVersionTracker::new(
                 llmux_types::provider::DEEPAI_CODE_LANE_HEADER,
                 path,
-                VersionSource::Lane {
-                    download: download.into(),
-                },
+                VersionSource::Lane { feed: feed.into() },
             ))
         }
 
@@ -342,7 +337,7 @@ mod version_tracker {
         async fn an_unreadable_source_is_reported_and_the_last_value_kept() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("v.json");
-            let tracker = tracker(path.clone(), "http://127.0.0.1:9/download");
+            let tracker = tracker(path.clone(), "http://127.0.0.1:9/latest-mac.yml");
             // A value an earlier run left behind is still what is sent.
             FileClientVersionTracker::persist_for_test(&path, "8");
             tracker.reload();
@@ -361,18 +356,11 @@ mod version_tracker {
             let server = llmux_testkit::TestServer::start(
                 axum::Router::new()
                     .route(
-                        "/download",
+                        "/latest-mac.yml",
                         axum::routing::get(|| async {
                             (
-                                axum::http::StatusCode::FOUND,
-                                [(axum::http::header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
-                            )
-                                .into_response()
-                        })
-                        .head(|| async {
-                            (
-                                axum::http::StatusCode::FOUND,
-                                [(axum::http::header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
+                                [(axum::http::header::CONTENT_TYPE, "text/yaml")],
+                                "version: 0.3.56\nfiles:\n  - url: DeepAI-Code-0.3.56.dmg\n",
                             )
                                 .into_response()
                         }),
@@ -389,7 +377,7 @@ mod version_tracker {
             let dir = tempfile::tempdir().unwrap();
             let tracker = tracker(
                 dir.path().join("v.json"),
-                format!("{}/download", server.url()),
+                format!("{}/latest-mac.yml", server.url()),
             );
             assert_eq!(
                 tick(&tracker).await.as_deref(),

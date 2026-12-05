@@ -516,6 +516,10 @@ pub enum AdapterKind {
 /// provider means adding a row, not a code path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderAdapter {
+    /// The provider's table key, the scope of [`KNOWN_MODEL_TIERS`]. Set by
+    /// [`provider_table`]; a hand-built adapter has none and the table
+    /// decides nothing for it.
+    pub provider: &'static str,
     /// Catalog URL; the bearer key is sent when one is given.
     pub url: &'static str,
     pub kind: AdapterKind,
@@ -535,6 +539,7 @@ const fn suffix_adapter(
     public: bool,
 ) -> ProviderAdapter {
     ProviderAdapter {
+        provider: "",
         url,
         kind: OPENROUTER_SHAPED,
         free_suffix,
@@ -545,6 +550,7 @@ const fn suffix_adapter(
 
 const fn flag_adapter(url: &'static str, flag: &'static str, public: bool) -> ProviderAdapter {
     ProviderAdapter {
+        provider: "",
         url,
         kind: AdapterKind::BoolFlag,
         free_suffix: "",
@@ -580,6 +586,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "runcrate",
             ProviderAdapter {
+                provider: "runcrate",
                 url: "https://api.runcrate.ai/v1/models",
                 kind: FreeTierAllowance,
                 free_suffix: "",
@@ -590,6 +597,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "kenari",
             ProviderAdapter {
+                provider: "kenari",
                 url: "https://kenari.id/api/v1/models",
                 kind: PricingFree,
                 free_suffix: "",
@@ -600,6 +608,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "respan",
             ProviderAdapter {
+                provider: "respan",
                 url: "https://api.respan.ai/api/v1/models",
                 kind: CostZero,
                 free_suffix: "",
@@ -610,6 +619,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "cantrust",
             ProviderAdapter {
+                provider: "cantrust",
                 url: "https://api.cantrustai.xyz/api/models",
                 kind: TierFree,
                 free_suffix: "",
@@ -620,6 +630,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "apinex",
             ProviderAdapter {
+                provider: "apinex",
                 url: "https://apinex.bond/api/public/models",
                 kind: AllowFreeZeroCost,
                 free_suffix: "",
@@ -630,6 +641,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "100milionseek",
             ProviderAdapter {
+                provider: "100milionseek",
                 url: "https://100milionseek.top/v1/models",
                 kind: NoSignal,
                 free_suffix: "",
@@ -710,8 +722,111 @@ pub fn with_adoption_state(rows: Vec<CatalogRow>, configured: &[String]) -> Vec<
 pub enum CatalogVerdict {
     Free,
     Billed,
+    /// The model needs a plan (a subscription) this key does not have: the
+    /// provider says so in its own metadata (`allowFree == false`). It
+    /// leaves the free advertisement but is never parked and never ended:
+    /// a key with the plan can use it.
+    SubscriptionOnly,
     /// The signal is absent or the row does not carry it: never advertised.
     Unknown,
+}
+
+/// A model's class as the provider's own metadata states it, where that
+/// is known (WO-SUPPLY-REPAIR follow-up, Chief of Staff db97cfa6). The
+/// catalog signal alone mis-advertises a model whose price or plan changed
+/// under it, so a row here decides the verdict after the catalog signal.
+/// Account eligibility (top-ups, account count) is not a model fact and
+/// never goes here: it is the ledger's account-level field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownModelTier {
+    pub provider: &'static str,
+    pub id: &'static str,
+    pub verdict: CatalogVerdict,
+}
+
+/// One row per model whose class the provider's metadata settles. ids are
+/// the provider's catalog ids, verbatim.
+pub const KNOWN_MODEL_TIERS: &[KnownModelTier] = &[
+    // CanTrust /api/models: `claude-fable-5.1` is paid (50% off), and the
+    // superseded `claude-haiku-4.5` is not listed. Both were wired as free
+    // and answered 402.
+    KnownModelTier {
+        provider: "cantrust",
+        id: "anthropic/claude-fable-5.1",
+        verdict: CatalogVerdict::Billed,
+    },
+    KnownModelTier {
+        provider: "cantrust",
+        id: "anthropic/claude-haiku-4.5",
+        verdict: CatalogVerdict::Billed,
+    },
+    // Apinex /api/public/models: `allowFree == false` means subscription
+    // only. These ten were wired as free and answered 402 (135 failures).
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/hy4-flash",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/mimo-v2.6-pro",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/hy4",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/claude-sonnet-4.6",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/claude-opus-4.6",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/gemini-3.1-pro",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/kimi-k2.8",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/mimo-v2.6-flash",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/minimax-m3",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    KnownModelTier {
+        provider: "apinex",
+        id: "free/muse-spark-1.3",
+        verdict: CatalogVerdict::SubscriptionOnly,
+    },
+    // Kenari pricing: `hy4-flash` has `pricing.free == false`.
+    KnownModelTier {
+        provider: "kenari",
+        id: "hy4-flash",
+        verdict: CatalogVerdict::Billed,
+    },
+];
+
+/// The known class of a model id at a provider, when the provider's
+/// metadata settles it.
+pub fn known_model_tier(provider: &str, id: &str) -> Option<CatalogVerdict> {
+    KNOWN_MODEL_TIERS
+        .iter()
+        .find(|row| row.provider == provider && row.id == id)
+        .map(|row| row.verdict)
 }
 
 /// One probe answer to apply to a catalog row: the HTTP status and body the
@@ -881,6 +996,12 @@ fn decision_twins(rows: &[&Value]) -> Vec<String> {
 
 fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) -> CatalogVerdict {
     let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+    // A class the provider's own metadata settles outranks the catalog
+    // signal: the row may still be advertised free after its price or plan
+    // changed.
+    if let Some(known) = known_model_tier(adapter.provider, id) {
+        return known;
+    }
     match adapter.kind {
         AdapterKind::IdSuffix => {
             if id.ends_with(adapter.free_suffix) {
@@ -1110,6 +1231,42 @@ pub fn diff_free_until(
     }
 }
 
+/// How a provider's free id set changed between two observations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreeIdsChange {
+    /// A free id the previous observation did not list.
+    Added(String),
+    /// A free id the previous observation listed and this one does not:
+    /// the signal that an existing free leg is gone (park, `gone`), and a
+    /// recovery when the id comes back.
+    Removed(String),
+}
+
+/// Compare the free ids of two observations of one provider's catalog.
+/// Order follows the inputs; duplicates are ignored.
+pub fn diff_free_ids(previous: &[String], observed: &[String]) -> Vec<FreeIdsChange> {
+    let mut out = Vec::new();
+    for id in observed {
+        if !previous.iter().any(|p| p == id)
+            && !out
+                .iter()
+                .any(|c| matches!(c, FreeIdsChange::Added(a) if a == id))
+        {
+            out.push(FreeIdsChange::Added(id.clone()));
+        }
+    }
+    for id in previous {
+        if !observed.iter().any(|o| o == id)
+            && !out
+                .iter()
+                .any(|c| matches!(c, FreeIdsChange::Removed(r) if r == id))
+        {
+            out.push(FreeIdsChange::Removed(id.clone()));
+        }
+    }
+    out
+}
+
 pub struct ScanRow {
     pub id: String,
     pub evidence: String,
@@ -1322,6 +1479,11 @@ pub async fn scan_catalog(
                 verdict: Some(match row.verdict {
                     CatalogVerdict::Free => ProbeVerdict::Free,
                     CatalogVerdict::Billed => ProbeVerdict::Billed,
+                    // Not a free advertisement and not a park: reported as
+                    // unknown to the scan, with the class in the evidence.
+                    CatalogVerdict::SubscriptionOnly => {
+                        ProbeVerdict::Unknown("subscription only (provider metadata)".to_string())
+                    }
                     CatalogVerdict::Unknown => {
                         ProbeVerdict::Unknown("no free signal in catalog".to_string())
                     }

@@ -1,6 +1,6 @@
-//! The DeepAI Code lane source of the client-version tracker: a public
-//! download's redirect names the release, and the lane header constant is
-//! read from the release bundle, once per release. Nothing here makes a
+//! The DeepAI Code lane source of the client-version tracker: the public
+//! release feed names the release, and the lane header constant is read
+//! from the release bundle, once per release. Nothing here makes a
 //! model call or sends a credential; nothing here imitates the app's
 //! check-in or its proof and machine headers.
 
@@ -12,10 +12,13 @@ use std::sync::Arc;
 /// is a faulty or hostile endpoint, not a release.
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A release bundle is read once per app version: the state file records
-/// which version the lane was read from, and the bundle is not fetched again
-/// until the download names a different one.
-pub struct LaneRelease;
+/// The release the feed names.
+pub struct LaneRelease {
+    /// The app version, as `version:` states it.
+    pub version: String,
+    /// The bundle URL, as `files[].url` states it (often relative).
+    pub bundle: String,
+}
 
 impl LaneRelease {
     /// How a lane's provenance is written in the state file: the app
@@ -27,36 +30,29 @@ impl LaneRelease {
 }
 
 impl FileClientVersionTracker {
-    /// The lane from the DeepAI Code release. `HEAD` on the public download
-    /// answers with a redirect whose target names the release
-    /// (`...-0.3.56.dmg`). When that app version is not the one last read,
-    /// the bundle is fetched once and the lane constant read out of it;
-    /// otherwise the recorded lane is the current one and nothing is
-    /// downloaded.
-    pub(crate) async fn refresh_lane(
-        &self,
-        download: &str,
-    ) -> Result<Option<Arc<str>>, TrackerError> {
-        let response = self.request(download, http::Method::HEAD).await?;
-        if !(response.status().is_success() || response.status().is_redirection()) {
+    /// The lane from the DeepAI Code release. The release feed (electron-
+    /// updater's `latest-mac.yml`, public) names the app version and the
+    /// bundle. When that version is not the one last read, the bundle is
+    /// fetched once and the lane constant read out of it; otherwise the
+    /// recorded lane is the current one and nothing is downloaded. A feed
+    /// that names no version or no bundle is not a release: `Unavailable`.
+    pub(crate) async fn refresh_lane(&self, feed: &str) -> Result<Option<Arc<str>>, TrackerError> {
+        let response = self.request(feed, http::Method::GET).await?;
+        if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
-        let location = response
-            .headers()
-            .get(http::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or(TrackerError::Unavailable)?;
-        let app_version =
-            Self::app_version_from_location(location).ok_or(TrackerError::Unavailable)?;
+        const MAX_FEED_BYTES: u64 = 64 * 1024;
+        let bytes = self.body(response, MAX_FEED_BYTES).await?;
+        let release = Self::release_from_yml(&bytes).ok_or(TrackerError::Unavailable)?;
         let recorded = Self::read_state(&self.state_path);
         if recorded
             .as_ref()
-            .is_some_and(|tracked| tracked.source == LaneRelease::source(&app_version))
+            .is_some_and(|tracked| tracked.source == LaneRelease::source(&release.version))
         {
             // Same release: the recorded lane is the current one.
             return Ok(recorded.map(|tracked| Arc::from(tracked.value.as_str())));
         }
-        let bundle_url = absolute_url(download, location);
+        let bundle_url = absolute_url(feed, &release.bundle);
         let response = self.request(&bundle_url, http::Method::GET).await?;
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
@@ -65,7 +61,7 @@ impl FileClientVersionTracker {
         let lane = Self::lane_from_bundle(&bundle).ok_or(TrackerError::Unavailable)?;
         let tracked = TrackedVersion {
             value: lane,
-            source: LaneRelease::source(&app_version),
+            source: LaneRelease::source(&release.version),
             observed_at_ms: now_ms(),
         };
         self.record(tracked).await.map(Some)
@@ -108,6 +104,41 @@ impl FileClientVersionTracker {
             }
             _ => Err(TrackerError::Unavailable),
         }
+    }
+
+    /// The release the feed names: `version:` and the first `files[].url`.
+    /// The URL is relative to the feed (electron-updater resolves it that
+    /// way) and is kept as written; the caller resolves it.
+    pub fn release_from_yml(yml: &[u8]) -> Option<LaneRelease> {
+        let text = std::str::from_utf8(yml).ok()?;
+        let mut version = None;
+        let mut bundle = None;
+        let mut in_files = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            if trimmed.starts_with("files:") {
+                in_files = true;
+                continue;
+            }
+            if in_files && indent == 0 && !trimmed.starts_with('#') && !trimmed.is_empty() {
+                in_files = false;
+            }
+            if let Some(value) = trimmed.strip_prefix("version:") {
+                if version.is_none() {
+                    version = Some(value.trim().trim_matches('"').to_owned());
+                }
+            } else if in_files {
+                if let Some(value) = trimmed.strip_prefix("url:") {
+                    if bundle.is_none() {
+                        bundle = Some(value.trim().trim_matches('"').to_owned());
+                    }
+                }
+            }
+        }
+        let version = version.filter(|v| !v.is_empty())?;
+        let bundle = bundle.filter(|u| !u.is_empty())?;
+        Some(LaneRelease { version, bundle })
     }
 
     /// The app version from a redirect target's file name: the digits and

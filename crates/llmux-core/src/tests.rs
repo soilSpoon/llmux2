@@ -6342,6 +6342,8 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 unit,
                 reset: llmux_types::LedgerReset::DailyUtc,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
             },
             used,
             window_start: None,

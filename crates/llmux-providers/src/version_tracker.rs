@@ -1,8 +1,8 @@
 //! A client-version tracker that keeps the last observed value in a state
 //! file. The value is read from a public source that needs no credential and
-//! makes no model call: for DeepAI Code the download metadata (a HEAD whose
-//! redirect names the release) and, only when the release changed, the
-//! release bundle, in which the lane header constant lives.
+//! makes no model call: for DeepAI Code the release feed (electron-updater's
+//! `latest-mac.yml`) names the release and, only when the release changed,
+//! the release bundle is read, in which the lane header constant lives.
 //!
 //! One file per tracked header. Writes are atomic (temp file + rename) so a
 //! crash mid-write never leaves a half value on disk. The state file is read
@@ -35,15 +35,15 @@ pub enum VersionSource {
         /// Dot-separated path into the feed's JSON.
         field_path: Option<String>,
     },
-    /// DeepAI Code: `HEAD` on the public download redirects to the release
-    /// file, whose name carries the app version. The lane header constant is
-    /// read from the release bundle, and only when the app version changed
-    /// since the last observation, so the large download happens at most
-    /// once per release.
+    /// DeepAI Code: the public release feed (electron-updater's
+    /// `latest-mac.yml`) names the app version and the bundle. The lane
+    /// header constant is read from the bundle, and only when the app
+    /// version changed since the last observation, so the large download
+    /// happens at most once per release.
     Lane {
-        /// The public download URL, for example
-        /// `https://deepai.org/download/deepai-code/mac-apple-silicon`.
-        download: String,
+        /// The public release feed URL, for example
+        /// `https://downloads.deepai.org/deepai-code/releases/latest-mac.yml`.
+        feed: String,
     },
 }
 
@@ -241,9 +241,9 @@ impl ClientVersionTracker for FileClientVersionTracker {
                 // Quietly skip: the last known value stays in use.
                 Err(TrackerError::Unconfigured)
             }
-            VersionSource::Lane { download } => {
+            VersionSource::Lane { feed } => {
                 let _guard = self.refreshing.lock().await;
-                self.refresh_lane(download).await
+                self.refresh_lane(feed).await
             }
             VersionSource::Feed { url, field_path } => {
                 let feed = FeedSpec {
@@ -632,58 +632,44 @@ mod tests {
         use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let bundles = Arc::new(AtomicUsize::new(0));
-        // The release the download names: 56, then 57 after the 426.
+        // The release the feed names: 0.3.56, then 0.3.57 after the 426.
         let release = Arc::new(AtomicUsize::new(56));
         let release_in_route = Arc::clone(&release);
-        let download = {
+        let feed = {
             let release = release_in_route;
             move || {
                 let release = Arc::clone(&release);
                 async move {
+                    let version = release.load(Ordering::Relaxed);
                     (
-                        http::StatusCode::FOUND,
-                        [(
-                            http::header::LOCATION,
-                            format!("/DeepAI-Code-{}.dmg", release.load(Ordering::Relaxed)),
-                        )],
+                        [(http::header::CONTENT_TYPE, "text/yaml")],
+                        format!(
+                            "version: 0.3.{version}\nfiles:\n  - url: DeepAI-Code-0.3.{version}.dmg\n    sha512: x\npath: DeepAI-Code-0.3.{version}.dmg\nreleaseDate: '2026-12-02T05:36:42Z'\n"
+                        ),
                     )
                         .into_response()
                 }
             }
         };
+        let bundle = |lane: &'static str| {
+            let bundles = Arc::clone(&bundles);
+            move || {
+                let bundles = Arc::clone(&bundles);
+                async move {
+                    bundles.fetch_add(1, Ordering::Relaxed);
+                    let mut body = b"...".to_vec();
+                    body.extend_from_slice(
+                        format!(r#""X-DeepAI-Code-Theos":"{lane}"..."#).as_bytes(),
+                    );
+                    axum::body::Bytes::from(body)
+                }
+            }
+        };
         let server = llmux_testkit::TestServer::start(
             Router::new()
-                .route("/download", get(download.clone()).head(download))
-                .route(
-                    "/DeepAI-Code-56.dmg",
-                    get({
-                        let bundles = Arc::clone(&bundles);
-                        move || {
-                            let bundles = Arc::clone(&bundles);
-                            async move {
-                                bundles.fetch_add(1, Ordering::Relaxed);
-                                axum::body::Bytes::from_static(
-                                    br#"..."X-DeepAI-Code-Theos":"8"..."#,
-                                )
-                            }
-                        }
-                    }),
-                )
-                .route(
-                    "/DeepAI-Code-57.dmg",
-                    get({
-                        let bundles = Arc::clone(&bundles);
-                        move || {
-                            let bundles = Arc::clone(&bundles);
-                            async move {
-                                bundles.fetch_add(1, Ordering::Relaxed);
-                                axum::body::Bytes::from_static(
-                                    br#"..."X-DeepAI-Code-Theos":"9"..."#,
-                                )
-                            }
-                        }
-                    }),
-                ),
+                .route("/releases/latest-mac.yml", get(feed.clone()))
+                .route("/DeepAI-Code-0.3.56.dmg", get(bundle("8")))
+                .route("/DeepAI-Code-0.3.57.dmg", get(bundle("9"))),
         )
         .await
         .unwrap();
@@ -692,12 +678,16 @@ mod tests {
             "x-deepai-code-theos",
             dir.path().join("deepai_code.json"),
             VersionSource::Lane {
-                download: format!("{}/download", server.url()),
+                feed: format!("{}/releases/latest-mac.yml", server.url()),
             },
         );
         // The release the last read came from names lane 8.
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
         assert_eq!(bundles.load(Ordering::Relaxed), 1);
+        let on_disk: TrackedVersion =
+            serde_json::from_slice(&std::fs::read(dir.path().join("deepai_code.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk.source, "dmg 0.3.56");
         // Same release: the recorded lane, nothing downloaded.
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
         assert_eq!(bundles.load(Ordering::Relaxed), 1);
@@ -708,9 +698,10 @@ mod tests {
         assert_eq!(tracker.current().as_deref(), Some("9"));
     }
 
-    /// (D1-a) The lane is read from the public release, not hard-coded: the
-    /// download's redirect names the app version, and only a new version
-    /// fetches the bundle. The state file records the lane with its release.
+    /// (D1-a) The lane is read from the public release feed, not
+    /// hard-coded: the feed names the app version and the bundle, and only a
+    /// new version fetches the bundle. The state file records the lane with
+    /// its release.
     #[tokio::test]
     async fn a_new_release_reads_the_lane_from_the_bundle_once() {
         use axum::response::IntoResponse;
@@ -720,31 +711,28 @@ mod tests {
         let server = llmux_testkit::TestServer::start(
             Router::new()
                 .route(
-                    "/download",
+                    "/latest-mac.yml",
                     get(|| async {
                         (
-                            http::StatusCode::FOUND,
-                            [(http::header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
-                        )
-                            .into_response()
-                    })
-                    .head(|| async {
-                        (
-                            http::StatusCode::FOUND,
-                            [(http::header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
+                            [(http::header::CONTENT_TYPE, "text/yaml")],
+                            "version: 0.3.56\nfiles:\n  - url: DeepAI-Code-0.3.56.dmg\n    sha512: x\nreleaseDate: '2026-12-02T05:36:42Z'\n",
                         )
                             .into_response()
                     }),
                 )
                 .route(
                     "/DeepAI-Code-0.3.56.dmg",
-                    get(move || {
-                        let bundles = Arc::clone(&bundles_in_route);
-                        async move {
-                            bundles.fetch_add(1, Ordering::Relaxed);
-                            let mut bundle = vec![0u8; 1024];
-                            bundle.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
-                            axum::body::Bytes::from(bundle)
+                    get({
+                        let bundles = bundles_in_route;
+                        move || {
+                            let bundles = Arc::clone(&bundles);
+                            async move {
+                                bundles.fetch_add(1, Ordering::Relaxed);
+                                let mut bundle = vec![0u8; 1024];
+                                bundle
+                                    .extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
+                                axum::body::Bytes::from(bundle)
+                            }
                         }
                     }),
                 ),
@@ -757,7 +745,7 @@ mod tests {
             "x-deepai-code-theos",
             path.clone(),
             VersionSource::Lane {
-                download: format!("{}/download", server.url()),
+                feed: format!("{}/latest-mac.yml", server.url()),
             },
         );
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
@@ -769,6 +757,24 @@ mod tests {
         // Same release again: the recorded lane, and no second download.
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
         assert_eq!(bundles.load(Ordering::Relaxed), 1);
+    }
+
+    /// The release feed is read as electron-updater writes it: `version`
+    /// and the first `files[].url`, quoted or not; a feed without either is
+    /// not a release.
+    #[test]
+    fn the_release_is_read_from_the_updater_feed() {
+        use FileClientVersionTracker as T;
+        let feed = b"version: 0.3.56\nfiles:\n  - url: DeepAI-Code-0.3.56.dmg\n    sha512: abc\n    size: 202000000\npath: DeepAI-Code-0.3.56.dmg\nsha512: abc\nreleaseDate: '2026-12-02T05:36:42Z'\n";
+        let release = T::release_from_yml(feed).unwrap();
+        assert_eq!(release.version, "0.3.56");
+        assert_eq!(release.bundle, "DeepAI-Code-0.3.56.dmg");
+        let quoted = b"version: \"0.3.57\"\nfiles:\n  - url: \"https://downloads.deepai.org/x/DeepAI-Code-0.3.57.dmg\"\n";
+        let release = T::release_from_yml(quoted).unwrap();
+        assert_eq!(release.version, "0.3.57");
+        assert!(release.bundle.starts_with("https://"));
+        assert!(T::release_from_yml(b"files:\n  - url: a.dmg\n").is_none());
+        assert!(T::release_from_yml(b"version: 0.3.56\n").is_none());
     }
 
     /// The app version out of a release file name, and nothing out of a
