@@ -881,6 +881,7 @@ mod tests {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| since.as_secs()),
             ),
+            None,
             now,
         );
         let slot = Arc::new(AtomicU64::new(0));
@@ -978,6 +979,7 @@ mod tests {
             RECHECK,
             None,
             now,
+            None,
         );
         let slot = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&slot), "dep0");
@@ -1010,6 +1012,7 @@ mod tests {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| since.as_secs()),
             ),
+            None,
             now,
         );
         let slot = Arc::new(AtomicU64::new(0));
@@ -1127,6 +1130,7 @@ mod tests {
             RECHECK,
             None,
             now,
+            None,
         );
         fixed.charge(LedgerUnit::Requests, 100);
         assert!(!fixed.tick(dec(24 * 30)));

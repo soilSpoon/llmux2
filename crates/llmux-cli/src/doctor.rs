@@ -320,7 +320,10 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
         let offered = inventory.free_only_policies.iter().any(|policy| {
             policy.allows(&model.name)
                 && !policy.models.is_empty()
-                && policy.models.iter().any(|pattern| pattern == &model.name)
+                && policy
+                    .models
+                    .iter()
+                    .any(|pattern| pattern.as_str() == model.name.as_ref())
         });
         if offered {
             advertised.push(Row {
