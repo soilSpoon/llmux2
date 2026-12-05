@@ -207,6 +207,41 @@ new free variant outside the allowed substitution range (`reason =
 "out_of_substitution_range"`) so a later, reviewed step can act on them.
 `[[ledger]]` rows SHALL carry the free-limit ledger shape (`id`, `cap`,
 `unit`, `reset`, `free_until`, `used`) that the free-limit ledger reads.
+A `[[leg]]` row MAY carry `upstream_model`, the model id the deployment
+sends under when it differs from the row's `id` (a deployment id); a file
+without it SHALL load unchanged.
+
+When an upstream answers a spent-balance 402 (one the gateway classifies as
+`balance_402`, not a subscription-only answer), the gateway SHALL record it
+in the leg state file: a `parked` row with `reason = "balance_402"` for
+that deployment, carrying `upstream_model` and a `parked_until` no earlier
+than the park the gateway applied or the end already in the file. The file
+SHALL be written atomically and SHALL keep its other rows; a file that
+cannot be read or written SHALL NOT fail the request. A 402 that mentions a
+subscription SHALL NOT write such a row. When the resolved file does not
+exist yet, the gateway SHALL create it with that row; rows already in the
+file SHALL be kept, and a row with the same id SHALL be replaced. A file
+that does not parse SHALL NOT be written over. A park row whose write
+fails SHALL be written once more before it is given up, and a row given
+up SHALL be named in one stderr line with the reason and the error.
+
+#### Scenario: A spent balance is recorded in the leg state file
+
+WHEN a deployment's upstream answers a spent-balance 402
+and the config resolves a leg state file
+THEN the file gains one `parked` row with `reason = "balance_402"` for that
+deployment id, its `upstream_model`, and the park end as `parked_until`.
+
+#### Scenario: No leg state file yet
+
+WHEN the resolved leg state file does not exist
+THEN a spent-balance 402 creates it holding the one `balance_402` row.
+
+#### Scenario: A subscription-only 402 records nothing
+
+WHEN the 402 error text mentions a subscription
+THEN the leg is cooled like any quota exhaustion and the leg state file is
+left as it was.
 
 #### Scenario: A parked leg is skipped after reload
 
