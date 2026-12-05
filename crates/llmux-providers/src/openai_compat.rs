@@ -2936,6 +2936,40 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_balance_402_is_classified_for_the_leg_state_record() {
+        // #301 classifies a 402 as `BalanceSpent` on main; this PR relies
+        // on that and records the leg. The CanTrust shape: a free-marked
+        // model answered 402 with a spent balance.
+        assert!(matches!(
+            classify(
+                402,
+                r#"{"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}}"#
+            ),
+            UpstreamError::BalanceSpent {
+                subscription_only: false
+            }
+        ));
+        // "subscription", any case, anywhere: the model needs a plan this
+        // key lacks, not a balance the gateway records as spent.
+        for body in [
+            r#"{"error":{"message":"This model requires an active subscription."}}"#,
+            r#"{"error":{"code":"subscription_required","message":"subscribe to use"}}"#,
+            r#"{"error":"Upgrade your Subscription"}"#,
+        ] {
+            let error = classify(402, body);
+            assert!(
+                matches!(
+                    error,
+                    UpstreamError::BalanceSpent {
+                        subscription_only: true
+                    }
+                ),
+                "{body:?} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn quota_reset_hints_longer_than_a_week_survive_parsing() {
         let now = SystemTime::UNIX_EPOCH;
         let mut headers = HeaderMap::new();

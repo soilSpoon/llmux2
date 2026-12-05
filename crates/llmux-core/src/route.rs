@@ -528,7 +528,7 @@ impl Executor {
                     outcome,
                     stop_groups,
                 } => {
-                    self.apply_step(plan, state, &mut attempt, outcome);
+                    self.apply_step(plan, state, &mut attempt, outcome, trace);
                     return Ok(if stop_groups {
                         Flow::StopGroups
                     } else {
@@ -827,6 +827,7 @@ impl Executor {
         state: &mut RouteState,
         attempt: &mut Attempt<'_>,
         outcome: Outcome,
+        trace: &RouteTrace,
     ) {
         drop(attempt.permit.take());
         if attempt.binding.credit.is_some()
@@ -896,6 +897,24 @@ impl Executor {
                 // ledger: `balance_402` for a re-check, `subscription_only`
                 // for good.
                 self.park_balance_spent(&attempt.dep.credential, subscription_only);
+                // The leg that answered is also recorded in the runtime
+                // leg state file, with its upstream model, so a reader can
+                // tell this leg is billed for this account. A
+                // subscription-only 402 is a plan problem, not a spent
+                // balance: it is not recorded.
+                if !subscription_only {
+                    // The model of the attempt, not the configured one: a
+                    // catch-all deployment names `*`, the adapter resolves it
+                    // (`send_step` put that value in the trace).
+                    self.record_balance_spent(
+                        &attempt.dep.id,
+                        trace
+                            .upstream_model
+                            .as_deref()
+                            .expect("attempt model before send"),
+                        Some(SystemTime::now() + self.ledger_recheck),
+                    );
+                }
             }
             (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                 // The credential itself works: only this leg is parked,
