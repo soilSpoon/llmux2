@@ -116,6 +116,7 @@ fn active_row(id: &str, observed_at: SystemTime) -> LegRow {
         parked_until: None,
         free_until: None,
         free_until_source: None,
+        upstream_model: None,
         observed_at,
     }
 }
