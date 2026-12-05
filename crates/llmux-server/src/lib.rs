@@ -430,17 +430,12 @@ mod version_tracker {
                 b"t3-resource-monitor\0PROOF-HELPER-V1",
             )
             .unwrap();
-            FileClientVersionTracker::persist(
+            FileClientVersionTracker::persist_with_helper_for_test(
                 &path,
-                &llmux_providers::version_tracker::TrackedVersion {
-                    value: "9".into(),
-                    source: "dmg 0.3.56".into(),
-                    observed_at_ms: 1,
-                    helper_sha256: Some(previous.clone()),
-                    helper_changed_from: None,
-                },
-            )
-            .unwrap();
+                "9",
+                "dmg 0.3.56",
+                &previous,
+            );
             let tracker = tracker(path, format!("{}/latest-mac.yml", server.url()));
             let lines = tick(&tracker).await;
             let current = FileClientVersionTracker::helper_sha256_from_bundle(

@@ -199,6 +199,27 @@ impl FileClientVersionTracker {
 
     /// Writes a state file as an earlier run would have, for tests that need
     /// a pre-existing value.
+    /// Writes a state file with a helper hash, for tests that need a
+    /// previous release's helper on disk.
+    pub fn persist_with_helper_for_test(
+        path: &Path,
+        value: &str,
+        source: &str,
+        helper_sha256: &str,
+    ) {
+        Self::persist(
+            path,
+            &TrackedVersion {
+                value: value.to_owned(),
+                source: source.into(),
+                observed_at_ms: 1,
+                helper_sha256: Some(helper_sha256.to_owned()),
+                helper_changed_from: None,
+            },
+        )
+        .unwrap();
+    }
+
     pub fn persist_for_test(path: &Path, value: &str) {
         Self::persist(
             path,
