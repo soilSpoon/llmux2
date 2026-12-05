@@ -13,6 +13,13 @@
 //!   disabled credential, expired) — supply that is connected but hidden.
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
+//! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
+//!   the class its provider's metadata states for the model. Registered
+//!   free, it is advertised as free supply and can only answer a billing
+//!   error; registered billed, free-only routing never chooses it.
+//! - `ADVERTISED_NO_FREE_LEG`: a model name a free-only key's list
+//!   advertises that has no free leg for it. A name the key may serve on a
+//!   billed leg through `billed_allow` has supply and is not named.
 //!
 //! The exit code is 2 when any row is not `SERVING_200`, so a cron job can
 //! fail loudly; 0 when everything served, 1 for usage or input errors.
@@ -98,6 +105,10 @@ pub enum Status {
     /// configuration does not have.
     #[serde(rename = "ADVERTISED_NO_FREE_LEG")]
     AdvertisedNoFreeLeg,
+    /// A leg's `billing` contradicts the class its provider's metadata
+    /// states for the model: supply advertised or hidden on a wrong word.
+    #[serde(rename = "BILLING_DISAGREES_WITH_PROVIDER")]
+    BillingDisagreesWithProvider,
 }
 
 #[derive(Debug, Serialize)]
@@ -314,7 +325,12 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
     // way the server's catalog offers names.
     let advertised: Vec<Row> = inventory
         .advertised_without_free_leg_at(
-            UNIX_EPOCH + time::Duration::nanoseconds(now.unix_timestamp_nanos()),
+            UNIX_EPOCH
+                + std::time::Duration::from_nanos(
+                    now.unix_timestamp_nanos()
+                        .try_into()
+                        .expect("the report's time is after 1970 and before 2262"),
+                ),
         )
         .into_iter()
         .map(|model| Row {
@@ -325,7 +341,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
             deployments: model
                 .deployments
                 .iter()
-                .map(|dep| dep.id.to_string())
+                .map(|dep| dep.to_string())
                 .collect(),
             count_200_24h: 0,
             error_count_24h: 0,
