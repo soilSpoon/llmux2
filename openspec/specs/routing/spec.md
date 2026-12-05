@@ -810,15 +810,15 @@ THEN the request fails as `context_length_exceeded` with limit 1000 and no
 upstream is called, and the same request with middle-out allowed reports
 the limit as truncatable.
 
-The same rule SHALL cover the retry hint. The legs considered when
-`AllCandidatesExhausted` names a `retry_after` SHALL be exactly the legs a
-later free-only request could use, so a free leg with no stated allowance
-contributes no recovery instant even when it is idle and uncapped, and even
-when a budget guard has parked it: once that park ends the leg is still
-unreachable for free-only traffic, so a hint naming the park's reset would
-send the client into a retry refused the same way. An idle ineligible leg
-SHALL NOT shorten the hint below the reset of an eligible leg whose
-allowance is spent.
+The same rule SHALL cover the retry hint, with one distinction. A free
+leg with no stated allowance that is merely idle contributes no recovery
+instant: it is not a candidate for free-only traffic and would otherwise
+lend a ready-now instant that shortens the hint. A free leg with no stated
+allowance that a budget guard has parked SHALL still contribute its park
+end as the recovery instant, never a ready-now one: the park is a real
+wait, and the exhaustion answer names it. An idle ineligible leg SHALL NOT
+shorten the hint below the reset of an eligible leg whose allowance is
+spent.
 
 #### Scenario: Idle free leg without an allowance does not shorten the hint
 
@@ -827,13 +827,13 @@ allowance and a free sibling with no stated allowance is idle
 THEN the exhausted request's `retry_after` is the eligible leg's reset, not
 zero, and no request is sent to the sibling.
 
-#### Scenario: Parked free leg without an allowance gives no retry hint
+#### Scenario: Parked free leg without an allowance waits for the park
 
 WHEN a free-only key's only fitting free leg states no allowance and a
-budget guard has parked it
-THEN the request is exhausted with no retry hint, before and after the park
-ends, and never as `context_length_exceeded` because the billed legs are
-narrower.
+budget guard has parked it until a reset an hour away
+THEN the request is exhausted with `attempts = 0` and a `retry_after` that
+waits for the park's end, and never as `context_length_exceeded` because
+the billed legs are narrower.
 
 #### Scenario: Billed-only model hidden from a free-only key
 

@@ -1475,15 +1475,10 @@ priority = 2
     }
 
     #[tokio::test]
-    async fn free_only_request_on_a_parked_free_leg_without_an_allowance_has_no_retry_hint() {
-        // The free leg fits but is parked; the only other legs are billed
-        // and smaller. Free-only routing can never use them, so the park
-        // must not turn into a context error. The free leg also states no
-        // allowance, so free-only traffic cannot use it either, before,
-        // during or after the park: a hint naming the park's reset would
-        // send the client into a retry refused the same way
-        // (`free_allowance_unknown`). No leg recovers on its own, so the
-        // exhaustion carries no retry hint.
+    async fn free_only_request_on_a_parked_free_leg_waits_for_the_reset() {
+        // The free leg fits but is parked; the only other leg is billed and
+        // smaller. Free-only routing can never use it, so it must not turn
+        // the park into a context error.
         let config = config_for("https://usage.example/api/v1/account/usage", None).replace(
             "upstream_model = \"morph-kimik31\"\npriority = 0",
             "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000",
@@ -1510,55 +1505,35 @@ priority = 2
             prices: HashMap::new(),
             poll_interval: Duration::from_secs(600),
         };
-        // A real park ends only when the wall clock passes it: a guard's
-        // successful read never shortens one. Park the leg briefly and let
-        // the park lapse between the two requests.
-        let park_ends = SystemTime::now() + Duration::from_millis(1_100);
-        active.executor.park_budget_guard(&guard, park_ends);
-        for label in ["parked", "after the park"] {
-            if label == "after the park" {
-                std::thread::sleep(
-                    (park_ends + Duration::from_millis(100))
-                        .duration_since(SystemTime::now())
-                        .unwrap_or_default(),
-                );
-                assert_eq!(
-                    active
-                        .executor
-                        .budget_parked_until("morph-kimi", SystemTime::now()),
-                    None,
-                    "the park is over"
-                );
-            }
-            let result = active
-                .executor
-                .execute(llmux_types::GatewayRequest {
-                    format: llmux_types::InboundFormat::OpenAiChat,
-                    model: "kimi".into(),
-                    stream: false,
-                    body: Bytes::from_static(b"{}"),
-                    anthropic_headers: http::HeaderMap::new(),
-                    est_input_tokens: 5000,
-                    max_output_tokens: None,
-                    context_overflow: None,
-                    request_id: llmux_types::RequestId("free-only".into()),
-                    end_user: None,
-                    client_key: None,
-                    image_count: 0,
-                    free_only: true,
-                    owned_subscription: false,
-                })
-                .await;
-            match result {
-                Err(llmux_core::GatewayError::AllCandidatesExhausted {
-                    attempts: 0,
-                    retry_after: None,
-                }) => {}
-                Err(other) => {
-                    panic!("{label}: expected exhaustion without a retry hint, got {other:?}")
-                }
-                Ok(_) => panic!("{label}: expected exhaustion, got a response"),
-            }
+        active
+            .executor
+            .park_budget_guard(&guard, SystemTime::now() + Duration::from_secs(3600));
+        let result = active
+            .executor
+            .execute(llmux_types::GatewayRequest {
+                format: llmux_types::InboundFormat::OpenAiChat,
+                model: "kimi".into(),
+                stream: false,
+                body: Bytes::from_static(b"{}"),
+                anthropic_headers: http::HeaderMap::new(),
+                est_input_tokens: 5000,
+                max_output_tokens: None,
+                context_overflow: None,
+                request_id: llmux_types::RequestId("free-only".into()),
+                end_user: None,
+                client_key: None,
+                image_count: 0,
+                free_only: true,
+                owned_subscription: false,
+            })
+            .await;
+        match result {
+            Err(llmux_core::GatewayError::AllCandidatesExhausted {
+                attempts: 0,
+                retry_after: Some(wait),
+            }) => assert!(wait > Duration::from_secs(3590), "{wait:?}"),
+            Err(other) => panic!("expected exhaustion with the park reset, got {other:?}"),
+            Ok(_) => panic!("expected exhaustion with the park reset, got a response"),
         }
     }
 
