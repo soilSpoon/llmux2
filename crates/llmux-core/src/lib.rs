@@ -1606,8 +1606,15 @@ impl Executor {
     }
 
     /// Logs a request the server refused before routing, so the request log
-    /// keeps demand for names a key is not offered.
-    pub fn record_refusal(&self, req: &GatewayRequest, error: &GatewayError) {
+    /// keeps demand for names a key is not offered. `skip_reasons` says why
+    /// no candidate was tried, in the request log's skip-reason vocabulary.
+    pub fn record_refusal(
+        &self,
+        req: &GatewayRequest,
+        error: &GatewayError,
+        free_only: bool,
+        skip_reasons: BTreeMap<&'static str, u64>,
+    ) {
         if let Some(log) = &self.request_log {
             log.record(&RequestRecord {
                 ts_ms: request_log::now_ms(),
@@ -1626,7 +1633,14 @@ impl Executor {
                 error_kind: Some(request_log::error_kind(error)),
                 last_upstream_error_kind: None,
                 build_error: None,
-                candidate_selection: None,
+                candidate_selection: Some(request_log::CandidateSelection {
+                    total: 0,
+                    considered: 0,
+                    max_attempts: self.cfg.routing.max_attempts,
+                    free_only,
+                    retry_after_ms: None,
+                    skip_reasons,
+                }),
                 quota_remaining: None,
                 usage: None,
             });

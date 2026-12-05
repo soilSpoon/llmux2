@@ -11,8 +11,8 @@ pub use model_identity::{
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
-    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
-    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
+    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, FreeEntitlement,
+    NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -226,6 +226,9 @@ pub struct RuntimeConfig {
     /// Credentials that start disabled on every load; the admin API can still
     /// toggle the live flag, but the config value re-applies on each reload.
     pub credential_disabled: HashSet<Arc<str>>,
+    /// Credentials whose every call spends paid credit (`free_entitlement =
+    /// "paid"`). A `free` leg on one of them is not free.
+    pub paid_credentials: HashSet<Arc<str>>,
     pub credential_meta: HashMap<Arc<str>, CredentialMeta>,
     pub model_names: HashMap<Arc<str>, usize>,
     pub catch_all: Option<usize>,
@@ -255,6 +258,8 @@ pub struct CredentialInventory {
     pub provider: ProviderKind,
     pub quota: QuotaSpec,
     pub disabled: bool,
+    /// Whether the credential may serve free-only traffic at all.
+    pub free_entitlement: FreeEntitlement,
 }
 
 pub struct ModelInventory {
@@ -411,7 +416,11 @@ impl RuntimeConfig {
             self.deployment_candidates(index).any(|idx| {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
-                    && dep.billing.eligible(true, owned_subscription)
+                    && dep.billing.eligible(
+                        true,
+                        owned_subscription,
+                        !self.paid_credentials.contains(&dep.credential),
+                    )
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
@@ -644,6 +653,9 @@ enum RawCredential {
         /// until the admin API re-enables it or the config changes.
         #[serde(default)]
         disabled: bool,
+        /// Whether calls on this credential spend paid credit.
+        #[serde(default)]
+        free_entitlement: FreeEntitlement,
     },
     Oauth {
         id: String,
@@ -666,6 +678,9 @@ enum RawCredential {
         /// until the admin API re-enables it or the config changes.
         #[serde(default)]
         disabled: bool,
+        /// Whether calls on this credential spend paid credit.
+        #[serde(default)]
+        free_entitlement: FreeEntitlement,
     },
     NousPortal {
         id: String,
@@ -682,6 +697,9 @@ enum RawCredential {
         /// until the admin API re-enables it or the config changes.
         #[serde(default)]
         disabled: bool,
+        /// Whether calls on this credential spend paid credit.
+        #[serde(default)]
+        free_entitlement: FreeEntitlement,
     },
     Dahl {
         id: String,
@@ -701,6 +719,9 @@ enum RawCredential {
         /// until the admin API re-enables it or the config changes.
         #[serde(default)]
         disabled: bool,
+        /// Whether calls on this credential spend paid credit.
+        #[serde(default)]
+        free_entitlement: FreeEntitlement,
     },
     /// A signed-in AutoClaw desktop account. The state file holds the tokens
     /// and device id; the client `app_id`/`app_key` the app signs with are
@@ -723,6 +744,9 @@ enum RawCredential {
         /// until the admin API re-enables it or the config changes.
         #[serde(default)]
         disabled: bool,
+        /// Whether calls on this credential spend paid credit.
+        #[serde(default)]
+        free_entitlement: FreeEntitlement,
     },
     /// A locally spawned agent CLI the gateway manages as a child and speaks
     /// ACP JSON-RPC to. `provider` must be `acp_agent`.
@@ -759,6 +783,9 @@ enum RawCredential {
         /// until the admin API re-enables it or the config changes.
         #[serde(default)]
         disabled: bool,
+        /// Whether calls on this credential spend paid credit.
+        #[serde(default)]
+        free_entitlement: FreeEntitlement,
     },
 }
 
@@ -840,12 +867,14 @@ impl RawConfig {
         let mut credential_inventories = HashMap::new();
         let mut provider_by_id = HashMap::new();
         for credential in credentials {
-            let (id, provider, quota, disabled) = match credential {
+            let (id, provider, quota, disabled, free_entitlement) = match credential {
                 RawCredential::ApiKey {
                     id,
                     provider,
                     quota,
                     disabled,
+
+                    free_entitlement,
                     ..
                 }
                 | RawCredential::Oauth {
@@ -853,6 +882,8 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+
+                    free_entitlement,
                     ..
                 }
                 | RawCredential::NousPortal {
@@ -860,6 +891,8 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+
+                    free_entitlement,
                     ..
                 }
                 // Secret references, state files and token material are never
@@ -869,6 +902,8 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+
+                    free_entitlement,
                     ..
                 }
                 | RawCredential::AutoClawPortal {
@@ -876,6 +911,8 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+
+                    free_entitlement,
                     ..
                 }
                 | RawCredential::AcpAgent {
@@ -883,8 +920,10 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+
+                    free_entitlement,
                     ..
-                } => (id, provider, quota, disabled),
+                } => (id, provider, quota, disabled, free_entitlement),
             };
             let id: Arc<str> = id.as_str().into();
             let provider = ProviderKind(provider.as_str().into());
@@ -895,6 +934,7 @@ impl RawConfig {
                     provider,
                     quota,
                     disabled,
+                    free_entitlement,
                 },
             );
         }
@@ -1143,64 +1183,79 @@ impl RawConfig {
         }
         let mut credential_quotas = HashMap::new();
         let mut credential_disabled = HashSet::new();
+        let mut paid_credentials = HashSet::new();
         let mut credential_upstream_models: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
         for credential in credentials {
-            let (id, provider, quota, disabled, allowed_upstream_models) = match &credential {
-                RawCredential::ApiKey {
-                    id,
-                    provider,
-                    quota,
-                    disabled,
-                    allowed_upstream_models,
-                    ..
-                }
-                | RawCredential::Oauth {
-                    id,
-                    provider,
-                    quota,
-                    disabled,
-                    allowed_upstream_models,
-                    ..
-                }
-                | RawCredential::NousPortal {
-                    id,
-                    provider,
-                    quota,
-                    disabled,
-                    allowed_upstream_models,
-                    ..
-                }
-                | RawCredential::Dahl {
-                    id,
-                    provider,
-                    quota,
-                    disabled,
-                    allowed_upstream_models,
-                    ..
-                }
-                | RawCredential::AutoClawPortal {
-                    id,
-                    provider,
-                    quota,
-                    disabled,
-                    allowed_upstream_models,
-                    ..
-                }
-                | RawCredential::AcpAgent {
-                    id,
-                    provider,
-                    quota,
-                    disabled,
-                    allowed_upstream_models,
-                    ..
-                } => (
-                    id,
-                    provider,
-                    quota.clone(),
-                    *disabled,
-                    allowed_upstream_models,
-                ),
-            };
+            let (id, provider, quota, disabled, allowed_upstream_models, free_entitlement) =
+                match &credential {
+                    RawCredential::ApiKey {
+                        id,
+                        provider,
+                        quota,
+                        disabled,
+                        allowed_upstream_models,
+
+                        free_entitlement,
+                        ..
+                    }
+                    | RawCredential::Oauth {
+                        id,
+                        provider,
+                        quota,
+                        disabled,
+                        allowed_upstream_models,
+
+                        free_entitlement,
+                        ..
+                    }
+                    | RawCredential::NousPortal {
+                        id,
+                        provider,
+                        quota,
+                        disabled,
+                        allowed_upstream_models,
+
+                        free_entitlement,
+                        ..
+                    }
+                    | RawCredential::Dahl {
+                        id,
+                        provider,
+                        quota,
+                        disabled,
+                        allowed_upstream_models,
+
+                        free_entitlement,
+                        ..
+                    }
+                    | RawCredential::AutoClawPortal {
+                        id,
+                        provider,
+                        quota,
+                        disabled,
+                        allowed_upstream_models,
+
+                        free_entitlement,
+                        ..
+                    }
+                    | RawCredential::AcpAgent {
+                        id,
+                        provider,
+                        quota,
+                        disabled,
+                        allowed_upstream_models,
+
+                        free_entitlement,
+                        ..
+                    } => (
+                        id,
+                        provider,
+                        quota.clone(),
+                        *disabled,
+                        allowed_upstream_models,
+                        *free_entitlement,
+                    ),
+                };
             if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                 || invalid_fixed_windows(&quota)
             {
@@ -1252,6 +1307,9 @@ impl RawConfig {
             );
             if disabled {
                 credential_disabled.insert(id.clone());
+            }
+            if !free_entitlement.is_free() {
+                paid_credentials.insert(id.clone());
             }
             if quota != QuotaSpec::default() {
                 credential_quotas.insert(id.clone(), quota);
@@ -1926,6 +1984,7 @@ impl RawConfig {
             subscription_guards,
             credential_quotas,
             credential_disabled,
+            paid_credentials,
             server: ServerConfig {
                 listen: server.listen,
                 client_keys,

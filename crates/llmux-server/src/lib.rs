@@ -537,7 +537,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Some(&index) => active.config.deployment_candidates(index).any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
-                && dep.billing.eligible(true, owned_subscription)
+                && dep.billing.eligible(
+                    true,
+                    owned_subscription,
+                    !active.config.paid_credentials.contains(&dep.credential),
+                )
                 && active.executor.deployment_available(
                     idx,
                     InboundFormat::OpenAiChat,
@@ -925,9 +929,15 @@ async fn route_request(
         )
     {
         let error = GatewayError::UnknownModel;
-        active
-            .executor
-            .record_refusal(&request(Bytes::new(), prompt_bytes), &error);
+        // The refusal is structural: no leg of this name is free for this
+        // key. That is a different fact from every free leg being parked or
+        // cooling down, which routing records with its own skip reasons.
+        active.executor.record_refusal(
+            &request(Bytes::new(), prompt_bytes),
+            &error,
+            free_only,
+            BTreeMap::from([("no_structural_free_leg", 1)]),
+        );
         return gateway_error(error);
     }
 

@@ -86,6 +86,9 @@ struct Plan<'a> {
     req: &'a GatewayRequest,
     replay: Option<&'a Arc<SpooledBody>>,
     billed_allowed: bool,
+    /// Credentials whose every call spends paid credit; a `free` leg on one
+    /// is not free.
+    paid_credentials: &'a HashSet<Arc<str>>,
     /// Input plus requested output tokens, for context and admission checks.
     needed: u64,
     /// Whether the request is long enough that any candidate's context limit
@@ -103,9 +106,13 @@ impl Plan<'_> {
         fits_output(dep, self.req.stream, self.req.max_output_tokens)
     }
 
-    fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing == Billing::Billed && self.billed_allowed)
-            || billing.eligible(self.req.free_only, self.req.owned_subscription)
+    fn billing_eligible(&self, dep: &Deployment) -> bool {
+        (dep.billing == Billing::Billed && self.billed_allowed)
+            || dep.billing.eligible(
+                self.req.free_only,
+                self.req.owned_subscription,
+                !self.paid_credentials.contains(&dep.credential),
+            )
     }
 
     /// Cooldown a non-fallback leg's quota error left on its credential.
@@ -209,7 +216,7 @@ impl Executor {
             // free-only (truncating would not make either usable).
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
-                || !plan.billing_eligible(dep.billing)
+                || !plan.billing_eligible(dep)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
@@ -348,6 +355,7 @@ impl Executor {
             req: &req,
             replay: replay.as_ref(),
             billed_allowed,
+            paid_credentials: &self.cfg.paid_credentials,
             needed,
             check_context,
             deadline: Instant::now() + self.cfg.server.request_timeout,
@@ -416,7 +424,7 @@ impl Executor {
         }
         // Skipping a leg for billing is not dead evidence: only an
         // upstream's own model-not-found counts.
-        if !plan.billing_eligible(dep.billing) {
+        if !plan.billing_eligible(dep) {
             return Some(Prefiltered("free_only_billed"));
         }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
@@ -1036,7 +1044,7 @@ impl Executor {
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                plan.billing_eligible(dep.billing)
+                plan.billing_eligible(dep)
                     && plan.fits(dep)
                     && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)

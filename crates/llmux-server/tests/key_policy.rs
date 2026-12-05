@@ -1721,7 +1721,9 @@ async fn a_free_only_refusal_for_a_name_without_free_capacity_logs_its_reason() 
         "{row}"
     );
     assert!(
-        skip_reasons.as_object().is_some_and(|reasons| !reasons.is_empty()),
+        skip_reasons
+            .as_object()
+            .is_some_and(|reasons| !reasons.is_empty()),
         "a parked leg names why it was skipped: {row}"
     );
 
@@ -1734,7 +1736,11 @@ async fn a_free_only_refusal_for_a_name_without_free_capacity_logs_its_reason() 
 #[tokio::test]
 async fn a_free_marked_leg_on_a_paid_credential_is_not_free_for_a_free_only_key() {
     let dir = tempfile::tempdir().unwrap();
-    for (file, value) in [("owner", "owner-key"), ("ci", "ci-key"), ("paid", "synthetic-paid")] {
+    for (file, value) in [
+        ("owner", "owner-key"),
+        ("ci", "ci-key"),
+        ("paid", "synthetic-paid"),
+    ] {
         std::fs::write(dir.path().join(file), value).unwrap();
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
