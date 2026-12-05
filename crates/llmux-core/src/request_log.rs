@@ -1242,6 +1242,56 @@ mod tests {
     }
 
     #[test]
+    fn upstream_error_summary_masks_a_backslash_secret_in_a_plain_text_body() {
+        // A non-JSON body yields just the head, and its text is not JSON
+        // string content: a backslash in the body is a literal backslash,
+        // not the start of an escape. A secret holding one is printed
+        // plainly by the upstream and must be replaced as the plain text it
+        // is.
+        let secret = "opaque\\token-RED";
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from(format!("Rejected key opaque\\token-RED")),
+        };
+        let summary = summary_of(&error, secret);
+        assert_no_secret_form(
+            &summary,
+            &[("plain", secret), ("json-escaped", json_escaped(secret))],
+            "plain-text body",
+        );
+        assert!(
+            summary.body_head.as_deref() == Some("Rejected key <masked>"),
+            "the plain secret is replaced by the mask marker in a plain-text body"
+        );
+    }
+
+    #[test]
+    fn upstream_error_summary_masks_a_backslash_secret_in_an_html_body() {
+        // An HTML block page is the other non-JSON body that reaches the
+        // head; the credential it echoes is plain text too.
+        let secret = "opaque\\token-RED";
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from(format!(
+                "<html><body><h1>403</h1><p>key opaque\\token-RED is blocked</p></body></html>"
+            )),
+        };
+        let summary = summary_of(&error, secret);
+        assert_no_secret_form(
+            &summary,
+            &[("plain", secret), ("json-escaped", json_escaped(secret))],
+            "HTML body",
+        );
+        assert!(
+            summary
+                .body_head
+                .as_deref()
+                .is_some_and(|head| head.contains("key <masked> is blocked")),
+            "the plain secret is replaced by the mask marker in an HTML body"
+        );
+    }
+
+    #[test]
     fn upstream_error_summary_masks_a_secret_the_body_spells_as_unicode_escapes() {
         // `\u0041` decodes to `A`: a body may spell any character of the
         // secret as a `\uXXXX` escape, in either hex case. The body is
