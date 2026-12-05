@@ -5163,6 +5163,9 @@ billing = "billed"
     #[test]
     fn a_leg_whose_billing_contradicts_the_provider_metadata_is_named() {
         let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
 [[models]]
 name = "gemini-3.1-pro-preview"
 [[models.deployments]]
@@ -5221,6 +5224,9 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
     #[test]
     fn a_paid_model_registered_free_is_named() {
         let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
 [[models]]
 name = "hy4-flash"
 [[models.deployments]]
@@ -5248,6 +5254,9 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
     #[test]
     fn an_unknown_provider_signal_is_not_a_disagreement() {
         let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
 [[models]]
 name = "gemma"
 [[models.deployments]]
