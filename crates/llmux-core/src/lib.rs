@@ -317,6 +317,10 @@ pub const BALANCE_SPENT_QUEUE: usize = 64;
 
 type ParkRow = (String, String, Option<SystemTime>);
 
+/// Writes a park row spends on its lock before it gives up. A row that
+/// loses its first write is queued once more; the second loss is final.
+const PARK_WRITE_ATTEMPTS: u8 = 2;
+
 /// A queued park row with the number of writes it has lost. A row gets
 /// one retry: the second loss is reported.
 struct QueuedPark {
@@ -441,6 +445,44 @@ impl ParkLane {
             });
     }
 
+    /// After a failed write: a row that has lost fewer than
+    /// [`PARK_WRITE_ATTEMPTS`] writes goes back on the queue, with the
+    /// new rows if any, for its retry; the drain task is the one holding
+    /// the receiver, so the retried rows are its next batch. A row whose
+    /// retry cannot wait because the queue is full, and a row that has
+    /// now lost every attempt, is reported: one stderr line each.
+    fn requeue_or_report(
+        &self,
+        path: &std::path::Path,
+        batch: Vec<QueuedPark>,
+        err: &std::io::Error,
+    ) {
+        for queued in batch {
+            let id = queued.row.0.clone();
+            if queued.attempts + 1 < PARK_WRITE_ATTEMPTS {
+                let retry = QueuedPark {
+                    attempts: queued.attempts + 1,
+                    ..queued
+                };
+                if self.sender.try_send(retry).is_err() {
+                    self.report_loss(
+                        path,
+                        &id,
+                        "lost: the park queue is full, so its retry could not wait",
+                        Some(err),
+                    );
+                }
+            } else {
+                self.report_loss(
+                    path,
+                    &id,
+                    "lost: the write failed again after one retry",
+                    Some(err),
+                );
+            }
+        }
+    }
+
     /// Write every queued row until the queue is empty, then let the lane
     /// go idle. `draining` is held across the empty check and the hand-back
     /// of the receiver: a `submit` in the meantime waits for that lock,
@@ -465,7 +507,9 @@ impl ParkLane {
                 batch.push(row);
             }
             let rows: Vec<ParkRow> = batch.iter().map(|queued| queued.row.clone()).collect();
-            let _ = writer.write_batch(&rows);
+            if let Err(err) = writer.write_batch(&rows) {
+                self.requeue_or_report(&path, batch, &err);
+            }
             let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
             if receiver.is_empty() {
                 *self.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
@@ -477,15 +521,17 @@ impl ParkLane {
 }
 
 /// How long [`park_writes_idle`] waits for the writer before it panics.
-/// The writer's own bound is one `PARK_LOCK_WAIT` (2 s) per batch plus the
-/// file work, so a wait longer than this means the writer is stuck.
-pub const PARK_WRITES_IDLE_WAIT: Duration = Duration::from_secs(5);
+/// The writer's own bound is one `PARK_LOCK_WAIT` (2 s) per write and a
+/// row gets one retry, so two per row, plus the file work; a wait longer
+/// than this means the writer is stuck.
+pub const PARK_WRITES_IDLE_WAIT: Duration =
+    2 * llmux_types::leg_state::PARK_LOCK_WAIT + Duration::from_secs(3);
 
 /// Resolves when no park row for the leg state file at `path` is waiting
 /// or being written: the queue for that file is empty and the drain task
 /// has finished its current write. Every row queued before this call is
-/// then in the file, or was dropped or given up (each is reported on
-/// stderr). Waits at most [`PARK_WRITES_IDLE_WAIT`], then panics.
+/// then in the file, or was dropped or given up after its retry (each is
+/// reported on stderr). Waits at most [`PARK_WRITES_IDLE_WAIT`], then panics.
 ///
 /// Test and diagnostic use only. The request path never calls it:
 /// `record` stays fire-and-forget. Nothing in the crate calls it outside
@@ -532,8 +578,9 @@ impl BalanceSpentWriter {
     /// waits: the lock, the read and the two fsyncs run on the one blocking
     /// task that drains the file's lane, so neither the routing error path
     /// nor a committed stream's poll waits on the file, and a cancelled
-    /// request does not cancel or stall the write. A failure is reported
-    /// on stderr by that task.
+    /// request does not cancel or stall the write. A write that fails is
+    /// retried once; a row given up after that is reported on stderr by
+    /// that task, one line per row.
     fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
         self.lanes.lane(&self.path).submit(
             &self.path,
@@ -543,8 +590,8 @@ impl BalanceSpentWriter {
 
     /// The file work of [`record`](Self::record), on a blocking thread:
     /// every row of the batch under one lock, one read and one write.
-    /// The result of the write is the caller's: on a failure nothing was
-    /// written and the batch is still the caller's to retry or report.
+    /// On a failure nothing was written; the caller retries the batch
+    /// once and reports each row it gives up.
     fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
         let rows: Vec<_> = batch
             .iter()
@@ -559,14 +606,7 @@ impl BalanceSpentWriter {
                 row
             })
             .collect();
-        let ids: Vec<&str> = batch.iter().map(|(id, _, _)| id.as_str()).collect();
-        llmux_types::LegStateFile::extend_park_all(&self.path, rows).inspect_err(|err| {
-            eprintln!(
-                "llmux: leg state file {} not updated for {}: {err}",
-                self.path.display(),
-                ids.join(", ")
-            )
-        })
+        llmux_types::LegStateFile::extend_park_all(&self.path, rows)
     }
 }
 

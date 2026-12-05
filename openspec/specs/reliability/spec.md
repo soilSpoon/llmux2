@@ -221,7 +221,9 @@ cannot be read or written SHALL NOT fail the request. A 402 that mentions a
 subscription SHALL NOT write such a row. When the resolved file does not
 exist yet, the gateway SHALL create it with that row; rows already in the
 file SHALL be kept, and a row with the same id SHALL be replaced. A file
-that does not parse SHALL NOT be written over.
+that does not parse SHALL NOT be written over. A park row whose write
+fails SHALL be written once more before it is given up, and a row given
+up SHALL be named in one stderr line with the reason and the error.
 
 #### Scenario: A spent balance is recorded in the leg state file
 
