@@ -430,6 +430,14 @@ async fn app_with_state(
     )?;
     let credit_ledgers = Arc::new(llmux_core::CreditLedgers::new());
     let leg_state_path = leg_state_path(&config, config_path.as_deref());
+    // The gateway writes a runtime park row to the file it reads when the
+    // config file's directory names it (the binary always passes its config
+    // path). Embedded uses that name no config file write only to a
+    // configured `server.leg_state_path`, never into the working directory.
+    let leg_state_write_path = config_path.as_ref().map_or_else(
+        || config.server.leg_state_path.clone(),
+        |_| Some(leg_state_path.clone()),
+    );
     let (leg_state, unknown_keys) = LegStateFile::read_strict(&leg_state_path)
         .map_err(|err| format!("leg state file: {err}"))?;
     for warning in leg_state_warnings(&leg_state_path, &unknown_keys) {
@@ -442,6 +450,7 @@ async fn app_with_state(
         &credit_ledgers,
         leg_state,
         tracker.clone(),
+        leg_state_write_path,
     )
     .await?;
     let dashboard = config
@@ -483,6 +492,10 @@ async fn app_with_state(
     Ok((router, state))
 }
 
+/// `leg_state_write_path` is the file the gateway writes a runtime park row
+/// to: the resolved leg state file when the build knows the config file's
+/// directory, or a configured `server.leg_state_path`. It does not have to
+/// exist yet: the first spent-balance 402 creates it.
 async fn build(
     mut config: RuntimeConfig,
     devin: DevinAcpConfig,
@@ -490,6 +503,7 @@ async fn build(
     credit_ledgers: &llmux_core::CreditLedgers,
     leg_state: LegStateFile,
     tracker: DeepAiCodeTracker,
+    leg_state_write_path: Option<std::path::PathBuf>,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents, tracker);
     // Free legs without a stated allowance are not advertised to free-only
@@ -619,6 +633,9 @@ async fn build(
         Some(leg_state),
     )?;
     executor.set_devin_catalog(live);
+    if let Some(path) = leg_state_write_path {
+        executor.set_leg_state_path(path);
+    }
     Ok((config, executor, guard_auth))
 }
 
@@ -751,10 +768,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         })
         .map(|id| {
             // `free` only when the model has at least one non-fallback leg and
-            // every non-fallback leg is marked free; a missing marker is billed.
-            // Billed fallback legs never fire under the probe's
-            // x-llmux-free-only requests, so they do not gate sweeping, but a
-            // fallback-only model has no usable free leg and must not be swept.
+            // every non-fallback leg is marked free or included; a missing
+            // marker is billed. Billed fallback legs never fire under the
+            // probe's x-llmux-free-only requests, so they do not gate
+            // sweeping, but a fallback-only model has no usable free leg and
+            // must not be swept.
             let billing = match active.config.model_names.get(id) {
                 Some(&index) => {
                     let mut saw_usable_free = false;
@@ -764,7 +782,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         if dep.fallback {
                             continue;
                         }
-                        if dep.billing == Billing::Free {
+                        if dep.billing.eligible(true, false) {
                             saw_usable_free = true;
                         } else {
                             all_free = false;
