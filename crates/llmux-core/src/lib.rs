@@ -2622,6 +2622,7 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
 /// and gives up on a lock another writer holds within a bound.
 #[cfg(test)]
 mod balance_spent_writer_tests {
+    use super::park_lanes;
     use super::BalanceSpentWriter;
     use llmux_types::leg_state::PARK_LOCK_WAIT;
     use llmux_types::{LegStateFile, ParkReason};
@@ -2708,7 +2709,7 @@ mod balance_spent_writer_tests {
     /// dropped with a stderr line instead of piling up.
     #[tokio::test]
     async fn a_burst_of_parks_is_drained_by_one_task_and_bounded() {
-        use super::{park_lanes, BALANCE_SPENT_QUEUE};
+        use super::BALANCE_SPENT_QUEUE;
         let dir = tempfile::tempdir().unwrap();
         let (writer, path) = writer(&dir);
         let lanes = park_lanes();
