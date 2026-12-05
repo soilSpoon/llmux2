@@ -38,15 +38,12 @@ impl FileClientVersionTracker {
     /// that names no version or no bundle is not a release: `Unavailable`.
     pub(crate) async fn refresh_lane(&self, feed: &str) -> Result<Option<Arc<str>>, TrackerError> {
         let response = self.request(feed, http::Method::GET).await?;
-        eprintln!("DIAG status={}", response.status());
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
         const MAX_FEED_BYTES: u64 = 64 * 1024;
         let bytes = self.body(response, MAX_FEED_BYTES).await?;
-        eprintln!("DIAG feed={:?}", String::from_utf8_lossy(&bytes));
         let release = Self::release_from_yml(&bytes).ok_or(TrackerError::Unavailable)?;
-        eprintln!("DIAG release={:?}", release.bundle);
         let recorded = Self::read_state(&self.state_path);
         if recorded
             .as_ref()
@@ -56,14 +53,11 @@ impl FileClientVersionTracker {
             return Ok(recorded.map(|tracked| Arc::from(tracked.value.as_str())));
         }
         let bundle_url = absolute_url(feed, &release.bundle);
-        eprintln!("DIAG url={bundle_url}");
         let response = self.request(&bundle_url, http::Method::GET).await?;
-        eprintln!("DIAG bstatus={}", response.status());
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
         let bundle = self.body(response, MAX_BUNDLE_BYTES).await?;
-        eprintln!("DIAG bundle={} bytes", bundle.len());
         let lane = Self::lane_from_bundle(&bundle).ok_or(TrackerError::Unavailable)?;
         let tracked = TrackedVersion {
             value: lane,
@@ -243,8 +237,9 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Resolves a redirect target against the download URL: the target may be
-/// absolute or relative.
+/// Resolves the feed's bundle url (or a redirect target) against the URL
+/// it was read from: the target may be absolute, root-relative or relative
+/// to the document's directory.
 fn absolute_url(base: &str, location: &str) -> String {
     if location.contains("://") {
         return location.to_owned();
@@ -255,11 +250,13 @@ fn absolute_url(base: &str, location: &str) -> String {
             if location.starts_with('/') {
                 format!("{scheme}://{authority}{location}")
             } else {
+                // The directory is the base without its last segment; it
+                // already carries scheme and authority.
                 let directory = base
                     .rsplit_once('/')
                     .map(|(dir, _)| dir)
                     .unwrap_or_default();
-                format!("{scheme}://{authority}{directory}/{location}")
+                format!("{directory}/{location}")
             }
         }
         None => location.to_owned(),
@@ -271,4 +268,32 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute_url;
+
+    /// electron-updater writes `files[].url` relative to the feed; a
+    /// redirect target may be absolute or root-relative. All three resolve
+    /// against the document they came from, and never double the origin.
+    #[test]
+    fn a_relative_bundle_url_resolves_against_the_feed() {
+        let feed = "https://downloads.deepai.org/deepai-code/releases/latest-mac.yml";
+        assert_eq!(
+            absolute_url(feed, "DeepAI-Code-0.3.56.dmg"),
+            "https://downloads.deepai.org/deepai-code/releases/DeepAI-Code-0.3.56.dmg"
+        );
+        assert_eq!(
+            absolute_url(feed, "/x/DeepAI-Code-0.3.56.dmg"),
+            "https://downloads.deepai.org/x/DeepAI-Code-0.3.56.dmg"
+        );
+        assert_eq!(
+            absolute_url(
+                feed,
+                "https://downloads.deepai.org/x/DeepAI-Code-0.3.56.dmg"
+            ),
+            "https://downloads.deepai.org/x/DeepAI-Code-0.3.56.dmg"
+        );
+    }
 }
