@@ -1537,6 +1537,83 @@ priority = 2
         }
     }
 
+    /// The counterpart of the test above for a free leg that states an
+    /// allowance: free-only traffic can use it, so a budget-guard park on it
+    /// is the request's honest wait. The hint is the time left until the
+    /// park ends, not "ready now" and not a missing hint.
+    #[tokio::test]
+    async fn free_only_request_on_a_parked_free_leg_with_an_allowance_waits_for_the_reset() {
+        let config = config_for("https://usage.example/api/v1/account/usage", None)
+            .replace(
+                "upstream_model = \"morph-kimik31\"\npriority = 0",
+                "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000\nquota = { fixed = [ { unit = \"tokens\", max = 1000000, span_secs = 86400, anchor = \"2026-12-01T00:00:00Z\" } ] }",
+            )
+            .replace(
+                "upstream_model = \"morph/morph-kimik31\"\npriority = 1",
+                "upstream_model = \"morph/morph-kimik31\"\npriority = 1\nmax_context = 1000",
+            )
+            .replace(
+                "upstream_model = \"other\"\npriority = 2",
+                "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
+            );
+        let state = app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin(), None)
+            .await
+            .unwrap()
+            .1;
+        let active = state.active.load_full();
+        let guard = BudgetGuard {
+            id: "g".into(),
+            credential: "morph".into(),
+            deployments: Box::new([]),
+            usage_url: "https://usage.example/u".parse().unwrap(),
+            usage_format: llmux_config::UsageFormat::Morph,
+            internal_budget_usd: 1.0,
+            external_models: Box::new([]),
+            prices: HashMap::new(),
+            poll_interval: Duration::from_secs(600),
+        };
+        let park_ends = SystemTime::now() + Duration::from_secs(3600);
+        active.executor.park_budget_guard(&guard, park_ends);
+        let request = || llmux_types::GatewayRequest {
+            format: llmux_types::InboundFormat::OpenAiChat,
+            model: "kimi".into(),
+            stream: false,
+            body: Bytes::from_static(b"{}"),
+            anthropic_headers: http::HeaderMap::new(),
+            est_input_tokens: 5000,
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: llmux_types::RequestId("free-only".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: true,
+            owned_subscription: false,
+        };
+        // The park is the only thing keeping the leg: it is reached for the
+        // request's exhaustion, so the answer is exhaustion with the park's
+        // remaining time, never a context error and never "ready now".
+        let error = match active.executor.execute(request()).await {
+            Err(error @ llmux_core::GatewayError::AllCandidatesExhausted { .. }) => error,
+            Err(other) => panic!("expected exhaustion with the park reset, got {other:?}"),
+            Ok(_) => panic!("expected exhaustion with the park reset, got a response"),
+        };
+        let llmux_core::GatewayError::AllCandidatesExhausted {
+            attempts: 0,
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected exhaustion with the park reset, got {error:?}");
+        };
+        let left = park_ends
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        assert!(
+            wait <= Duration::from_secs(3600) && wait + Duration::from_secs(5) >= left,
+            "the hint is the time left until the park ends: wait {wait:?}, left {left:?}"
+        );
+    }
+
     #[test]
     fn report_lines_name_the_decision_and_never_the_key() {
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(RESET);
