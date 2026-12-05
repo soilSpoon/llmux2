@@ -325,6 +325,10 @@ impl FileClientVersionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        /// The release the test download names: `56` or `57`.
+        static RELEASE: std::cell::Cell<usize> = const { std::cell::Cell::new(56) };
+    }
     use axum::{routing::get, Router};
 
     #[test]
@@ -621,39 +625,86 @@ mod tests {
         assert_eq!(tracker.current().as_deref(), Some("9"));
     }
 
-    /// (D1-d-ii) A 426 re-reads the state once and retries with the lane it
-    /// holds; when the lane is unchanged the retry is not sent and the leg
-    /// parks (the caller parks on `refresh()` returning `None`).
+    /// (D1-d-ii) A 426 makes the executor refresh the tracker once and retry
+    /// with the lane the state holds. With the lane source, that refresh
+    /// follows a release change: the retry carries the new lane. When the
+    /// release is unchanged the refresh returns the recorded lane without a
+    /// download, and a retry that is refused again parks the leg (the
+    /// request path itself is covered in `llmux-core` with a fake tracker).
     #[tokio::test]
-    async fn a_426_rereads_the_state_once_and_hands_out_the_state_lane() {
+    async fn a_refresh_after_a_release_change_hands_out_the_new_lane_for_the_retry() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bundles = Arc::new(AtomicUsize::new(0));
+        let bundles_in_route = Arc::clone(&bundles);
+        let server = llmux_testkit::TestServer::start(
+            Router::new()
+                .route(
+                    "/download",
+                    get(|| async {
+                        (
+                            http::StatusCode::FOUND,
+                            [(
+                                http::header::LOCATION,
+                                format!(
+                                    "/DeepAI-Code-{}.dmg",
+                                    RELEASE.with(|r| r.load(Ordering::Relaxed))
+                                ),
+                            )],
+                        )
+                            .into_response()
+                    })
+                    .head(|| async {
+                        (
+                            http::StatusCode::FOUND,
+                            [(
+                                http::header::LOCATION,
+                                format!(
+                                    "/DeepAI-Code-{}.dmg",
+                                    RELEASE.with(|r| r.load(Ordering::Relaxed))
+                                ),
+                            )],
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/DeepAI-Code-56.dmg",
+                    get(|| async {
+                        bundles_in_route.fetch_add(1, Ordering::Relaxed);
+                        axum::body::Bytes::from_static(br#"..."X-DeepAI-Code-Theos":"8"..."#)
+                    }),
+                )
+                .route(
+                    "/DeepAI-Code-57.dmg",
+                    get(|| async {
+                        bundles_in_route.fetch_add(1, Ordering::Relaxed);
+                        axum::body::Bytes::from_static(br#"..."X-DeepAI-Code-Theos":"9"..."#)
+                    }),
+                ),
+        )
+        .await
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("deepai_code.json");
         let tracker = FileClientVersionTracker::new(
             "x-deepai-code-theos",
-            path.clone(),
-            VersionSource::Unconfigured,
+            dir.path().join("deepai_code.json"),
+            VersionSource::Lane {
+                download: format!("{}/download", server.url()),
+            },
         );
+        // The release the last read came from names lane 8.
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
-        FileClientVersionTracker::persist(
-            &path,
-            &TrackedVersion {
-                value: "9".into(),
-                source: "dmg 0.4.0".into(),
-                observed_at_ms: 2,
-            },
-        )
-        .unwrap();
+        assert_eq!(bundles.load(Ordering::Relaxed), 1);
+        // Same release: the recorded lane, nothing downloaded.
+        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
+        assert_eq!(bundles.load(Ordering::Relaxed), 1);
+        // A 426 arrives; the one refresh before the retry finds a new release.
+        RELEASE.store(57, Ordering::Relaxed);
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
-        FileClientVersionTracker::persist(
-            &path,
-            &TrackedVersion {
-                value: "9".into(),
-                source: "dmg app".into(),
-                observed_at_ms: 3,
-            },
-        )
-        .unwrap();
-        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
+        assert_eq!(bundles.load(Ordering::Relaxed), 2);
+        assert_eq!(tracker.current().as_deref(), Some("9"));
+        assert_eq!(RELEASE.swap(56, Ordering::Relaxed), 57);
     }
 
     /// (D1-a) The lane is read from the public release, not hard-coded: the
