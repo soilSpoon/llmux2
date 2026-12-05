@@ -1251,7 +1251,7 @@ mod tests {
         let secret = "opaque\\token-RED";
         let error = UpstreamError::BadRequest {
             status: http::StatusCode::BAD_REQUEST,
-            body: bytes::Bytes::from(format!("Rejected key opaque\\token-RED")),
+            body: bytes::Bytes::from_static(br"Rejected key opaque\token-RED"),
         };
         let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
         shapes.push(("json-escaped", json_escaped(secret)));
@@ -1270,9 +1270,9 @@ mod tests {
         let secret = "opaque\\token-RED";
         let error = UpstreamError::BadRequest {
             status: http::StatusCode::BAD_REQUEST,
-            body: bytes::Bytes::from(format!(
-                "<html><body><h1>403</h1><p>key opaque\\token-RED is blocked</p></body></html>"
-            )),
+            body: bytes::Bytes::from_static(
+                br"<html><body><h1>403</h1><p>key opaque\token-RED is blocked</p></body></html>",
+            ),
         };
         let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
         shapes.push(("json-escaped", json_escaped(secret)));
