@@ -389,9 +389,13 @@ type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
 /// The named shared constraint tables deployments can bind with `shared_quota`.
 #[derive(Clone, Copy)]
+/// Config-wide lookups every binding's limits are built against: the
+/// shared quota groups, and the routes that have a free binding (whose
+/// route-local windows are hard ceilings for all their bindings).
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
+    free_routes: &'a [RouteKey],
 }
 
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
@@ -457,7 +461,6 @@ impl Executor {
         groups: SharedQuotaGroups<'_>,
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
         guards: &HashMap<Arc<str>, AccountGuard>,
-        free_routes: &[RouteKey],
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
         let same_route = |other: &&Deployment| {
@@ -499,7 +502,8 @@ impl Executor {
                 // admits an oversized request on an empty allowance. Splitting
                 // the windows by billing would instead double the route's
                 // allowance, so the route reads one way.
-                let free = dep.billing == Billing::Free || free_routes.contains(&RouteKey::of(dep));
+                let free =
+                    dep.billing == Billing::Free || groups.free_routes.contains(&RouteKey::of(dep));
                 let windows = Window::for_leg(dep.quota.clone(), free);
                 local_windows.push((dep, windows.clone()));
                 windows
@@ -803,10 +807,10 @@ impl Executor {
                         SharedQuotaGroups {
                             quotas: &cfg.shared_quotas,
                             credits: &cfg.credit_pools,
+                            free_routes: &free_routes,
                         },
                         &key_windows,
                         &guards,
-                        &free_routes,
                         dep,
                     ),
                     observed: Self::observed_slot(&mut observed_slots, dep),
