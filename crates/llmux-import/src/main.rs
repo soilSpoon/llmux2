@@ -231,9 +231,9 @@ fn scan_free_candidates(
     if let Some(ScanInterval {
         min_interval,
         last_read: path,
-    }) = interval
+    }) = interval.as_ref()
     {
-        if discovery::scan_skipped_for_interval(&path, provider, min_interval, SystemTime::now())? {
+        if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
             println!("scan-free {provider}: last read under {min_interval}s ago; not read");
             return Ok(());
         }
@@ -365,7 +365,10 @@ fn scan_free_candidates(
     }
     // The read happened, so the interval starts now. A failed write is
     // reported: a timer that runs without the file would read every tick.
-    if let Some(ScanInterval { last_read: path, .. }) = interval {
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval
+    {
         discovery::record_scan_read(&path, provider, SystemTime::now())?;
     }
     Ok(())
