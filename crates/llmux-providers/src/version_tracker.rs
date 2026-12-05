@@ -671,12 +671,18 @@ mod tests {
                     "/download",
                     get(|| async {
                         (
-                            StatusCode::FOUND,
-                            [(header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
+                            http::StatusCode::FOUND,
+                            [(http::header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
                         )
                             .into_response()
                     })
-                    .head,
+                    .head(|| async {
+                        (
+                            http::StatusCode::FOUND,
+                            [(http::header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
+                        )
+                            .into_response()
+                    }),
                 )
                 .route(
                     "/DeepAI-Code-0.3.56.dmg",
