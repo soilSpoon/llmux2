@@ -2869,6 +2869,82 @@ mod balance_spent_writer_tests {
         );
     }
 
+    /// Many rows written in one batch keep their own fields: nothing is
+    /// lost, nothing is mixed, a leg queued twice appears once with the
+    /// later end, and a row an operator wrote between batches is kept.
+    #[tokio::test]
+    async fn one_batch_keeps_every_rows_own_fields_and_an_operators_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lock = hold_lock(&dir);
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // 30 legs, each with its own model and end, plus a second row for
+        // one of them with another model and a later end.
+        for i in 0..30 {
+            writer.record(
+                &format!("leg-{i}"),
+                &format!("model-{i}"),
+                Some(base + Duration::from_secs(i as u64)),
+            );
+        }
+        writer.record(
+            "leg-11",
+            "other-model",
+            Some(base + Duration::from_secs(500)),
+        );
+        drop(lock);
+        super::park_writes_idle(&path).await;
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg.len(), 30, "every leg once, the duplicate merged");
+        for i in 0..30 {
+            let row = file
+                .leg(&format!("leg-{i}"))
+                .unwrap_or_else(|| panic!("leg-{i} lost"));
+            assert_eq!(row.reason, Some(ParkReason::Balance402), "leg-{i}");
+            let expected_end = if i == 11 { 500 } else { i as u64 };
+            assert_eq!(
+                row.parked_until,
+                Some(base + Duration::from_secs(expected_end)),
+                "leg-{i} end"
+            );
+            let expected_model = if i == 11 {
+                "other-model"
+            } else {
+                &format!("model-{i}")
+            };
+            assert_eq!(
+                row.upstream_model.as_deref(),
+                Some(expected_model),
+                "leg-{i} model"
+            );
+        }
+        // An operator parks another leg by hand (no end, another reason);
+        // the next batch must not drop or change that row.
+        let mut operator_row =
+            llmux_types::LegRow::parked("operator-leg", ParkReason::Gone, None, SystemTime::now());
+        operator_row.free_until = Some(base + Duration::from_secs(7_000));
+        operator_row.free_until_source = Some("operator".into());
+        llmux_types::LegStateFile::extend_park(&path, operator_row).unwrap();
+        writer.record("leg-30", "model-30", Some(base));
+        super::park_writes_idle(&path).await;
+        let file = LegStateFile::load(&path).unwrap();
+        // 30 legs of the first batch, the operator's row, and `leg-30`.
+        assert_eq!(file.leg.len(), 32, "the operator's row is kept");
+        let kept = file.leg("operator-leg").unwrap();
+        assert_eq!(kept.reason, Some(ParkReason::Gone));
+        assert_eq!(kept.parked_until, None, "an untimed park stays untimed");
+        assert_eq!(kept.free_until, Some(base + Duration::from_secs(7_000)));
+        assert_eq!(kept.free_until_source.as_deref(), Some("operator"));
+        let new_row = file.leg("leg-30").unwrap();
+        assert_eq!(new_row.upstream_model.as_deref(), Some("model-30"));
+        assert_eq!(new_row.parked_until, Some(base));
+        // The rows of the first batch are untouched by the second.
+        assert_eq!(
+            file.leg("leg-5").unwrap().upstream_model.as_deref(),
+            Some("model-5")
+        );
+    }
+
     /// `park_writes_idle` on a file nothing was ever queued for returns at
     /// once: the server tests call it before the first 402 too.
     #[tokio::test]
