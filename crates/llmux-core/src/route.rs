@@ -853,7 +853,11 @@ impl Executor {
                 // An expired deployment must not poison the credential's
                 // shared disabled flag.
                 if effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end) {
-                    attempt.binding.disabled.store(true, Ordering::Relaxed);
+                    // The credential is closed by a park recorded in the leg
+                    // state file, not by the in-memory flag alone: a redeploy
+                    // starts with it still parked, and a re-check ends the
+                    // park. A config-disabled credential gets no park.
+                    self.park_credential_auth(&attempt.dep.credential);
                 }
                 // A credential that cannot be built or refreshed makes the
                 // candidate unavailable, not the request invalid.

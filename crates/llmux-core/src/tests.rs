@@ -7102,3 +7102,144 @@ async fn client_version_refusal_that_persists_after_refresh_parks_the_leg() {
     assert_eq!(tracker.refreshes.load(Ordering::Relaxed), 1);
     assert!(executor.bindings[0].limits.not_provisioned());
 }
+
+// --- WO-SUPPLY-REPAIR: a runtime auth park and a manual disable are two states ---
+
+/// The leg state file path a test gives its executor.
+fn state_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("llmux-leg-state.toml")
+}
+
+/// A fatal auth answer parks the credential in the runtime leg state file
+/// with reason `auth`, on every leg the credential serves. The file is what
+/// keeps the park across a redeploy; a flag in memory cannot.
+#[tokio::test]
+async fn a_fatal_auth_answer_parks_the_credential_in_the_state_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(state_file(&dir));
+    // dep0 answers with the fatal auth error; the request then moves to dep2,
+    // on another credential, and succeeds. dep1 is never tried: it parks
+    // with dep0's credential.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    // The file write is queued; wait for both rows.
+    wait_for_park_row(&state_file(&dir), "dep0").await;
+    wait_for_park_row(&state_file(&dir), "dep1").await;
+    let file = llmux_types::LegStateFile::load(&state_file(&dir)).unwrap();
+    let mut ids: Vec<_> = file.leg.iter().map(|row| row.id.as_str()).collect();
+    ids.sort_unstable();
+    // dep0 answered; dep1 is on the same credential and parks with it.
+    // dep2 is on another credential and is untouched.
+    assert_eq!(ids, ["dep0", "dep1"], "{file:?}");
+    for row in &file.leg {
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Auth), "{row:?}");
+        assert!(
+            row.parked_until.is_some(),
+            "an auth park ends at a re-check, not by a signal alone: {row:?}"
+        );
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
+/// The park outlives the process: a redeploy is a new executor reading the
+/// same file, and the credential starts parked, not open.
+#[tokio::test]
+async fn an_auth_park_survives_a_redeploy() {
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let until = SystemTime::now() + Duration::from_secs(6 * 3_600);
+    let file = llmux_types::LegStateFile {
+        leg: vec![
+            llmux_types::LegRow::parked("dep0", ParkReason::Auth, Some(until), seen),
+            llmux_types::LegRow::parked("dep1", ParkReason::Auth, Some(until), seen),
+        ],
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    assert_eq!(
+        executor.credential_disabled("first"),
+        Some(false),
+        "a park is not a disable: the credential is closed by its park, and the doctor can tell the two apart"
+    );
+}
+
+/// The re-check is the recovery signal: once the park's time has passed the
+/// legs are open again without anyone acting, and take one more attempt.
+#[tokio::test]
+async fn an_auth_park_ends_at_its_recheck() {
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Auth,
+            Some(past),
+            seen,
+        )],
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// A credential the config disables is not revived by the runtime: a
+/// recovery signal, a lapsed park or an auth park on a peer never opens it,
+/// and it gets no park row. The config is a person's decision. The admin
+/// API's explicit re-enable is a person's decision too, and is the one
+/// path that overrides it until the next reload.
+#[tokio::test]
+async fn a_config_disabled_credential_is_never_revived_by_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _server) =
+        fixture_with_leg_state(Default::default(), &["first"]).await;
+    executor.set_leg_state_path(state_file(&dir));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.credential_config_disabled("first"));
+    assert!(!executor.credential_config_disabled("second"));
+    // A recovery signal for the leg revives nothing.
+    assert!(!executor.recover_deployment("dep0"), "nothing revived");
+    // An auth park names the credential and covers none of its legs.
+    assert_eq!(executor.park_credential_auth("first"), 0);
+    // An admin re-enable opens it until the next reload.
+    assert!(executor.set_credential_disabled("first", false));
+    assert!(executor.credential_admin_enabled("first"));
+    assert!(executor.credential_disabled("first") == Some(false));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.leg_state("dep0") == Some(LegState::Active));
+    // Once an admin has enabled it the credential runs, so an auth failure
+    // on it is a runtime condition and parks like any other. Before that it
+    // never runs, and the config disable alone wrote no row.
+    assert!(
+        !state_file(&dir).exists(),
+        "a manual disable writes no park row"
+    );
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The row names the runtime reason, never the config disable.
+    let row = wait_for_park_row(&state_file(&dir), "dep0").await;
+    assert_eq!(row.reason, Some(ParkReason::Auth));
+    // Disabling again closes it, and the config is still what it was.
+    executor.set_credential_disabled("first", true);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.credential_config_disabled("first"));
+}
