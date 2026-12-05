@@ -3149,13 +3149,7 @@ mod balance_spent_writer_tests {
         }
         super::park_writes_idle(&path).await;
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
-        let lost = lane
-            .lost
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|loss| loss.clone())
-            .collect::<Vec<_>>();
+        let lost = lane.lost.lock().unwrap().iter().cloned().collect::<Vec<_>>();
         let ids: Vec<&str> = lost.iter().map(|loss| loss.id.as_str()).collect();
         assert_eq!(
             ids,
