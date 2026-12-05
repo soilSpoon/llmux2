@@ -4,7 +4,7 @@
 //! model call or sends a credential; nothing here imitates the app's
 //! check-in or its proof and machine headers.
 
-use super::{FeedSpec, FileClientVersionTracker, TrackedVersion, VersionSource};
+use crate::version_tracker::{FeedSpec, FileClientVersionTracker, TrackedVersion};
 use llmux_types::TrackerError;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ impl FileClientVersionTracker {
             source: LaneRelease::source(&app_version),
             observed_at_ms: now_ms(),
         };
-        Ok(Some(self.record(tracked)?))
+        self.record(tracked).await.map(Some)
     }
 
     /// The version from a JSON feed: the document is small, and a body past
@@ -92,12 +92,12 @@ impl FileClientVersionTracker {
             value,
             observed_at_ms: now_ms(),
         };
-        Ok(Some(self.record(tracked)?))
+        self.record(tracked).await.map(Some)
     }
 
     /// Disk first, then memory: a reader never sees a value that is not
     /// also on disk for the next start.
-    fn record(&self, tracked: TrackedVersion) -> Result<Arc<str>, TrackerError> {
+    async fn record(&self, tracked: TrackedVersion) -> Result<Arc<str>, TrackerError> {
         let path = self.state_path.clone();
         let persisted = tokio::task::spawn_blocking(move || Self::persist(&path, &tracked)).await;
         match persisted {

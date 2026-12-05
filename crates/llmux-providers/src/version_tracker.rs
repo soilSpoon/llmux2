@@ -97,7 +97,7 @@ pub struct FileClientVersionTracker {
     source: VersionSource,
     client: llmux_types::HttpClient,
     /// The value to send now; mirrors the state file after every load.
-    current: RwLock<Option<Arc<str>>>,
+    pub(crate) current: RwLock<Option<Arc<str>>>,$
     /// Serialises refreshes so two 426s never read the source at once.
     refreshing: tokio::sync::Mutex<()>,
 }
@@ -174,7 +174,7 @@ impl FileClientVersionTracker {
     }
 
     /// Atomically replaces the state file.
-    fn persist(path: &Path, tracked: &TrackedVersion) -> std::io::Result<()> {
+    pub(crate) fn persist(path: &Path, tracked: &TrackedVersion) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
