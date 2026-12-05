@@ -1198,38 +1198,45 @@ mod tests {
         // no longer a substring of the body text and a plain replace leaves
         // the credential in the summary. Every spelling of the escape is
         // checked: the short form and the `\uXXXX` form in either hex case.
-        let cases: [(&str, &str, Vec<(&str, String)>); 3] = [
-            (
-                "backslash",
-                "opaque\\token-RED",
-                vec![("json-escaped", json_escaped("opaque\\token-RED"))],
-            ),
-            (
-                "double-quote",
-                "opaque\"token-RED",
-                vec![("json-escaped", json_escaped("opaque\"token-RED"))],
-            ),
-            (
-                "newline",
-                "opaque\ntoken-RED",
-                vec![
+        struct Case {
+            name: &'static str,
+            secret: &'static str,
+            /// Labels and spellings of the secret beyond the plain one.
+            escaped: Vec<(&'static str, String)>,
+        }
+        let case_for = |name, secret| Case {
+            name,
+            secret,
+            escaped: vec![("json-escaped", json_escaped(secret))],
+        };
+        let cases = [
+            case_for("backslash", "opaque\\token-RED"),
+            case_for("double-quote", "opaque\"token-RED"),
+            Case {
+                escaped: vec![
                     ("json-escaped", json_escaped("opaque\ntoken-RED")),
                     ("unicode-escape-lower", "\\u000a".to_string()),
                     ("unicode-escape-upper", "\\u000A".to_string()),
                 ],
-            ),
+                ..case_for("newline", "opaque\ntoken-RED")
+            },
         ];
-        for (case, secret, escaped) in cases {
+        for Case {
+            name: case_name,
+            secret,
+            mut escaped,
+        } in cases
+        {
             let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
-            shapes.extend(escaped);
+            shapes.append(&mut escaped);
             let summary = summary_of(&echoing_error(secret), secret);
-            assert_no_secret_form(&summary, &shapes, case);
+            assert_no_secret_form(&summary, &shapes, case_name);
             assert!(
                 summary
                     .body_head
                     .as_deref()
                     .is_some_and(|head| head.contains("<masked>")),
-                "the secret is replaced by the mask marker in {case}"
+                "the secret is replaced by the mask marker in {case_name}"
             );
         }
     }
