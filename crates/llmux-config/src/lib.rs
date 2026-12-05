@@ -5276,11 +5276,8 @@ upstream_model = "no-allowance-upstream"
 billing = "free"
 "#;
         let inventory = ConfigInventory::parse(config).expect("the config loads");
-        let names: Vec<_> = inventory
-            .advertised_without_free_leg()
-            .iter()
-            .map(|row| row.name.as_ref())
-            .collect();
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["no-allowance"]);
     }
 
