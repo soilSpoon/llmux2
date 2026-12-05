@@ -3287,6 +3287,154 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 2);
 }
 
+/// Wait, bounded, for the leg state file to hold a parked `balance_402`
+/// row for `id` (the writer runs off the request's thread).
+async fn wait_for_park_row(path: &std::path::Path, id: &str) -> llmux_types::LegRow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(file) = llmux_types::LegStateFile::load(path) {
+            if let Some(row) = file.leg(id) {
+                return row.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no row for {id} after 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_stream_still_records_the_spent_balance_park() {
+    // The stream's poll records the park through `spawn_blocking` and
+    // returns at once. Dropping the stream (the client went away, the
+    // request was cancelled) must not take the write with it: the row is
+    // a fact about the leg that outlives the request.
+    let (mut executor, adapter, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("a", &[0, 2]), ("b", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    // First event, then the error that records the park; drop the stream
+    // right after, without polling it to the end.
+    {
+        let mut events = std::pin::pin!(events);
+        assert!(matches!(events.next().await, Some(Ok(_))));
+        assert!(matches!(
+            events.next().await,
+            Some(Err(UpstreamError::BalanceSpent { .. }))
+        ));
+    }
+    drop(executor);
+    let row = wait_for_park_row(&path, "dep0").await;
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.reason, Some(ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+}
+
+/// A deployment may name any model (`upstream_model = "*"` on a catch-all
+/// deployment); the adapter resolves what is really sent. The park row is
+/// evidence of what this account was billed for, so it records the model
+/// of the attempt, not the configured one. Both writer sites: the routing
+/// error path (complete answers) and the committed stream's poll.
+#[tokio::test]
+async fn a_spent_balance_park_row_records_the_model_sent_upstream() {
+    for stream in [false, true] {
+        let (mut executor, adapter, _, _server) = fixture_full(
+            Vec::new(),
+            false,
+            [None; 3],
+            &[("a", &[0, 2]), ("b", &[1, 2])],
+            Default::default(),
+            Default::default(),
+            true,
+            None,
+            [None; 3],
+            [None; 3],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        executor.set_leg_state_path(path.clone());
+        // The fixture's deployments are configured with `upstream`; the
+        // adapter sends something else, as a wildcard deployment would.
+        *adapter.wire_model.lock().unwrap() = Some("sent-model".into());
+        if stream {
+            adapter
+                .stream_errors
+                .lock()
+                .unwrap()
+                .push_back(UpstreamError::BalanceSpent {
+                    subscription_only: false,
+                });
+        } else {
+            adapter
+                .errors
+                .lock()
+                .unwrap()
+                .push_back(UpstreamError::BalanceSpent {
+                    subscription_only: false,
+                });
+        }
+        let routed = executor
+            .execute(GatewayRequest {
+                model: "a".into(),
+                stream,
+                ..request()
+            })
+            .await
+            .unwrap();
+        if stream {
+            let GatewayResponse::Stream(events) = routed.response else {
+                panic!("expected stream")
+            };
+            let mut events = std::pin::pin!(events);
+            assert!(matches!(events.next().await, Some(Ok(_))));
+            assert!(matches!(
+                events.next().await,
+                Some(Err(UpstreamError::BalanceSpent { .. }))
+            ));
+        }
+        drop(executor);
+        let row = wait_for_park_row(&path, "dep0").await;
+        assert_eq!(
+            row.upstream_model.as_deref(),
+            Some("sent-model"),
+            "stream={stream}: the row records the model of the attempt"
+        );
+    }
+}
+
 #[tokio::test]
 async fn repeated_limit_errors_after_stream_start_back_off() {
     let (executor, adapter, _, _server) = fixture(Vec::new(), false).await;
@@ -5841,6 +5989,7 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 parked_until: None,
                 free_until: None,
                 free_until_source: None,
+                upstream_model: None,
                 observed_at: observed,
             },
         ],
@@ -6284,6 +6433,7 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             parked_until: None,
             free_until: None,
             free_until_source: None,
+            upstream_model: None,
             observed_at: observed,
         }],
         ledger: Vec::new(),
