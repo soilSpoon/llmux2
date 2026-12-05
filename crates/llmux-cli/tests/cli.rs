@@ -2097,9 +2097,22 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
 "#,
     )
     .unwrap();
-    let out = run(&["doctor", "--config", config.to_str().unwrap()]);
+    // The credentials' secrets are read from the environment at load; the
+    // values are never used, since the doctor opens no connection.
+    let out = Command::new(env!("CARGO_BIN_EXE_llmux"))
+        .args(["doctor", "--config", config.to_str().unwrap()])
+        .env("LLMUX_DOCTOR_TEST_KEY", "client-key")
+        .env("LLMUX_DOCTOR_TEST_OPENROUTER_KEY", "not-a-real-key")
+        .env("LLMUX_DOCTOR_TEST_LIVE_KEY", "not-a-real-key")
+        .output()
+        .unwrap();
     let report = serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout))
-        .unwrap_or_else(|err| panic!("doctor prints a report ({err})"));
+        .unwrap_or_else(|err| {
+            panic!(
+                "doctor prints a report ({err}); stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
     let rows = report["rows"].as_array().unwrap();
     let switched_off: Vec<&Value> = rows
         .iter()
