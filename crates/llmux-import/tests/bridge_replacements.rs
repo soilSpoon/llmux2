@@ -467,11 +467,12 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
 
 /// A reviewed secondary's billing must agree with the other legs the same
 /// credential imports. With the Morph connection also serving a plain
-/// `morph/*` step, that step is billed at import (no Morph leg is free by
-/// model scope alone), and a secondary hard-marked `free` would make the
-/// loader's `consistent_free_billing` check refuse the whole import. The
-/// secondary follows its siblings: it takes the importer policy's verdict
-/// for the credential, and an operator marks the plan free in the config.
+/// `morph/*` step, that step takes the importer policy's verdict (billed
+/// without `--morph-ultra`; the plan's included models under it, #313), and
+/// a secondary hard-marked `free` would make the loader's
+/// `consistent_free_billing` check refuse the whole import. The secondary
+/// follows its siblings: it takes the same verdict for the credential, and
+/// an operator marks the plan free in the config.
 #[test]
 fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     let mut root = cfpd_fixture();
@@ -509,8 +510,8 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     let secondary = billing("kimi-k3.1-pro", "morph-kimik31");
     assert_eq!(
         sibling,
-        Some(Billing::Included),
-        "a Morph Ultra model is included capacity (#313)"
+        Some(Billing::Billed),
+        "without --morph-ultra a plain Morph step is billed at import"
     );
     assert_eq!(
         secondary, sibling,
