@@ -61,6 +61,7 @@ fn name(billing: Billing) -> &'static str {
         Billing::Free => "free",
         Billing::Billed => "billed",
         Billing::OwnedSubscription => "owned_subscription",
+        Billing::Included => "included",
     }
 }
 
