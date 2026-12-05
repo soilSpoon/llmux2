@@ -102,7 +102,10 @@ pub trait ProviderAdapter: Send + Sync + 'static {
     fn with_version_tracker(
         self: std::sync::Arc<Self>,
         _tracker: std::sync::Arc<dyn crate::client_version::ClientVersionTracker>,
-    ) -> std::sync::Arc<dyn ProviderAdapter> {
+    ) -> std::sync::Arc<dyn ProviderAdapter>
+    where
+        Self: Sized + Send + Sync + 'static,
+    {
         self
     }
 
