@@ -1342,7 +1342,8 @@ async fn a_free_row_demoted_by_a_402_answer_carries_the_marker() {
 #[test]
 fn cantrust_fable_5_1_is_never_advertised_free() {
     let mut body = catalog("cantrust");
-    for entry in body["data"].as_array_mut().unwrap() {
+    // The public catalog's shape: `{"models": [...]}`.
+    for entry in body["models"].as_array_mut().unwrap() {
         if entry["id"] == "anthropic/claude-fable-5.1" {
             entry["tier"] = json!("free");
         }
