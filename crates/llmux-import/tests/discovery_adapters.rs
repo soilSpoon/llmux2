@@ -64,7 +64,10 @@ fn provider_table_covers_every_connected_provider() {
     }
     // The quota multiplier discounts the free daily quota; it is not a
     // per-model free signal, so metadata alone can never say `free`.
-    assert_eq!(adapter("100milionseek").kind, AdapterKind::NoSignal);
+    assert_eq!(
+        adapter("100milionseek").kind,
+        AdapterKind::AccountDailyQuota
+    );
 }
 
 #[test]
