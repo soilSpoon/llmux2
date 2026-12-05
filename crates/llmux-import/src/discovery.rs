@@ -507,6 +507,11 @@ pub enum AdapterKind {
     /// `allowFree == true`, both dollar rates are zero, and the row is not a
     /// decision model.
     AllowFreeZeroCost,
+    /// The whole account has a free daily quota and every catalog model
+    /// draws on it. Each row's `quota_multiplier` is the rate at which that
+    /// model draws the quota down; it is never a paid marker. The free cap,
+    /// reset and park point live in the free-limit ledger, not here.
+    AccountDailyQuota,
     /// The offer is an account-level free quota judged at request time
     /// (once per day); the catalog carries no per-model signal.
     NoSignal,
@@ -631,7 +636,9 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
             "100milionseek",
             ProviderAdapter {
                 url: "https://100milionseek.top/v1/models",
-                kind: NoSignal,
+                // "Free: 100,000,000 tokens per account per day", 00:00 UTC
+                // reset; `quota_multiplier` is the deduction rate.
+                kind: AccountDailyQuota,
                 free_suffix: "",
                 flag: "",
                 public: false,
@@ -663,6 +670,11 @@ pub struct CatalogRow {
     /// The provider says free and the operator's config does not list the
     /// id: a candidate to adopt, never adopted by the scan itself.
     pub adoption_candidate: bool,
+    /// For [`AdapterKind::AccountDailyQuota`]: the rate at which this model
+    /// draws the account's free quota down (`quota_multiplier`), in
+    /// thousandths (0.2 is 200). `None` for every other adapter and when the
+    /// row states no usable number.
+    pub quota_multiplier_milli: Option<u32>,
 }
 
 impl CatalogRow {
@@ -944,8 +956,24 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             }
             CatalogVerdict::Free
         }
+        // Every model of the account draws on the one free daily quota, so
+        // the verdict does not depend on the row; the multiplier only says
+        // how fast. A row that states no usable multiplier is still free.
+        AdapterKind::AccountDailyQuota => CatalogVerdict::Free,
         AdapterKind::NoSignal => CatalogVerdict::Unknown,
     }
+}
+
+/// A usable quota deduction rate in thousandths: a finite number greater
+/// than zero. A missing, boolean, zero or negative value states nothing and
+/// is `None`. The row is `Eq`, so the rate is an integer, not a float.
+fn quota_rate_milli(value: &Value) -> Option<u32> {
+    let rate = value
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)?;
+    // Round half away from zero so 0.2 is 200, not 199.
+    let milli = (rate * 1_000.0).round();
+    u32::try_from(milli as i64).ok()
 }
 
 /// Apply `adapter`'s free signal to a model catalog. `None` means the body
@@ -971,6 +999,9 @@ pub fn classify_catalog(body: &Value, adapter: &ProviderAdapter) -> Vec<CatalogR
             free_until: free.map(|seen| seen.free_until),
             free_until_source: free.map(|seen| seen.source),
             adoption_candidate: false,
+            quota_multiplier_milli: (adapter.kind == AdapterKind::AccountDailyQuota)
+                .then(|| row.get("quota_multiplier").and_then(quota_rate_milli))
+                .flatten(),
         });
     }
     out
@@ -1125,6 +1156,9 @@ pub struct ScanRow {
     pub free_until: Option<SystemTime>,
     /// The metadata field `free_until` was read from; `None` when unknown.
     pub free_until_source: Option<&'static str>,
+    /// [`CatalogRow::quota_multiplier_milli`]: the rate at which a free row
+    /// draws an account's daily free quota down, in thousandths.
+    pub quota_multiplier_milli: Option<u32>,
 }
 
 async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
@@ -1318,6 +1352,7 @@ pub async fn scan_catalog(
                 park_reason: balance_spent.then_some(ParkReason::Balance402),
                 free_until: row.free_until,
                 free_until_source: row.free_until_source,
+                quota_multiplier_milli: row.quota_multiplier_milli,
                 evidence,
                 verdict: Some(match row.verdict {
                     CatalogVerdict::Free => ProbeVerdict::Free,
@@ -1376,6 +1411,7 @@ pub async fn scan_experlabs(
             listed: known.iter().any(|k| k == &candidate.id),
             free_until: free.map(|seen| seen.free_until),
             free_until_source: free.map(|seen| seen.source),
+            quota_multiplier_milli: None,
             id: candidate.id,
             evidence: candidate.evidence,
             verdict: report.as_ref().map(ProbeReport::scan_verdict),
