@@ -987,6 +987,171 @@ mod tests {
         );
     }
 
+    /// The canonical JSON string spelling of `secret`, as serde_json writes
+    /// it between the quotes.
+    fn json_escaped(secret: &str) -> String {
+        serde_json::to_string(secret)
+            .expect("a string always serialises")
+            .trim_matches('"')
+            .to_string()
+    }
+
+    /// The fields of the summary, each tagged with its name.
+    fn summary_fields(summary: &UpstreamErrorSummary) -> [(&'static str, &str); 3] {
+        [
+            (
+                "body_head",
+                summary.body_head.as_deref().unwrap_or_default(),
+            ),
+            ("code", summary.code.as_deref().unwrap_or_default()),
+            ("type", summary.r#type.as_deref().unwrap_or_default()),
+        ]
+    }
+
+    /// Fails when a summary field carries any spelling of the secret. The
+    /// message names the field and the spelling's label only, never the
+    /// secret.
+    fn assert_no_secret_form(
+        summary: &UpstreamErrorSummary,
+        shapes: &[(&'static str, &str)],
+        case: &str,
+    ) {
+        let leaks: Vec<(&'static str, &'static str)> = summary_fields(summary)
+            .into_iter()
+            .flat_map(|(field, value)| {
+                shapes
+                    .iter()
+                    .filter(|(_, shape)| value.contains(shape))
+                    .map(move |(label, _)| (field, *label))
+            })
+            .collect();
+        assert!(leaks.is_empty(), "secret form present in {case}: {leaks:?}");
+    }
+
+    /// One upstream 400 body whose `message`, `type` and `code` fields all
+    /// carry `body_secret`, written by serde_json so the escaping is the one
+    /// a real upstream produces.
+    fn echoing_error(body_secret: &str) -> UpstreamError {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "error": {
+                "message": format!("Incorrect API key: {body_secret}"),
+                "type": format!("invalid_{body_secret}_request"),
+                "code": format!("invalid_{body_secret}_key"),
+            }
+        }))
+        .unwrap();
+        UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from(body),
+        }
+    }
+
+    fn raw_body(error: &UpstreamError) -> &[u8] {
+        match error {
+            UpstreamError::BadRequest { body, .. } => body,
+            other => panic!("a bad request, got {other:?}"),
+        }
+    }
+
+    fn summary_of(error: &UpstreamError, secret: &str) -> UpstreamErrorSummary {
+        UpstreamErrorSummary::from_error(error, &[secret])
+            .expect("a body-bearing error yields a summary")
+    }
+
+    #[test]
+    fn upstream_error_summary_masks_a_secret_that_json_escaping_splits() {
+        // A secret with a character that JSON escapes reaches the body as
+        // two characters (a backslash and a letter), so the plain secret is
+        // no longer a substring of the body text and a plain replace leaves
+        // the credential in the summary. Every spelling of the escape is
+        // checked: the short form and the `\uXXXX` form in either hex case.
+        let cases: [(&str, &str, Vec<(&str, String)>); 3] = [
+            (
+                "backslash",
+                "opaque\\token-RED",
+                vec![("json-escaped", json_escaped("opaque\\token-RED"))],
+            ),
+            (
+                "double-quote",
+                "opaque\"token-RED",
+                vec![("json-escaped", json_escaped("opaque\"token-RED"))],
+            ),
+            (
+                "newline",
+                "opaque\ntoken-RED",
+                vec![
+                    ("json-escaped", json_escaped("opaque\ntoken-RED")),
+                    ("unicode-escape-lower", "\\u000a".to_string()),
+                    ("unicode-escape-upper", "\\u000A".to_string()),
+                ],
+            ),
+        ];
+        for (case, secret, escaped) in cases {
+            let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
+            shapes.extend(escaped);
+            let summary = summary_of(&echoing_error(secret), secret);
+            assert_no_secret_form(&summary, &shapes, case);
+            assert!(
+                summary
+                    .body_head
+                    .as_deref()
+                    .is_some_and(|head| head.contains("<masked>")),
+                "the secret is replaced by the mask marker in {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_error_summary_masks_a_secret_the_body_spells_as_unicode_escapes() {
+        // `\u0041` decodes to `A`: a body may spell any character of the
+        // secret as a `\uXXXX` escape, in either hex case. The body is
+        // written by hand because serde_json never escapes a plain ASCII
+        // character.
+        let secret = "Ab1";
+        let body = bytes::Bytes::from_static(
+            br#"{"error":{"message":"key \u0041b1 rejected","type":"invalid_request_error","code":"\u0041b1"}}"#,
+        );
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body,
+        };
+        let summary = summary_of(&error, secret);
+        assert_no_secret_form(
+            &summary,
+            &[("plain", secret), ("unicode-escape", "\\u0041b1")],
+            "unicode-escaped body",
+        );
+        assert_eq!(summary.code.as_deref(), Some("<masked>"));
+        assert_eq!(
+            summary.body_head.as_deref(),
+            Some(
+                r#"{"error":{"message":"key <masked> rejected","type":"invalid_request_error","code":"<masked>"}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn upstream_error_summary_masking_stays_inside_the_summary() {
+        // Masking rewrites the summary only: the error the caller holds,
+        // and so the raw body it can still read, keeps its text.
+        let secret = "opaque\\token-RED";
+        let error = echoing_error(secret);
+        let _summary = summary_of(&error, secret);
+        let raw = String::from_utf8_lossy(raw_body(&error));
+        assert!(raw.contains(secret), "the raw body is left as it was");
+
+        // The head stays bounded, and a secret that crosses the end of the
+        // head is masked in what the head shows of it.
+        let long = "Abc123-RED-".repeat(30);
+        let summary = summary_of(&echoing_error(&long), &long);
+        let head = summary.body_head.as_deref().unwrap_or_default();
+        assert!(head.chars().count() <= UPSTREAM_ERROR_BODY_HEAD_CHARS);
+        assert!(
+            !head.contains("Abc123-RED"),
+            "secret form present in the long-secret head"
+        );
+    }
+
     #[test]
     fn records_append_one_json_line_each() {
         let dir = tempfile::tempdir().unwrap();
