@@ -240,6 +240,7 @@ base_url = "{}/inference/openai/v1"
 upstream_model = "big-pickle"
 priority = 0
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models.deployments]]
 id = "billed-fallback"

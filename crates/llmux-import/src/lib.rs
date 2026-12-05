@@ -1117,6 +1117,11 @@ impl Expander<'_> {
                     continue;
                 }
                 let mut deployment = json!({"base_url":c.base_url,"upstream_model":model});
+                // A step's own `billing` or `_reviewed_free` is source data
+                // and is never read: raw JSON cannot declare a leg free. A
+                // reviewed secondary takes the same verdict as every other
+                // leg on its credential, so one credential is not read two
+                // ways (the loader's `consistent_free_billing` check).
                 deployment["billing"] = if morph::is_included(c, &model) {
                     "included".into()
                 } else if policy::billed(c, &model, self.policy) {

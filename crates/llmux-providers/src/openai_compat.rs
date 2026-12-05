@@ -472,6 +472,7 @@ impl StaticKey {
 
     /// Sends `value` verbatim in `name`, e.g. Anthropic's `x-api-key`.
     pub fn header(name: HeaderName, value: &str) -> Result<Self, BuildError> {
+        reject_unresolved_secret_reference(value)?;
         let mut value = HeaderValue::from_str(value).map_err(|_| BuildError::InvalidAuth)?;
         value.set_sensitive(true);
         Ok(Self(AuthMaterial::Header { name, value }))
@@ -489,16 +490,37 @@ impl CredentialSource for StaticKey {
     }
 }
 
-pub struct OpenAiCompat(ProviderKind);
+pub struct OpenAiCompat {
+    kind: ProviderKind,
+    /// Tracks a client version the provider insists on (DeepAI Code's lane
+    /// header). `None` for every other OpenAI-compatible provider.
+    version_tracker: Option<Arc<dyn llmux_types::ClientVersionTracker>>,
+}
 
 impl OpenAiCompat {
     pub fn new(kind: impl Into<Arc<str>>) -> Self {
-        Self(ProviderKind(kind.into()))
+        Self {
+            kind: ProviderKind(kind.into()),
+            version_tracker: None,
+        }
+    }
+
+    /// The same adapter, stamping the tracker's observed value under the
+    /// tracker's header on every request in place of the deployment's own
+    /// value for that header.
+    pub fn with_version_tracker(
+        kind: impl Into<Arc<str>>,
+        tracker: Arc<dyn llmux_types::ClientVersionTracker>,
+    ) -> Self {
+        Self {
+            kind: ProviderKind(kind.into()),
+            version_tracker: Some(tracker),
+        }
     }
 
     fn forwards_end_user(&self) -> bool {
         matches!(
-            self.0 .0.as_ref(),
+            self.kind.0.as_ref(),
             provider::OPENAI | provider::OPENAI_COMPAT
         )
     }
@@ -534,12 +556,16 @@ pub(crate) fn apply_auth(
 ) -> Result<(), BuildError> {
     match auth {
         AuthMaterial::Bearer(token) => {
+            reject_unresolved_secret_reference(token)?;
             let mut value = HeaderValue::from_str(&format!("{bearer_prefix}{token}"))
                 .map_err(|_| BuildError::InvalidAuth)?;
             value.set_sensitive(true);
             headers.insert(bearer_name, value);
         }
         AuthMaterial::Header { name, value } => {
+            if let Ok(text) = value.to_str() {
+                reject_unresolved_secret_reference(text)?;
+            }
             let mut value = value.clone();
             value.set_sensitive(true);
             headers.insert(name.clone(), value);
@@ -557,6 +583,30 @@ pub(crate) fn apply_auth(
     Ok(())
 }
 
+/// Refuses a credential that still looks like a config secret reference
+/// (`file:/path`, `env:NAME`) instead of a resolved secret. The config
+/// loader resolves those references; a value that reaches an Authorization
+/// or api-key header unresolved is a configuration error, and sending it
+/// would surface upstream as a misleading 401. A `Bearer ` prefix is
+/// tolerated so the check also covers a pre-formatted header value.
+pub(crate) fn reject_unresolved_secret_reference(value: &str) -> Result<(), BuildError> {
+    let trimmed = value.trim_start();
+    // The scheme is matched without regard to case or to the whitespace
+    // after it: `BEARER  file:/x` and `Bearer\tfile:/x` must not slip past
+    // a check that only strips the one usual spelling.
+    let after_scheme = trimmed
+        .get(..6)
+        .filter(|head| head.eq_ignore_ascii_case("bearer"))
+        .map(|_| &trimmed[6..])
+        .unwrap_or(trimmed)
+        .trim_start();
+    let lower = after_scheme.to_ascii_lowercase();
+    if lower.starts_with("file:") || lower.starts_with("env:") {
+        return Err(BuildError::InvalidAuth);
+    }
+    Ok(())
+}
+
 /// OpenAI-family rate-limit header names.
 pub(crate) const LIMIT_REMAINING_REQUESTS: &str = "x-ratelimit-remaining-requests";
 pub(crate) const LIMIT_REMAINING_TOKENS: &str = "x-ratelimit-remaining-tokens";
@@ -570,7 +620,11 @@ const GENERIC_RESET: &str = "x-ratelimit-reset";
 #[async_trait]
 impl ProviderAdapter for OpenAiCompat {
     fn kind(&self) -> &ProviderKind {
-        &self.0
+        &self.kind
+    }
+
+    fn version_tracker(&self) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
+        self.version_tracker.clone()
     }
 
     fn supports(&self, inbound: InboundFormat) -> Support {
@@ -622,6 +676,19 @@ impl ProviderAdapter for OpenAiCompat {
 
         request.headers_mut().extend(dep.headers.clone());
         llmux_types::default_user_agent(request.headers_mut());
+        // The tracked client version, when one is observed, is the value the
+        // provider currently accepts; the deployment header is only the
+        // fallback for a tracker that has never seen a value.
+        if let Some(tracker) = self.version_tracker.as_ref() {
+            if let Some(value) = tracker.current() {
+                if let (Ok(name), Ok(value)) = (
+                    http::header::HeaderName::from_bytes(tracker.header().as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    request.headers_mut().insert(name, value);
+                }
+            }
+        }
         apply_auth(
             request.headers_mut(),
             auth,
@@ -1040,6 +1107,24 @@ fn classify_error_details(
                 | "credits_exhausted"
         )
     });
+    // Alibaba Model Studio (DashScope) reports a prepaid account in arrears
+    // as a 400 whose code or message says `Arrearage`. It is account state,
+    // not a malformed request: the credential is parked until the balance is
+    // settled, which for a free-tier daily grant is 00:00 UTC.
+    // A message counts only when it states the account condition: the word
+    // at the start of the message or right after a colon, not as an echoed
+    // parameter name (`Unsupported parameter: 'arrearage'`).
+    let arrearage = [code, kind]
+        .iter()
+        .any(|marker| marker.eq_ignore_ascii_case("arrearage"))
+        || message.split(':').any(|part| {
+            // The first part is the start of the message; every later part
+            // is what follows a colon.
+            part.split_whitespace().next().is_some_and(|word| {
+                word.trim_end_matches([',', '.', ';'])
+                    .eq_ignore_ascii_case("arrearage")
+            })
+        });
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.
     let free_usage_limit = [code, kind, message.as_str()]
@@ -1160,17 +1245,27 @@ fn classify_error_details(
             UpstreamError::NotProvisioned
         }
         429 => UpstreamError::RateLimited { retry_after: wait },
-        // DeepAI Code refuses an out-of-date client lane (426
-        // `lane_version_unsupported`). The key is valid and the lane header
-        // belongs to the deployment, so park the leg only; matching it on a
+        // The provider refuses this client's protocol or app version (426,
+        // DeepAI Code's `lane_version_unsupported`). The key is valid and the
+        // lane header belongs to the deployment, so this is never an auth
+        // failure: the executor refreshes the leg's version tracker once and
+        // parks the leg when the refusal persists. Matching the code on
         // 401/403 as well keeps a status change from disabling the key.
         status
             if status == StatusCode::UPGRADE_REQUIRED
                 || matches!(code, "lane_version_unsupported")
                 || matches!(kind, "lane_version_unsupported") =>
         {
-            UpstreamError::NotProvisioned
+            UpstreamError::ClientVersion
         }
+        // An account in arrears is quota state whatever status carries it.
+        // Some gateways answer 401 or 403 with the Arrearage code; read
+        // before the status-only auth arms, which would disable the key
+        // instead of parking it until the balance settles.
+        401 | 403 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw)
+                .or_else(|| Some(next_utc_midnight(now))),
+        },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the
@@ -1222,6 +1317,11 @@ fn classify_error_details(
         {
             UpstreamError::Auth { refreshable: false }
         }
+        // Account arrears is quota state, not a malformed request.
+        400..=499 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw)
+                .or_else(|| Some(next_utc_midnight(now))),
+        },
         400 | 413 | 422
             if code == "context_length_exceeded"
                 || kind == "context_length_exceeded"
@@ -2168,6 +2268,99 @@ mod tests {
         assert_eq!(build(&deployment).headers()[header::USER_AGENT], "custom/1");
     }
 
+    /// A tracker whose observed value the test moves by hand between builds,
+    /// standing in for the state file a feed-backed tracker re-reads.
+    struct StaticTracker {
+        header: &'static str,
+        value: std::sync::Mutex<Option<Arc<str>>>,
+    }
+
+    #[async_trait]
+    impl llmux_types::ClientVersionTracker for StaticTracker {
+        fn header(&self) -> &'static str {
+            self.header
+        }
+
+        fn current(&self) -> Option<Arc<str>> {
+            self.value.lock().unwrap().clone()
+        }
+
+        async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+            Ok(self.current())
+        }
+    }
+
+    #[test]
+    fn tracked_client_version_replaces_the_deployment_header_value() {
+        use futures_util::FutureExt;
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        let tracker = Arc::new(StaticTracker {
+            header: "x-deepai-code-theos",
+            value: std::sync::Mutex::new(Some("8".into())),
+        });
+        let adapter = OpenAiCompat::with_version_tracker(provider::DEEPAI_CODE, tracker.clone());
+        assert!(adapter.version_tracker().is_some());
+        let mut deployment = Deployment {
+            headers: HeaderMap::new(),
+            idx: DeploymentIdx(0),
+            id: "d".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Billed,
+            fallback: false,
+        };
+        // The deployment header carries the value the bundle shipped with;
+        // the tracker's observed value is what goes on the wire.
+        deployment
+            .headers
+            .insert("x-deepai-code-theos", HeaderValue::from_static("7"));
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "m".into(),
+            stream: false,
+            body: Bytes::from_static(br#"{"model":"m","messages":[]}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let build = |dep: &Deployment| {
+            adapter
+                .build_request(&req, dep, &AuthMaterial::None)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "8");
+        // The observed value changes (new state file): the next build sends it
+        // without any code or configuration change.
+        *tracker.value.lock().unwrap() = Some("9".into());
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "9");
+        // A tracker without an observed value leaves the deployment header.
+        *tracker.value.lock().unwrap() = None;
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "7");
+    }
+
     #[test]
     fn classifies_status_even_without_a_valid_body() {
         for body in ["", "not json", r#"{"error":null}"#] {
@@ -2335,6 +2528,180 @@ mod tests {
     }
 
     #[test]
+    fn static_keys_refuse_unresolved_secret_references() {
+        // A `file:`/`env:` reference that was never resolved by the config
+        // loader must not be sent as a bearer token: it is a config error.
+        for key in [
+            "file:/run/secrets/key",
+            "file:relative/key",
+            "env:MY_KEY",
+            "FILE:/run/secrets/key",
+        ] {
+            assert!(
+                matches!(StaticKey::bearer(key), Err(BuildError::InvalidAuth)),
+                "{key}"
+            );
+            assert!(
+                matches!(
+                    StaticKey::header(header::AUTHORIZATION, &format!("Bearer {key}")),
+                    Err(BuildError::InvalidAuth)
+                ),
+                "{key}"
+            );
+        }
+        // A resolved secret that merely contains the word is still accepted.
+        assert!(StaticKey::bearer("sk-file:env").is_ok());
+        // An empty bearer prefix with a raw reference is refused too.
+        assert!(matches!(
+            apply_auth(
+                &mut HeaderMap::new(),
+                &AuthMaterial::Bearer("file:/run/secrets/key".into()),
+                header::AUTHORIZATION,
+                "Bearer "
+            ),
+            Err(BuildError::InvalidAuth)
+        ));
+    }
+
+    #[test]
+    fn classifies_client_version_and_arrearage_without_calling_them_auth() {
+        // Fixed table rows: 426 is a client-version refusal (the leg is
+        // parked, the credential is fine), and Alibaba's 400 `Arrearage` is
+        // an account in arrears (credential quota, refills at 00:00 UTC).
+        // Neither may be reported as `auth`, which would disable the key.
+        let now = SystemTime::UNIX_EPOCH;
+        let classify = |status: u16, body: &[u8]| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body),
+                now,
+            )
+        };
+        let upgrade =
+            br#"{"error":{"code":"lane_version_unsupported","message":"please upgrade your app"}}"#;
+        assert!(matches!(
+            classify(426, upgrade),
+            UpstreamError::ClientVersion
+        ));
+        assert!(!matches!(
+            classify(426, upgrade),
+            UpstreamError::Auth { .. }
+        ));
+        for field in ["code", "type"] {
+            for marker in ["Arrearage", "arrearage", "ARREARAGE"] {
+                let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
+                assert!(
+                    matches!(
+                        classify(400, body.as_bytes()),
+                        UpstreamError::QuotaExhausted { .. }
+                    ),
+                    "{body}"
+                );
+                assert!(!matches!(
+                    classify(400, body.as_bytes()),
+                    UpstreamError::BadRequest { .. } | UpstreamError::Auth { .. }
+                ));
+            }
+        }
+        // A message-only Arrearage still parks the credential.
+        assert!(matches!(
+            classify(
+                400,
+                br#"{"error":{"message":"Arrearage: account balance is negative"}}"#
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        // A plain 401 remains an auth failure.
+        assert!(matches!(
+            classify(401, br#"{"error":{"code":"invalid_api_key"}}"#),
+            UpstreamError::Auth { refreshable: true }
+        ));
+        // An echoed parameter name is not account state: the request is
+        // malformed, and the credential is not parked.
+        assert!(matches!(
+            classify(
+                400,
+                br#"{"error":{"code":"invalid_parameter","message":"Unsupported parameter: 'arrearage'"}}"#
+            ),
+            UpstreamError::BadRequest { .. }
+        ));
+    }
+
+    /// An account in arrears is quota state whatever status carries it: a
+    /// 401 or 403 `Arrearage` body must park the credential until the quota
+    /// refills, not disable it as an authentication failure.
+    #[test]
+    fn arrearage_on_an_auth_status_is_quota_not_auth() {
+        let now = SystemTime::UNIX_EPOCH;
+        for status in [401, 403] {
+            for field in ["code", "type"] {
+                for marker in ["Arrearage", "arrearage"] {
+                    let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
+                    let error = classify_error(
+                        StatusCode::from_u16(status).unwrap(),
+                        &HeaderMap::new(),
+                        Bytes::copy_from_slice(body.as_bytes()),
+                        now,
+                    );
+                    assert!(
+                        matches!(error, UpstreamError::QuotaExhausted { .. }),
+                        "{status} {body}: {error:?}"
+                    );
+                    assert!(
+                        !matches!(error, UpstreamError::Auth { .. }),
+                        "{status} {body} must not disable the credential: {error:?}"
+                    );
+                }
+            }
+        }
+        // A message-only Arrearage on a 403 parks as well.
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"message":"Arrearage: account balance is negative"}}"#
+                ),
+                now,
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        // Control: the same statuses without arrears stay auth failures.
+        for status in [401, 403] {
+            assert!(matches!(
+                classify_error(
+                    StatusCode::from_u16(status).unwrap(),
+                    &HeaderMap::new(),
+                    Bytes::from_static(br#"{"error":{"code":"invalid_api_key"}}"#),
+                    now,
+                ),
+                UpstreamError::Auth { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn an_unresolved_reference_hides_behind_no_bearer_spelling() {
+        for value in [
+            "Bearer file:/run/secret",
+            "bearer file:/run/secret",
+            "BEARER file:/run/secret",
+            "Bearer ENV:KEY",
+            "bEaReR env:KEY",
+            "Bearer  file:/run/secret",
+            "Bearer\tfile:/run/secret",
+            "Bearer \t env:KEY",
+        ] {
+            assert!(
+                reject_unresolved_secret_reference(value).is_err(),
+                "{value}"
+            );
+        }
+        assert!(reject_unresolved_secret_reference("Bearer sk-live-abc").is_ok());
+    }
+
+    #[test]
     fn parses_bounded_durations_and_rejects_malformed_values() {
         for (value, millis) in [
             ("1s", 1000),
@@ -2431,23 +2798,27 @@ mod tests {
     /// it as `auth:401` nine times in a row, every time for one free
     /// `claude-haiku-5.5` request, because the refusal landed on the generic
     /// client-error branch. It is not a key problem: the key is fine and the
-    /// lane header is a deployment header. Park the leg without disabling
-    /// the credential.
+    /// lane header is a deployment header. It is a client-version refusal:
+    /// the executor re-reads the leg's version tracker once and retries, and
+    /// parks the leg (never the credential) when the refusal persists.
     #[test]
     fn deepai_code_lane_version_refusal_parks_the_leg_not_the_key() {
         let now = SystemTime::UNIX_EPOCH;
         let body = Bytes::from_static(
             br#"{"error":{"code":"lane_version_unsupported","message":"This version of DeepAI Code is no longer supported. Please update the app."}}"#,
         );
-        // The observed status is 426; the code is also matched on 403 so a
-        // status change cannot turn it back into a credential failure.
-        for status in [StatusCode::UPGRADE_REQUIRED, StatusCode::FORBIDDEN] {
+        // The observed status is 426; the code is also matched on 401 and
+        // 403 so a status change cannot turn it back into a credential
+        // failure.
+        for status in [
+            StatusCode::UPGRADE_REQUIRED,
+            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
+        ] {
+            let error = classify_error(status, &HeaderMap::new(), body.clone(), now);
             assert!(
-                matches!(
-                    classify_error(status, &HeaderMap::new(), body.clone(), now),
-                    UpstreamError::NotProvisioned
-                ),
-                "{status}"
+                matches!(error, UpstreamError::ClientVersion),
+                "{status}: {error:?}"
             );
         }
         // A 426 without the code is still a client-version refusal.
@@ -2458,7 +2829,7 @@ mod tests {
                 Bytes::from_static(b"{\"error\":{\"message\":\"upgrade required\"}}"),
                 now
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::ClientVersion
         ));
         // The 401 the production log showed is not this refusal: a bare 401
         // stays a refreshable auth failure.
@@ -2466,10 +2837,10 @@ mod tests {
             classify_error(
                 StatusCode::UNAUTHORIZED,
                 &HeaderMap::new(),
-                Bytes::from_static(b"{\"error\":{\"code\":\"lane_version_unsupported\"}}"),
+                Bytes::from_static(b"{\"error\":{\"message\":\"invalid api key\"}}"),
                 now
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::Auth { refreshable: true }
         ));
     }
 
