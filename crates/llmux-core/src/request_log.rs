@@ -409,7 +409,7 @@ impl UpstreamErrorSummary {
             | UpstreamError::QuotaExhausted { .. }
             | UpstreamError::DeploymentQuotaExhausted { .. }
             | UpstreamError::BalanceSpent { .. }
-            | UpstreamError::NotProvisioned
+            | UpstreamError::NotProvisioned { .. }
             | UpstreamError::ClientVersion
             | UpstreamError::Auth { .. }
             | UpstreamError::ContextLength
@@ -794,6 +794,9 @@ pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'sta
         // client-version refusal distinguishable from a plan without API
         // access for nightly analysis.
         llmux_types::UpstreamError::ClientVersion => Some("client_version"),
+        // A check-in or proof refusal parks like a plan refusal; the detail
+        // is what tells the two apart in the log.
+        llmux_types::UpstreamError::NotProvisioned { detail } => Some(detail),
         _ => None,
     }
 }

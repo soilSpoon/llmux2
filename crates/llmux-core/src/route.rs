@@ -1014,7 +1014,7 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             // value; a refusal that persists parks the leg below.
             Outcome::StaleClientVersion
         }
-        Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
+        Err(GatewayError::Client(UpstreamError::NotProvisioned { .. })) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }

@@ -89,6 +89,16 @@ pub struct TrackedVersion {
     pub source: String,
     /// Unix epoch milliseconds of the last successful read.
     pub observed_at_ms: u64,
+    /// SHA-256 of the release bundle's proof helper (`t3-resource-monitor`),
+    /// lowercase hex. Read from the same bundle bytes as the lane, so a
+    /// change to the helper is seen before a 426 names it. `None` when the
+    /// bundle carries no helper (nothing is invented).
+    #[serde(default)]
+    pub helper_sha256: Option<String>,
+    /// The helper hash the previous release carried, set only on the read
+    /// that saw it change. `None` on a read that keeps the helper.
+    #[serde(default)]
+    pub helper_changed_from: Option<String>,
 }
 
 pub struct FileClientVersionTracker {
@@ -196,6 +206,8 @@ impl FileClientVersionTracker {
                 value: value.to_owned(),
                 source: "test".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -210,6 +222,15 @@ impl FileClientVersionTracker {
             *self.current.write().unwrap() = Some(value.clone());
         }
         self.current.read().unwrap().clone()
+    }
+
+    /// The helper hash change recorded in the state file, if the last read
+    /// saw one: `(previous, current)`. `None` when the last read kept the
+    /// helper or the bundle named none.
+    pub fn helper_change(&self) -> Option<(String, String)> {
+        let tracked = Self::read_state(&self.state_path)?;
+        let previous = tracked.helper_changed_from?;
+        Some((previous, tracked.helper_sha256?))
     }
 }
 
@@ -431,6 +452,8 @@ mod tests {
                 value: "8".into(),
                 source: "test".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -508,6 +531,8 @@ mod tests {
                 value: "8".into(),
                 source: "other".into(),
                 observed_at_ms: 2,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -597,6 +622,8 @@ mod tests {
                 value: "8".into(),
                 source: "dmg 0.3.56".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -610,6 +637,8 @@ mod tests {
                 value: "9".into(),
                 source: "dmg 0.3.57".into(),
                 observed_at_ms: 2,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -927,6 +956,8 @@ mod tests {
                 value: "8".into(),
                 source: "dmg 0.3.56".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
