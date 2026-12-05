@@ -281,13 +281,31 @@ fn apply_payload(collected: &mut Collected, payload: &str) {
             .into();
         }
     }
+    // Each converted counter is written only when the upstream states it.
+    // Spend settlement reads this object and treats a stated `0` as a
+    // measured zero that refunds the output reservation, so an absent
+    // counter must stay absent. Usage arrives on several events and not
+    // each one carries every counter, so a counter is kept until a later
+    // event states it again.
     if parsed["response"]["usageMetadata"].is_object() {
         let usage = &parsed["response"]["usageMetadata"];
-        collected.usage = Some(json!({
-            "prompt_tokens": usage["promptTokenCount"].as_u64().unwrap_or(0),
-            "completion_tokens": usage["candidatesTokenCount"].as_u64().unwrap_or(0),
-            "total_tokens": usage["totalTokenCount"].as_u64().unwrap_or(0),
-        }));
+        let mut converted = collected
+            .usage
+            .take()
+            .and_then(|usage| usage.as_object().cloned())
+            .unwrap_or_default();
+        for (to, from) in [
+            ("prompt_tokens", "promptTokenCount"),
+            ("completion_tokens", "candidatesTokenCount"),
+            ("total_tokens", "totalTokenCount"),
+        ] {
+            if let Some(count) = usage[from].as_u64() {
+                converted.insert(to.into(), count.into());
+            }
+        }
+        if !converted.is_empty() {
+            collected.usage = Some(Value::Object(converted));
+        }
     }
 }
 
@@ -580,6 +598,35 @@ mod tests {
             usage.get("total_tokens"),
             None,
             "an absent total count stays absent"
+        );
+
+        // Usage arrives on several events. A later event that states only
+        // the input count keeps the output count an earlier event stated.
+        let mut collected = Collected::new();
+        apply_payload(
+            &mut collected,
+            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":7,"totalTokenCount":107}}}"#,
+        );
+        apply_payload(
+            &mut collected,
+            r#"{"response":{"candidates":[],"usageMetadata":{"promptTokenCount":100}}}"#,
+        );
+        assert_eq!(
+            completion("gemini-3-flash", &collected)["usage"],
+            json!({"prompt_tokens":100,"completion_tokens":7,"total_tokens":107}),
+            "a later partial usage object does not drop a stated counter"
+        );
+
+        // A stated zero stays a measured zero.
+        let mut collected = Collected::new();
+        apply_payload(
+            &mut collected,
+            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":0,"totalTokenCount":100}}}"#,
+        );
+        assert_eq!(
+            completion("gemini-3-flash", &collected)["usage"],
+            json!({"prompt_tokens":100,"completion_tokens":0,"total_tokens":100}),
+            "a reported zero stays a zero"
         );
     }
 
