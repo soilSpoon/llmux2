@@ -323,6 +323,7 @@ async fn fixture_full(
             max_image_bytes: None,
             leg_state_path: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
+            leg_state_poll_interval: None,
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -1794,6 +1795,7 @@ async fn fixture_shared_group(
             max_image_bytes: None,
             leg_state_path: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
+            leg_state_poll_interval: None,
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,

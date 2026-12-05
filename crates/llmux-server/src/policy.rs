@@ -394,6 +394,7 @@ mod tests {
             max_image_bytes,
             leg_state_path: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
+            leg_state_poll_interval: None,
         }
     }
 
