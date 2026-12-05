@@ -1338,6 +1338,7 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
         // dep0 and dep1 share a credential; dep2 is on another. An account
         // state (quota) cools the shared credential, so the request must
         // continue on dep2. Every other refusal leaves dep1 eligible.
+        let cools_credential = matches!(error, UpstreamError::QuotaExhausted { .. });
         let (executor, adapter, _, _server) = fixture(vec![error], false).await;
         let result = executor.execute(request()).await;
         assert!(result.is_ok(), "{name}: {:?}", result.as_ref().err());
@@ -1348,7 +1349,7 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
             .iter()
             .map(|(dep, _)| dep.to_string())
             .collect();
-        let next = if matches!(error, UpstreamError::QuotaExhausted { .. }) {
+        let next = if cools_credential {
             vec!["dep0", "dep2"]
         } else {
             vec!["dep0", "dep1"]
