@@ -1783,6 +1783,7 @@ name = "plain-free"
 [[models.deployments]]
 id = "plain-free"
 auth = "none"
+provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-plain-free"
 billing = "free"
