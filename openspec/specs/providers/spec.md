@@ -186,12 +186,40 @@ THEN the gateway SHALL send the credential as `Api-Key`, never as
 Authorization, and SHALL forward the deployment's configured
 `x-deepai-code-theos` header unchanged, because the lane refuses a request
 without it.
+
+The lane value's one source SHALL be the release bundle's `app.asar`
+(`X-DeepAI-Code-Theos` read next to its name). The release feed
+(`latest-mac.yml`) SHALL be used only to learn that the release changed, so
+the bundle is read once per release. `GET /deepai_code/theos` SHALL NOT be a
+lane source: with a production key it answers `426 lane_version_unsupported`
+whenever the lane value is stale (measured 2026-12-05), so it can only
+confirm a value that is already current. A tracker SHALL make no request to
+it, and a 426 from it, should one arrive, SHALL be neither retried nor
+parked on.
 AND a `403` whose code or type is `theos_exhausted` SHALL be classified as a
 spent credential quota rather than an unusable credential, while
 `theos_insufficient` SHALL be classified as deployment-scoped quota exhaustion.
 When the error carries the lane's RFC3339 `refresh_at`, that timestamp SHALL be
-the reset hint. `social_login_required` and `machine_required` SHALL remain
-credential refusals.
+the reset hint. `social_login_required` SHALL remain a credential refusal.
+
+`machine_required` and `check_in_refused` SHALL park the leg with no retry and
+leave the credential untouched, and the request log SHALL name the park
+`checkin_proof_required` (check-in and proof required, implementation
+pending), apart from a plan refusal's `not_provisioned`. The gateway SHALL NOT
+retry, and SHALL NOT send check-in or proof header values it has not obtained
+from a check-in state.
+
+#### Scenario: DeepAI Code refuses a client that cannot attest a machine
+- **WHEN** the lane answers `machine_required` or `check_in_refused`
+- **THEN** the leg is parked until a reload, the credential is not disabled, and the request log records `kind = "not_provisioned"` with `error_detail = "checkin_proof_required"`
+
+#### Scenario: A release changes the proof helper
+- **WHEN** the lane tracker reads a release whose proof helper (`t3-resource-monitor`) bytes differ from the previous release's
+- **THEN** the state file records the previous and current helper hashes, and the daily poll reports the change as an `ALERT` line before any 426 arrives
+
+#### Scenario: The lane source is the bundle, never the balance endpoint
+- **WHEN** the tracker refreshes the lane
+- **THEN** it reads the release feed to learn whether the release changed and reads the lane from the bundle only then, and it sends no request to `/deepai_code/theos`
 
 #### Scenario: DeepAI text response
 

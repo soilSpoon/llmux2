@@ -12,6 +12,10 @@ use std::sync::Arc;
 /// is a faulty or hostile endpoint, not a release.
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The name of the proof helper whose bytes are hashed with each release,
+/// so a change to the proof algorithm is seen before a 426 names it.
+pub(crate) const HELPER_NAME: &[u8] = b"t3-resource-monitor";
+
 /// The release the feed names.
 pub struct LaneRelease {
     /// The app version, as `version:` states it.
@@ -59,10 +63,26 @@ impl FileClientVersionTracker {
         }
         let bundle = self.body(response, MAX_BUNDLE_BYTES).await?;
         let lane = Self::lane_from_bundle(&bundle).ok_or(TrackerError::Unavailable)?;
+        let helper_sha256 = Self::helper_sha256_from_bundle(&bundle);
+        // The helper is compared with the last release's, whatever that
+        // release was. A new app version that keeps the helper is not a
+        // change; a changed helper is recorded even when the lane is the
+        // same, because the proof it produces may differ. A bundle without
+        // the helper keeps the comparison unset rather than naming a change
+        // that was not observed.
+        let helper_changed_from = match (&recorded, &helper_sha256) {
+            (Some(previous), Some(current)) => (previous.helper_sha256.as_deref()
+                != Some(current.as_str()))
+            .then(|| previous.helper_sha256.clone())
+            .flatten(),
+            _ => None,
+        };
         let tracked = TrackedVersion {
             value: lane,
             source: LaneRelease::source(&release.version),
             observed_at_ms: now_ms(),
+            helper_sha256,
+            helper_changed_from,
         };
         self.record(tracked).await.map(Some)
     }
@@ -87,6 +107,8 @@ impl FileClientVersionTracker {
             source: url.to_owned(),
             value,
             observed_at_ms: now_ms(),
+            helper_sha256: None,
+            helper_changed_from: None,
         };
         self.record(tracked).await.map(Some)
     }
@@ -160,6 +182,29 @@ impl FileClientVersionTracker {
                     && segment.chars().all(|c| c.is_ascii_digit() || c == '.')
             })
             .map(str::to_owned)
+    }
+
+    /// SHA-256 of the proof helper's bytes in a release bundle, or `None`
+    /// when the bundle names no helper. The helper is read the same way as
+    /// the lane: as bytes, by name. The bytes after the *last* occurrence
+    /// of the name are hashed, up to the next NUL or the end of the bundle,
+    /// so a name in a string table does not shadow the bytes that follow.
+    pub fn helper_sha256_from_bundle(bundle: &[u8]) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let at = find_last(bundle, HELPER_NAME)?;
+        let rest = &bundle[at + HELPER_NAME.len()..];
+        // A separator (NUL, quote or newline) may follow the name; the
+        // helper's bytes start after it and run to the next NUL or quote.
+        let rest = rest
+            .strip_prefix(&[0][..])
+            .or_else(|| rest.strip_prefix(b"\""))
+            .or_else(|| rest.strip_prefix(b"\n"))
+            .unwrap_or(rest);
+        let end = rest
+            .iter()
+            .position(|&b| b == 0 || b == b'"' || b == b'\n')
+            .unwrap_or(rest.len());
+        (end > 0).then(|| hex(&Sha256::digest(&rest[..end])))
     }
 
     /// The lane constant out of a release bundle: the header name followed
@@ -263,6 +308,25 @@ fn absolute_url(base: &str, location: &str) -> String {
     }
 }
 
+/// The last occurrence of `needle`, so a name in a string table does not
+/// shadow the bytes that follow it.
+fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+/// Lowercase hex, so the state file reads the same on every platform.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -273,6 +337,42 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::absolute_url;
+
+    /// The lane has one source, the bundle. The balance endpoint
+    /// `/deepai_code/theos` answers the same 426 whenever the lane is stale
+    /// (measured 2026-12-05), so a tracker that read it would learn nothing
+    /// exactly when it needs to. This fixes that no tracker source builds a
+    /// request to it: the only URLs a tracker requests are the feed and the
+    /// bundle the feed names. The sources are read at compile time, so the
+    /// test needs no working directory; this test's own text is not among
+    /// them.
+    #[test]
+    fn the_lane_tracker_never_requests_the_balance_endpoint() {
+        for (file, text) in [
+            (
+                "version_lane.rs",
+                include_str!("version_lane.rs")
+                    .split("#[cfg(test)]")
+                    .next()
+                    .unwrap_or(""),
+            ),
+            ("version_tracker.rs", include_str!("version_tracker.rs")),
+            (
+                "client_version.rs",
+                include_str!("../../llmux-types/src/client_version.rs"),
+            ),
+        ] {
+            let code = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Built from parts so this test's own source does not carry
+            // the path it forbids.
+            let path = format!("/{}", ["deepai_code", "theos"].join("/"));
+            assert!(!code.contains(&path), "{file} names the balance endpoint");
+        }
+    }
 
     /// electron-updater writes `files[].url` relative to the feed; a
     /// redirect target may be absolute or root-relative. All three resolve

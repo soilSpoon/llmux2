@@ -1,7 +1,9 @@
 //! Tracks the client identity an upstream insists on. DeepAI Code refuses a
 //! request whose lane header names a retired app version (HTTP 426) and does
 //! not publish the current value; the only durable source is the released
-//! app bundle itself. A tracker reads that source on demand and keeps the
+//! app bundle itself. The release feed says only that the release changed.
+//! The balance endpoint (`/deepai_code/theos`) is not a lane source: with a
+//! stale lane it answers the same 426, so it cannot be used to recover one. A tracker reads that source on demand and keeps the
 //! last value it saw, so the gateway sends the current marker without anyone
 //! editing configuration or code.
 
@@ -32,6 +34,14 @@ pub trait ClientVersionTracker: Send + Sync {
     /// records it (state file included) before returning; an unconfigured one
     /// returns `Err(Unconfigured)` without touching anything.
     async fn refresh(&self) -> Result<Option<Arc<str>>, TrackerError>;
+
+    /// The check-in and proof headers a request carries, once the client has
+    /// checked in with the upstream. Empty until a check-in state exists:
+    /// nothing here imitates the app's check-in, and no value is invented.
+    /// Must not do network I/O.
+    fn checkin_headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }
 
 /// A tracker with no source. `current()` is always `None`, so adapters keep

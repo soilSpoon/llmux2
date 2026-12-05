@@ -283,7 +283,7 @@ mod version_tracker {
     /// One poll: refresh from the feed when configured, then pick up a state
     /// file another process (a scheduled job) replaced. Returns the line to
     /// log, if any.
-    pub(super) async fn tick(tracker: &DeepAiCodeTracker) -> Option<String> {
+    pub(super) async fn tick(tracker: &DeepAiCodeTracker) -> Vec<String> {
         // The daily poll runs outside any request deadline, so a feed or
         // bundle that never answers must not hold the poller forever. The
         // release bundle is fetched only when the app version changed (see
@@ -293,25 +293,33 @@ mod version_tracker {
             Ok(result) => result,
             Err(_) => Err(TrackerError::Unavailable),
         };
-        let line = match refreshed {
-            Ok(Some(value)) => Some(format!(
+        let mut lines = match refreshed {
+            Ok(Some(value)) => vec![format!(
                 "llmux-server: deepai_code lane version {value} observed"
-            )),
-            Ok(None) => None,
-            Err(TrackerError::Unavailable) => Some(
+            )],
+            Ok(None) => Vec::new(),
+            Err(TrackerError::Unavailable) => vec![
                 "llmux-server: deepai_code lane version source unreadable; keeping the last known value"
                     .to_owned(),
-            ),
-            Err(TrackerError::Unconfigured) => None,
+            ],
+            Err(TrackerError::Unconfigured) => Vec::new(),
         };
         tracker.reload();
-        line
+        // A release that changed the proof helper is reported before any 426
+        // names it: the helper produces the proof, so its change is the
+        // earliest sign the proof algorithm moved.
+        if let Some((previous, current)) = tracker.helper_change() {
+            lines.push(format!(
+                "llmux-server: ALERT deepai_code proof helper changed ({previous} -> {current}); the proof algorithm may have moved, expect 426 if the check-in is not updated"
+            ));
+        }
+        lines
     }
 
     pub(super) fn spawn(tracker: DeepAiCodeTracker) {
         tokio::spawn(async move {
             loop {
-                if let Some(line) = tick(&tracker).await {
+                for line in tick(&tracker).await {
                     eprintln!("{line}");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
@@ -342,10 +350,10 @@ mod version_tracker {
             FileClientVersionTracker::persist_for_test(&path, "8");
             tracker.reload();
             assert_eq!(
-                tick(&tracker).await.as_deref(),
-                Some(
+                tick(&tracker).await,
+                vec![
                     "llmux-server: deepai_code lane version source unreadable; keeping the last known value"
-                )
+                ]
             );
             assert_eq!(tracker.current().as_deref(), Some("8"));
         }
@@ -380,10 +388,71 @@ mod version_tracker {
                 format!("{}/latest-mac.yml", server.url()),
             );
             assert_eq!(
-                tick(&tracker).await.as_deref(),
-                Some("llmux-server: deepai_code lane version 9 observed")
+                tick(&tracker).await,
+                vec!["llmux-server: deepai_code lane version 9 observed"]
             );
             assert_eq!(tracker.current().as_deref(), Some("9"));
+        }
+
+        /// A release that changed the proof helper is an ALERT line from the
+        /// daily poll, ahead of any 426. The lane line is still there.
+        #[tokio::test]
+        async fn a_changed_proof_helper_is_reported_as_an_alert() {
+            use axum::response::IntoResponse;
+            let server = llmux_testkit::TestServer::start(
+                axum::Router::new()
+                    .route(
+                        "/latest-mac.yml",
+                        axum::routing::get(|| async {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "text/yaml")],
+                                "version: 0.3.57\nfiles:\n  - url: DeepAI-Code-0.3.57.dmg\n",
+                            )
+                                .into_response()
+                        }),
+                    )
+                    .route(
+                        "/DeepAI-Code-0.3.57.dmg",
+                        axum::routing::get(|| async {
+                            let mut bytes = Vec::new();
+                            bytes.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"9"..."#);
+                            bytes.extend_from_slice(b"t3-resource-monitor\0PROOF-HELPER-V2");
+                            axum::body::Bytes::from(bytes)
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("v.json");
+            // The previous release's helper hash, as an earlier read left it.
+            let previous = FileClientVersionTracker::helper_sha256_from_bundle(
+                b"t3-resource-monitor\0PROOF-HELPER-V1",
+            )
+            .unwrap();
+            FileClientVersionTracker::persist_with_helper_for_test(
+                &path,
+                "9",
+                "dmg 0.3.56",
+                &previous,
+            );
+            let tracker = tracker(path, format!("{}/latest-mac.yml", server.url()));
+            let lines = tick(&tracker).await;
+            let current = FileClientVersionTracker::helper_sha256_from_bundle(
+                b"t3-resource-monitor\0PROOF-HELPER-V2",
+            )
+            .unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(
+                lines[0],
+                "llmux-server: deepai_code lane version 9 observed"
+            );
+            assert_eq!(
+                lines[1],
+                format!(
+                    "llmux-server: ALERT deepai_code proof helper changed ({previous} -> {current}); the proof algorithm may have moved, expect 426 if the check-in is not updated"
+                )
+            );
         }
     }
 }

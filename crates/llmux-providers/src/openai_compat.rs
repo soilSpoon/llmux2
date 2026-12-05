@@ -695,6 +695,17 @@ impl ProviderAdapter for OpenAiCompat {
                     request.headers_mut().insert(name, value);
                 }
             }
+            // The check-in and proof headers, when a check-in state exists.
+            // The slot is wired; the values come from the check-in procedure
+            // once it is analysed, so an empty list adds nothing.
+            for (name, value) in tracker.checkin_headers() {
+                if let (Ok(name), Ok(value)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    request.headers_mut().insert(name, value);
+                }
+            }
         }
         apply_auth(
             request.headers_mut(),
@@ -1188,7 +1199,9 @@ fn classify_error_details(
         .filter(|_| details.is_null())
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
-        _ if not_provisioned => UpstreamError::NotProvisioned,
+        _ if not_provisioned => UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        },
         // A 402 whose code or message says the balance is spent (not a
         // quota window) is `BalanceSpent`, and the free-limit ledger parks
         // the credential (G6): "subscription" (case-insensitive, anywhere
@@ -1249,7 +1262,9 @@ fn classify_error_details(
         // so retrying the same request on this leg fails identically. Park the
         // leg only; the credential keeps serving sibling quotas and paid legs.
         429 if free_reason.as_deref() == Some("err_free_access_denied") => {
-            UpstreamError::NotProvisioned
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            }
         }
         429 => UpstreamError::RateLimited { retry_after: wait },
         // The provider refuses this client's protocol or app version (426,
@@ -1282,7 +1297,13 @@ fn classify_error_details(
             if matches!(code, "machine_required" | "check_in_refused")
                 || matches!(kind, "machine_required" | "check_in_refused") =>
         {
-            UpstreamError::NotProvisioned
+            // The check-in and proof headers are not implemented yet. The
+            // leg parks with no retry and the key untouched; the detail
+            // names what is missing, so the park is not read as a plan
+            // refusal.
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::CHECKIN_PROOF_REQUIRED,
+            }
         }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -2025,7 +2046,10 @@ mod tests {
         // all, so this leg never serves until the config changes. Parking the
         // leg (not the credential) keeps sibling quotas and paid legs alive.
         let body = r#"{"error":{"message":"Free access denied.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_access_denied","retryable":false,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
-        assert!(matches!(classify(429, body), UpstreamError::NotProvisioned));
+        assert!(matches!(
+            classify(429, body),
+            UpstreamError::NotProvisioned { .. }
+        ));
     }
 
     #[test]
@@ -2203,7 +2227,9 @@ mod tests {
                 403,
                 r#"{"code":810000,"error":{"code":"no_api_allowance"}}"#,
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            }
         ));
     }
 
@@ -2284,6 +2310,114 @@ mod tests {
             .headers
             .insert(header::USER_AGENT, HeaderValue::from_static("custom/1"));
         assert_eq!(build(&deployment).headers()[header::USER_AGENT], "custom/1");
+    }
+
+    /// A tracker that also carries a check-in state, standing in for the
+    /// check-in procedure whose values are not analysed yet.
+    struct CheckinTracker {
+        headers: Vec<(&'static str, String)>,
+    }
+
+    #[async_trait]
+    impl llmux_types::ClientVersionTracker for CheckinTracker {
+        fn header(&self) -> &'static str {
+            "x-deepai-code-theos"
+        }
+
+        fn current(&self) -> Option<Arc<str>> {
+            None
+        }
+
+        async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+            Ok(None)
+        }
+
+        fn checkin_headers(&self) -> Vec<(&'static str, String)> {
+            self.headers.clone()
+        }
+    }
+
+    /// The adapter carries the check-in and proof headers a tracker holds,
+    /// and nothing when it holds none. The slot is wired here; the values
+    /// are the check-in procedure's to supply.
+    #[test]
+    fn check_in_headers_from_the_tracker_are_sent_with_the_request() {
+        use futures_util::FutureExt;
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        let tracker = Arc::new(CheckinTracker {
+            headers: vec![
+                ("x-deepai-code-proof", "proof-value".to_owned()),
+                ("x-deepai-code-machine", "machine-value".to_owned()),
+            ],
+        });
+        let adapter = OpenAiCompat::with_version_tracker(provider::DEEPAI_CODE, tracker);
+        let deployment = Deployment {
+            headers: HeaderMap::new(),
+            idx: DeploymentIdx(0),
+            id: "d".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Billed,
+            fallback: false,
+        };
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "m".into(),
+            stream: false,
+            body: Bytes::from_static(br#"{"model":"m","messages":[]}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let auth = AuthMaterial::None;
+        let request = adapter
+            .build_request(&req, &deployment, &auth)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let headers = request.headers();
+        assert_eq!(headers["x-deepai-code-proof"], "proof-value");
+        assert_eq!(headers["x-deepai-code-machine"], "machine-value");
+        assert!(
+            !headers.contains_key("x-deepai-code-theos"),
+            "no lane, no header"
+        );
+
+        // No check-in state: nothing is added, so a deployment header by that
+        // name is left as configured.
+        let empty = OpenAiCompat::with_version_tracker(
+            provider::DEEPAI_CODE,
+            Arc::new(CheckinTracker {
+                headers: Vec::new(),
+            }),
+        );
+        let request = empty
+            .build_request(&req, &deployment, &auth)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(!request.headers().contains_key("x-deepai-code-proof"));
     }
 
     /// A tracker whose observed value the test moves by hand between builds,
@@ -2818,11 +2952,35 @@ mod tests {
                     now,
                 );
                 assert!(
-                    matches!(error, UpstreamError::NotProvisioned),
+                    matches!(error, UpstreamError::NotProvisioned { .. }),
+                    "{status} {body}: {error:?}"
+                );
+                // The park is named for what is missing: the check-in and
+                // proof headers, which are not implemented yet.
+                assert!(
+                    matches!(
+                        error,
+                        UpstreamError::NotProvisioned {
+                            detail: llmux_types::not_provisioned::CHECKIN_PROOF_REQUIRED
+                        }
+                    ),
                     "{status} {body}: {error:?}"
                 );
             }
         }
+        // A plan refusal keeps the plain name, so the two parks read apart.
+        let plan = classify_error(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"error":{"code":"no_api_allowance"}}"#),
+            now,
+        );
+        assert!(matches!(
+            plan,
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN
+            }
+        ));
     }
 
     /// DeepAI Code started refusing old client lanes on 2026-12-03 with
@@ -3405,7 +3563,9 @@ mod tests {
                         Bytes::from_static(body.as_bytes()),
                         SystemTime::UNIX_EPOCH
                     ),
-                    UpstreamError::NotProvisioned
+                    UpstreamError::NotProvisioned {
+                        detail: llmux_types::not_provisioned::PLAN,
+                    }
                 ),
                 "{status} {body}"
             );
