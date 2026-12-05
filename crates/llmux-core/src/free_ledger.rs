@@ -978,8 +978,8 @@ mod tests {
             95,
             RECHECK,
             None,
-            now,
             None,
+            now,
         );
         let slot = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&slot), "dep0");
@@ -1129,8 +1129,8 @@ mod tests {
             0,
             RECHECK,
             None,
-            now,
             None,
+            now,
         );
         fixed.charge(LedgerUnit::Requests, 100);
         assert!(!fixed.tick(dec(24 * 30)));
