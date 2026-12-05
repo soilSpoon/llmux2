@@ -317,8 +317,8 @@ fn scan_free_candidates(
         // An account daily quota row also names its deduction rate, so the
         // operator can order candidates by how fast they spend the quota.
         let rate = row
-            .quota_multiplier
-            .map(|rate| format!("\tquota_multiplier={rate}"))
+            .quota_multiplier_milli
+            .map(|milli| format!("\tquota_multiplier={}", milli as f64 / 1_000.0))
             .unwrap_or_default();
         println!(
             "candidate {}\tlisted={}\tverdict={}{park}\tfree_until={}{rate}\tevidence={}",

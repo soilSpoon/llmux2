@@ -262,8 +262,11 @@ fn account_daily_quota_rows_are_free_and_keep_the_deduction_multiplier() {
         rows.iter().all(|row| row.verdict == CatalogVerdict::Free),
         "got {rows:?}"
     );
-    assert_eq!(row(&rows, "jev-1.13-free").quota_multiplier, Some(0.2));
-    assert_eq!(row(&rows, "some-model").quota_multiplier, Some(1.0));
+    assert_eq!(
+        row(&rows, "jev-1.13-free").quota_multiplier_milli,
+        Some(200)
+    );
+    assert_eq!(row(&rows, "some-model").quota_multiplier_milli, Some(1000));
 }
 
 /// The free id suffix and `quota_multiplier` are separate signals: a
