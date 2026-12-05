@@ -286,12 +286,15 @@ impl Binding {
         auth
     }
 
-    /// Disabled by config, by the admin API or by an auth failure, or
-    /// closed by an account trip. Config stands apart: no runtime path sets
-    /// or clears it, and only the admin API's explicit re-enable overrides
-    /// it until the next reload.
+    /// Disabled by config, by the admin API or by an auth park, or closed
+    /// by an account trip. Config stands apart: no runtime path sets or
+    /// clears it, and only the admin API's explicit re-enable overrides it
+    /// until the next reload.
     fn closed(&self) -> bool {
         if self.config_disabled && !self.admin_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.park_is_auth() {
             return true;
         }
         self.disabled.load(Ordering::Relaxed)
