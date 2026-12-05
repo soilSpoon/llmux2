@@ -372,6 +372,22 @@ re-read the credential source when the summary is written. A credential
 that expires or rotates between the send and the response must not change
 what is masked.
 
+The secrets SHALL also include every sensitive header value on the request
+that was sent: a deployment with no credential (`auth = "none"`) MAY carry
+its key as a static `Authorization` or key header, and the config loader
+marks every deployment header value sensitive. The gateway SHALL read these
+values from the built request rather than from the config, so an adapter
+that adds or overwrites a header is still covered, and the leg recorded
+when a rejected send is repaired and resent SHALL be masked the same way.
+
+#### Scenario: Key sent as a deployment header
+
+WHEN a deployment with `auth = "none"` carries `Authorization: Bearer <key>`
+in its static headers and the upstream's error body echoes `<key>`
+THEN the logged `error_summary` contains `<masked>` in its place and no
+copy of the key, both for a leg that fails outright and for the rejected
+leg of a repaired and resent attempt.
+
 #### Scenario: Bare key echoed without its scheme
 
 WHEN a leg's credential is a preformatted `Bearer <key>` header and the

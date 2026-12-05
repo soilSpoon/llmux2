@@ -531,6 +531,21 @@ the provider cuts off, so a request larger than the whole allowance must
 never reach the upstream; a billed leg's token window stays soft. A
 credential's fixed windows are hard in all units, as before.
 
+The bindings of one route (same provider, credential, endpoint, upstream
+model and quota) share one set of route-local windows, and SHALL read that
+set one way: when any binding of the route is free, the route's fixed token
+windows are hard ceilings for every binding, including a billed one built
+before the free one. The importer and the gateway SHALL NOT split a route's
+windows by billing, which would double the route's allowance.
+
+#### Scenario: Billed binding built before a free binding on the same route
+
+WHEN a route has a billed binding and a free binding, the billed binding is
+built first, and a free-only request needs more tokens than the route's
+whole fixed token window
+THEN the request is refused before any upstream call with no attempt made,
+exactly as it would be if the free binding had been built first.
+
 #### Scenario: Weekly window front-loads after reset
 
 WHEN a credential carries a fixed weekly window anchored at the provider's
@@ -777,6 +792,23 @@ Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
 credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
 while parked, its requests stay retryable (429), and both return without
 a config change once a free leg is usable again.
+
+A free leg that states no allowance SHALL be excluded from a free-only
+request's context limit by the same rule that keeps it out of admission, so
+it never widens the limit. A free-only request too long for every eligible
+free leg SHALL fail as `context_length_exceeded` at the eligible legs'
+largest context (so a client that allows middle-out truncation can shrink
+and retry), never as all-candidates-exhausted merely because an ineligible
+wider leg would have fit it.
+
+#### Scenario: Wider free leg without an allowance does not hide the limit
+
+WHEN a free-only key requests 2000 tokens, one free leg with a stated
+allowance has a 1000-token context and another free leg with no stated
+allowance has a 10000-token context
+THEN the request fails as `context_length_exceeded` with limit 1000 and no
+upstream is called, and the same request with middle-out allowed reports
+the limit as truncatable.
 
 #### Scenario: Billed-only model hidden from a free-only key
 
