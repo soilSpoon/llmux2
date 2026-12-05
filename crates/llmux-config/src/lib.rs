@@ -322,9 +322,10 @@ impl ConfigInventory {
 
     /// Whether a leg is free supply a free-only request could use, as far
     /// as the config can tell: marked free, not fallback, not a catch-all,
-    /// on a credential the config does not disable, and not expired. A
-    /// runtime park or cooldown is not visible here; the server's catalog
-    /// applies it.
+    /// on a credential the config does not disable, not expired, and
+    /// stating an allowance (free-only traffic skips a free leg whose
+    /// allowance is unknown). A runtime park or cooldown is not visible
+    /// here; the server's catalog applies it.
     fn is_free_leg(&self, dep: &DeploymentInventory, now: SystemTime) -> bool {
         dep.billing == Billing::Free
             && !dep.fallback
@@ -334,6 +335,7 @@ impl ConfigInventory {
                 .get(dep.credential.as_deref().unwrap_or_default())
                 .is_none_or(|credential| !credential.disabled)
             && dep.effective_expiry().is_none_or(|end| now < end)
+            && self.free_leg_states_an_allowance(dep)
     }
 
     /// Every model name a free-only key's list advertises that has no free
@@ -5247,6 +5249,39 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
         );
         assert_eq!(disagreements[0].verdict, CatalogVerdict::Billed);
         assert_eq!(disagreements[0].billing, Billing::Free);
+    }
+
+    /// A free leg that states no allowance is skipped by free-only traffic,
+    /// as the server's catalog and the doctor count it. A name whose only
+    /// free leg is such a leg is advertised by its list with no supply.
+    #[test]
+    fn a_free_leg_without_a_stated_allowance_is_not_a_free_leg() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["no-allowance"]
+free_only = true
+
+[[models]]
+name = "no-allowance"
+[[models.deployments]]
+id = "no-allowance-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "no-allowance-upstream"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let names: Vec<_> = inventory
+            .advertised_without_free_leg()
+            .iter()
+            .map(|row| row.name.as_ref())
+            .collect();
+        assert_eq!(names, ["no-allowance"]);
     }
 
     /// A leg the provider table knows no class for is never a disagreement:
