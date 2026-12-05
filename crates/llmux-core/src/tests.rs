@@ -2925,6 +2925,7 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
                 quota_groups,
                 &HashMap::new(),
                 &HashMap::new(),
+                &[],
                 dep,
             )
         })
@@ -4169,11 +4170,13 @@ async fn an_error_summary_masks_the_key_sent_in_a_deployment_header() {
         {
             let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
             cfg.deployments[0].credential = "".into();
+            // The config loader marks every deployment header value
+            // sensitive (`validate_deployment_header`); the built request
+            // carries that flag, which is what redaction reads.
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap();
+            value.set_sensitive(true);
             let mut headers = HeaderMap::new();
-            headers.insert(
-                http::header::AUTHORIZATION,
-                http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
-            );
+            headers.insert(http::header::AUTHORIZATION, value);
             cfg.deployments[0].headers = headers;
         }
         // The executor is rebuilt the way the fixture builds it, with the

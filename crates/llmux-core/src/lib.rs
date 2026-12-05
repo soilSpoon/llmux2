@@ -14,7 +14,7 @@ mod tests;
 
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -141,12 +141,43 @@ impl RouteTrace {
 
 type HttpClient = llmux_types::HttpClient;
 
-/// What a built attempt sends: the upstream request and the credential it
-/// carries. The credential travels with the request so the request log masks
-/// an error body with the secrets that were on the wire.
+/// What a built attempt sends: the upstream request, the credential it
+/// carries, and the sensitive header values on the wire. Both travel with
+/// the request so the request log masks an error body with the secrets that
+/// were actually sent: the credential's own material, and the sensitive
+/// headers a deployment authenticates with when it has no credential
+/// (`auth = "none"` with an `Authorization` header in `headers`).
 struct BuiltRequest {
     upstream: Request<Bytes>,
     auth: AuthMaterial,
+    sent_secrets: Vec<HeaderValue>,
+}
+
+/// The secrets an attempt put on the wire: its credential's material and
+/// the sensitive header values of the built request. Kept with the attempt
+/// so the request log redacts with what was sent, never a fresh read.
+struct SentSecrets {
+    auth: AuthMaterial,
+    headers: Vec<HeaderValue>,
+}
+
+impl Default for SentSecrets {
+    fn default() -> Self {
+        Self {
+            auth: AuthMaterial::None,
+            headers: Vec::new(),
+        }
+    }
+}
+
+impl SentSecrets {
+    /// The redaction list for text bound for the request log: each value
+    /// whole and, for `<scheme> <token>`, as the bare token.
+    fn secrets(&self) -> Vec<&str> {
+        let mut secrets = request_log::auth_secrets(&self.auth);
+        secrets.extend(request_log::header_secrets(&self.headers));
+        secrets
+    }
 }
 
 struct Binding {
@@ -378,6 +409,30 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
 }
 
+/// The identity of a route-local window set: the bindings that differ
+/// only in billing (or in fields the route does not budget on) share one
+/// set of windows. Mirrors `shared_limits`'s `same_local_route`.
+#[derive(Clone, PartialEq, Eq)]
+struct RouteKey {
+    provider: Arc<str>,
+    credential: Arc<str>,
+    base_url: http::Uri,
+    upstream_model: Arc<str>,
+    quota: llmux_types::QuotaSpec,
+}
+
+impl RouteKey {
+    fn of(dep: &Deployment) -> Self {
+        Self {
+            provider: dep.provider.0.clone(),
+            credential: dep.credential.clone(),
+            base_url: dep.base_url.clone(),
+            upstream_model: dep.upstream_model.clone(),
+            quota: dep.quota.clone(),
+        }
+    }
+}
+
 impl Executor {
     pub fn validate(
         cfg: &RuntimeConfig,
@@ -402,6 +457,7 @@ impl Executor {
         groups: SharedQuotaGroups<'_>,
         key_windows: &HashMap<Arc<str>, Vec<Arc<Window>>>,
         guards: &HashMap<Arc<str>, AccountGuard>,
+        free_routes: &[RouteKey],
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
         let same_route = |other: &&Deployment| {
@@ -436,8 +492,15 @@ impl Executor {
             Some((_, windows)) => windows.clone(),
             None => {
                 // A free leg's fixed token windows are ceilings; see
-                // `Window::for_leg`.
-                let windows = Window::for_leg(dep.quota.clone(), dep.billing == Billing::Free);
+                // `Window::for_leg`. The windows are shared by every binding
+                // of the route whatever its billing, so the ceiling applies
+                // when any binding on the route is free: a billed binding
+                // built first must not hand a free binding a soft window that
+                // admits an oversized request on an empty allowance. Splitting
+                // the windows by billing would instead double the route's
+                // allowance, so the route reads one way.
+                let free = dep.billing == Billing::Free || free_routes.contains(&RouteKey::of(dep));
+                let windows = Window::for_leg(dep.quota.clone(), free);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -694,6 +757,14 @@ impl Executor {
                     .get(id)
                     .is_some_and(|guard| guard.tripped())
         };
+        // A route whose bindings disagree on billing reads its route-local
+        // windows as the free binding's ceiling; see `shared_limits`.
+        let free_routes: Box<[RouteKey]> = cfg
+            .deployments
+            .iter()
+            .filter(|dep| dep.billing == Billing::Free)
+            .map(RouteKey::of)
+            .collect();
         let mut bindings = cfg
             .deployments
             .iter()
@@ -735,6 +806,7 @@ impl Executor {
                         },
                         &key_windows,
                         &guards,
+                        &free_routes,
                         dep,
                     ),
                     observed: Self::observed_slot(&mut observed_slots, dep),
@@ -1529,7 +1601,19 @@ impl Executor {
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
         let upstream = binding.adapter.build_request(req, dep, &auth).await?;
-        Ok(BuiltRequest { upstream, auth })
+        // Capture what went on the wire, not what the config says: an
+        // adapter may add or overwrite headers on its own.
+        let sent_secrets = upstream
+            .headers()
+            .values()
+            .filter(|value| value.is_sensitive())
+            .cloned()
+            .collect();
+        Ok(BuiltRequest {
+            upstream,
+            auth,
+            sent_secrets,
+        })
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1563,8 +1647,13 @@ impl Executor {
     ) -> Result<GatewayResponse, GatewayError> {
         let BuiltRequest {
             upstream,
-            auth: sent_auth,
+            auth,
+            sent_secrets,
         } = built;
+        let sent = SentSecrets {
+            auth,
+            headers: sent_secrets,
+        };
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -1628,7 +1717,7 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
-                                    &request_log::auth_secrets(&sent_auth),
+                                    &sent.secrets(),
                                 ),
                             });
                             upstream = Request::from_parts(parts, repaired);

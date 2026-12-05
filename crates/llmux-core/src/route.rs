@@ -16,11 +16,11 @@ use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
-use crate::BuiltRequest;
 use crate::GatewayError;
+use crate::{BuiltRequest, SentSecrets};
 use llmux_types::{
-    AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
-    GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
+    Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
+    GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -157,7 +157,7 @@ struct Attempt<'a> {
     /// so the request log masks an error body with the secrets that were
     /// actually on the wire, even if the credential expires or rotates
     /// before the answer is summarised.
-    sent_auth: AuthMaterial,
+    sent: SentSecrets,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
 }
@@ -214,6 +214,7 @@ impl Executor {
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || !plan.billing_eligible(dep.billing)
+                || self.hidden_from_free_only(plan, dep, index(idx))
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
@@ -428,16 +429,24 @@ impl Executor {
         // traffic: its free offer could end mid-request and bill the
         // account. The leg stays in the config and keeps serving billed
         // traffic.
-        if plan.req.free_only
-            && dep.billing == Billing::Free
-            && !self.free_allowance_known(DeploymentIdx(idx as u32), SystemTime::now())
-        {
+        if self.hidden_from_free_only(plan, dep, idx) {
             return Some(Prefiltered("free_allowance_unknown"));
         }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
             return Some(Prefiltered("terminal_quota_billed"));
         }
         None
+    }
+
+    /// A free-only request cannot use this free leg: its allowance is not
+    /// stated. The same predicate keeps the leg out of the request's
+    /// context limit (`context_limit`), so a leg free-only traffic cannot
+    /// reach never hides the recovery (`ContextLengthExceeded`, middle-out
+    /// truncation) that the legs it can reach would give.
+    fn hidden_from_free_only(&self, plan: &Plan<'_>, dep: &Deployment, idx: usize) -> bool {
+        plan.req.free_only
+            && dep.billing == Billing::Free
+            && !self.free_allowance_known(DeploymentIdx(idx as u32), SystemTime::now())
     }
 
     /// Drives one candidate through the machine until it is skipped, lands
@@ -465,7 +474,7 @@ impl Executor {
             permit: None,
             built: None,
             attempt_request: None,
-            sent_auth: AuthMaterial::None,
+            sent: SentSecrets::default(),
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
         };
@@ -644,10 +653,13 @@ impl Executor {
             Self::build_request(request, attempt.dep, attempt.binding),
         )
         .await;
-        // The credential the request was built with is the one on the wire;
-        // keep it for the log's redaction.
+        // The credential and sensitive headers the request was built with
+        // are the ones on the wire; keep them for the log's redaction.
         if let Ok(Ok(built)) = &built {
-            attempt.sent_auth = built.auth.clone();
+            attempt.sent = SentSecrets {
+                auth: built.auth.clone(),
+                headers: built.sent_secrets.clone(),
+            };
         }
         attempt.built = Some(built);
         Ok(Event::Built(match &attempt.built {
@@ -1019,10 +1031,9 @@ fn record_sent_attempt(
                 _ => None,
             }),
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
-                    error,
-                    &request_log::auth_secrets(attempt_secrets(attempt)),
-                ),
+                GatewayError::Client(error) => {
+                    request_log::UpstreamErrorSummary::from_error(error, &attempt_secrets(attempt))
+                }
                 _ => None,
             }),
         });
@@ -1033,8 +1044,8 @@ fn record_sent_attempt(
 /// redaction from the request log. It is the material the request was
 /// built with, never a fresh read: a credential that expired or rotated
 /// since the send must not let the sent token through unmasked.
-fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> &'a AuthMaterial {
-    &attempt.sent_auth
+fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> Vec<&'a str> {
+    attempt.sent.secrets()
 }
 
 impl Executor {

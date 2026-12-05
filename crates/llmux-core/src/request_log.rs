@@ -541,33 +541,50 @@ fn mask_markers(text: &str) -> String {
 /// token: an upstream that echoes the key without its scheme in an error
 /// body must not survive redaction. The scheme word itself is not a secret.
 pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
-    fn header_secrets<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
-        let Ok(value) = value.to_str() else {
-            return;
-        };
-        if value.is_empty() {
-            return;
-        }
-        secrets.push(value);
-        // `<scheme> <token>`: the token runs to the end of the value.
-        if let Some((scheme, token)) = value.split_once(' ') {
-            if !scheme.is_empty() && !token.is_empty() {
-                secrets.push(token);
-            }
-        }
-    }
     let mut secrets = Vec::new();
     match material {
         AuthMaterial::Bearer(token) => secrets.push(token.as_ref()),
-        AuthMaterial::Header { value, .. } => header_secrets(&mut secrets, value),
+        AuthMaterial::Header { value, .. } => header_secret(&mut secrets, value),
         AuthMaterial::Headers(entries) => {
             for (_, value) in entries {
-                header_secrets(&mut secrets, value);
+                header_secret(&mut secrets, value);
             }
         }
         AuthMaterial::None => {}
     }
     secrets
+}
+
+/// The secrets of sensitive header values that were sent on the wire, for
+/// redaction from log-bound text: the values a deployment carries in its
+/// `headers` (an `Authorization` or key header on an `auth = "none"` leg),
+/// as distinct from a named credential's `AuthMaterial`.
+pub fn header_secrets(values: &[http::HeaderValue]) -> Vec<&str> {
+    let mut secrets = Vec::new();
+    for value in values {
+        header_secret(&mut secrets, value);
+    }
+    secrets
+}
+
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
+fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+    let Ok(value) = value.to_str() else {
+        return;
+    };
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value);
+    // `<scheme> <token>`: the token runs to the end of the value.
+    if let Some((scheme, token)) = value.split_once(' ') {
+        if !scheme.is_empty() && !token.is_empty() {
+            secrets.push(token);
+        }
+    }
 }
 
 #[derive(Default, Serialize)]

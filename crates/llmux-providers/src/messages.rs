@@ -144,9 +144,13 @@ enum InputKind {
 
 #[derive(Default)]
 struct MessageUsage {
-    input_tokens: u64,
+    /// Each counter is present only when the upstream stated it. A missing
+    /// count is not a zero: spend settlement reads a reported zero as a real
+    /// measurement and refunds that side's reservation, so an absent output
+    /// count must stay absent and keep the reservation in place.
+    input_tokens: Option<u64>,
     input_kind: Option<InputKind>,
-    output_tokens: u64,
+    output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<Value>,
@@ -183,11 +187,13 @@ impl MessageUsage {
         }
 
         if let Some(total) = value["prompt_tokens"].as_u64() {
-            self.input_tokens = total;
+            self.input_tokens = Some(total);
             self.input_kind = Some(InputKind::Total);
         } else {
             let input = value["input_tokens"].as_u64();
-            self.input_tokens = input.unwrap_or(self.input_tokens);
+            if input.is_some() {
+                self.input_tokens = input;
+            }
             if input.is_some() || self.input_kind.is_none() {
                 if native_read.is_some() || native_write.is_some() || breakdown.is_some() {
                     self.input_kind = Some(InputKind::Uncached);
@@ -199,21 +205,26 @@ impl MessageUsage {
         self.output_tokens = value["completion_tokens"]
             .as_u64()
             .or_else(|| value["output_tokens"].as_u64())
-            .unwrap_or(self.output_tokens);
+            .or(self.output_tokens);
     }
 
     fn to_delta_json(&self) -> Value {
         if !self.reported {
             return Value::Null;
         }
-        let input_tokens = match self.input_kind {
-            Some(InputKind::Total) => self
-                .input_tokens
-                .saturating_sub(self.cache_read_input_tokens.unwrap_or_default())
-                .saturating_sub(self.cache_creation_input_tokens.unwrap_or_default()),
-            _ => self.input_tokens,
-        };
-        let mut usage = json!({"input_tokens":input_tokens,"output_tokens":self.output_tokens});
+        let mut usage = json!({});
+        if let Some(input) = self.input_tokens {
+            let input_tokens = match self.input_kind {
+                Some(InputKind::Total) => input
+                    .saturating_sub(self.cache_read_input_tokens.unwrap_or_default())
+                    .saturating_sub(self.cache_creation_input_tokens.unwrap_or_default()),
+                _ => input,
+            };
+            usage["input_tokens"] = json!(input_tokens);
+        }
+        if let Some(output) = self.output_tokens {
+            usage["output_tokens"] = json!(output);
+        }
         if let Some(read) = self.cache_read_input_tokens {
             usage["cache_read_input_tokens"] = json!(read);
         }
