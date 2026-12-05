@@ -968,6 +968,7 @@ mod tests {
             parked_until: None,
             free_until: Some(now() - Duration::from_secs(60)),
             free_until_source: Some("expiration_date".into()),
+            upstream_model: None,
             observed_at: now(),
         };
         let effective = llmux_types::leg_free_until(&bare, Some(&row));
