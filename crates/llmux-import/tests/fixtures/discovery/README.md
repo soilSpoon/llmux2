@@ -15,12 +15,15 @@ Tests load them through `adapter_from_fixture`; keep ids stable.
 | `runcrate.json` | `GET https://api.runcrate.ai/v1/models` (public, no key), rows trimmed | yes, 2026-12-04; one invented row `zai-org/paused-example` with `free_allowance.paused=true` (not seen live) |
 | `numes.json` | **shape unverified**: `api.numes.ai/api/v1/models` answers 401 without a key; OpenRouter-compatible shape assumed | no |
 | `kenari.json` | **shape unverified**: signal `pricing.free` per work order section C; envelope assumed OpenAI-style | no |
-| `100milionseek.json` | **shape unverified**: signal `quota_multiplier` per work order section C; host could not be resolved | no |
+| `100milionseek.json` | **shape unverified**: account daily free quota (100,000,000 tokens per account per day, 00:00 UTC, 5 concurrent) per Chief of Staff correction 00507f7c; every row is free, `quota_multiplier` is the deduction rate; host could not be resolved | no |
 
 No fixture was taken with a real key, and no model was called. Model names in
 the fixtures are public catalog entries, not credentials.
 `quota_multiplier` on 100milionseek is the multiplier applied to the free
-daily quota; it is never a paid signal.
+daily quota; it is never a paid signal. The id suffix `-free` and the
+multiplier are separate signals: neither decides free or billed, the
+account's daily quota does. The free cap, reset and park point are the
+ledger row `100milionseek` in `llmux_types::FREE_CAPS`.
 
 ## Apinex decision models
 
