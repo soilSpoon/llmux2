@@ -398,7 +398,9 @@ value of the credential the request was sent with. A header credential sent
 as `<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
 both the whole header value and the bare token treated as secrets, so an
 upstream that echoes the key without its scheme in a 400 or 500 body does
-not place it in the log in plain text. A body carrying no secret SHALL be
+not place it in the log in plain text, also when the body carries the key
+with JSON string escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case).
+A body carrying no secret SHALL be
 summarised unchanged.
 
 The redaction SHALL use the credential material the gateway built the sent
