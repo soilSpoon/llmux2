@@ -1011,9 +1011,9 @@ mod tests {
     /// Fails when a summary field carries any spelling of the secret. The
     /// message names the field and the spelling's label only, never the
     /// secret.
-    fn assert_no_secret_form(
+    fn assert_no_secret_form<S: AsRef<str>>(
         summary: &UpstreamErrorSummary,
-        shapes: &[(&'static str, &str)],
+        shapes: &[(&'static str, S)],
         case: &str,
     ) {
         let leaks: Vec<(&'static str, &'static str)> = summary_fields(summary)
@@ -1021,7 +1021,7 @@ mod tests {
             .flat_map(|(field, value)| {
                 shapes
                     .iter()
-                    .filter(|(_, shape)| value.contains(shape))
+                    .filter(|(_, shape)| value.contains(shape.as_ref()))
                     .map(move |(label, _)| (field, *label))
             })
             .collect();
