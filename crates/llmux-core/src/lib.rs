@@ -493,7 +493,7 @@ impl ParkLane {
         mut receiver: tokio::sync::mpsc::Receiver<QueuedPark>,
     ) {
         let writer = BalanceSpentWriter {
-            path,
+            path: path.clone(),
             lanes: park_lanes(),
         };
         loop {
@@ -523,9 +523,8 @@ impl ParkLane {
 /// How long [`park_writes_idle`] waits for the writer before it panics.
 /// The writer's own bound is one `PARK_LOCK_WAIT` (2 s) per write and a
 /// row gets one retry, so two per row, plus the file work; a wait longer
-/// than this means the writer is stuck.
-pub const PARK_WRITES_IDLE_WAIT: Duration =
-    2 * llmux_types::leg_state::PARK_LOCK_WAIT + Duration::from_secs(3);
+/// than this means the writer is stuck. (`PARK_LOCK_WAIT * 2 + 3 s`.)
+pub const PARK_WRITES_IDLE_WAIT: Duration = Duration::from_secs(7);
 
 /// Resolves when no park row for the leg state file at `path` is waiting
 /// or being written: the queue for that file is empty and the drain task
