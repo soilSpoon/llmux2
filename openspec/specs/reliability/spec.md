@@ -31,6 +31,19 @@ THEN the gateway SHALL try the next eligible deployment within the existing
 attempt and time budgets, before committing a response. An ordinary upstream
 400 or generic 404 SHALL remain terminal.
 
+#### Scenario: A provider-side 4xx refuses the leg, not the request
+
+WHEN an OpenAI-compatible deployment answers HTTP 422, or HTTP 404 without the
+explicit error code `model_not_found`, or (on a host with a documented
+error-code table) HTTP 400 with no code that table lists
+THEN the gateway SHALL record the refusal as `provider_rejected`, try the
+next eligible deployment within the existing budgets, and park nothing. WHEN
+every eligible deployment refuses, the gateway SHALL return the last
+refusal's status and body. A documented request-level 400 code
+(`invalid_request_error`, `InvalidParameter`, ...) and every 400 from a host
+without a table SHALL remain terminal, because the buyer's request itself is
+what those describe.
+
 ### Requirement: Same-deployment repair of a deprecated parameter
 
 The gateway SHALL let a provider adapter repair a rejected request body and

@@ -1584,12 +1584,14 @@ async fn never_retries_after_stream_event() {
     assert_eq!(fixture.counts(), [1, 0]);
 }
 
+/// A 404 is the deployment refusing this request's model, whatever code it
+/// carries: the next candidate is tried (G). Only a 400 ends the request.
 #[tokio::test]
-async fn only_explicit_upstream_model_not_found_fails_over() {
+async fn only_a_400_ends_the_request_and_a_404_fails_over() {
     for stream in [false, true] {
         for (reply, status) in [
             (Reply::BadRequest, StatusCode::BAD_REQUEST),
-            (Reply::NotFound("not_found"), StatusCode::NOT_FOUND),
+            (Reply::NotFound("not_found"), StatusCode::OK),
             (Reply::NotFound("model_not_found"), StatusCode::OK),
         ] {
             let fixture = Fixture::start(
