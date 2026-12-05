@@ -4,7 +4,7 @@ mod model_identity;
 
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
-    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    snapshot_retarget, upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
     UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
 };
 
@@ -1810,9 +1810,12 @@ impl RawConfig {
                     conflict.reason()
                 )));
             }
-            let approved_shape_exception =
-                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply);
-            if approved_shape_exception
+            // An exception or variant pair opens only the supply legs the
+            // operator names; it never falls back to every supply deployment.
+            let named_legs_required =
+                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                    || variant_substitution_pair(&upgrade.request, &upgrade.supply);
+            if named_legs_required
                 && upgrade
                     .supply_deployments
                     .as_ref()
@@ -1887,7 +1890,9 @@ impl RawConfig {
                     selected
                 }
             };
-            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply) {
+            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                || variant_substitution_pair(&upgrade.request, &upgrade.supply)
+            {
                 exact_first_upgrade_requests.insert(request_idx);
             }
             model_upgrade_deployments

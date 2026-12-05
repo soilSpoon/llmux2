@@ -895,3 +895,33 @@ async fn approved_deepseek_free_only_skips_billed_exact_and_uses_free_upgrade() 
         ]
     );
 }
+
+// 2026-12-04 user decision ("속도+추론 변형 모두 허용"): a variant pair routes
+// to the same-variant supply first and to the substitute only afterwards,
+// with the free/billed order kept inside each class.
+#[tokio::test]
+async fn variant_substitution_tries_the_same_variant_supply_before_the_substitute() {
+    for (request, supply) in [
+        ("acme-4.1-fast", "acme-4.1"),
+        ("acme-4.1-ultrafast", "acme-4.1"),
+        ("acme-4.1-low", "acme-4.1-high"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017-ultrafast",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deepseek_order_config(dir.path(), "{UPSTREAM}", request, supply, false);
+        let (gateway, seen, _upstream) = deepseek_order_gateway(&config).await;
+        assert_eq!(post_chat(&gateway, request).await, StatusCode::OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/exact-free/chat/completions".to_owned(),
+                "/exact-billed/chat/completions".to_owned(),
+                "/upgrade/chat/completions".to_owned(),
+            ],
+            "{request} <- {supply} must try the same-variant supply first"
+        );
+    }
+}
