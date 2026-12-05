@@ -434,8 +434,11 @@ mod tests {
             },
         )
         .unwrap();
-        let tracker =
-            FileClientVersionTracker::new("x-deepai-code-theos", path.clone(), FeedSpec::default());
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            FeedSpec::default().into(),
+        );
         assert_eq!(tracker.current().as_deref(), Some("8"));
         assert_eq!(tracker.refresh().await, Err(TrackerError::Unconfigured));
         assert_eq!(tracker.current().as_deref(), Some("8"));
@@ -454,10 +457,11 @@ mod tests {
         let tracker = FileClientVersionTracker::new(
             "x-deepai-code-theos",
             path.clone(),
-            FeedSpec {
+            (FeedSpec {
                 url: Some(format!("{}/feed", server.url())),
                 field_path: Some("lane".into()),
-            },
+            })
+            .into(),
         );
         assert_eq!(tracker.current(), None);
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
@@ -477,10 +481,11 @@ mod tests {
         let tracker = FileClientVersionTracker::new(
             "x-deepai-code-theos",
             path.clone(),
-            FeedSpec {
+            (FeedSpec {
                 url: Some("http://127.0.0.1:9/feed".into()),
                 field_path: Some("lane".into()),
-            },
+            })
+            .into(),
         );
         assert_eq!(tracker.refresh().await, Err(TrackerError::Unavailable));
         assert!(!path.exists());
@@ -491,8 +496,11 @@ mod tests {
     async fn reload_picks_up_a_value_another_process_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deepai_code.json");
-        let tracker =
-            FileClientVersionTracker::new("x-deepai-code-theos", path.clone(), FeedSpec::default());
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            FeedSpec::default().into(),
+        );
         assert_eq!(tracker.current(), None);
         FileClientVersionTracker::persist(
             &path,
@@ -515,6 +523,7 @@ mod tests {
         use crate::openai_compat::OpenAiCompat;
         use futures_util::FutureExt;
         use llmux_types::AuthMaterial;
+        use llmux_types::ProviderAdapter as _;
         use llmux_types::{
             Billing, Deployment, DeploymentIdx, InboundFormat, QuotaSpec, RequestId,
         };
@@ -526,12 +535,12 @@ mod tests {
             VersionSource::Unconfigured,
         ));
         let adapter =
-            OpenAiCompat::with_version_tracker(crate::provider::DEEPAI_CODE, tracker.clone());
+            OpenAiCompat::with_version_tracker(llmux_types::provider::DEEPAI_CODE, tracker.clone());
         let mut deployment = Deployment {
             headers: http::HeaderMap::new(),
             idx: DeploymentIdx(0),
             id: "d".into(),
-            provider: adapter.kind().clone(),
+            provider: llmux_types::ProviderKind(llmux_types::provider::DEEPAI_CODE.into()),
             credential: "key".into(),
             base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
             upstream_model: "m".into(),
@@ -569,7 +578,7 @@ mod tests {
             free_only: false,
             owned_subscription: false,
         };
-        let build = |dep: &Deployment| {
+        let build = |adapter: &OpenAiCompat, dep: &Deployment| {
             adapter
                 .build_request(&req, dep, &AuthMaterial::None)
                 .now_or_never()
@@ -577,7 +586,10 @@ mod tests {
                 .unwrap()
         };
         // No state yet: the deployment header.
-        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "7");
+        assert_eq!(
+            build(&adapter, &deployment).headers()["x-deepai-code-theos"],
+            "7"
+        );
         // Another process (the daily refresh, or an operator) records a lane.
         FileClientVersionTracker::persist(
             &path,
@@ -588,7 +600,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "8");
+        assert_eq!(
+            build(&adapter, &deployment).headers()["x-deepai-code-theos"],
+            "8"
+        );
         FileClientVersionTracker::persist(
             &path,
             &TrackedVersion {
@@ -598,7 +613,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "9");
+        assert_eq!(
+            build(&adapter, &deployment).headers()["x-deepai-code-theos"],
+            "9"
+        );
         // The tracker's reported value is the one on the wire.
         assert_eq!(tracker.current().as_deref(), Some("9"));
     }
