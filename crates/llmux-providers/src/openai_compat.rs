@@ -2342,6 +2342,7 @@ mod tests {
     /// are the check-in procedure's to supply.
     #[test]
     fn check_in_headers_from_the_tracker_are_sent_with_the_request() {
+        use futures_util::FutureExt;
         use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
         let tracker = Arc::new(CheckinTracker {
             headers: vec![
@@ -2384,6 +2385,10 @@ mod tests {
             context_overflow: None,
             request_id: RequestId("r".into()),
             end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
         };
         let auth = AuthMaterial::None;
         let request = adapter

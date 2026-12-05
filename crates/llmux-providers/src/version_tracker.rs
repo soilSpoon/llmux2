@@ -880,7 +880,7 @@ mod tests {
         let bundle = |helper: &[u8]| {
             let mut bytes = Vec::new();
             bytes.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
-            bytes.extend_from_slice(HELPER_NAME);
+            bytes.extend_from_slice(crate::version_lane::HELPER_NAME);
             bytes.push(0);
             bytes.extend_from_slice(helper);
             bytes
