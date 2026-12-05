@@ -6344,9 +6344,11 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 free_until: None,
                 account_requirement: None,
                 account_eligible: None,
+                daily_checkin_required: false,
             },
             used,
             window_start: None,
+            checked_in_window: None,
         }],
     }
 }

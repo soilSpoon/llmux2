@@ -122,6 +122,12 @@ pub struct FreeQuotaLedger {
     /// the offer closed for this account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_eligible: Option<bool>,
+    /// Whether the account must check in every day for that day's
+    /// allowance to be active (an account without a subscription). The
+    /// check-in itself is never automated: the API route and the top-up
+    /// decision come first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub daily_checkin_required: bool,
 }
 
 /// Routing state of one leg.
@@ -158,6 +164,9 @@ pub enum ParkReason {
     Balance402,
     /// A 402 whose body says the model needs a subscription.
     SubscriptionOnly,
+    /// The account has not checked in for the current day; the day's free
+    /// allowance is closed until it does.
+    CheckinRequired,
     /// A USD allowance guard (not the free ledger) closed the leg.
     Allowance,
     /// An operator parked it by hand.
@@ -183,6 +192,8 @@ pub enum RecoverySignal {
     CredentialRecheck,
     /// A later `free_until` appeared.
     LaterFreeUntil,
+    /// The account checked in for the current day.
+    CheckinConfirmed,
     /// Nothing revives it automatically; an operator or a config change
     /// must.
     Operator,
@@ -199,6 +210,7 @@ impl ParkReason {
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
             Self::SubscriptionOnly => RecoverySignal::Operator,
+            Self::CheckinRequired => RecoverySignal::CheckinConfirmed,
             Self::Allowance => RecoverySignal::Operator,
             Self::Manual => RecoverySignal::Operator,
             // Candidates are not parked; nothing "revives" them, adoption
@@ -298,6 +310,11 @@ pub struct LedgerRow {
     /// means the usage is from a window that is over.
     #[serde(default)]
     pub window_start: Option<u64>,
+    /// The window (epoch seconds of its start) the account's last confirmed
+    /// check-in belongs to; `None` when it has not checked in for the open
+    /// window. Only read for a ledger that requires a daily check-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_in_window: Option<u64>,
 }
 
 impl LegStateFile {
@@ -952,6 +969,10 @@ mod tests {
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
+            (
+                ParkReason::CheckinRequired,
+                RecoverySignal::CheckinConfirmed,
+            ),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
@@ -994,9 +1015,11 @@ mod tests {
                     free_until: Some(free_until),
                     account_requirement: None,
                     account_eligible: None,
+                    daily_checkin_required: false,
                 },
                 used: 12_000,
                 window_start: None,
+                checked_in_window: None,
             }],
         };
         let text = file.to_toml();
@@ -1121,9 +1144,11 @@ observed_at = 2026-12-04T00:00:00Z
                 free_until: Some(observed),
                 account_requirement: None,
                 account_eligible: None,
+                daily_checkin_required: false,
             },
             used: 0,
             window_start: Some(1),
+            checked_in_window: None,
         };
         let file = LegStateFile {
             leg: vec![leg],
@@ -1500,9 +1525,11 @@ observed_at = 2026-12-04T00:00:00Z
                     free_until: None,
                     account_requirement: None,
                     account_eligible: None,
+                    daily_checkin_required: false,
                 },
                 used: 0,
                 window_start: None,
+                checked_in_window: None,
             }],
         };
         assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap().0, file);
@@ -1695,9 +1722,11 @@ observed_at = 2026-12-04T00:00:00Z
                 free_until: None,
                 account_requirement: None,
                 account_eligible: None,
+                daily_checkin_required: false,
             },
             used: 950,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views.len(), 1);
@@ -1717,6 +1746,7 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: rows[0].ledger.clone(),
             used: 500,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert!(!views[0].past_threshold);
@@ -1729,6 +1759,7 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: rows[0].ledger.clone(),
             used: 0,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views[0].legs, ["leg-fam"]);

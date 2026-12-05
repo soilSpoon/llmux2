@@ -1166,6 +1166,7 @@ impl Executor {
                     row.used,
                     cfg.server.ledger_recheck,
                     row.window_start,
+                    row.checked_in_window,
                     SystemTime::now(),
                 ))
             })
@@ -1590,10 +1591,28 @@ impl Executor {
     /// park is timed to that same reset and lapses with it, which is the
     /// leg's recovery. Returns how many ledgers started a new window.
     pub fn ledger_tick(&self, now: SystemTime) -> usize {
-        self.ledgers
+        let moved = self
+            .ledgers
             .iter()
             .filter(|ledger| ledger.tick(now))
-            .count()
+            .count();
+        // A ledger whose account owes today's check-in parks its legs until
+        // the check-in is confirmed; the park ends with the day either way.
+        for ledger in self.ledgers.iter() {
+            if ledger.needs_checkin() {
+                let until = ledger.reset().next_reset(now);
+                ledger.park_all(ParkReason::CheckinRequired, until, ledger.window_start());
+            }
+        }
+        moved
+    }
+
+    /// Confirm the account's check-in for the ledger's current day and
+    /// release the legs parked for it. `None` for an unknown scope.
+    pub fn confirm_checkin(&self, scope: &str) -> Option<bool> {
+        let ledger = self.ledgers.iter().find(|ledger| ledger.scope() == scope)?;
+        ledger.confirm_checkin();
+        Some(ledger.needs_checkin())
     }
 
     /// Whether the credential is disabled in routing; `None` for unknown ids.

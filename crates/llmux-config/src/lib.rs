@@ -261,6 +261,67 @@ pub struct ConfigInventory {
     /// one of them states an allowance.
     pub budgeted_credit_pools: HashSet<Arc<str>>,
     pub models: Vec<ModelInventory>,
+    /// The `models`/`blocked` glob lists of every free-only key policy.
+    /// The catalog offers a free-only key exactly the allowed names that
+    /// are not blocked and have a free leg; tools that read only the
+    /// inventory (the doctor) need the lists to recompute that offer.
+    pub free_only_policies: Vec<FreeOnlyListPolicy>,
+}
+
+/// The part of a free-only key's policy that decides which model names
+/// its catalog offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FreeOnlyListPolicy {
+    pub models: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+impl KeyPolicy {
+    /// Whether the policy's lists admit `model`: an empty `models` list
+    /// allows every name; a `blocked` match always wins. Glob syntax is
+    /// the server's (`*` spans any run, `?` one character).
+    pub fn allows(&self, model: &str) -> bool {
+        (self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model)))
+            && !self.blocked.iter().any(|p| glob_match(p, model))
+    }
+}
+
+impl FreeOnlyListPolicy {
+    pub fn allows(&self, model: &str) -> bool {
+        (self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model)))
+            && !self.blocked.iter().any(|p| glob_match(p, model))
+    }
+}
+
+/// Glob: `*` spans any run (including `/`), `?` one character, other
+/// characters literal. Case-sensitive: model ids keep their case end to end.
+/// The `*` arm must run before literal equality so a `*` in the text does
+/// not consume the pattern's star without recording a backtrack point.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let (mut star, mut star_t) = (usize::MAX, 0);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = p;
+            star_t = t;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 pub struct CredentialInventory {
@@ -1074,6 +1135,15 @@ impl RawConfig {
             shared_quotas,
             budgeted_credit_pools,
             models: inventory_models,
+            free_only_policies: server
+                .key_policies
+                .iter()
+                .filter(|policy| policy.free_only.unwrap_or(false))
+                .map(|policy| FreeOnlyListPolicy {
+                    models: policy.models.clone().unwrap_or_default(),
+                    blocked: policy.blocked.clone().unwrap_or_default(),
+                })
+                .collect(),
         })
     }
 }

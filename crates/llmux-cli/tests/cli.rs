@@ -1778,3 +1778,128 @@ fn doctor_evaluates_expiry_and_newest_error_at_the_requested_now() {
     assert_eq!(exp["free_only_eligible"], true, "{exp}");
     assert_eq!(exp["status"], "ZERO_200_IDLE", "{exp}");
 }
+
+/// J-extra: a name a free-only key is offered that has no structural free
+/// leg is a mismatch between the catalog and the supply. The doctor shows
+/// it as its own status and fails; a name no free-only key is offered does
+/// not raise the status.
+#[test]
+fn doctor_flags_advertised_names_with_no_free_leg_and_only_those() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    // The free-only key's catalog is computed from free legs, so a name
+    // with only a billed leg is never offered and never flagged.
+    let free_only_key = r#"
+[[server.key_policies]]
+key = "env:LLMUX_DOCTOR_TEST_KEY"
+free_only = true
+"#;
+    let free_leg = |model: &str, leg: &str, upstream: &str| {
+        format!(
+            r#"[[models]]
+name = "{model}"
+[[models.deployments]]
+id = "{leg}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{upstream}"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+"#
+        )
+    };
+    let billed_leg = |model: &str, leg: &str| {
+        format!(
+            r#"[[models]]
+name = "{model}"
+[[models.deployments]]
+id = "{leg}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{leg}-upstream"
+billing = "billed"
+"#
+        )
+    };
+    let run = |config_text: &str| {
+        std::fs::write(&config, config_text).unwrap();
+        let out = run(&["doctor", "--config", config.to_str().unwrap()]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.status.code(),
+            serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout))
+                .unwrap_or_else(|err| panic!("doctor prints a report ({err}): {text}")),
+        )
+    };
+
+    // A free-only key with no `models` allowlist is offered every name
+    // that has a free leg. A billed-only name is not offered, so nothing
+    // is flagged, and the only row is the free leg (zero 200s, idle).
+    let (code, report) = run(&format!(
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+{free_only_key}
+{}{}"#,
+        free_leg("has-free", "has-free-leg", "has-free-upstream"),
+        billed_leg("billed-only", "billed-only-leg")
+    ));
+    assert_eq!(code, Some(2), "the idle free row still fails: {report}");
+    assert!(
+        !report.to_string().contains("ADVERTISED_NO_FREE_LEG"),
+        "{report}"
+    );
+
+    // A free-only key with a `models` allowlist that names a model with
+    // no free leg advertises it without supply. The doctor names it.
+    let (code, report) = run(&format!(
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_DOCTOR_TEST_KEY"
+models = ["billed-only", "has-free"]
+free_only = true
+
+{}
+{}"#,
+        free_leg("has-free", "allowlist_placeholder", "has-free-upstream")
+            .replace("allowlist_placeholder", "has-free-leg"),
+        billed_leg("billed-only", "billed-only-leg")
+    ));
+    assert_eq!(code, Some(2), "{report}");
+    let rows = report["rows"].as_array().unwrap();
+    let flagged: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["status"] == "ADVERTISED_NO_FREE_LEG")
+        .collect();
+    assert_eq!(flagged.len(), 1, "{rows:?}");
+    assert_eq!(flagged[0]["model"], "billed-only", "{flagged:?}");
+
+    // Dropping the name from the allowlist withdraws the advertisement:
+    // the status goes away.
+    let (code, report) = run(&format!(
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_DOCTOR_TEST_KEY"
+models = ["has-free"]
+free_only = true
+
+{}
+{}"#,
+        free_leg("has-free", "has-free-leg", "has-free-upstream"),
+        billed_leg("billed-only", "billed-only-leg")
+    ));
+    assert_eq!(code, Some(2), "{report}");
+    assert!(
+        !report.to_string().contains("ADVERTISED_NO_FREE_LEG"),
+        "{report}"
+    );
+}

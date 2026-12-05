@@ -93,6 +93,11 @@ pub enum Status {
     Zero200Err,
     #[serde(rename = "ZERO_200_IDLE")]
     Zero200Idle,
+    /// A name a free-only key's catalog offers that has no free leg a
+    /// free-only request could use: the advertisement promises supply the
+    /// configuration does not have.
+    #[serde(rename = "ADVERTISED_NO_FREE_LEG")]
+    AdvertisedNoFreeLeg,
 }
 
 #[derive(Debug, Serialize)]
@@ -294,10 +299,58 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
             },
         )
         .collect();
+    // A name is advertised to a free-only key when a free-only policy's
+    // lists admit it and it has a free leg the key could use. A name whose
+    // legs are all billed is advertised only by an explicit `models` entry
+    // naming it: that entry promises free supply the configuration does not
+    // have, so the doctor gives the name a row of its own.
+    let mut advertised: Vec<Row> = Vec::new();
+    for model in &inventory.models {
+        let structurally_free = model.deployments.iter().any(|dep| {
+            !dep.fallback
+                && dep.billing == Billing::Free
+                && inventory
+                    .credentials
+                    .get(dep.credential.as_deref().unwrap_or_default())
+                    .is_none_or(|credential| !credential.disabled)
+        });
+        if structurally_free {
+            continue;
+        }
+        let offered = inventory.free_only_policies.iter().any(|policy| {
+            policy.allows(&model.name)
+                && !policy.models.is_empty()
+                && policy
+                    .models
+                    .iter()
+                    .any(|pattern| pattern.as_str() == model.name.as_ref())
+        });
+        if offered {
+            advertised.push(Row {
+                provider: "-".to_owned(),
+                credential_scope: "-".to_owned(),
+                billing_mode: "-",
+                model: model.name.to_string(),
+                deployments: model
+                    .deployments
+                    .iter()
+                    .map(|dep| dep.id.to_string())
+                    .collect(),
+                count_200_24h: 0,
+                error_count_24h: 0,
+                free_only_eligible: false,
+                last_error_class: None,
+                status: Status::AdvertisedNoFreeLeg,
+            });
+        }
+    }
     let unhealthy = rows
         .iter()
+        .chain(advertised.iter())
         .filter(|row| row.status != Status::Serving200)
         .count();
+    let mut rows = rows;
+    rows.extend(advertised);
     Report {
         source: "llmux2",
         unhealthy,
