@@ -97,7 +97,7 @@ pub struct FileClientVersionTracker {
     source: VersionSource,
     client: llmux_types::HttpClient,
     /// The value to send now; mirrors the state file after every load.
-    pub(crate) current: RwLock<Option<Arc<str>>>,$
+    pub(crate) current: RwLock<Option<Arc<str>>>,
     /// Serialises refreshes so two 426s never read the source at once.
     refreshing: tokio::sync::Mutex<()>,
 }
