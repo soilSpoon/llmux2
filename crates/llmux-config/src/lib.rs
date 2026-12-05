@@ -365,7 +365,10 @@ impl ConfigInventory {
                         policy.allows(&model.name)
                             && !policy.models.is_empty()
                             && !(has_billed_leg
-                                && policy.billed_allow.iter().any(|id| id == &model.name))
+                                && policy
+                                    .billed_allow
+                                    .iter()
+                                    .any(|id| id.as_str() == &*model.name))
                     })
             })
             .map(|model| AdvertisedWithoutFreeLeg {
