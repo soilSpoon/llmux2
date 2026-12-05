@@ -242,7 +242,7 @@ async fn app_with(
 mod leg_state_poll {
     use super::AppState;
     use llmux_types::LegStateFile;
-    use std::{path::Path, sync::Arc, time::Duration};
+    use std::{path::Path, sync::Arc};
 
     /// Read the file and apply it to the running routes. The file is a few
     /// hundred bytes, so it is parsed on every poll rather than fingerprinted
