@@ -93,7 +93,7 @@ pub struct TrackedVersion {
 
 pub struct FileClientVersionTracker {
     header: &'static str,
-    state_path: PathBuf,
+    pub(crate) state_path: PathBuf,
     source: VersionSource,
     client: llmux_types::HttpClient,
     /// The value to send now; mirrors the state file after every load.
@@ -145,7 +145,10 @@ impl FileClientVersionTracker {
         Some(node)
     }
 
-    fn parse_feed(document: &serde_json::Value, spec: &FeedSpec) -> Result<String, TrackerError> {
+    pub(crate) fn parse_feed(
+        document: &serde_json::Value,
+        spec: &FeedSpec,
+    ) -> Result<String, TrackerError> {
         let path = spec
             .field_path
             .as_deref()
@@ -201,7 +204,7 @@ impl FileClientVersionTracker {
     /// Re-reads the state file from disk so a value another process wrote
     /// (the scheduled refresh) is picked up without a restart.
     pub fn reload(&self) -> Option<Arc<str>> {
-        let value =
+        let value: Option<Arc<str>> =
             Self::read_state(&self.state_path).map(|tracked| Arc::from(tracked.value.as_str()));
         if let Some(value) = &value {
             *self.current.write().unwrap() = Some(value.clone());
@@ -280,7 +283,16 @@ impl FileClientVersionTracker {
             .request(request)
             .await
             .map_err(|_| TrackerError::Unavailable)?;
-        Ok(response)
+        // Collect here so both callers see one body type; a HEAD has none.
+        let (parts, body) = response.into_parts();
+        let bytes = http_body_util::BodyExt::collect(body)
+            .await
+            .map_err(|_| TrackerError::Unavailable)?
+            .to_bytes();
+        Ok(http::Response::from_parts(
+            parts,
+            http_body_util::Full::new(bytes),
+        ))
     }
 
     /// Reads a response body up to `max_bytes`; past the cap it is a faulty

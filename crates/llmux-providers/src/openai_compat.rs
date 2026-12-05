@@ -631,7 +631,7 @@ impl ProviderAdapter for OpenAiCompat {
         self: Arc<Self>,
         tracker: Arc<dyn llmux_types::ClientVersionTracker>,
     ) -> Arc<dyn ProviderAdapter> {
-        Arc::new(Self::with_version_tracker(self.kind.clone(), tracker))
+        Arc::new(Self::with_version_tracker(self.kind.0.clone(), tracker))
     }
 
     fn supports(&self, inbound: InboundFormat) -> Support {
@@ -1298,7 +1298,7 @@ fn classify_error_details(
         // it: the gateway does not imitate the app's check-in or its proof
         // headers, so the leg parks until someone decides, with no retry and
         // the key untouched.
-        status
+        _status
             if matches!(code, "machine_required" | "check_in_refused")
                 || matches!(kind, "machine_required" | "check_in_refused") =>
         {
