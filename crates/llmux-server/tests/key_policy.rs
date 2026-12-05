@@ -1789,13 +1789,11 @@ billing = "free"
 "#,
         url = remote.url()
     );
-    let gateway = TestServer::start(
-        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
-            .await
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let parsed = RuntimeConfig::parse(&config)
+        .unwrap_or_else(|err| panic!("config must load: {err}\n{config}"));
+    let gateway = TestServer::start(llmux_server::app(parsed).await.unwrap())
+        .await
+        .unwrap();
     let gateway = gateway.url();
 
     assert_eq!(listed(&gateway, "ci-key").await, ["plain-free"]);
