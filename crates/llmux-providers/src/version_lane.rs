@@ -193,7 +193,17 @@ impl FileClientVersionTracker {
         use sha2::{Digest, Sha256};
         let at = find_last(bundle, HELPER_NAME)?;
         let rest = &bundle[at + HELPER_NAME.len()..];
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        // A separator (NUL, quote or newline) may follow the name; the
+        // helper's bytes start after it and run to the next NUL or quote.
+        let rest = rest
+            .strip_prefix(&[0][..])
+            .or_else(|| rest.strip_prefix(&[b'"'][..]))
+            .or_else(|| rest.strip_prefix(&[b'\n'][..]))
+            .unwrap_or(rest);
+        let end = rest
+            .iter()
+            .position(|&b| b == 0 || b == b'"' || b == b'\n')
+            .unwrap_or(rest.len());
         (end > 0).then(|| hex(&Sha256::digest(&rest[..end])))
     }
 
