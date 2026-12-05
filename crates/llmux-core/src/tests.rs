@@ -1335,17 +1335,10 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
         ("403 not provisioned", UpstreamError::NotProvisioned),
     ];
     for (name, error) in cases {
-        let (executor, adapter, _, _server) = fixture(
-            vec![
-                error,
-                UpstreamError::Server {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    body: Bytes::new(),
-                },
-            ],
-            false,
-        )
-        .await;
+        // dep0 and dep1 share a credential; dep2 is on another. An account
+        // state (quota) cools the shared credential, so the request must
+        // continue on dep2. Every other refusal leaves dep1 eligible.
+        let (executor, adapter, _, _server) = fixture(vec![error], false).await;
         let result = executor.execute(request()).await;
         assert!(result.is_ok(), "{name}: {:?}", result.as_ref().err());
         let calls: Vec<String> = adapter
@@ -1355,7 +1348,12 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
             .iter()
             .map(|(dep, _)| dep.to_string())
             .collect();
-        assert_eq!(calls, ["dep0", "dep1", "dep2"], "{name}");
+        let next = if matches!(error, UpstreamError::QuotaExhausted { .. }) {
+            vec!["dep0", "dep2"]
+        } else {
+            vec!["dep0", "dep1"]
+        };
+        assert_eq!(calls, next, "{name}");
     }
 }
 
