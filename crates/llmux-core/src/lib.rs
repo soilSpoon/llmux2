@@ -317,6 +317,13 @@ pub const BALANCE_SPENT_QUEUE: usize = 64;
 
 type ParkRow = (String, String, Option<SystemTime>);
 
+/// A queued park row with the number of writes it has lost. A row gets
+/// one retry: the second loss is reported.
+struct QueuedPark {
+    row: ParkRow,
+    attempts: u8,
+}
+
 /// The spent-balance writers of the process, one lane per leg state file:
 /// a bounded queue and at most one blocking task draining it. Without it
 /// every concurrent 402 adds a blocking task polling the same file lock,
@@ -334,13 +341,26 @@ fn park_lanes() -> Arc<ParkLanes> {
     Arc::clone(PARK_LANES.get_or_init(|| Arc::new(ParkLanes::default())))
 }
 
+/// A park row that will not reach the leg state file, as the stderr line
+/// of [`ParkLane::report_loss`] names it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParkLoss {
+    id: String,
+    reason: String,
+}
+
 struct ParkLane {
-    sender: tokio::sync::mpsc::Sender<ParkRow>,
+    sender: tokio::sync::mpsc::Sender<QueuedPark>,
     /// The receiving end, taken by the task that drains the lane.
-    receiver: Mutex<Option<tokio::sync::mpsc::Receiver<ParkRow>>>,
+    receiver: Mutex<Option<tokio::sync::mpsc::Receiver<QueuedPark>>>,
     /// Set under the same lock as the final empty check, so a row queued
     /// just before the task exits is never left for a task that never comes.
     draining: Mutex<bool>,
+    /// Every row this lane reported lost, for tests: stderr cannot be
+    /// read back under the test harness.
+    #[cfg(test)]
+    lost: Mutex<Vec<ParkLoss>>,
 }
 
 impl ParkLanes {
@@ -352,6 +372,8 @@ impl ParkLanes {
                 sender,
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
+                #[cfg(test)]
+                lost: Mutex::new(Vec::new()),
             })
         }))
     }
@@ -363,11 +385,14 @@ impl ParkLane {
     /// already has its answer and the next 402 for that leg records the
     /// park again. Returns whether the row was queued.
     fn submit(self: &Arc<Self>, path: &std::path::Path, row: ParkRow) -> bool {
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(row)) = self.sender.try_send(row) {
-            eprintln!(
-                "llmux: leg state file {} has {BALANCE_SPENT_QUEUE} park rows waiting, row for {} dropped",
-                path.display(),
-                row.0
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(queued)) =
+            self.sender.try_send(QueuedPark { row, attempts: 0 })
+        {
+            self.report_loss(
+                path,
+                &queued.row.0,
+                &format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
+                None,
             );
             return false;
         }
@@ -390,11 +415,41 @@ impl ParkLane {
         true
     }
 
+    /// Name one park row that will not reach the leg state file: one
+    /// stderr line with the leg id, the reason and, when a write failed,
+    /// the error. The same report goes to the lane's test record.
+    fn report_loss(
+        &self,
+        path: &std::path::Path,
+        id: &str,
+        reason: &str,
+        err: Option<&std::io::Error>,
+    ) {
+        let err = err.map(|err| format!(" ({err}, {:?})", err.kind()));
+        eprintln!(
+            "llmux: leg state file {} park row for {id} {reason}{}",
+            path.display(),
+            err.as_deref().unwrap_or("")
+        );
+        #[cfg(test)]
+        self.lost
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(ParkLoss {
+                id: id.to_owned(),
+                reason: reason.to_owned(),
+            });
+    }
+
     /// Write every queued row until the queue is empty, then let the lane
     /// go idle. `draining` is held across the empty check and the hand-back
     /// of the receiver: a `submit` in the meantime waits for that lock,
     /// then sees the lane idle and starts its own task for its row.
-    fn drain(&self, path: std::path::PathBuf, mut receiver: tokio::sync::mpsc::Receiver<ParkRow>) {
+    fn drain(
+        &self,
+        path: std::path::PathBuf,
+        mut receiver: tokio::sync::mpsc::Receiver<QueuedPark>,
+    ) {
         let writer = BalanceSpentWriter {
             path,
             lanes: park_lanes(),
@@ -409,7 +464,8 @@ impl ParkLane {
             while let Ok(row) = receiver.try_recv() {
                 batch.push(row);
             }
-            writer.write_batch(&batch);
+            let rows: Vec<ParkRow> = batch.iter().map(|queued| queued.row.clone()).collect();
+            let _ = writer.write_batch(&rows);
             let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
             if receiver.is_empty() {
                 *self.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
@@ -487,7 +543,9 @@ impl BalanceSpentWriter {
 
     /// The file work of [`record`](Self::record), on a blocking thread:
     /// every row of the batch under one lock, one read and one write.
-    fn write_batch(&self, batch: &[ParkRow]) {
+    /// The result of the write is the caller's: on a failure nothing was
+    /// written and the batch is still the caller's to retry or report.
+    fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
         let rows: Vec<_> = batch
             .iter()
             .map(|(id, upstream_model, until)| {
@@ -502,13 +560,13 @@ impl BalanceSpentWriter {
             })
             .collect();
         let ids: Vec<&str> = batch.iter().map(|(id, _, _)| id.as_str()).collect();
-        if let Err(err) = llmux_types::LegStateFile::extend_park_all(&self.path, rows) {
+        llmux_types::LegStateFile::extend_park_all(&self.path, rows).inspect_err(|err| {
             eprintln!(
                 "llmux: leg state file {} not updated for {}: {err}",
                 self.path.display(),
                 ids.join(", ")
-            );
-        }
+            )
+        })
     }
 }
 
@@ -2723,11 +2781,13 @@ mod balance_spent_writer_tests {
         let dir = tempfile::tempdir().unwrap();
         let (writer, path) = writer(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
-        writer.write_batch(&[(
-            "cantrust-tencent-hy3".into(),
-            "tencent/hy3".into(),
-            Some(until),
-        )]);
+        writer
+            .write_batch(&[(
+                "cantrust-tencent-hy3".into(),
+                "tencent/hy3".into(),
+                Some(until),
+            )])
+            .unwrap();
         let file = LegStateFile::load(&path).unwrap();
         let row = file.leg("cantrust-tencent-hy3").unwrap();
         assert_eq!(row.reason, Some(ParkReason::Balance402));
@@ -2744,7 +2804,9 @@ mod balance_spent_writer_tests {
         let before = std::fs::read(&path).unwrap();
         let lock = hold_lock(&dir);
         let started = Instant::now();
-        writer.write_batch(&[("cantrust-tencent-hy3".into(), "tencent/hy3".into(), None)]);
+        writer
+            .write_batch(&[("cantrust-tencent-hy3".into(), "tencent/hy3".into(), None)])
+            .expect_err("a write under a lock another writer holds fails");
         let waited = started.elapsed();
         drop(lock);
         assert!(
@@ -2996,8 +3058,78 @@ mod balance_spent_writer_tests {
             !path.exists(),
             "the write runs elsewhere; the caller did not wait for it"
         );
-        // The write itself gives up at its bound and leaves no file.
-        tokio::time::sleep(PARK_LOCK_WAIT + Duration::from_secs(2)).await;
+        // The write gives up at its bound, writes nothing, and the lane
+        // goes idle.
+        super::park_writes_idle(&path).await;
         assert!(!path.exists(), "a park that gave up wrote nothing");
+    }
+
+    /// A park row whose first write failed (another writer held the lock
+    /// past the writer's wait) is written once more: it lands in the file
+    /// once the lock is released, without a new 402 for that leg.
+    #[tokio::test]
+    async fn a_row_whose_first_write_fails_is_retried_and_lands_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // Another writer holds the lock past the writer's own wait, so
+        // its first write fails, then lets go while the retry waits.
+        let lock = hold_lock(&dir);
+        std::thread::spawn(move || {
+            std::thread::sleep(PARK_LOCK_WAIT + Duration::from_secs(1));
+            drop(lock);
+        });
+        let started = Instant::now();
+        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        super::park_writes_idle(&path).await;
+        let waited = started.elapsed();
+        let file = LegStateFile::load(&path)
+            .unwrap_or_else(|err| panic!("no file after {waited:?}: {err}"));
+        let row = file
+            .leg("cantrust-tencent-hy3")
+            .unwrap_or_else(|| panic!("the park row was lost after its first write failed (the writer went idle after {waited:?})"));
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+        assert_eq!(row.parked_until, Some(until));
+    }
+
+    /// A row whose retry fails too is reported once, by leg id, with the
+    /// reason and the error: one report per row, so two rows give two.
+    #[tokio::test]
+    async fn a_row_lost_after_the_retry_is_logged_per_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lane = park_lanes().lane(&path);
+        std::fs::write(&path, "# held\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // The lock is held through the first write and the retry.
+        let _lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        for id in ["leg-a", "leg-b"] {
+            writer.record(id, "model", Some(until));
+        }
+        super::park_writes_idle(&path).await;
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+        let lost = lane
+            .lost
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|loss| loss.clone())
+            .collect::<Vec<_>>();
+        let ids: Vec<&str> = lost.iter().map(|loss| loss.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["leg-a", "leg-b"],
+            "one loss report per row after the retry failed"
+        );
+        for loss in &lost {
+            assert!(
+                loss.reason.contains("retry"),
+                "{}: {}",
+                loss.id,
+                loss.reason
+            );
+        }
     }
 }
