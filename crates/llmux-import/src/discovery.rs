@@ -1156,6 +1156,9 @@ pub struct ScanRow {
     pub free_until: Option<SystemTime>,
     /// The metadata field `free_until` was read from; `None` when unknown.
     pub free_until_source: Option<&'static str>,
+    /// [`CatalogRow::quota_multiplier_milli`]: the rate at which a free row
+    /// draws an account's daily free quota down, in thousandths.
+    pub quota_multiplier_milli: Option<u32>,
 }
 
 async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
@@ -1349,6 +1352,7 @@ pub async fn scan_catalog(
                 park_reason: balance_spent.then_some(ParkReason::Balance402),
                 free_until: row.free_until,
                 free_until_source: row.free_until_source,
+                quota_multiplier_milli: row.quota_multiplier_milli,
                 evidence,
                 verdict: Some(match row.verdict {
                     CatalogVerdict::Free => ProbeVerdict::Free,
@@ -1407,6 +1411,7 @@ pub async fn scan_experlabs(
             listed: known.iter().any(|k| k == &candidate.id),
             free_until: free.map(|seen| seen.free_until),
             free_until_source: free.map(|seen| seen.source),
+            quota_multiplier_milli: None,
             id: candidate.id,
             evidence: candidate.evidence,
             verdict: report.as_ref().map(ProbeReport::scan_verdict),
