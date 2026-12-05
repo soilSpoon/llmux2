@@ -157,10 +157,19 @@ async fn park_row(path: &std::path::Path, id: &str) -> llmux_types::LegStateFile
     }
 }
 
-/// How long a test waits before it asserts that the writer wrote nothing:
-/// past the bound the writer gives up at.
+/// How long a test waits before it asserts that the writer wrote nothing.
+/// The writer is bounded on both ends: one task per file drains a bounded
+/// queue, and each row waits at most `PARK_LOCK_WAIT` for the lock before
+/// it gives up. A write that is going to happen has landed, and one that
+/// is going to give up has given up, `PARK_LOCK_WAIT` after the response;
+/// the margin covers the file work itself. This is a bound, not a
+/// completion signal: the server tests are integration tests and cannot
+/// reach the writer's lane.
 async fn writer_has_had_its_chance() {
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(
+        llmux_types::leg_state::PARK_LOCK_WAIT + std::time::Duration::from_millis(500),
+    )
+    .await;
 }
 
 #[tokio::test]
