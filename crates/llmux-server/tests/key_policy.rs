@@ -1644,3 +1644,88 @@ fn key_policies_must_reference_a_client_key() {
         .expect("a policy for a key outside client_keys must be rejected");
     assert!(err.to_string().contains("client_keys"), "{err}");
 }
+
+/// Reads the request log rows for `model`, waiting for them to land.
+async fn logged_rows(dir: &std::path::Path, model: &str) -> Vec<Value> {
+    let mut rows: Vec<Value> = Vec::new();
+    for _ in 0..40 {
+        rows = std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["model"] == model)
+            .collect();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rows
+}
+
+/// J: a free-only key asking for a name with no structural free leg is
+/// refused on purpose. The refusal is logged with a skip reason of its own,
+/// `no_structural_free_leg`, so statistics can tell it from a model whose
+/// free legs were all parked or cooling down (those carry their own skip
+/// reasons and stay retryable).
+#[tokio::test]
+async fn a_free_only_refusal_for_a_name_without_free_capacity_logs_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_servable_config(&remote.url(), dir.path())).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    for model in ["billed-only", "free-fallback-only", "free-expired"] {
+        let (status, body) = chat(&gateway, "ci-key", model).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}: {body}");
+        let rows = logged_rows(dir.path(), model).await;
+        let row = rows.last().expect("the refusal is logged");
+        assert_eq!(row["attempts"], 0, "{model}: {row}");
+        assert_eq!(row["error_kind"], "unknown_model", "{model}: {row}");
+        let selection = &row["candidate_selection"];
+        assert_eq!(selection["total"], 0, "{model}: {row}");
+        assert_eq!(selection["free_only"], true, "{model}: {row}");
+        assert_eq!(
+            selection["skip_reasons"]["no_structural_free_leg"], 1,
+            "{model}: {row}"
+        );
+    }
+
+    // A free leg that is only parked is a different state: the name stays
+    // offered, the request is retryable, and its skip reason names the park,
+    // never the structural refusal.
+    set_disabled(&gateway, "park-cred", true).await;
+    let (status, body) = chat(&gateway, "ci-key", "free-parked").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let rows = logged_rows(dir.path(), "free-parked").await;
+    let row = rows.last().unwrap();
+    assert_eq!(row["error_kind"], "all_candidates_exhausted", "{row}");
+    let skip_reasons = &row["candidate_selection"]["skip_reasons"];
+    assert!(
+        skip_reasons.get("no_structural_free_leg").is_none(),
+        "{row}"
+    );
+    assert!(
+        skip_reasons
+            .as_object()
+            .is_some_and(|reasons| !reasons.is_empty()),
+        "a parked leg names why it was skipped: {row}"
+    );
+
+    assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+}
