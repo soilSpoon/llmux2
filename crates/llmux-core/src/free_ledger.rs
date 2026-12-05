@@ -786,7 +786,15 @@ mod tests {
     /// A ledger row without a requirement is unaffected.
     #[test]
     fn a_ledger_without_an_account_requirement_keeps_its_cap() {
-        let plain = Ledger::at("100milionseek", &spec(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc), 0, RECHECK, None, None, dec(0));
+        let plain = Ledger::at(
+            "100milionseek",
+            &spec(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(0),
+        );
         assert_eq!(plain.cap, 100_000_000);
         assert_eq!(plain.row(dec(1)).account_requirement, None);
         // 100milionseek: 100M tokens a day, park at 90%.
@@ -796,7 +804,15 @@ mod tests {
 
     #[test]
     fn a_tick_before_the_reset_keeps_usage_and_one_after_starts_over() {
-        let tokens = Ledger::at("t", &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc), 0, RECHECK, None, None, dec(10));
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         tokens.charge(LedgerUnit::Tokens, 95);
         // 23:00 same day: the window is still open, nothing changes.
         assert!(!tokens.tick(dec(23)));
@@ -814,7 +830,15 @@ mod tests {
         // Runtime: the charge that reaches 90% parks until the next reset.
         // Ticks before that reset must not touch the park; the tick that
         // passes it zeroes the usage and releases the park with it.
-        let tokens = Ledger::at("t", &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc), 0, RECHECK, None, None, dec(10));
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         let a = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&a), "dep0");
         assert!(tokens.charge_and_park(95, dec(12)));
@@ -1004,7 +1028,15 @@ mod tests {
 
     #[test]
     fn several_missed_resets_collapse_into_one_new_window() {
-        let tokens = Ledger::at("t", &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc), 0, RECHECK, None, None, dec(10));
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         tokens.charge(LedgerUnit::Tokens, 95);
         // Three days later: one new window, counted from the last reset.
         assert!(tokens.tick(dec(24 * 3 + 10)));
@@ -1132,7 +1164,9 @@ mod tests {
         );
         // A new UTC day needs a new check-in.
         assert!(unconfirmed.tick(dec(24)));
-        assert!(unconfirmed.needs_checkin(), "a new day needs a new check-in");
+        assert!(
+            unconfirmed.needs_checkin(),
+            "a new day needs a new check-in"
+        );
     }
 }
-
