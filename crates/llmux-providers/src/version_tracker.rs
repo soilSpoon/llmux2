@@ -325,10 +325,6 @@ impl FileClientVersionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    thread_local! {
-        /// The release the test download names: `56` or `57`.
-        static RELEASE: std::cell::Cell<usize> = const { std::cell::Cell::new(56) };
-    }
     use axum::{routing::get, Router};
 
     #[test]
@@ -637,37 +633,28 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let bundles = Arc::new(AtomicUsize::new(0));
         let bundles_in_route = Arc::clone(&bundles);
+        // The release the download names: 56, then 57 after the 426.
+        let release = Arc::new(AtomicUsize::new(56));
+        let release_in_route = Arc::clone(&release);
+        let download = {
+            let release = release_in_route;
+            move || {
+                let release = Arc::clone(&release);
+                async move {
+                    (
+                        http::StatusCode::FOUND,
+                        [(
+                            http::header::LOCATION,
+                            format!("/DeepAI-Code-{}.dmg", release.load(Ordering::Relaxed)),
+                        )],
+                    )
+                        .into_response()
+                }
+            }
+        };
         let server = llmux_testkit::TestServer::start(
             Router::new()
-                .route(
-                    "/download",
-                    get(|| async {
-                        (
-                            http::StatusCode::FOUND,
-                            [(
-                                http::header::LOCATION,
-                                format!(
-                                    "/DeepAI-Code-{}.dmg",
-                                    RELEASE.with(|r| r.load(Ordering::Relaxed))
-                                ),
-                            )],
-                        )
-                            .into_response()
-                    })
-                    .head(|| async {
-                        (
-                            http::StatusCode::FOUND,
-                            [(
-                                http::header::LOCATION,
-                                format!(
-                                    "/DeepAI-Code-{}.dmg",
-                                    RELEASE.with(|r| r.load(Ordering::Relaxed))
-                                ),
-                            )],
-                        )
-                            .into_response()
-                    }),
-                )
+                .route("/download", get(download.clone()).head(download))
                 .route(
                     "/DeepAI-Code-56.dmg",
                     get(|| async {
@@ -700,11 +687,10 @@ mod tests {
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
         assert_eq!(bundles.load(Ordering::Relaxed), 1);
         // A 426 arrives; the one refresh before the retry finds a new release.
-        RELEASE.store(57, Ordering::Relaxed);
+        release.store(57, Ordering::Relaxed);
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
         assert_eq!(bundles.load(Ordering::Relaxed), 2);
         assert_eq!(tracker.current().as_deref(), Some("9"));
-        assert_eq!(RELEASE.swap(56, Ordering::Relaxed), 57);
     }
 
     /// (D1-a) The lane is read from the public release, not hard-coded: the
