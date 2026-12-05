@@ -440,9 +440,13 @@ page only exposes account-specific limits, no number is invented.
   daily metered balance, and a `403 theos_exhausted`/`theos_insufficient` is
   classified as a spent quota, not a dead credential. That lane reports no
   `x-ratelimit-*` or `retry-after` headers, so keep `rpm`/`rpd` quotas
-  conservative instead of relying on upstream hints. `machine_required` and
-  `social_login_required` are credential refusals: the leg parks until the
-  account signs in with Google or Apple and registers a machine.
+  conservative instead of relying on upstream hints. `social_login_required`
+  is a credential refusal: the leg parks until the account signs in with
+  Google or Apple. `machine_required` and `check_in_refused` park the leg
+  with no retry and leave the key untouched; the request log names that park
+  `checkin_proof_required` (check-in and proof required, implementation
+  pending), because the gateway does not yet send the app's check-in or
+  proof headers.
 - **Per-deployment upstream headers are configurable:** `headers` on
   `[[models.deployments]]` sets extra headers, e.g. OpenRouter's optional
   `HTTP-Referer` and `X-Title` attribution, and accepts `env:`/`file:`
