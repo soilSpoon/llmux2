@@ -476,10 +476,19 @@ pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
 /// pair), so the plain replace alone misses it. Each place where the text,
 /// read as a JSON string, spells a secret is replaced as a whole; the
 /// text is not decoded, so the rest of the body keeps its bytes.
+///
+/// The text may also not be JSON (an HTML block page), where a backslash
+/// is a literal character: after the escaped spellings are replaced, the
+/// plain secret is replaced too. A secret whose escaped spelling ends in
+/// `\\` would otherwise survive a plain replace that runs first, since
+/// the replace would cut the escape in half.
 pub fn mask_secrets_in_json(text: &str, secrets: &[&str]) -> String {
     let mut out = mask_markers(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         out = mask_one_secret_in_json(&out, secret);
+        // The text may not be JSON, where a backslash of the secret is a
+        // literal character that the JSON reading above does not match.
+        out = out.replace(secret, "<masked>");
     }
     out
 }
@@ -1189,6 +1198,31 @@ mod tests {
             mask_secrets_in_json(r#"{"x":"a\\b","y":"c"d"}"#, &[r#"a\b"#, r#"c"d"#]),
             r#"{"x":"<masked>","y":"<masked>"}"#
         );
+    }
+
+    #[test]
+    fn mask_secrets_in_json_masks_the_plain_and_the_escaped_spelling_of_a_backslash_ended_secret() {
+        // A secret that ends in a backslash: its JSON-escaped spelling ends
+        // in `\\`, so a plain replace that ran first would match the `a\`
+        // prefix of `a\\` and cut the escape in half, leaving the second
+        // backslash in the text. The escaped spelling is replaced first,
+        // then the plain one; both orders of the two spellings in one body
+        // are covered.
+        let secret = "a\\";
+        for (case, body, expected) in [
+            (
+                "escaped then plain",
+                r"Rejected a\\ then a\ end",
+                "Rejected <masked> then <masked> end",
+            ),
+            (
+                "plain then escaped",
+                r"Rejected a\ then a\\ end",
+                "Rejected <masked> then <masked> end",
+            ),
+        ] {
+            assert_eq!(mask_secrets_in_json(body, &[secret]), expected, "{case}");
+        }
     }
 
     #[test]
