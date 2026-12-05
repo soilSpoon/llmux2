@@ -1273,6 +1273,17 @@ fn classify_error_details(
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
         },
+        // DeepAI Code refuses a client it cannot attest (`machine_required`,
+        // `check_in_refused`). The key is valid and no lane value repairs
+        // it: the gateway does not imitate the app's check-in or its proof
+        // headers, so the leg parks until someone decides, with no retry and
+        // the key untouched.
+        _status
+            if matches!(code, "machine_required" | "check_in_refused")
+                || matches!(kind, "machine_required" | "check_in_refused") =>
+        {
+            UpstreamError::NotProvisioned
+        }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the
@@ -1292,17 +1303,6 @@ fn classify_error_details(
         }
         403 if matches!(code, "rate_limit_exceeded") || matches!(kind, "rate_limit_exceeded") => {
             UpstreamError::RateLimited { retry_after: wait }
-        }
-        // DeepAI Code refuses a client it cannot attest (`machine_required`,
-        // `check_in_refused`). The key is valid and no lane value repairs
-        // it: the gateway does not imitate the app's check-in or its proof
-        // headers, so the leg parks until someone decides, with no retry and
-        // the key untouched.
-        _status
-            if matches!(code, "machine_required" | "check_in_refused")
-                || matches!(kind, "machine_required" | "check_in_refused") =>
-        {
-            UpstreamError::NotProvisioned
         }
         // Raon uses 403 `model_not_allowed` both for an unknown model id and
         // for a key whose plan does not provision that model. Either way the
