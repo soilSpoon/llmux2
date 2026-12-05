@@ -145,6 +145,9 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
+    /// park of a free leg. Reset by a success or any other outcome.
+    consecutive_5xx: AtomicU32,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -308,6 +311,9 @@ pub struct Executor {
     /// How long a `balance_402` park lasts before the legs are released for
     /// one attempt (`server.ledger_recheck_secs`, 6h by default).
     pub ledger_recheck: Duration,
+    /// How long a free leg stays parked after [`FREE_5XX_PARK_AFTER`]
+    /// consecutive 5xx ([`FREE_5XX_PARK_FOR`]; a test may shorten it).
+    pub free_5xx_park: Duration,
 }
 
 /// Park rows one leg state file accepts while its writer is busy, before
@@ -315,7 +321,23 @@ pub struct Executor {
 /// at a time, so this is the most that can wait for it.
 pub const BALANCE_SPENT_QUEUE: usize = 64;
 
-type ParkRow = (String, String, Option<SystemTime>);
+/// How many consecutive upstream 5xx a free leg may answer before it is
+/// parked. Three is one more than the two tries a single request already
+/// gives a transient failure (`max_attempts` 4 with fall back), so one bad
+/// request never parks a leg; the aihorde incident ran 52 in a row, far
+/// past it. A success or any other outcome resets the count.
+pub const FREE_5XX_PARK_AFTER: u32 = 3;
+
+/// How long a free leg stays parked for consecutive 5xx. Longer than a
+/// provider's worst brief outage and shorter than a day, so a leg that
+/// recovers is tried again the same day without a human: the aihorde
+/// outage lasted about 79 hours and would have been parked for 11 of
+/// these windows.
+pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
+
+/// One park row on its way to the leg state file: the deployment id, the
+/// upstream model sent, why the leg is parked, and when the park ends.
+type ParkRow = (String, String, ParkReason, Option<SystemTime>);
 
 /// Writes a park row spends on its lock before it gives up. A row that
 /// loses its first write is queued once more; the second loss is final.
@@ -580,10 +602,16 @@ impl BalanceSpentWriter {
     /// request does not cancel or stall the write. A write that fails is
     /// retried once; a row given up after that is reported on stderr by
     /// that task, one line per row.
-    fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+    fn record(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+    ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            (id.to_owned(), upstream_model.to_owned(), until),
+            (id.to_owned(), upstream_model.to_owned(), reason, until),
         );
     }
 
@@ -594,13 +622,8 @@ impl BalanceSpentWriter {
     fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
         let rows: Vec<_> = batch
             .iter()
-            .map(|(id, upstream_model, until)| {
-                let mut row = llmux_types::LegRow::parked(
-                    id,
-                    llmux_types::ParkReason::Balance402,
-                    *until,
-                    SystemTime::now(),
-                );
+            .map(|(id, upstream_model, reason, until)| {
+                let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
                 row.upstream_model = Some(upstream_model.clone());
                 row
             })
@@ -1013,6 +1036,7 @@ impl Executor {
                     auth,
                     disabled,
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
+                    consecutive_5xx: AtomicU32::new(0),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -1193,6 +1217,7 @@ impl Executor {
             ledgers,
             ledger_index: ledger_of,
             ledger_recheck,
+            free_5xx_park: FREE_5XX_PARK_FOR,
         })
     }
 
@@ -1217,7 +1242,17 @@ impl Executor {
     /// already has its answer. The row's end only ever moves later.
     fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
         if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, until);
+            writer.record(id, upstream_model, ParkReason::Balance402, until);
+        }
+    }
+
+    /// Record a 5xx park of a free leg in the runtime leg state file: a
+    /// `parked` row with reason `server_5xx`, ending when the park ends.
+    /// Same writer and same merge rule as the spent-balance row: a shorter
+    /// park never replaces a longer one already in the file.
+    fn record_5xx_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Server5xx, Some(until));
         }
     }
 
@@ -2046,6 +2081,7 @@ impl Executor {
                                     writer.record(
                                         &ids.0,
                                         &ids.1,
+                                        ParkReason::Balance402,
                                         Some(SystemTime::now() + recheck),
                                     );
                                 }
@@ -2930,7 +2966,7 @@ mod balance_spent_writer_tests {
             assert!(Instant::now() < deadline, "the lane never went idle");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        writer.record("late", "model", Some(until));
+        writer.record("late", "model", ParkReason::Balance402, Some(until));
         let file = wait_loaded(&path, "late").await;
         assert!(file.leg("late").is_some());
     }
@@ -2945,7 +2981,12 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         for i in 0..20 {
-            writer.record(&format!("leg-{i}"), "model", Some(until));
+            writer.record(
+                &format!("leg-{i}"),
+                "model",
+                ParkReason::Balance402,
+                Some(until),
+            );
         }
         // A drain task is waiting on the lock; the flush must not return
         // while it is.
@@ -2985,12 +3026,14 @@ mod balance_spent_writer_tests {
             writer.record(
                 &format!("leg-{i}"),
                 &format!("model-{i}"),
+                ParkReason::Balance402,
                 Some(base + Duration::from_secs(i as u64)),
             );
         }
         writer.record(
             "leg-11",
             "other-model",
+            ParkReason::Balance402,
             Some(base + Duration::from_secs(500)),
         );
         drop(lock);
@@ -3026,7 +3069,7 @@ mod balance_spent_writer_tests {
         operator_row.free_until = Some(base + Duration::from_secs(7_000));
         operator_row.free_until_source = Some("operator".into());
         llmux_types::LegStateFile::extend_park(&path, operator_row).unwrap();
-        writer.record("leg-30", "model-30", Some(base));
+        writer.record("leg-30", "model-30", ParkReason::Balance402, Some(base));
         super::park_writes_idle(&path).await;
         let file = LegStateFile::load(&path).unwrap();
         // 30 legs of the first batch, the operator's row, and `leg-30`.
@@ -3087,7 +3130,12 @@ mod balance_spent_writer_tests {
         let started = Instant::now();
         // The caller is an async worker (the routing error path, or a
         // committed stream's poll): it must get control back at once.
-        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        writer.record(
+            "cantrust-tencent-hy3",
+            "tencent/hy3",
+            ParkReason::Balance402,
+            Some(until),
+        );
         let returned = started.elapsed();
         assert!(
             returned < Duration::from_millis(500),
@@ -3119,7 +3167,12 @@ mod balance_spent_writer_tests {
             drop(lock);
         });
         let started = Instant::now();
-        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        writer.record(
+            "cantrust-tencent-hy3",
+            "tencent/hy3",
+            ParkReason::Balance402,
+            Some(until),
+        );
         super::park_writes_idle(&path).await;
         let waited = started.elapsed();
         let file = LegStateFile::load(&path)
@@ -3145,7 +3198,7 @@ mod balance_spent_writer_tests {
         let _lock = hold_lock(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         for id in ["leg-a", "leg-b"] {
-            writer.record(id, "model", Some(until));
+            writer.record(id, "model", ParkReason::Balance402, Some(until));
         }
         super::park_writes_idle(&path).await;
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");

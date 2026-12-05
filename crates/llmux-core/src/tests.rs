@@ -5949,7 +5949,11 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>) {
 
 /// Send one request for "model" that `dep0` answers with a 503.
 async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
-    adapter.errors.lock().unwrap().push_back(service_unavailable());
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(service_unavailable());
     let _ = executor.execute(request()).await;
 }
 
@@ -5988,10 +5992,7 @@ async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
     llmux_core::park_writes_idle(&path).await;
-    assert!(
-        !path.exists(),
-        "below the threshold no park row is written"
-    );
+    assert!(!path.exists(), "below the threshold no park row is written");
 }
 
 #[tokio::test]
@@ -6066,7 +6067,9 @@ async fn a_5xx_park_writes_a_parked_row_with_its_reason_and_end() {
     let row = file.leg("dep0").expect("a park row for the parked leg");
     assert_eq!(row.state, LegState::Parked);
     assert_eq!(row.reason, Some(ParkReason::Server5xx));
-    assert!(row.parked_until.is_some_and(|until| until > SystemTime::now()));
+    assert!(row
+        .parked_until
+        .is_some_and(|until| until > SystemTime::now()));
 }
 
 #[tokio::test]
