@@ -329,7 +329,12 @@ page only exposes account-specific limits, no number is invented.
   takes an OpenAI-compatible body and an `Api-Key` header; `Authorization: Bearer`
   is refused with 401 `auth_required`. `GET /deepai_code/theos` returns the
   account's daily metered balance, and a request without `x-deepai-code-theos: 7`
-  is refused with 426. Probe on 2026-11-25: 28 catalog models, 12 with
+  is refused with 426. The lane value's one source is the release bundle's
+  `app.asar`; `latest-mac.yml` only says that the release changed. `/theos` is
+  not a lane source: with a production key it answers `426
+  lane_version_unsupported` whenever the lane value is stale (measured
+  2026-12-05), so it can only confirm a value that is already current. Probe
+  on 2026-11-25: 28 catalog models, 12 with
   `theosPerRequest: "0"`, `claude-haiku-5-5` answered and left the balance
   unchanged. No `x-ratelimit-*` or `retry-after` headers are returned.
 - **D2** [Duck.ai terms](https://duckduckgo.com/duckai/privacy-terms):

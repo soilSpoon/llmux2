@@ -1,7 +1,9 @@
 //! Tracks the client identity an upstream insists on. DeepAI Code refuses a
 //! request whose lane header names a retired app version (HTTP 426) and does
 //! not publish the current value; the only durable source is the released
-//! app bundle itself. A tracker reads that source on demand and keeps the
+//! app bundle itself. The release feed says only that the release changed.
+//! The balance endpoint (`/deepai_code/theos`) is not a lane source: with a
+//! stale lane it answers the same 426, so it cannot be used to recover one. A tracker reads that source on demand and keeps the
 //! last value it saw, so the gateway sends the current marker without anyone
 //! editing configuration or code.
 

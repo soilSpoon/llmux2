@@ -338,6 +338,32 @@ fn now_ms() -> u64 {
 mod tests {
     use super::absolute_url;
 
+    /// The lane has one source, the bundle. The balance endpoint
+    /// `/deepai_code/theos` answers the same 426 whenever the lane is stale
+    /// (measured 2026-12-05), so a tracker that read it would learn nothing
+    /// exactly when it needs to. This fixes that no tracker source builds a
+    /// request to it: the only URLs a tracker requests are the feed and the
+    /// bundle the feed names.
+    #[test]
+    fn the_lane_tracker_never_requests_the_balance_endpoint() {
+        for file in [
+            "crates/llmux-providers/src/version_lane.rs",
+            "crates/llmux-providers/src/version_tracker.rs",
+            "crates/llmux-types/src/client_version.rs",
+        ] {
+            let text = std::fs::read_to_string(file).unwrap();
+            let code = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code.contains("/theos"),
+                "{file} names the balance endpoint outside a comment"
+            );
+        }
+    }
+
     /// electron-updater writes `files[].url` relative to the feed; a
     /// redirect target may be absolute or root-relative. All three resolve
     /// against the document they came from, and never double the origin.
