@@ -1136,9 +1136,13 @@ mod tests {
         // and so the raw body it can still read, keeps its text.
         let secret = "opaque\\token-RED";
         let error = echoing_error(secret);
+        let escaped = json_escaped(secret);
         let _summary = summary_of(&error, secret);
         let raw = String::from_utf8_lossy(raw_body(&error));
-        assert!(raw.contains(secret), "the raw body is left as it was");
+        assert!(
+            raw.contains(&escaped) && !raw.contains("<masked>"),
+            "the raw body is left as it was, escaped spelling included"
+        );
 
         // The head stays bounded, and a secret that crosses the end of the
         // head is masked in what the head shows of it.
