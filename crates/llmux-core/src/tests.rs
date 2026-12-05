@@ -301,6 +301,7 @@ async fn fixture_full(
     let cfg = RuntimeConfig {
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
+        paid_credentials: Default::default(),
         server: llmux_config::ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             client_keys: Box::new([]),
@@ -1772,6 +1773,7 @@ async fn fixture_shared_group(
     let cfg = RuntimeConfig {
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
+        paid_credentials: Default::default(),
         server: llmux_config::ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             client_keys: Box::new([]),
