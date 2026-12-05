@@ -1019,6 +1019,7 @@ mod tests {
                 },
                 used: 12_000,
                 window_start: None,
+                checked_in_window: None,
             }],
         };
         let text = file.to_toml();
@@ -1147,6 +1148,7 @@ observed_at = 2026-12-04T00:00:00Z
             },
             used: 0,
             window_start: Some(1),
+            checked_in_window: None,
         };
         let file = LegStateFile {
             leg: vec![leg],
@@ -1527,6 +1529,7 @@ observed_at = 2026-12-04T00:00:00Z
                 },
                 used: 0,
                 window_start: None,
+                checked_in_window: None,
             }],
         };
         assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap().0, file);
@@ -1723,6 +1726,7 @@ observed_at = 2026-12-04T00:00:00Z
             },
             used: 950,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views.len(), 1);
@@ -1742,6 +1746,7 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: rows[0].ledger.clone(),
             used: 500,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert!(!views[0].past_threshold);
@@ -1754,6 +1759,7 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: rows[0].ledger.clone(),
             used: 0,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views[0].legs, ["leg-fam"]);
