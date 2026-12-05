@@ -143,8 +143,12 @@ fn run() -> Result<(), String> {
             scan_key_file,
             scan_configured,
             scan_leg_state,
-            scan_min_interval,
-            scan_last_read,
+            scan_min_interval
+                .zip(scan_last_read)
+                .map(|(secs, path)| ScanInterval {
+                    min_interval: secs,
+                    last_read: path,
+                }),
         );
     }
     if let Some(config) = verify_free {
@@ -201,6 +205,13 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// `--scan-min-interval SECS` with `--scan-last-read PATH`: the timer may
+/// fire more often than the provider should be read.
+struct ScanInterval {
+    min_interval: u64,
+    last_read: PathBuf,
+}
+
 fn scan_free_candidates(
     provider: &std::path::Path,
     page_url: Option<PathBuf>,
@@ -208,8 +219,7 @@ fn scan_free_candidates(
     key_file: Option<PathBuf>,
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
-    min_interval: Option<u64>,
-    last_read: Option<PathBuf>,
+    interval: Option<ScanInterval>,
 ) -> Result<(), String> {
     use llmux_import::discovery;
     let provider = provider
@@ -218,10 +228,11 @@ fn scan_free_candidates(
     // A timer that fires more often than the provider should be read: the
     // last read time is kept per provider, and a run inside the minimum
     // interval ends without contacting the provider.
-    if let Some(min_interval) = min_interval {
-        let path = last_read.clone().ok_or(
-            "--scan-min-interval needs --scan-last-read PATH, the per-provider read-time file",
-        )?;
+    if let Some(ScanInterval {
+        min_interval,
+        last_read: path,
+    }) = interval
+    {
         if discovery::scan_skipped_for_interval(&path, provider, min_interval, SystemTime::now())? {
             println!("scan-free {provider}: last read under {min_interval}s ago; not read");
             return Ok(());
@@ -354,7 +365,7 @@ fn scan_free_candidates(
     }
     // The read happened, so the interval starts now. A failed write is
     // reported: a timer that runs without the file would read every tick.
-    if let Some(path) = last_read.filter(|_| min_interval.is_some()) {
+    if let Some(ScanInterval { last_read: path, .. }) = interval {
         discovery::record_scan_read(&path, provider, SystemTime::now())?;
     }
     Ok(())
