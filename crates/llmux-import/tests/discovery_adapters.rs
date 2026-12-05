@@ -244,21 +244,35 @@ fn kenari_pricing_free_yields_free_ids() {
     );
 }
 
+/// Correction (Chief of Staff 00507f7c): 100milionseek is an account-level
+/// daily free quota (100,000,000 tokens per account per day, 00:00 UTC
+/// reset, 5 concurrent). `quota_multiplier` is the rate at which a model
+/// draws that quota down, never a paid marker, so every catalog row is a
+/// free leg and the multiplier is recorded as a deduction rate.
 #[test]
-fn quota_multiplier_is_never_billed_and_never_free() {
+fn account_daily_quota_rows_are_free_and_keep_the_deduction_multiplier() {
     let rows = rows("100milionseek");
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter()
-            .all(|row| row.verdict == CatalogVerdict::Unknown),
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    assert_eq!(
+        id_list(&ids),
+        ["jev-1.13-free", "some-model"],
         "got {rows:?}"
     );
+    assert!(
+        rows.iter().all(|row| row.verdict == CatalogVerdict::Free),
+        "got {rows:?}"
+    );
+    assert_eq!(row(&rows, "jev-1.13-free").quota_multiplier, Some(0.2));
+    assert_eq!(row(&rows, "some-model").quota_multiplier, Some(1.0));
 }
 
+/// The free id suffix and `quota_multiplier` are separate signals: a
+/// `NoSignal` adapter stays unknown whatever either says.
 #[test]
 fn no_signal_provider_is_unknown_even_when_the_body_says_free() {
     let no_signal = ProviderAdapter {
         kind: AdapterKind::NoSignal,
+        url: "https://no-signal.invalid/v1/models",
         ..adapter("100milionseek")
     };
     let rows = discovery::classify_catalog(
@@ -316,10 +330,6 @@ fn malformed_bodies_are_unknown_and_never_free() {
         (
             &["kenari"],
             json!({"data": [{"id": "a", "pricing": {"free": "yes"}}]}),
-        ),
-        (
-            &["100milionseek"],
-            json!({"data": [{"id": "a", "quota_multiplier": 1}]}),
         ),
     ];
     for (providers, body) in signalless {
