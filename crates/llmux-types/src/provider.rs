@@ -19,6 +19,14 @@ pub const DEEPAI: &str = "deepai";
 /// `api-key` authenticated, and every request carries the lane version header
 /// `x-deepai-code-theos` (a deployment header, not a credential).
 pub const DEEPAI_CODE: &str = "deepai_code";
+/// The lane header DeepAI Code requires; its value is the app's lane number,
+/// tracked from the public release feed rather than configured by hand.
+pub const DEEPAI_CODE_LANE_HEADER: &str = "x-deepai-code-theos";
+
+/// The public DeepAI Code download. A `HEAD` on it redirects to the current
+/// release file, whose name carries the app version. Needs no credential and
+/// makes no model call.
+pub const DEEPAI_CODE_DOWNLOAD: &str = "https://deepai.org/download/deepai-code/mac-apple-silicon";
 /// Freebuff through the Codebuff Chat Completions API.
 pub const FREEBUFF: &str = "freebuff";
 /// AutoClaw's managed, OpenAI-compatible gateway. Its service codes ride on

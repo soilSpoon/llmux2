@@ -306,6 +306,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "mixed"
 [[models.deployments]]
@@ -322,6 +323,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-mixed-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -438,7 +440,8 @@ upstream_model = "*"
         ("listed-mixed", StatusCode::OK),
         ("listed-mixed", StatusCode::OK),
     ] {
-        assert_eq!(chat(&gateway, "ci-key", model).await.0, expected, "{model}");
+        let (status, body) = chat(&gateway, "ci-key", model).await;
+        assert_eq!(status, expected, "{model}: {body}");
     }
 
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
@@ -509,7 +512,9 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free-quota"
 billing = "free"
-quota = {{ rpm = 1 }}
+# The per-minute window is what the test drains; the fixed token window
+# states the allowance free-only advertising requires.
+quota = {{ rpm = 1, fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -602,6 +607,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-cooling-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -766,7 +772,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-busy-free"
 billing = "free"
-quota = {{ concurrent = 1 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], concurrent = 1 }}
 "#
     )
 }
@@ -854,6 +860,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-expired-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 expires_at = 2000-01-01T00:00:00Z
 
 [[models]]
@@ -865,6 +872,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-parking-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -917,6 +925,120 @@ async fn expired_and_parked_free_legs_leave_the_free_catalog() {
     );
 }
 
+/// `pool_budget` writes `budget_micros` into the `coding` pool when Some.
+fn free_only_pool_config(url: &str, dir: &std::path::Path, pool_budget: Option<u64>) -> String {
+    for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let dir = dir.display();
+    let budget = pool_budget.map_or(String::new(), |micros| {
+        format!("budget_micros = {micros}\n")
+    });
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+free_only = true
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+{budget}reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "pool-backed-free"
+[[models.deployments]]
+id = "pool-backed-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-pool-backed-free"
+billing = "free"
+shared_quota = "coding"
+"#
+    )
+}
+
+/// A free leg bound to a credit pool with a budget states an allowance the
+/// same way at load, in `/v1/models` and at request time: a free-only key
+/// that names it reaches the upstream instead of a 404. Before the fix the
+/// catalog listed it (the core predicate saw the pool) while the request
+/// prefilter refused it (the config predicate did not).
+#[tokio::test]
+async fn free_only_key_reaches_a_free_leg_bound_to_a_pool_with_a_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_pool_config(
+                &remote.url(),
+                dir.path(),
+                Some(10_000),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(listed(&gateway, "ci-key").await, ["pool-backed-free"]);
+
+    let (status, _body) = chat(&gateway, "ci-key", "pool-backed-free").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the pool's budget is the leg's allowance"
+    );
+    assert_eq!(seen_models(&seen), ["up-pool-backed-free"]);
+}
+
+/// Without a budget the pool states no allowance: the leg is hidden from
+/// the free-only catalog and a request naming it is unknown, with no
+/// upstream call. This is the control for the test above.
+#[tokio::test]
+async fn free_only_key_cannot_reach_a_free_leg_bound_to_a_pool_without_a_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_pool_config(&remote.url(), dir.path(), None)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    let empty: Vec<String> = Vec::new();
+    assert_eq!(listed(&gateway, "ci-key").await, empty);
+
+    let (status, _body) = chat(&gateway, "ci-key", "pool-backed-free").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+}
+
 fn free_only_token_window_config(url: &str, dir: &std::path::Path) -> String {
     for (file, value) in [
         ("owner", "owner-key"),
@@ -955,7 +1077,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token"
 billing = "free"
-quota = {{ tpm = 6 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], tpm = 6 }}
 
 [[models]]
 name = "deployment-token-tight"
@@ -966,7 +1088,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token-tight"
 billing = "free"
-quota = {{ tpm = 9 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], tpm = 9 }}
 
 [[models]]
 name = "deployment-token-exact"
@@ -977,7 +1099,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-deployment-token-exact"
 billing = "free"
-quota = {{ tpm = 10 }}
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ], tpm = 10 }}
 
 [[models]]
 name = "credential-token-starved"
@@ -987,6 +1109,7 @@ credential = "token-cred"
 base_url = "{url}/v1"
 upstream_model = "up-credential-token"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models]]
 name = "shared-token-starved"
@@ -997,6 +1120,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-shared-token"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 shared_quota = "token-family"
 "#
     )
@@ -1128,6 +1252,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-tiny-context"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 max_context = 4
 "#
     )
@@ -1208,6 +1333,7 @@ credential = "token-cred"
 base_url = "{url}/v1"
 upstream_model = "up-token-floor"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -1290,6 +1416,7 @@ credential = "free-cred"
 base_url = "{url}/v1"
 upstream_model = "up-free-cred"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
 }
@@ -1430,6 +1557,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "free-off-cred"
 [[models.deployments]]
@@ -1438,6 +1566,7 @@ credential = "off-cred"
 base_url = "{url}/flaky/v1"
 upstream_model = "up-free-off"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "free-expired"
 [[models.deployments]]
@@ -1447,6 +1576,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free-expired"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 expires_at = 2020-01-01T00:00:00Z
 [[models]]
 name = "free-parked"
@@ -1456,6 +1586,7 @@ credential = "park-cred"
 base_url = "{url}/v1"
 upstream_model = "up-free-parked"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "free-fallback-only"
 [[models.deployments]]
@@ -1465,6 +1596,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-free-fallback"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 fallback = true
 [[models]]
 name = "vendor/blocked-free"
@@ -1475,6 +1607,7 @@ provider = "openai_compat"
 base_url = "{url}/v1"
 upstream_model = "up-blocked-free"
 billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 [[models]]
 name = "*"
 [[models.deployments]]

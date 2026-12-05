@@ -55,6 +55,14 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
     if crate::free_conditions::asserts_free(&connection.base_url, model, connection.anonymous()) {
         return false;
     }
+    // Alibaba DashScope's free quota is a per-model token allowance that
+    // switches to pay-as-you-go once used, and the reviewed table states no
+    // cap for it yet. A leg there stays billed until its allowance is a
+    // ledger entry with a cap: evidence alone once marked such legs free and
+    // the account was billed past the quota.
+    if host(&connection.base_url) == "dashscope-intl.aliyuncs.com" {
+        return !crate::free_conditions::has_allowance(&connection.base_url, model);
+    }
     match &connection.provider {
         ProviderIdentity::Custom(id) => !evidence_free(
             policy,
@@ -531,6 +539,95 @@ mod tests {
             free_custom,
             deepai_code: None,
             deepai_code_token: None,
+        }
+    }
+
+    /// Alibaba DashScope's free quota bills past the cap. The reviewed table
+    /// states no cap yet, so --free-providers evidence alone must not mark a
+    /// DashScope leg free: it stays billed until a reviewed allowance exists.
+    #[test]
+    fn dashscope_legs_stay_billed_until_their_allowance_is_reviewed() {
+        let custom = ProviderIdentity::Custom("dashscope".into());
+        let policy = options_policy(
+            None,
+            Some(HashMap::from([
+                (
+                    FreeEvidence::Node("dashscope-intl.aliyuncs.com".into()),
+                    None,
+                ),
+                (FreeEvidence::Node("example.com".into()), None),
+            ])),
+        );
+        let mut dashscope = connection(custom.clone(), ModelPolicy::Any);
+        dashscope.base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into();
+        assert!(
+            billed(&dashscope, "kimi-k2.7-code", &policy),
+            "evidence alone must not mark a DashScope leg free without a reviewed cap"
+        );
+        // Another host given the same kind of evidence is free as before:
+        // the refusal is DashScope's, not the evidence rule's.
+        let other = connection(custom, ModelPolicy::Any);
+        assert!(!billed(&other, "m", &policy));
+    }
+
+    /// freemodel.in Free plan is plan-gated (F2), so a leg is free only on
+    /// --free-providers evidence, and a free billing marker that names a
+    /// different model than the leg's upstream model is not evidence of a
+    /// free route. This pins the importer's side of the three freemodel
+    /// leaks the 2026-12-04 reading named.
+    #[test]
+    fn freemodel_legs_are_free_only_on_evidence_and_never_by_model_name() {
+        let custom = ProviderIdentity::Custom("freemodel".into());
+        let policy = options_policy(None, None);
+        let mut leg = connection(custom.clone(), ModelPolicy::Any);
+        leg.base_url = "https://freemodel.in/v1".into();
+        assert!(
+            billed(&leg, "free/gpt-6-luna", &policy),
+            "without evidence a freemodel leg stays billed"
+        );
+        let policy = options_policy(
+            None,
+            Some(HashMap::from([(
+                FreeEvidence::Node("freemodel.in".into()),
+                None,
+            )])),
+        );
+        assert!(
+            !billed(&leg, "free/gpt-6-luna", &policy),
+            "evidence for the host marks the leg free at import"
+        );
+        // The same leg routed to a mismatched upstream model is still
+        // marked free by the importer: a model-name mismatch is not an
+        // importer concern, the ledger's unknown-allowance rule holds it
+        // at request time. The importer's verdict is recorded so a change
+        // is a conscious one.
+        assert!(!billed(&leg, "orcarouter-free-hy4-preview", &policy));
+    }
+
+    /// Morph's Ultra scope (Kimi K3.1 and the DeepSeek V4.1 Flash rows,
+    /// abliterated included) is a list-price billing exception, not a free
+    /// offer: the 2026-12-04 reading saw the account served on the
+    /// abliterated row without a 403, which suggests privileged access but
+    /// does not confirm it. No Morph leg is free at import, whatever its
+    /// model, until an operator says so in the config.
+    #[test]
+    fn no_morph_leg_is_free_by_model_scope_alone() {
+        let builtin = ProviderIdentity::Builtin("morph".into());
+        let policy = options_policy(None, None);
+        for model in [
+            "morph-kimik31",
+            "morph-dsv41flash",
+            "morph-dsv41flash-1017",
+            "morph-dsv41flash-abliterated",
+        ] {
+            assert!(
+                billed(
+                    &connection(builtin.clone(), ModelPolicy::MorphUltra),
+                    model,
+                    &policy
+                ),
+                "{model} is inside the Ultra scope and still billed"
+            );
         }
     }
 

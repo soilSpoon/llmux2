@@ -19,6 +19,8 @@ pub mod opencode;
 mod responses;
 mod sse;
 mod truncate;
+pub mod version_lane;
+pub mod version_tracker;
 mod xai;
 
 pub use acp_agent::{AcpAgent, NoAuthSource};
