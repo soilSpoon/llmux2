@@ -137,7 +137,7 @@ impl FileClientVersionTracker {
             if let Some(lane) = lane_after_header(after) {
                 return Some(lane);
             }
-            rest = &after[..];
+            rest = after;
         }
     }
 }
