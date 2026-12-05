@@ -117,12 +117,15 @@ impl FileClientVersionTracker {
         let file = location.rsplit(['/', '\\']).next()?;
         let file = file.split(['?', '#']).next()?;
         let stem = file.strip_suffix(".dmg")?;
-        let version = stem.rsplit(['-', '_']).next()?;
-        // A version is digits and dots only, starting with a digit.
-        let valid = !version.is_empty()
-            && version.chars().next().is_some_and(|c| c.is_ascii_digit())
-            && version.chars().all(|c| c.is_ascii_digit() || c == '.');
-        valid.then(|| version.to_owned())
+        // A version is digits and dots only, starting with a digit. The name
+        // may carry a suffix after it (`...-0.4.0-arm64`), so the first
+        // segment that reads as a version is it, not the last one.
+        stem.split(['-', '_']).find(|segment| {
+            !segment.is_empty()
+                && segment.starts_with(|c: char| c.is_ascii_digit())
+                && segment.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+        .map(str::to_owned)
     }
 
     /// The lane constant out of a release bundle: the header name followed
