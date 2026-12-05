@@ -4478,6 +4478,79 @@ async fn a_free_leg_without_an_allowance_does_not_hide_the_context_limit() {
     assert!(adapter.calls.lock().unwrap().is_empty());
 }
 
+/// A free-only request's retry hint comes from the legs it can actually
+/// use. A free sibling with no stated allowance is kept out of admission
+/// by the same predicate as the context limit, so an uncapped idle sibling
+/// must not contribute an immediate recovery instant: with the eligible
+/// leg's fixed allowance spent, the hint is that leg's reset, not zero.
+#[tokio::test]
+async fn a_free_leg_without_an_allowance_does_not_shorten_the_retry_hint() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        // dep0: free, states a fixed token cap. dep1: free, states none.
+        [None, None, None],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+    )
+    .await;
+    let executor = {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+        rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            None,
+        )
+    };
+    // Spend the eligible leg's whole allowance with one request.
+    executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(1_000, None)
+        })
+        .await
+        .expect("the capped free leg serves the first request");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+    // The next request does not fit the spent allowance. The sibling is
+    // idle and uncapped, but free-only traffic cannot use it, so it
+    // contributes no instant and the hint is the spent leg's reset.
+    let Err(GatewayError::AllCandidatesExhausted { retry_after, .. }) = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..sized_request(1, None)
+        })
+        .await
+    else {
+        panic!("expected exhaustion");
+    };
+    assert!(
+        retry_after.is_some_and(|wait| !wait.is_zero()),
+        "the hint is the eligible leg's reset, not the idle sibling's now: {retry_after:?}"
+    );
+}
+
 /// A free-only request's `billed_allow` exception reaches the billed leg
 /// although the key is free-only and the billed leg states no allowance:
 /// the fail-closed rule keeps a free offer from being advertised, and a

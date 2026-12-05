@@ -920,6 +920,73 @@ mod tests {
         );
     }
 
+    /// A Messages response whose usage object states no output count must
+    /// not become a numeric `0` in chat usage: spend settlement reads a
+    /// reported zero as a real measurement and refunds the output
+    /// reservation, so an unmeasured side has to stay absent. A stated
+    /// zero is still a zero.
+    #[test]
+    fn a_native_response_without_an_output_count_reports_no_output_count() {
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10}});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({"prompt_tokens":10}),
+            "the missing output count stays absent"
+        );
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":0}});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({"prompt_tokens":10,"completion_tokens":0,"total_tokens":10}),
+            "a reported zero stays a zero"
+        );
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"output_tokens":4}});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({"completion_tokens":4}),
+            "an output-only report states no input count"
+        );
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({}),
+            "no usage object yields no counters"
+        );
+    }
+
+    /// The streamed final usage follows the same rule: a stream whose
+    /// `message_delta` carries no output count emits none, so the
+    /// reservation is kept rather than refunded.
+    #[test]
+    fn a_native_stream_without_an_output_count_reports_no_output_count() {
+        let source = vec![
+            json!({"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":10}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}),
+            json!({"type":"message_stop"}),
+        ];
+        let result = convert_stream(
+            Box::pin(futures_util::stream::iter(
+                source.into_iter().map(|v| Ok(event(v))),
+            )),
+            None,
+        )
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .unwrap();
+        let events: Vec<_> = result.into_iter().collect::<Result<_, _>>().unwrap();
+        let chunks: Vec<Value> = events[..events.len() - 1]
+            .iter()
+            .map(|e| serde_json::from_str(&e.data).unwrap())
+            .collect();
+        assert_eq!(
+            chunks.last().unwrap()["usage"],
+            json!({"prompt_tokens":10}),
+            "the missing output count stays absent"
+        );
+    }
+
     #[test]
     fn streaming_context_window_exceeded_finishes_with_length() {
         let chunk = StreamState::default()
