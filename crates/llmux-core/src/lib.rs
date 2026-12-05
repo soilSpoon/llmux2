@@ -1084,16 +1084,18 @@ impl Executor {
     /// many legs changed.
     pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
         let mut changed = 0;
-        for row in &file.leg {
-            let Some(idx) = self.binding_index(&row.id) else {
-                continue;
-            };
-            let until = if row.state == LegState::Parked {
-                epoch_nanos(park_until(row.parked_until))
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            let id = self.cfg.deployments[idx].id.as_ref();
+            let row = file.leg.iter().find(|row| row.id == id);
+            let parked = row.is_some_and(|row| row.state == LegState::Parked);
+            // A leg the file no longer names, or names without a park, is
+            // released from the file's park: dropping the row is the
+            // recovery.
+            let until = if parked {
+                epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
             };
-            let binding = &self.bindings[idx];
             if binding.file_parked_until.load(Ordering::Relaxed) != until {
                 Self::set_file_park(binding, until);
                 changed += 1;
