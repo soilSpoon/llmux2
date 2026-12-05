@@ -406,7 +406,7 @@ async fn app_with_state(
     devin: DevinAcpConfig,
     tracker: Option<DeepAiCodeTracker>,
 ) -> Result<(Router, Arc<AppState>), Box<dyn Error + Send + Sync>> {
-    let tracker = tracker.unwrap_or_else(deai_code_tracker_placeholder)
+    let tracker = tracker.unwrap_or_else(deepai_code_tracker);
     let catalog = Arc::new(catalog::Catalog::new(devin.clone()));
     let spool = SpoolStore::open(
         &config.server.request_body_spool_dir,
