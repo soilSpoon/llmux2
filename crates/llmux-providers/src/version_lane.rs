@@ -98,11 +98,11 @@ impl FileClientVersionTracker {
     /// Disk first, then memory: a reader never sees a value that is not
     /// also on disk for the next start.
     async fn record(&self, tracked: TrackedVersion) -> Result<Arc<str>, TrackerError> {
+        let value: Arc<str> = Arc::from(tracked.value.as_str());
         let path = self.state_path.clone();
         let persisted = tokio::task::spawn_blocking(move || Self::persist(&path, &tracked)).await;
         match persisted {
             Ok(Ok(())) => {
-                let value: Arc<str> = Arc::from(tracked.value.as_str());
                 *self.current.write().unwrap() = Some(value.clone());
                 Ok(value)
             }
