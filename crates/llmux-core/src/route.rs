@@ -11,6 +11,7 @@ use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
     effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    FREE_5XX_PARK_AFTER,
 };
 use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -21,7 +22,7 @@ use bytes::Bytes;
 use http::Request;
 use llmux_types::{
     Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
-    GatewayResponse, SpooledBody, Support, UpstreamError,
+    GatewayResponse, ParkReason, SpooledBody, Support, UpstreamError,
 };
 use std::{
     collections::HashSet,
