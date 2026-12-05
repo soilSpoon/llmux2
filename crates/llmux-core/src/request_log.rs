@@ -1253,12 +1253,10 @@ mod tests {
             status: http::StatusCode::BAD_REQUEST,
             body: bytes::Bytes::from(format!("Rejected key opaque\\token-RED")),
         };
+        let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
+        shapes.push(("json-escaped", json_escaped(secret)));
         let summary = summary_of(&error, secret);
-        assert_no_secret_form(
-            &summary,
-            &[("plain", secret), ("json-escaped", json_escaped(secret))],
-            "plain-text body",
-        );
+        assert_no_secret_form(&summary, &shapes, "plain-text body");
         assert!(
             summary.body_head.as_deref() == Some("Rejected key <masked>"),
             "the plain secret is replaced by the mask marker in a plain-text body"
@@ -1276,12 +1274,10 @@ mod tests {
                 "<html><body><h1>403</h1><p>key opaque\\token-RED is blocked</p></body></html>"
             )),
         };
+        let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
+        shapes.push(("json-escaped", json_escaped(secret)));
         let summary = summary_of(&error, secret);
-        assert_no_secret_form(
-            &summary,
-            &[("plain", secret), ("json-escaped", json_escaped(secret))],
-            "HTML body",
-        );
+        assert_no_secret_form(&summary, &shapes, "HTML body");
         assert!(
             summary
                 .body_head
