@@ -36,7 +36,7 @@ fn config(a: &str, b: &str, leg_state_path: &std::path::Path) -> String {
 client_keys = ["env:LLMUX_LEG_STATE_CLIENT"]
 dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
 leg_state_path = "{}"
-leg_state_poll_interval = "1s"
+leg_state_poll_interval_secs = 1
 [[credentials]]
 id = "key"
 kind = "api_key"
@@ -309,7 +309,10 @@ async fn the_leg_state_file_applies_on_its_own_within_one_poll() {
             break;
         }
     }
-    assert_eq!(seen, "from-a", "the recovery did not apply without a reload");
+    assert_eq!(
+        seen, "from-a",
+        "the recovery did not apply without a reload"
+    );
 }
 
 /// A poll that reads a malformed state file changes nothing: the previous
@@ -332,7 +335,13 @@ async fn a_malformed_leg_state_file_changes_nothing_on_poll() {
     let client = Client::builder(TokioExecutor::new()).build_http();
     assert_eq!(chat(&client, &gateway).await, "from-b");
 
-    std::fs::write(&state_path, "[[leg]\nid = \"leg-a\"\nstate = \").unwrap();
+    std::fs::write(
+        &state_path,
+        r#"[[leg]]
+id = "leg-a"
+state = "#,
+    )
+    .unwrap();
     // Longer than one poll: the bad file must not un-park leg-a.
     tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
     assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
