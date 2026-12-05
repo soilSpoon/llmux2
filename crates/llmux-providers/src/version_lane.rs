@@ -38,12 +38,15 @@ impl FileClientVersionTracker {
     /// that names no version or no bundle is not a release: `Unavailable`.
     pub(crate) async fn refresh_lane(&self, feed: &str) -> Result<Option<Arc<str>>, TrackerError> {
         let response = self.request(feed, http::Method::GET).await?;
+        eprintln!("DIAG status={}", response.status());
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
         const MAX_FEED_BYTES: u64 = 64 * 1024;
         let bytes = self.body(response, MAX_FEED_BYTES).await?;
+        eprintln!("DIAG feed={:?}", String::from_utf8_lossy(&bytes));
         let release = Self::release_from_yml(&bytes).ok_or(TrackerError::Unavailable)?;
+        eprintln!("DIAG release={:?}", release.bundle);
         let recorded = Self::read_state(&self.state_path);
         if recorded
             .as_ref()
@@ -53,11 +56,14 @@ impl FileClientVersionTracker {
             return Ok(recorded.map(|tracked| Arc::from(tracked.value.as_str())));
         }
         let bundle_url = absolute_url(feed, &release.bundle);
+        eprintln!("DIAG url={bundle_url}");
         let response = self.request(&bundle_url, http::Method::GET).await?;
+        eprintln!("DIAG bstatus={}", response.status());
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
         let bundle = self.body(response, MAX_BUNDLE_BYTES).await?;
+        eprintln!("DIAG bundle={} bytes", bundle.len());
         let lane = Self::lane_from_bundle(&bundle).ok_or(TrackerError::Unavailable)?;
         let tracked = TrackedVersion {
             value: lane,
