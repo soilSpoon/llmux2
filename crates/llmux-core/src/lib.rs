@@ -2860,6 +2860,7 @@ mod balance_spent_writer_tests {
             .write_batch(&[(
                 "cantrust-tencent-hy3".into(),
                 "tencent/hy3".into(),
+                ParkReason::Balance402,
                 Some(until),
             )])
             .unwrap();
@@ -2880,7 +2881,12 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let started = Instant::now();
         writer
-            .write_batch(&[("cantrust-tencent-hy3".into(), "tencent/hy3".into(), None)])
+            .write_batch(&[(
+                "cantrust-tencent-hy3".into(),
+                "tencent/hy3".into(),
+                ParkReason::Balance402,
+                None,
+            )])
             .expect_err("a write under a lock another writer holds fails");
         let waited = started.elapsed();
         drop(lock);
@@ -2929,7 +2935,10 @@ mod balance_spent_writer_tests {
         let mut dropped = 0;
         for i in 0..rows {
             let id = format!("leg-{i}");
-            if lane.submit(&path, (id, "model".into(), Some(until))) {
+            if lane.submit(
+                &path,
+                (id, "model".into(), ParkReason::Balance402, Some(until)),
+            ) {
                 queued += 1;
             } else {
                 dropped += 1;

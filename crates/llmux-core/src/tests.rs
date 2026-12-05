@@ -5961,7 +5961,7 @@ async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
 async fn a_free_leg_is_parked_after_consecutive_5xx() {
     let (mut executor, adapter) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
-    for _ in 0..llmux_core::FREE_5XX_PARK_AFTER - 1 {
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
         one_503(&mut executor, &adapter).await;
         assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     }
@@ -5986,12 +5986,12 @@ async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
     executor.set_leg_state_path(path.clone());
-    for _ in 0..llmux_core::FREE_5XX_PARK_AFTER - 1 {
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
         one_503(&mut executor, &adapter).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
-    llmux_core::park_writes_idle(&path).await;
+    super::park_writes_idle(&path).await;
     assert!(!path.exists(), "below the threshold no park row is written");
 }
 
@@ -5999,7 +5999,7 @@ async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
 async fn a_parked_free_leg_is_a_candidate_again_when_the_park_expires() {
     let (mut executor, adapter) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_millis(400);
-    for _ in 0..llmux_core::FREE_5XX_PARK_AFTER {
+    for _ in 0..FREE_5XX_PARK_AFTER {
         one_503(&mut executor, &adapter).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
@@ -6017,7 +6017,7 @@ async fn a_parked_free_leg_is_a_candidate_again_when_the_park_expires() {
 async fn a_success_resets_the_consecutive_5xx_count_of_a_free_leg() {
     let (mut executor, adapter) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
-    let below = llmux_core::FREE_5XX_PARK_AFTER - 1;
+    let below = FREE_5XX_PARK_AFTER - 1;
     for _ in 0..below {
         one_503(&mut executor, &adapter).await;
     }
@@ -6046,7 +6046,7 @@ async fn a_billed_leg_is_never_parked_for_consecutive_5xx() {
     )
     .await;
     executor.free_5xx_park = Duration::from_secs(3600);
-    for _ in 0..llmux_core::FREE_5XX_PARK_AFTER * 2 {
+    for _ in 0..FREE_5XX_PARK_AFTER * 2 {
         one_503(&mut executor, &adapter).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
@@ -6059,10 +6059,10 @@ async fn a_5xx_park_writes_a_parked_row_with_its_reason_and_end() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
     executor.set_leg_state_path(path.clone());
-    for _ in 0..llmux_core::FREE_5XX_PARK_AFTER {
+    for _ in 0..FREE_5XX_PARK_AFTER {
         one_503(&mut executor, &adapter).await;
     }
-    llmux_core::park_writes_idle(&path).await;
+    super::park_writes_idle(&path).await;
     let file = llmux_types::LegStateFile::load(&path).unwrap();
     let row = file.leg("dep0").expect("a park row for the parked leg");
     assert_eq!(row.state, LegState::Parked);
@@ -6078,7 +6078,7 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
     // serve "other".
     let (mut executor, adapter) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
-    for _ in 0..llmux_core::FREE_5XX_PARK_AFTER {
+    for _ in 0..FREE_5XX_PARK_AFTER {
         one_503(&mut executor, &adapter).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
@@ -6101,8 +6101,11 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
         .lock()
         .unwrap()
         .push_back(service_unavailable());
-    let err = executor.execute(free_only).await.unwrap_err();
-    assert!(matches!(err, GatewayError::AllCandidatesExhausted { .. }));
+    let refused = executor.execute(free_only).await;
+    assert!(
+        matches!(refused, Err(GatewayError::AllCandidatesExhausted { .. })),
+        "a free-only request is refused, never sent to the billed leg"
+    );
     assert_eq!(
         executor.leg_state("dep2"),
         Some(LegState::Active),
