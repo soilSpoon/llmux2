@@ -2858,9 +2858,16 @@ mod tests {
                     matches!(classify(status, body), UpstreamError::Server { status: s, .. } if s.as_u16() == status)
                 );
             }
-            for status in [400, 404, 413, 422] {
+            for status in [400, 413] {
                 assert!(
                     matches!(classify(status, body), UpstreamError::BadRequest { status: s, body: b } if s.as_u16() == status && b == body)
+                );
+            }
+            // A 404 or 422 is the deployment refusing the request whatever
+            // the body says: the status alone carries that (G).
+            for status in [404, 422] {
+                assert!(
+                    matches!(classify(status, body), UpstreamError::ProviderRejected { status: s, body: b } if s.as_u16() == status && b == body)
                 );
             }
             assert!(matches!(
