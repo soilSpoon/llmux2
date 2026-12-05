@@ -26,7 +26,6 @@ use llmux_core::budget_guard::{
 };
 use llmux_types::{AuthMaterial, HttpClient};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     collections::HashMap,
     future::Future,
@@ -34,7 +33,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_USAGE_BYTES: usize = 1024 * 1024;
@@ -544,7 +542,9 @@ mod tests {
     use llmux_config::RuntimeConfig;
     use llmux_providers::DevinAcpConfig;
     use llmux_testkit::TestServer;
+    use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 2026-11-29T12:00:00Z and the following 00:00 UTC.
     const NOON: u64 = 1_795_953_600;

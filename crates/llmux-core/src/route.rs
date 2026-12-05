@@ -440,13 +440,13 @@ impl Executor {
 
     /// A free-only request cannot use this free leg: its allowance is not
     /// stated. The same predicate keeps the leg out of the request's
-    /// context limit (`context_limit`) and, when the leg is idle, out of
-    /// the recovery candidates (`recovery_candidates`), so a leg free-only
-    /// traffic cannot reach never hides the recovery (`ContextLengthExceeded`,
-    /// middle-out truncation) the legs it can reach would give, and an
-    /// idle one never lends a ready-now instant that shortens the retry
-    /// hint. A leg this predicate hides that a budget guard has parked is
-    /// still a recovery candidate: its park end is a real wait.
+    /// context limit (`context_limit`) and out of the recovery candidates
+    /// (`recovery_candidates`), so a leg free-only traffic cannot reach
+    /// never hides the recovery (`ContextLengthExceeded`, middle-out
+    /// truncation) the legs it can reach would give, and never lends an
+    /// instant — ready-now, or a budget-guard park's end — to the retry
+    /// hint: this test refuses the leg for free-only traffic whatever the
+    /// park says, so a retry at that instant is refused the same way.
     fn hidden_from_free_only(&self, plan: &Plan<'_>, dep: &Deployment, idx: usize) -> bool {
         plan.req.free_only
             && dep.billing == Billing::Free
@@ -1089,14 +1089,15 @@ impl Executor {
 
     /// Candidates a later request could use, minus those this request
     /// proved unusable. A free-only request shares the admission
-    /// predicate (`hidden_from_free_only`), with one distinction:
-    /// - An allowance-unknown free leg that is merely idle has no recovery
-    ///   instant of its own: it would otherwise contribute a ready-now
-    ///   instant that shortens the hint below an eligible leg's reset.
-    /// - An allowance-unknown free leg that a budget guard has parked does
-    ///   have one — its park end — and the park is the honest wait, so it
-    ///   stays a candidate and `recovery_instant` reports the park end
-    ///   (`available_at` folds it in), never `now`.
+    /// predicate (`hidden_from_free_only`): a leg free-only traffic cannot
+    /// reach is not a recovery candidate either, parked or not. The
+    /// admission test does not consult a budget-guard park, so an
+    /// allowance-unknown free leg is refused for free-only traffic before,
+    /// during and after a park. Left in, an idle one would lend a
+    /// ready-now instant that shortens the hint below an eligible leg's
+    /// reset, and a parked one would lend its park end, naming a retry
+    /// time at which the retry is refused the same way. Neither is a wait
+    /// the client can make.
     fn recovery_candidates<'a>(
         &'a self,
         plan: &'a Plan<'_>,
@@ -1108,10 +1109,7 @@ impl Executor {
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                let parked = self.bindings[*idx]
-                    .budget_parked_until(SystemTime::now())
-                    .is_some();
-                (!self.hidden_from_free_only(plan, dep, *idx) || parked)
+                !self.hidden_from_free_only(plan, dep, *idx)
                     && plan.billing_eligible(dep.billing)
                     && plan.fits(dep)
                     && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
