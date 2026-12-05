@@ -509,17 +509,17 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     let secondary = billing("kimi-k3.1-pro", "morph-kimik31");
     assert_eq!(
         sibling,
-        Some(Billing::Billed),
-        "a plain Morph step is billed at import"
+        Some(Billing::Included),
+        "a Morph Ultra model is included capacity (#313)"
     );
     assert_eq!(
         secondary, sibling,
         "the secondary reads its credential's supply the same way as its sibling"
     );
 
-    // `--morph-ultra` narrows the credential to the plan's models; it does
-    // not mark a leg free (that is the operator's call in the config), so
-    // the secondary still reads the same way as its sibling.
+    // `--morph-ultra` narrows the credential to the plan's models; the
+    // plan's three models are included capacity (#313), the others stay
+    // billed. The secondary still reads the same way as its sibling.
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.toml");
     llmux_import::import_with_options(
@@ -545,11 +545,11 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     };
     assert_eq!(
         billing("morph-flash", "morph-dsv41flash"),
-        Some(Billing::Billed)
+        Some(Billing::Included)
     );
     assert_eq!(
         billing("kimi-k3.1-pro", "morph-kimik31"),
-        Some(Billing::Billed)
+        Some(Billing::Included)
     );
 }
 
