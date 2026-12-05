@@ -654,9 +654,6 @@ impl Executor {
         Self::with_credit_ledgers(cfg, registry, credentials, request_log, None)
     }
 
-    /// Like [`Executor::new`], but credit reservations for pools whose input
-    /// did not change are carried over from `ledgers`. A server that rebuilds
-    /// the executor on reload passes the same `CreditLedgers` each time.
     pub fn with_credit_ledgers(
         cfg: Arc<RuntimeConfig>,
         registry: &ProviderRegistry,

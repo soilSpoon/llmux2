@@ -1,10 +1,13 @@
 //! A client-version tracker that keeps the last observed value in a state
-//! file. The feed (URL and the JSON path of the version field) is supplied by
-//! the operator; while either is unset the tracker is unconfigured, skips
-//! every refresh and the adapter keeps sending the deployment's own header.
+//! file. The value is read from a public source that needs no credential and
+//! makes no model call: for DeepAI Code the download metadata (a HEAD whose
+//! redirect names the release) and, only when the release changed, the
+//! release bundle, in which the lane header constant lives.
 //!
 //! One file per tracked header. Writes are atomic (temp file + rename) so a
-//! crash mid-write never leaves a half value on disk.
+//! crash mid-write never leaves a half value on disk. The state file is read
+//! again on every request, so a value another process recorded is sent on the
+//! next request without a reload.
 
 use async_trait::async_trait;
 use http_body_util::BodyExt;
@@ -15,7 +18,45 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-/// Where the current value is read from.
+/// The public sources a tracked value can be read from. Never a model
+/// endpoint, never an authenticated call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VersionSource {
+    /// No source: the tracker is unconfigured, skips every refresh, and the
+    /// adapter keeps sending the deployment's own header.
+    #[default]
+    Unconfigured,
+    /// A public JSON document and the dot-separated path of the version
+    /// field in it (for example `releases.0.version`). The interface other
+    /// providers plug into; none is wired yet.
+    Feed {
+        /// Public update feed or download metadata document.
+        url: Option<String>,
+        /// Dot-separated path into the feed's JSON.
+        field_path: Option<String>,
+    },
+    /// DeepAI Code: `HEAD` on the public download redirects to the release
+    /// file, whose name carries the app version. The lane header constant is
+    /// read from the release bundle, and only when the app version changed
+    /// since the last observation, so the large download happens at most
+    /// once per release.
+    Lane {
+        /// The public download URL, for example
+        /// `https://deepai.org/download/deepai-code/mac-apple-silicon`.
+        download: String,
+    },
+}
+
+impl From<FeedSpec> for VersionSource {
+    fn from(feed: FeedSpec) -> Self {
+        Self::Feed {
+            url: feed.url,
+            field_path: feed.field_path,
+        }
+    }
+}
+
+/// Where a JSON feed's version is read from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeedSpec {
     /// Public update feed or download metadata document. Never a model
@@ -41,9 +82,10 @@ impl FeedSpec {
 /// What the state file holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedVersion {
-    /// The value adapters send.
+    /// The value adapters send: for DeepAI Code the lane number.
     pub value: String,
-    /// Where the value came from the last time it was read.
+    /// Where the value came from the last time it was read: for a lane, the
+    /// app version the bundle carried, for a feed, the feed URL.
     pub source: String,
     /// Unix epoch milliseconds of the last successful read.
     pub observed_at_ms: u64,
@@ -52,34 +94,37 @@ pub struct TrackedVersion {
 pub struct FileClientVersionTracker {
     header: &'static str,
     state_path: PathBuf,
-    feed: FeedSpec,
+    source: VersionSource,
     client: llmux_types::HttpClient,
     /// The value to send now; mirrors the state file after every load.
     current: RwLock<Option<Arc<str>>>,
-    /// Serialises refreshes so two 426s never read the feed at once.
+    /// Serialises refreshes so two 426s never read the source at once.
     refreshing: tokio::sync::Mutex<()>,
 }
 
 impl FileClientVersionTracker {
     /// Loads the state file if it exists; a missing or unreadable file leaves
     /// `current()` unset, which is not an error (a fresh host has no value yet).
-    pub fn new(header: &'static str, state_path: PathBuf, feed: FeedSpec) -> Self {
-        let current: Option<Arc<str>> = std::fs::read(&state_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<TrackedVersion>(&bytes).ok())
-            .map(|tracked| Arc::from(tracked.value.as_str()));
+    pub fn new(header: &'static str, state_path: PathBuf, source: VersionSource) -> Self {
+        let current =
+            Self::read_state(&state_path).map(|tracked| Arc::from(tracked.value.as_str()));
         Self {
             header,
             state_path,
-            feed,
+            source,
             client: llmux_types::http_client(),
             current: RwLock::new(current),
             refreshing: tokio::sync::Mutex::new(()),
         }
     }
 
-    pub fn feed(&self) -> &FeedSpec {
-        &self.feed
+    /// The state file as written, or `None` when it is missing or malformed.
+    pub(crate) fn read_state(path: &Path) -> Option<TrackedVersion> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    pub fn source(&self) -> &VersionSource {
+        &self.source
     }
 
     pub fn state_path(&self) -> &Path {
@@ -156,10 +201,8 @@ impl FileClientVersionTracker {
     /// Re-reads the state file from disk so a value another process wrote
     /// (the scheduled refresh) is picked up without a restart.
     pub fn reload(&self) -> Option<Arc<str>> {
-        let value: Option<Arc<str>> = std::fs::read(&self.state_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<TrackedVersion>(&bytes).ok())
-            .map(|tracked| Arc::from(tracked.value.as_str()));
+        let value =
+            Self::read_state(&self.state_path).map(|tracked| Arc::from(tracked.value.as_str()));
         if let Some(value) = &value {
             *self.current.write().unwrap() = Some(value.clone());
         }
@@ -174,18 +217,57 @@ impl ClientVersionTracker for FileClientVersionTracker {
     }
 
     fn current(&self) -> Option<Arc<str>> {
-        self.current.read().unwrap().clone()
+        // The state file is a few hundred bytes. Reading it on every request
+        // is what makes a value another process recorded (the daily check,
+        // an operator) reach the wire on the next request, with no reload.
+        match Self::read_state(&self.state_path) {
+            Some(tracked) => {
+                let value: Arc<str> = Arc::from(tracked.value.as_str());
+                *self.current.write().unwrap() = Some(value.clone());
+                Some(value)
+            }
+            // Missing or malformed: the last value seen in memory stays, so
+            // a half-written file never blanks the header.
+            None => self.current.read().unwrap().clone(),
+        }
     }
 
     async fn refresh(&self) -> Result<Option<Arc<str>>, TrackerError> {
-        if !self.feed.is_configured() {
-            // Quietly skip: the last known value stays in use.
-            return Err(TrackerError::Unconfigured);
+        match &self.source {
+            VersionSource::Unconfigured => {
+                // Quietly skip: the last known value stays in use.
+                Err(TrackerError::Unconfigured)
+            }
+            VersionSource::Lane { download } => {
+                let _guard = self.refreshing.lock().await;
+                self.refresh_lane(download).await
+            }
+            VersionSource::Feed { url, field_path } => {
+                let feed = FeedSpec {
+                    url: url.clone(),
+                    field_path: field_path.clone(),
+                };
+                if !feed.is_configured() {
+                    // Quietly skip: the last known value stays in use.
+                    return Err(TrackerError::Unconfigured);
+                }
+                let _guard = self.refreshing.lock().await;
+                self.refresh_feed(&feed).await
+            }
         }
-        let _guard = self.refreshing.lock().await;
-        let url = self.feed.url.clone().expect("configured url");
+    }
+}
+
+impl FileClientVersionTracker {
+    /// A public request with no credential: `HEAD` reads only the headers.
+    pub(crate) async fn request(
+        &self,
+        url: &str,
+        method: http::Method,
+    ) -> Result<http::Response<http_body_util::Full<bytes::Bytes>>, TrackerError> {
         let request = http::Request::builder()
-            .uri(&url)
+            .method(method)
+            .uri(url)
             .header(http::header::ACCEPT, "application/json")
             .header(
                 http::header::USER_AGENT,
@@ -198,20 +280,25 @@ impl ClientVersionTracker for FileClientVersionTracker {
             .request(request)
             .await
             .map_err(|_| TrackerError::Unavailable)?;
-        if !response.status().is_success() {
-            return Err(TrackerError::Unavailable);
-        }
-        // The feed is a small JSON document. A body past the cap is a faulty
-        // or hostile endpoint, not a version: keep the last known value
-        // rather than buffer an unbounded response in memory.
-        const MAX_FEED_BYTES: u64 = 64 * 1024;
+        Ok(response)
+    }
+
+    /// Reads a response body up to `max_bytes`; past the cap it is a faulty
+    /// or hostile endpoint, not a release, and the last known value stays.
+    pub(crate) async fn body(
+        &self,
+        response: http::Response<http_body_util::Full<bytes::Bytes>>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TrackerError> {
+        const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
+        let cap = max_bytes.min(MAX_BUNDLE_BYTES);
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| TrackerError::Unavailable)?;
             if frame
                 .data_ref()
-                .is_some_and(|data| bytes.len() as u64 + data.len() as u64 > MAX_FEED_BYTES)
+                .is_some_and(|data| bytes.len() as u64 + data.len() as u64 > cap)
             {
                 return Err(TrackerError::Unavailable);
             }
@@ -219,29 +306,7 @@ impl ClientVersionTracker for FileClientVersionTracker {
                 bytes.extend_from_slice(data);
             }
         }
-        let document: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| TrackerError::Unavailable)?;
-        let value = Self::parse_feed(&document, &self.feed)?;
-        let observed: Arc<str> = Arc::from(value.as_str());
-        let tracked = TrackedVersion {
-            value,
-            source: url,
-            observed_at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_millis() as u64)
-                .unwrap_or_default(),
-        };
-        // Disk first, then memory: a reader never sees a value that is not
-        // also on disk for the next start.
-        let path = self.state_path.clone();
-        let persisted = tokio::task::spawn_blocking(move || Self::persist(&path, &tracked)).await;
-        match persisted {
-            Ok(Ok(())) => {
-                *self.current.write().unwrap() = Some(observed.clone());
-                Ok(Some(observed))
-            }
-            _ => Err(TrackerError::Unavailable),
-        }
+        Ok(bytes)
     }
 }
 
@@ -427,6 +492,260 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tracker.reload().as_deref(), Some("8"));
+        assert_eq!(tracker.current().as_deref(), Some("8"));
+    }
+
+    /// (D1-d-i) A lane value another process wrote to the state file is the
+    /// value on the very next request: nothing is hard-coded, and no reload
+    /// or restart is needed.
+    #[tokio::test]
+    async fn the_lane_value_in_the_state_file_is_the_value_on_the_next_request() {
+        use crate::openai_compat::OpenAiCompat;
+        use futures_util::FutureExt;
+        use llmux_types::AuthMaterial;
+        use llmux_types::{
+            Billing, Deployment, DeploymentIdx, InboundFormat, QuotaSpec, RequestId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deepai_code.json");
+        let tracker = Arc::new(FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            VersionSource::Unconfigured,
+        ));
+        let adapter =
+            OpenAiCompat::with_version_tracker(crate::provider::DEEPAI_CODE, tracker.clone());
+        let mut deployment = Deployment {
+            headers: http::HeaderMap::new(),
+            idx: DeploymentIdx(0),
+            id: "d".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: std::time::Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Billed,
+            fallback: false,
+        };
+        deployment
+            .headers
+            .insert("x-deepai-code-theos", http::HeaderValue::from_static("7"));
+        let req = llmux_types::GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "m".into(),
+            stream: false,
+            body: bytes::Bytes::from_static(br#"{"model":"m","messages":[]}"#),
+            est_input_tokens: 0,
+            anthropic_headers: http::HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let build = |dep: &Deployment| {
+            adapter
+                .build_request(&req, dep, &AuthMaterial::None)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+        };
+        // No state yet: the deployment header.
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "7");
+        // Another process (the daily refresh, or an operator) records a lane.
+        FileClientVersionTracker::persist(
+            &path,
+            &TrackedVersion {
+                value: "8".into(),
+                source: "dmg 0.3.56".into(),
+                observed_at_ms: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "8");
+        FileClientVersionTracker::persist(
+            &path,
+            &TrackedVersion {
+                value: "9".into(),
+                source: "dmg 0.3.57".into(),
+                observed_at_ms: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "9");
+        // The tracker's reported value is the one on the wire.
+        assert_eq!(tracker.current().as_deref(), Some("9"));
+    }
+
+    /// (D1-d-ii) A 426 re-reads the state once and retries with the lane it
+    /// holds; when the lane is unchanged the retry is not sent and the leg
+    /// parks (the caller parks on `refresh()` returning `None`).
+    #[tokio::test]
+    async fn a_426_rereads_the_state_once_and_hands_out_the_state_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deepai_code.json");
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            VersionSource::Unconfigured,
+        );
+        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
+        FileClientVersionTracker::persist(
+            &path,
+            &TrackedVersion {
+                value: "9".into(),
+                source: "dmg 0.4.0".into(),
+                observed_at_ms: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
+        FileClientVersionTracker::persist(
+            &path,
+            &TrackedVersion {
+                value: "9".into(),
+                source: "dmg app".into(),
+                observed_at_ms: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("9"));
+    }
+
+    /// (D1-a) The lane is read from the public release, not hard-coded: the
+    /// download's redirect names the app version, and only a new version
+    /// fetches the bundle. The state file records the lane with its release.
+    #[tokio::test]
+    async fn a_new_release_reads_the_lane_from_the_bundle_once() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bundles = Arc::new(AtomicUsize::new(0));
+        let bundles_in_route = Arc::clone(&bundles);
+        let server = llmux_testkit::TestServer::start(
+            Router::new()
+                .route(
+                    "/download",
+                    get(|| async {
+                        (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, "/DeepAI-Code-0.3.56.dmg")],
+                        )
+                            .into_response()
+                    })
+                    .head,
+                )
+                .route(
+                    "/DeepAI-Code-0.3.56.dmg",
+                    get(move || {
+                        let bundles = Arc::clone(&bundles_in_route);
+                        async move {
+                            bundles.fetch_add(1, Ordering::Relaxed);
+                            let mut bundle = vec![0u8; 1024];
+                            bundle.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
+                            axum::body::Bytes::from(bundle)
+                        }
+                    }),
+                ),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deepai_code.json");
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            VersionSource::Lane {
+                download: format!("{}/download", server.url()),
+            },
+        );
+        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
+        let on_disk: TrackedVersion =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.value, "8");
+        assert_eq!(on_disk.source, "dmg 0.3.56");
+        assert!(on_disk.observed_at_ms > 0);
+        // Same release again: the recorded lane, and no second download.
+        assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
+        assert_eq!(bundles.load(Ordering::Relaxed), 1);
+    }
+
+    /// The app version out of a release file name, and nothing out of a
+    /// redirect that names no release.
+    #[test]
+    fn the_app_version_is_read_from_the_release_file_name() {
+        use FileClientVersionTracker as T;
+        assert_eq!(
+            T::app_version_from_location("https://files.example/DeepAI-Code-0.3.56.dmg").as_deref(),
+            Some("0.3.56")
+        );
+        assert_eq!(
+            T::app_version_from_location("/download/deepai-code-0.4.0-arm64.dmg?x=1").as_deref(),
+            Some("0.4.0")
+        );
+        assert!(T::app_version_from_location("/download/latest").is_none());
+        assert!(T::app_version_from_location("/download/DeepAI-Code.dmg").is_none());
+    }
+
+    /// The lane constant is read next to its header name in the bundle, and
+    /// a bundle without it yields no lane.
+    #[test]
+    fn the_lane_is_read_next_to_its_header_name() {
+        use FileClientVersionTracker as T;
+        assert_eq!(
+            T::lane_from_bundle(br#"let h={"X-DeepAI-Code-Theos":"8"};"#).as_deref(),
+            Some("8")
+        );
+        assert_eq!(
+            T::lane_from_bundle(b"X-DeepAI-Code-Theos: \"12\"").as_deref(),
+            Some("12")
+        );
+        assert_eq!(
+            T::lane_from_bundle(br#""X-DeepAI-Code-Proof":"abc""X-DeepAI-Code-Theos": "9""#)
+                .as_deref(),
+            Some("9")
+        );
+        assert!(T::lane_from_bundle(b"nothing here").is_none());
+        assert!(T::lane_from_bundle(b"X-DeepAI-Code-Theos: [1,2]").is_none());
+    }
+
+    /// (D1-d-ii) When the source cannot be read the last known lane stays
+    /// and the refusal is not retried: `refresh()` fails, which parks the leg.
+    #[tokio::test]
+    async fn an_unreadable_source_keeps_the_last_lane_and_fails_the_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deepai_code.json");
+        FileClientVersionTracker::persist(
+            &path,
+            &TrackedVersion {
+                value: "8".into(),
+                source: "dmg 0.3.56".into(),
+                observed_at_ms: 1,
+            },
+        )
+        .unwrap();
+        // Nothing listens on this port.
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            VersionSource::Lane {
+                download: "http://127.0.0.1:9/download".into(),
+            },
+        );
+        assert_eq!(tracker.refresh().await, Err(TrackerError::Unavailable));
         assert_eq!(tracker.current().as_deref(), Some("8"));
     }
 }

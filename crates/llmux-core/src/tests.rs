@@ -406,6 +406,7 @@ async fn fixture_full_billing(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
@@ -1934,6 +1935,7 @@ async fn fixture_shared_group(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
@@ -2831,6 +2833,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {

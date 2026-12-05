@@ -77,6 +77,12 @@ pub struct ServerConfig {
     /// Where the runtime leg state file lives. `None` means
     /// `llmux-leg-state.toml` next to the active config file.
     pub leg_state_path: Option<PathBuf>,
+    /// Where client-version trackers keep their state, one file per tracked
+    /// provider (`deepai_code.json`). Set, the gateway tracks the lane value
+    /// DeepAI Code insists on (`X-DeepAI-Code-Theos`) instead of sending the
+    /// deployment header's configured value, and a 426 re-reads it once.
+    /// `None` sends the configured header, as before.
+    pub client_version_state_dir: Option<PathBuf>,
     /// How often a credential parked by a balance 402 is re-checked by the
     /// free-limit ledger: the park lasts this long and then releases the
     /// legs for one attempt.
@@ -614,6 +620,7 @@ struct RawServer {
     remote_images: RemoteImages,
     max_image_bytes: Option<u64>,
     leg_state_path: Option<PathBuf>,
+    client_version_state_dir: Option<PathBuf>,
     ledger_recheck_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
@@ -648,6 +655,7 @@ impl Default for RawServer {
             remote_images: RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
@@ -2025,6 +2033,7 @@ impl RawConfig {
                 request_body_memory_bytes,
                 request_body_spool_dir: server.request_body_spool_dir,
                 leg_state_path: server.leg_state_path,
+                client_version_state_dir: server.client_version_state_dir,
                 ledger_recheck: Duration::from_secs(
                     server
                         .ledger_recheck_secs
