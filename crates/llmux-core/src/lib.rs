@@ -420,18 +420,25 @@ impl ParkLane {
     }
 }
 
+/// How long [`park_writes_idle`] waits for the writer before it panics.
+/// The writer's own bound is one `PARK_LOCK_WAIT` (2 s) per batch plus the
+/// file work, so a wait longer than this means the writer is stuck.
+pub const PARK_WRITES_IDLE_WAIT: Duration = Duration::from_secs(5);
+
 /// Resolves when no park row for the leg state file at `path` is waiting
-/// or being written, i.e. every row queued before this call is in the file
-/// (or has been dropped or given up, each of which is reported on stderr).
+/// or being written: the queue for that file is empty and the drain task
+/// has finished its current write. Every row queued before this call is
+/// then in the file, or was dropped or given up (each is reported on
+/// stderr). Waits at most [`PARK_WRITES_IDLE_WAIT`], then panics.
 ///
-/// This is the completion signal the server tests wait on before they
-/// read the file or assert that it was not touched. It is bounded: the
-/// writer gives up on a lock within `PARK_LOCK_WAIT` per batch, so a
-/// waiting test cannot wait longer than that plus the file work.
+/// Test and diagnostic use only. The request path never calls it:
+/// `record` stays fire-and-forget. Nothing in the crate calls it outside
+/// its own tests; the server tests reach it because it is `pub`.
 #[doc(hidden)]
 pub async fn park_writes_idle(path: &std::path::Path) {
     let lanes = park_lanes();
     let lane = lanes.lane(path);
+    let deadline = tokio::time::Instant::now() + PARK_WRITES_IDLE_WAIT;
     loop {
         {
             let draining = lane.draining.lock().unwrap_or_else(|err| err.into_inner());
@@ -447,7 +454,12 @@ pub async fn park_writes_idle(path: &std::path::Path) {
                 return;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "park rows for {} still not written after {PARK_WRITES_IDLE_WAIT:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
