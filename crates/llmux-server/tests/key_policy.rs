@@ -1644,3 +1644,176 @@ fn key_policies_must_reference_a_client_key() {
         .expect("a policy for a key outside client_keys must be rejected");
     assert!(err.to_string().contains("client_keys"), "{err}");
 }
+
+/// Reads the request log rows for `model`, waiting for them to land.
+async fn logged_rows(dir: &std::path::Path, model: &str) -> Vec<Value> {
+    let mut rows: Vec<Value> = Vec::new();
+    for _ in 0..40 {
+        rows = std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["model"] == model)
+            .collect();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rows
+}
+
+/// J: a free-only key asking for a name with no structural free leg is
+/// refused on purpose. The refusal is logged with a skip reason of its own,
+/// `no_structural_free_leg`, so statistics can tell it from a model whose
+/// free legs were all parked or cooling down (those carry their own skip
+/// reasons and stay retryable).
+#[tokio::test]
+async fn a_free_only_refusal_for_a_name_without_free_capacity_logs_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_servable_config(&remote.url(), dir.path())).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    for model in ["billed-only", "free-fallback-only", "free-expired"] {
+        let (status, body) = chat(&gateway, "ci-key", model).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}: {body}");
+        let rows = logged_rows(dir.path(), model).await;
+        let row = rows.last().expect("the refusal is logged");
+        assert_eq!(row["attempts"], 0, "{model}: {row}");
+        assert_eq!(row["error_kind"], "unknown_model", "{model}: {row}");
+        let selection = &row["candidate_selection"];
+        assert_eq!(selection["total"], 0, "{model}: {row}");
+        assert_eq!(selection["free_only"], true, "{model}: {row}");
+        assert_eq!(
+            selection["skip_reasons"]["no_structural_free_leg"], 1,
+            "{model}: {row}"
+        );
+    }
+
+    // A free leg that is only parked is a different state: the name stays
+    // offered, the request is retryable, and its skip reason names the park,
+    // never the structural refusal.
+    set_disabled(&gateway, "park-cred", true).await;
+    let (status, body) = chat(&gateway, "ci-key", "free-parked").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let rows = logged_rows(dir.path(), "free-parked").await;
+    let row = rows.last().unwrap();
+    assert_eq!(row["error_kind"], "all_candidates_exhausted", "{row}");
+    let skip_reasons = &row["candidate_selection"]["skip_reasons"];
+    assert!(
+        skip_reasons.get("no_structural_free_leg").is_none(),
+        "{row}"
+    );
+    assert!(
+        skip_reasons
+            .as_object()
+            .is_some_and(|reasons| !reasons.is_empty()),
+        "a parked leg names why it was skipped: {row}"
+    );
+
+    assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+}
+
+/// K: a free-marked leg on a credential whose only entitlement is paid does
+/// not serve a free-only key, in a request or in the catalog, because the
+/// leg would spend paid credit. The same leg stays routable for other keys.
+#[tokio::test]
+async fn a_free_marked_leg_on_a_paid_credential_is_not_free_for_a_free_only_key() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, value) in [
+        ("owner", "owner-key"),
+        ("ci", "ci-key"),
+        ("paid", "synthetic-paid"),
+    ] {
+        std::fs::write(dir.path().join(file), value).unwrap();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let dir_text = dir.path().display();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir_text}/owner", "file:{dir_text}/ci"]
+request_log = "{dir_text}/requests.jsonl"
+
+[[server.key_policies]]
+key = "file:{dir_text}/ci"
+free_only = true
+
+[[credentials]]
+id = "paid-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{dir_text}/paid"
+free_entitlement = "paid"
+
+[[models]]
+name = "marked-free-on-paid"
+[[models.deployments]]
+id = "free-on-paid"
+credential = "paid-key"
+base_url = "{url}/v1"
+upstream_model = "up-mixed"
+billing = "free"
+
+[[models]]
+name = "plain-free"
+[[models.deployments]]
+id = "plain-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-plain-free"
+billing = "free"
+"#,
+        url = remote.url()
+    );
+    let parsed = RuntimeConfig::parse(&config)
+        .unwrap_or_else(|err| panic!("config must load: {err}\n{config}"));
+    let gateway = TestServer::start(llmux_server::app(parsed).await.unwrap())
+        .await
+        .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(listed(&gateway, "ci-key").await, ["plain-free"]);
+    let (status, body) = chat(&gateway, "ci-key", "marked-free-on-paid").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        seen_models(&seen).iter().all(|model| model != "up-mixed"),
+        "a free-only request never reaches the paid credential: {:?}",
+        seen_models(&seen)
+    );
+    let rows = logged_rows(dir.path(), "marked-free-on-paid").await;
+    let row = rows.last().unwrap();
+    assert_eq!(
+        row["candidate_selection"]["skip_reasons"]["no_structural_free_leg"], 1,
+        "{row}"
+    );
+
+    // The leg is mislabelled, not gone: a key without the flag still routes it.
+    let (status, body) = chat(&gateway, "owner-key", "marked-free-on-paid").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(seen_models(&seen).contains(&"up-mixed".to_owned()));
+}

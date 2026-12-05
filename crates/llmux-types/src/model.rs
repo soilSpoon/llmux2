@@ -207,12 +207,40 @@ pub enum Billing {
 impl Billing {
     /// Whether a leg billed this way may serve a request. Free-only requests
     /// see free legs, plus owned-subscription legs when their key opted in.
-    pub fn eligible(self, free_only: bool, owned_subscription: bool) -> bool {
+    /// `free_credential` says whether the leg's credential has a free
+    /// allowance; a `free` marker on a credential without one is a mislabel
+    /// and never serves free-only traffic.
+    pub fn eligible(
+        self,
+        free_only: bool,
+        owned_subscription: bool,
+        free_credential: bool,
+    ) -> bool {
         match self {
-            Self::Free => true,
+            Self::Free => !free_only || free_credential,
             Self::Billed => !free_only,
             Self::OwnedSubscription => !free_only || owned_subscription,
         }
+    }
+}
+
+/// What a credential may draw on at no cost.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FreeEntitlement {
+    /// The credential has a free allowance, or the config does not say: the
+    /// leg's `billing` marker is trusted.
+    #[default]
+    Free,
+    /// Every call on this credential is metered against paid credit, so a
+    /// `free` marker on one of its legs is a mislabel. Free-only requests
+    /// never reach it.
+    Paid,
+}
+
+impl FreeEntitlement {
+    pub fn is_free(self) -> bool {
+        matches!(self, Self::Free)
     }
 }
 
