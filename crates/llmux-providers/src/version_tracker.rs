@@ -836,7 +836,7 @@ mod tests {
             "x-deepai-code-theos",
             path.clone(),
             VersionSource::Lane {
-                download: "http://127.0.0.1:9/download".into(),
+                feed: "http://127.0.0.1:9/latest-mac.yml".into(),
             },
         );
         assert_eq!(tracker.refresh().await, Err(TrackerError::Unavailable));
