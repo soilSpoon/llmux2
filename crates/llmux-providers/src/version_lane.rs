@@ -197,8 +197,8 @@ impl FileClientVersionTracker {
         // helper's bytes start after it and run to the next NUL or quote.
         let rest = rest
             .strip_prefix(&[0][..])
-            .or_else(|| rest.strip_prefix(&[b'"'][..]))
-            .or_else(|| rest.strip_prefix(&[b'\n'][..]))
+            .or_else(|| rest.strip_prefix(b"\""))
+            .or_else(|| rest.strip_prefix(b"\n"))
             .unwrap_or(rest);
         let end = rest
             .iter()
