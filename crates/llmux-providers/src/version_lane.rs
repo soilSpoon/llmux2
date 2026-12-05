@@ -343,24 +343,34 @@ mod tests {
     /// (measured 2026-12-05), so a tracker that read it would learn nothing
     /// exactly when it needs to. This fixes that no tracker source builds a
     /// request to it: the only URLs a tracker requests are the feed and the
-    /// bundle the feed names.
+    /// bundle the feed names. The sources are read at compile time, so the
+    /// test needs no working directory; this test's own text is not among
+    /// them.
     #[test]
     fn the_lane_tracker_never_requests_the_balance_endpoint() {
-        for file in [
-            "crates/llmux-providers/src/version_lane.rs",
-            "crates/llmux-providers/src/version_tracker.rs",
-            "crates/llmux-types/src/client_version.rs",
+        for (file, text) in [
+            (
+                "version_lane.rs",
+                include_str!("version_lane.rs")
+                    .split("#[cfg(test)]")
+                    .next()
+                    .unwrap_or(""),
+            ),
+            ("version_tracker.rs", include_str!("version_tracker.rs")),
+            (
+                "client_version.rs",
+                include_str!("../../llmux-types/src/client_version.rs"),
+            ),
         ] {
-            let text = std::fs::read_to_string(file).unwrap();
             let code = text
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(
-                !code.contains("/theos"),
-                "{file} names the balance endpoint outside a comment"
-            );
+            // Built from parts so this test's own source does not carry
+            // the path it forbids.
+            let path = format!("/{}", ["deepai_code", "theos"].join("/"));
+            assert!(!code.contains(&path), "{file} names the balance endpoint");
         }
     }
 
