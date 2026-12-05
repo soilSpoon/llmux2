@@ -440,9 +440,11 @@ impl Executor {
 
     /// A free-only request cannot use this free leg: its allowance is not
     /// stated. The same predicate keeps the leg out of the request's
-    /// context limit (`context_limit`), so a leg free-only traffic cannot
-    /// reach never hides the recovery (`ContextLengthExceeded`, middle-out
-    /// truncation) that the legs it can reach would give.
+    /// context limit (`context_limit`) and out of the recovery candidates
+    /// (`recovery_candidates`), so a leg free-only traffic cannot reach
+    /// never hides the recovery (`ContextLengthExceeded`, middle-out
+    /// truncation) the legs it can reach would give, and never lends an
+    /// idle instant that shortens the retry hint.
     fn hidden_from_free_only(&self, plan: &Plan<'_>, dep: &Deployment, idx: usize) -> bool {
         plan.req.free_only
             && dep.billing == Billing::Free
@@ -1084,7 +1086,11 @@ impl Executor {
     }
 
     /// Candidates a later request could use, minus those this request
-    /// proved unusable.
+    /// proved unusable. A free-only request shares the admission
+    /// predicate (`hidden_from_free_only`): a leg free-only traffic cannot
+    /// reach is not a recovery candidate either, so an idle leg with no
+    /// stated allowance cannot contribute a ready-now instant that
+    /// shortens the hint below the eligible leg's reset.
     fn recovery_candidates<'a>(
         &'a self,
         plan: &'a Plan<'_>,
@@ -1096,7 +1102,8 @@ impl Executor {
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                plan.billing_eligible(dep.billing)
+                !self.hidden_from_free_only(plan, dep, *idx)
+                    && plan.billing_eligible(dep.billing)
                     && plan.fits(dep)
                     && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)

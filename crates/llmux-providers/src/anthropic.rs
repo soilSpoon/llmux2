@@ -13,7 +13,7 @@ use hyper::body::Incoming;
 use llmux_types::{
     provider, AuthMaterial, BoxStream, BuildError, Deployment, GatewayRequest, GatewayResponse,
     InboundFormat, LimitObservation, ProviderAdapter, ProviderKind, SseEvent, Support,
-    UpstreamError, Usage,
+    UpstreamError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -253,9 +253,15 @@ fn convert_request(body: &[u8], model: &str, end_user: Option<&str>) -> Result<B
     Ok(Bytes::from(out.to_string()))
 }
 
+/// The chat usage a native Messages response converts to. Each counter is
+/// present only when the upstream stated it: a missing count is not a
+/// zero. Spend settlement reads a reported zero as a real measurement and
+/// refunds that side's reservation, so an absent output count must stay
+/// absent and keep the reservation in place.
 #[derive(Default)]
 struct MessageUsage {
-    tokens: Usage,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
     cached_tokens: Option<u32>,
     cache_creation_input_tokens: Option<u32>,
 }
@@ -266,24 +272,33 @@ impl MessageUsage {
         let cached_tokens = count("cache_read_input_tokens");
         let cache_creation_input_tokens = count("cache_creation_input_tokens");
         Self {
-            tokens: Usage {
-                input_tokens: count("input_tokens")
-                    .unwrap_or_default()
+            // `input_tokens` is Anthropic's uncached count; the chat count
+            // is the total, cache reads and writes included. A cache counter
+            // without an input count still states nothing about the total.
+            input_tokens: count("input_tokens").map(|input| {
+                input
                     .saturating_add(cached_tokens.unwrap_or_default())
-                    .saturating_add(cache_creation_input_tokens.unwrap_or_default()),
-                output_tokens: count("output_tokens").unwrap_or_default(),
-            },
+                    .saturating_add(cache_creation_input_tokens.unwrap_or_default())
+            }),
+            output_tokens: count("output_tokens"),
             cached_tokens,
             cache_creation_input_tokens,
         }
     }
 
     fn chat_json(&self) -> Value {
-        let Usage {
-            input_tokens,
-            output_tokens,
-        } = self.tokens;
-        let mut usage = json!({"prompt_tokens":input_tokens,"completion_tokens":output_tokens,"total_tokens":u64::from(input_tokens)+u64::from(output_tokens)});
+        let mut usage = json!({});
+        // `total_tokens` is the sum of the stated counts; with either
+        // counter absent the total is not a measurement either.
+        if let Some(input) = self.input_tokens {
+            usage["prompt_tokens"] = json!(input);
+        }
+        if let Some(output) = self.output_tokens {
+            usage["completion_tokens"] = json!(output);
+        }
+        if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {
+            usage["total_tokens"] = json!(u64::from(input) + u64::from(output));
+        }
         if let Some(cached) = self.cached_tokens {
             usage["prompt_tokens_details"] = json!({"cached_tokens":cached});
         }
@@ -456,8 +471,12 @@ impl StreamState {
                 )
             }
             Some("message_delta") => {
-                self.usage.tokens.output_tokens =
-                    MessageUsage::parse(&v["usage"]).tokens.output_tokens;
+                // The delta's usage carries the final output count. A delta
+                // that states none keeps whatever `message_start` reported
+                // rather than turning an unmeasured side into a zero.
+                self.usage.output_tokens = MessageUsage::parse(&v["usage"])
+                    .output_tokens
+                    .or(self.usage.output_tokens);
                 (json!({}), json!(finish(&v["delta"]["stop_reason"])))
             }
             Some("message_stop") => {
