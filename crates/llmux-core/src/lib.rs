@@ -2717,18 +2717,25 @@ mod balance_spent_writer_tests {
         // Hold the lock so nothing can be written while the queue fills.
         let _lock = hold_lock(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // The drain task may already have taken the first row off the
+        // queue (it cannot write it: the lock is held), so one more than
+        // the capacity can be accepted; never more.
         let rows = BALANCE_SPENT_QUEUE + 5;
         let mut queued = 0;
+        let mut dropped = 0;
         for i in 0..rows {
             let id = format!("leg-{i}");
             if lane.submit(&path, (id, "model".into(), Some(until))) {
                 queued += 1;
+            } else {
+                dropped += 1;
             }
         }
-        assert_eq!(
-            queued, BALANCE_SPENT_QUEUE,
-            "rows past the bound are dropped, not queued"
+        assert!(
+            (BALANCE_SPENT_QUEUE..=BALANCE_SPENT_QUEUE + 1).contains(&queued),
+            "queued {queued} rows for a queue of {BALANCE_SPENT_QUEUE}"
         );
+        assert_eq!(dropped, rows - queued, "rows past the bound are dropped");
         // The drain task is running (it is waiting on the lock); exactly
         // one lane exists for this file.
         assert!(lane_is_draining(&lane));
@@ -2737,7 +2744,7 @@ mod balance_spent_writer_tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(file) = LegStateFile::load(&path) {
-                if file.leg.len() == BALANCE_SPENT_QUEUE {
+                if file.leg.len() == queued {
                     break;
                 }
             }
