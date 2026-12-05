@@ -614,17 +614,22 @@ mod tests {
             }
         };
         let breakdown = json!({"ephemeral_5m_input_tokens": 10});
+        // A counter no usage object stated stays absent; it is never
+        // reported as zero (see `MessageUsage`).
         let expected = |counts: [Option<u64>; 4], total: bool| {
             let [input, output, read, created] = counts;
-            let input = if total {
-                input
-                    .unwrap_or_default()
-                    .saturating_sub(read.unwrap_or_default() + created.unwrap_or_default())
-            } else {
-                input.unwrap_or_default()
-            };
-            let mut usage =
-                json!({"input_tokens":input, "output_tokens":output.unwrap_or_default()});
+            let mut usage = json!({});
+            if let Some(input) = input {
+                let input = if total {
+                    input.saturating_sub(read.unwrap_or_default() + created.unwrap_or_default())
+                } else {
+                    input
+                };
+                usage["input_tokens"] = json!(input);
+            }
+            if let Some(output) = output {
+                usage["output_tokens"] = json!(output);
+            }
             if let Some(read) = read {
                 usage["cache_read_input_tokens"] = json!(read);
             }
