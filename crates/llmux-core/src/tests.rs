@@ -6491,7 +6491,8 @@ async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_r
     // The console shows a fresh allowance for dep0: the operator's update
     // zeroes the row's usage and the leg stays a free candidate.
     executor.ledger_of("dep0").unwrap().reset_used();
-    assert!(executor.charge_ledger("dep0", 1));
+    // One token on a fresh allowance parks nothing.
+    assert!(!executor.charge_ledger("dep0", 1));
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     assert_eq!(executor.ledger_park_reason("dep0"), None);
 }
