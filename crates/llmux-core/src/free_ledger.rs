@@ -794,27 +794,29 @@ mod tests {
     #[test]
     fn a_busy_hour_parks_until_the_next_hour_and_keeps_the_day() {
         // Day cap 800, hourly ceiling one eighth of it (100) by default.
+        // Like the day cap, the hour stops at 90% of its ceiling: the
+        // request that crosses a provider's limit is the billed one.
         let tokens = ledger(800, LedgerUnit::Tokens, LedgerReset::DailyUtc);
         assert_eq!(tokens.hourly_cap(), 100);
-        // 10:00 to 10:59: 99 tokens fit, the 100th is the ceiling.
-        assert!(!tokens.charge_and_park(99, dec(10)));
+        // 10:00 to 10:59: 89 tokens fit, the 90th is the park line.
+        assert!(!tokens.charge_and_park(89, dec(10)));
         assert!(tokens.charge_and_park(1, dec(10) + Duration::from_secs(60)));
-        assert_eq!(tokens.hour_used(), 100);
+        assert_eq!(tokens.hour_used(), 90);
         assert_eq!(
             tokens.reason_on("unused", dec(10)),
             None,
             "no leg is covered yet"
         );
-        // The day's usage is kept: 100 of 800 is far from the 90% line.
-        assert_eq!(tokens.used(), 100);
+        // The day's usage is kept: 90 of 800 is far from the 90% line.
+        assert_eq!(tokens.used(), 90);
         assert!(!tokens.at_park());
         // 11:00: a new hour. The tick releases the hour park and the
-        // ceiling counts from zero, with the day's 100 still charged.
+        // ceiling counts from zero, with the day's 90 still charged.
         assert!(tokens.tick(dec(11)));
         assert!(!tokens.tick(dec(11) + Duration::from_secs(1)));
         assert_eq!(tokens.hour_used(), 0);
-        assert_eq!(tokens.used(), 100);
-        assert!(!tokens.charge_and_park(99, dec(11) + Duration::from_secs(1)));
+        assert_eq!(tokens.used(), 90);
+        assert!(!tokens.charge_and_park(89, dec(11) + Duration::from_secs(1)));
         // The stated ceiling wins over the eighth.
         let stated = Ledger::at(
             "stated",
@@ -826,7 +828,7 @@ mod tests {
             dec(10),
         );
         assert_eq!(stated.hourly_cap(), 40);
-        assert!(!stated.charge_and_park(39, dec(10)));
+        assert!(!stated.charge_and_park(35, dec(10)));
         assert!(stated.charge_and_park(1, dec(10)));
         // `Some(0)` turns the hourly ceiling off.
         let off = Ledger::at(
