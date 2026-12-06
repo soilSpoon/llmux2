@@ -6126,22 +6126,24 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
     };
     let routed = executor.execute(free_only.clone()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep1");
-    // The healthy free leg answers 503 once (below its own threshold):
-    // dep1 is the only free candidate, so the free-only request is refused
-    // and never sent to the billed leg, which stays untouched.
+    // The healthy free leg answers 503 once (below its own threshold).
+    // dep1 is the only free candidate, so the free-only request ends with
+    // that 503: it is never sent to the billed leg, which stays untouched.
     adapter
         .errors
         .lock()
         .unwrap()
         .push_back(service_unavailable());
+    let sent = adapter.calls.lock().unwrap().len();
     let refused = executor.execute(free_only).await;
     assert!(
-        matches!(refused, Err(GatewayError::AllCandidatesExhausted { .. })),
-        "a free-only request is refused, never sent to the billed leg"
+        matches!(refused, Err(GatewayError::Client(UpstreamError::Server { .. }))),
+        "a free-only request ends with the free leg's 503, got {refused:?}"
     );
-    assert!(
-        adapter.errors.lock().unwrap().is_empty(),
-        "the queued 503 was answered by dep1"
+    assert_eq!(
+        adapter.calls.lock().unwrap()[sent..],
+        [("dep1".into(), "0".into())],
+        "only the free leg was sent the request"
     );
     assert_eq!(
         executor.leg_state("dep1"),
