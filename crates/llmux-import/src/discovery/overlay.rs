@@ -122,6 +122,12 @@ fn parked_over(
     let mut row = LegRow::parked(id, reason, until, now);
     // The upstream model is a fact about the leg, not about this park.
     row.upstream_model = prior.upstream_model.clone();
+    // A park until the recovery signal has no end of its own. Over a park
+    // the operator ended, it must not drop that end: the leg stays parked
+    // until then, and the reason says why it is parked now.
+    if row.parked_until.is_none() && prior.state == LegState::Parked {
+        row.parked_until = prior.parked_until;
+    }
     LegStateFile::merge_park(&mut file, row);
     file.leg.remove(0)
 }

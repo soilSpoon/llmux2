@@ -412,8 +412,7 @@ impl LegStateFile {
     /// The merge `extend_park` performs, once the file is loaded, for a
     /// caller that holds the whole next state in memory. The discovery
     /// overlay in `llmux-import` writes the file from one provider's scan
-    /// and applies this same rule, so a park the scan records never
-    /// shortens a longer park already in the file.
+    /// and applies this same rule to the park it records.
     ///
     /// A new park never shortens the one in the file and never forgets the
     /// leg's free window. The end is compared under [`later_end`]: no end
