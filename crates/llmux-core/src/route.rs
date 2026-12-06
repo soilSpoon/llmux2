@@ -476,6 +476,10 @@ impl Executor {
                 Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
                 Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
                 Effect::Respond => {
+                    // A success ends the leg's run of 5xx. It never reaches
+                    // `apply_step`, where every other outcome is counted or
+                    // reset, so it is reset here.
+                    attempt.binding.consecutive_5xx.store(0, Ordering::Relaxed);
                     // A catch-all response counts for the requested name.
                     if self.cfg.catch_all == Some(plan.model_idx) {
                         if let Some(stats) = &self.catch_all_stats {
