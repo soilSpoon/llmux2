@@ -152,7 +152,9 @@ strip_request_fields = ["seed"]
         .unwrap();
         let client = Client::builder(TokioExecutor::new()).build_http();
         let request = Request::get(format!("{}/v1/models", gateway.url()))
-            .header(header::AUTHORIZATION, "Bearer synthetic-deepai-code");
+            .header(header::AUTHORIZATION, "Bearer synthetic-deepai-code")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
         let response = client.request(request).await.unwrap();
         let body: Value =
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
