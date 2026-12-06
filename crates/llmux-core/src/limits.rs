@@ -504,7 +504,7 @@ impl DeploymentLimits {
             // The same ceiling admission applies, so a parked window
             // reports its reset rather than an immediate retry.
             let ceiling = window.ceiling();
-            if used.total() + cost > ceiling && (window.hard || used.total() > 0) {
+            if used.total() + cost > ceiling && window.refuses_on_empty(used.total()) {
                 ready = ready.max(window.free_at(&used, ceiling.saturating_sub(cost), now));
             }
         }
@@ -587,7 +587,7 @@ impl DeploymentLimits {
             .collect();
         for (window, used) in &windows {
             let cost = window.unit.cost(tokens);
-            if used.total() + cost > window.ceiling() && (window.hard || used.total() > 0) {
+            if used.total() + cost > window.ceiling() && window.refuses_on_empty(used.total()) {
                 return Err(window.denial());
             }
         }
@@ -821,6 +821,14 @@ impl Window {
     /// itself for a window without a park level.
     fn ceiling(&self) -> u64 {
         self.park_at.min(self.max)
+    }
+
+    /// Whether a request past the ceiling is refused on a window that has
+    /// spent nothing. A soft window's empty-window exception is for a
+    /// request larger than the whole allowance; a park level below the
+    /// cap is an explicit reserve that the first request keeps too.
+    fn refuses_on_empty(&self, used: u64) -> bool {
+        self.hard || used > 0 || self.park_at < self.max
     }
 
     fn denial(&self) -> AdmissionDenial {
@@ -1635,6 +1643,31 @@ mod tests {
     /// The free-allowance ledger: a token cap parks the leg at 90 percent of
     /// the cap, not at the cap itself — the request that crosses a provider's
     /// free quota is the one that bills the account. A window with
+    #[test]
+    fn a_first_request_past_the_park_level_is_refused_on_an_empty_soft_window() {
+        let window = Window::windows_for_leg(
+            QuotaSpec {
+                fixed: vec![llmux_types::FixedWindowSpec {
+                    unit: FixedUnit::Tokens,
+                    max: 1_000,
+                    span_secs: 86_400,
+                    anchor: SystemTime::UNIX_EPOCH,
+                    price: None,
+                }],
+                park_at_percent: 90,
+                ..QuotaSpec::default()
+            },
+            false,
+            false,
+        );
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        assert_eq!(
+            limits.admit_with_reason(950).err(),
+            Some(AdmissionDenial::FixedTokens),
+            "950 of a 1,000 cap is past the 900 park level"
+        );
+    }
+
     /// `park_at_percent = 100` admits up to the cap as before.
     #[test]
     fn free_allowance_parks_at_park_at_percent_of_the_cap() {
