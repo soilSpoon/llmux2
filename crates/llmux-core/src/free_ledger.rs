@@ -886,7 +886,9 @@ mod tests {
         unit: LedgerUnit,
         reset: LedgerReset,
     ) -> llmux_types::FreeQuotaLedger {
-        spec_with_hourly(cap, Some(0))
+        let mut ledger = spec(cap, unit, reset);
+        ledger.hourly_cap = Some(0);
+        ledger
     }
 
     fn spec_with_hourly(cap: u64, hourly: Option<u64>) -> llmux_types::FreeQuotaLedger {
@@ -997,7 +999,7 @@ mod tests {
     fn a_ledger_without_an_account_requirement_keeps_its_cap() {
         let plain = Ledger::at(
             "100milionseek",
-            &spec(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
             None,
