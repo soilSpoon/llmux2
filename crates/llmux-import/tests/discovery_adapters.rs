@@ -202,13 +202,60 @@ fn cantrust_tier_free_yields_free_ids_and_marks_paid_billed() {
         [
             "deepseek/deepseek-v4.1-flash",
             "tencent/hy3",
-            "bytedance-seed/seedream-5-0-flash"
+            "bytedance-seed/seedream-5-0-flash",
+            "anthropic/claude-haiku-5.5"
         ]
     );
     assert_eq!(
         row(&rows, "anthropic/claude-haiku-4.5").verdict,
         CatalogVerdict::Billed
     );
+}
+
+/// WO-SUPPLY-REPAIR (CanTrust claude-haiku-5.5): the model is on the
+/// provider's free tier and not yet wired. Discovery must offer it as a
+/// free adoption candidate (red: no free leg; green: the candidate row),
+/// so the import can raise it without a code change. The known-tier table
+/// pins only fable-5.1 and haiku-4.5 as billed; this id is not pinned.
+#[test]
+fn cantrust_claude_haiku_5_5_is_a_free_adoption_candidate() {
+    let unwired = discovery::with_adoption_state(rows("cantrust"), &[]);
+    let candidate = row(&unwired, "anthropic/claude-haiku-5.5");
+    assert_eq!(candidate.verdict, CatalogVerdict::Free);
+    assert!(
+        candidate.adoption_candidate,
+        "not wired yet: offered for adoption"
+    );
+    // Once wired, the same row is free and no longer a candidate.
+    let wired = ["anthropic/claude-haiku-5.5".to_string()];
+    let adopted = discovery::with_adoption_state(rows("cantrust"), &wired);
+    assert!(!row(&adopted, "anthropic/claude-haiku-5.5").adoption_candidate);
+}
+
+/// WO-SUPPLY-REPAIR (Iteracompute general rule): the provider is off now
+/// because no model is free. Discovery keeps reading the list whatever the
+/// credential's state, so a model that turns `is_free = true` is a free
+/// candidate on the next run and the import can raise it without a code
+/// change; the real catalog (every `is_free` false) yields none.
+#[test]
+fn iteracompute_is_free_true_is_a_free_candidate_and_the_real_catalog_yields_none() {
+    let mut body = catalog("iteracompute");
+    let free_id = {
+        let entries = body.as_array_mut().unwrap();
+        entries[0]["is_free"] = json!(true);
+        entries[0]["id"].as_str().unwrap().to_string()
+    };
+    let rows = discovery::classify_catalog(&body, &adapter("iteracompute"));
+    let free: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.verdict == CatalogVerdict::Free)
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(free, vec![free_id.as_str()]);
+    let candidates = discovery::with_adoption_state(rows, &[]);
+    assert!(candidates
+        .iter()
+        .any(|row| row.id == free_id && row.adoption_candidate));
 }
 
 #[test]

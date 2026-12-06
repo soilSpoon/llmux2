@@ -13,6 +13,7 @@ pub mod discovery;
 mod fallback;
 pub mod fallback_policy;
 mod free_conditions;
+pub mod google_tier;
 mod morph;
 mod nous;
 mod policy;
@@ -260,6 +261,11 @@ pub struct ImportOptions<'a> {
     /// legs join reviewed canonical models ahead of billed ones. Without it,
     /// `deepai-code` connections import exactly as before.
     pub deepai_code_state: Option<&'a Path>,
+    /// Google AI Studio free-tier verdicts (non-secret), one per key and
+    /// model, from the discovery tool's minimal probes: a listed model is
+    /// free on a key only when that key's probe of it answered 200. Without
+    /// it Google legs import exactly as before.
+    pub google_tier_state: Option<&'a Path>,
     /// File holding the DeepAI Code session bearer token; emitted as a
     /// `file:` credential on the discovered connection. Rotates per harness
     /// session. Requires `deepai_code_state`; without it the export's own

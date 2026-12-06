@@ -128,6 +128,31 @@ pub struct FreeQuotaLedger {
     /// decision come first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub daily_checkin_required: bool,
+    /// Ceiling on the usage of any one clock hour, in the ledger's unit.
+    /// Large inputs cluster into a few hours (the measured opendesign
+    /// traffic: 65% of a day's input in three hours), and a day cap alone
+    /// lets those hours take the whole day. `None` means one eighth of
+    /// `cap`, so a day of eight busy hours exactly spends it; `Some(0)`
+    /// turns the hourly ceiling off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly_cap: Option<u64>,
+}
+
+impl FreeQuotaLedger {
+    /// The hourly ceiling in force: the stated one, else one eighth of the
+    /// day cap. `0` when there is no cap to share (nothing is metered).
+    ///
+    /// The default is the gateway's own: the Google Free Tier publishes no
+    /// RPM or RPD figure (project-scoped, reset at Pacific midnight), so a
+    /// Google free leg keeps the default cap and this ceiling, and no
+    /// number is invented from the document. An unknown cap stays `0`
+    /// (not enforced) rather than a guess that would park supply.
+    pub fn effective_hourly_cap(&self) -> u64 {
+        match self.hourly_cap {
+            Some(stated) => stated,
+            None => self.cap / 8,
+        }
+    }
 }
 
 /// Routing state of one leg.
@@ -157,6 +182,11 @@ pub enum ParkReason {
     /// The free ledger reached 90% of its cap.
     #[serde(rename = "quota_90")]
     Quota90,
+    /// The free ledger reached its ceiling for the current clock hour; a
+    /// busy hour takes no more than its share, and the leg reopens at the
+    /// next hour with the day's remainder intact.
+    #[serde(rename = "hourly_cap")]
+    HourlyCap,
     /// `free_until` has passed.
     Expired,
     /// A 402 without a subscription marker: the balance ran out.
@@ -215,6 +245,7 @@ impl ParkReason {
             Self::Gone => RecoverySignal::CatalogRelisted,
             Self::PaidNow => RecoverySignal::PriceZeroAgain,
             Self::Quota90 => RecoverySignal::LedgerReset,
+            Self::HourlyCap => RecoverySignal::LedgerReset,
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
             Self::Auth => RecoverySignal::AuthSucceeded,
@@ -916,6 +947,16 @@ pub fn subscription_only_402(body: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(b"subscription"))
 }
 
+/// Whether a 402 or 429 body carries Google's free-tier quota metric
+/// (`..._free_tier_input_token_count` and its siblings): the provider
+/// refused this model on the free tier, or used up its free allowance.
+/// That is a verdict about the model on the key, not about the key's
+/// balance, so it parks that leg alone and is the tier verdict's evidence.
+pub fn free_tier_metric(body: &[u8]) -> bool {
+    body.windows(b"_free_tier_".len())
+        .any(|window| window.eq_ignore_ascii_case(b"_free_tier_"))
+}
+
 /// The park instant for a reason with no timed end: ten years from now,
 /// far enough that every comparison in the gateway treats the leg as parked
 /// until a recovery signal clears the row. The real fact ("no signal, not
@@ -966,6 +1007,7 @@ pub fn judge_substitution(canonical: &str, candidate: &str) -> SubstitutionVerdi
 mod tests {
     use super::*;
     use crate::{ErrorKind, UpstreamError};
+    use bytes::Bytes;
 
     #[test]
     fn every_reason_has_a_recovery_signal() {
@@ -1026,6 +1068,7 @@ mod tests {
                     account_requirement: None,
                     account_eligible: None,
                     daily_checkin_required: false,
+                    hourly_cap: None,
                 },
                 used: 12_000,
                 window_start: None,
@@ -1155,6 +1198,7 @@ observed_at = 2026-12-04T00:00:00Z
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used: 0,
             window_start: Some(1),
@@ -1564,6 +1608,7 @@ observed_at = 2026-12-04T00:00:00Z
                     account_requirement: None,
                     account_eligible: None,
                     daily_checkin_required: false,
+                    hourly_cap: None,
                 },
                 used: 0,
                 window_start: None,
@@ -1761,6 +1806,7 @@ observed_at = 2026-12-04T00:00:00Z
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used: 950,
             window_start: None,
@@ -1820,12 +1866,23 @@ observed_at = 2026-12-04T00:00:00Z
     }
 
     #[test]
+    fn the_free_tier_metric_is_found_in_a_body_and_nowhere_else() {
+        let measured = br#"{"error":{"code":400,"message":"...gemini-3.1-pro-preview_free_tier_input_token_count, limit: 0"}}"#;
+        assert!(free_tier_metric(measured));
+        assert!(free_tier_metric(b"free_TIER_output_token_count"));
+        assert!(!free_tier_metric(b"insufficient balance"));
+        assert!(!free_tier_metric(b""));
+    }
+
+    #[test]
     fn balance_spent_counts_as_quota_exhausted_and_names_subscription_only() {
         let spent = UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         };
         let subscription = UpstreamError::BalanceSpent {
             subscription_only: true,
+            body: Bytes::new(),
         };
         // Routing and logging treat a 402 like a spent quota: the leg is
         // not retried and the next candidate is tried.
@@ -1836,13 +1893,15 @@ observed_at = 2026-12-04T00:00:00Z
         assert!(!matches!(
             spent,
             UpstreamError::BalanceSpent {
-                subscription_only: true
+                subscription_only: true,
+                ..
             }
         ));
         assert!(matches!(
             subscription,
             UpstreamError::BalanceSpent {
-                subscription_only: true
+                subscription_only: true,
+                ..
             }
         ));
     }

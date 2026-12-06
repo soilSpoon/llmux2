@@ -78,6 +78,29 @@ pub const KNOWN_MODEL_TIERS: &[KnownModelTier] = &[
         id: "free/hy4",
         verdict: CatalogVerdict::SubscriptionOnly,
     },
+    // OpenDesign /model-credits/ §6: the Black Friday unlimited-usage
+    // benefit names DeepSeek V4.1 Flash, Flash Eco, HunYuan 4 Flash and four
+    // image models only. `glm-5.4` and `hy4-flash` are not in that list, and
+    // the usage meter prices every one of their rows ("Not counted toward
+    // Coding Plan quota", measured 2026-12-04); they are paid from prepaid
+    // credit, so a `free` billing on them is a contradiction.
+    KnownModelTier {
+        provider: "opendesign",
+        id: "deepseek-v4-1-flash",
+        verdict: CatalogVerdict::Free,
+    },
+    KnownModelTier {
+        provider: "opendesign",
+        id: "glm-5.4",
+        verdict: CatalogVerdict::Billed,
+    },
+    // HunYuan 4 Flash is the assumed counterpart of `hy4-flash` on the
+    // public unlimited list; a dashboard price on it moves it to included.
+    KnownModelTier {
+        provider: "opendesign",
+        id: "hy4-flash",
+        verdict: CatalogVerdict::Free,
+    },
     KnownModelTier {
         provider: "apinex",
         id: "free/claude-sonnet-4.6",
@@ -136,8 +159,11 @@ pub fn known_model_tier(provider: &str, id: &str) -> Option<CatalogVerdict> {
 /// catalog URL does not stand in for the leg host. A key with no row here
 /// is never looked up: a leg on a host this table does not name has an
 /// unknown class, which is never a contradiction.
-pub const PROVIDER_LEG_HOSTS: &[(&str, &str)] =
-    &[("apinex", "apinex.bond"), ("kenari", "api.kenari.dev")];
+pub const PROVIDER_LEG_HOSTS: &[(&str, &str)] = &[
+    ("apinex", "apinex.bond"),
+    ("kenari", "api.kenari.dev"),
+    ("opendesign", "amr-link.open-design.ai"),
+];
 
 /// The table key for a `base_url`: the provider whose leg host is the
 /// URL's host. `None` for a host no row names.
@@ -163,10 +189,8 @@ pub fn billing_disagreement(
     let provider = provider_for_base_url(base_url)?;
     let verdict = known_model_tier(provider, upstream_model)?;
     let agrees = match verdict {
-        CatalogVerdict::Free => billing == crate::model::Billing::Free,
-        CatalogVerdict::Billed | CatalogVerdict::SubscriptionOnly => {
-            billing == crate::model::Billing::Billed
-        }
+        CatalogVerdict::Free => !billing.spends_money(),
+        CatalogVerdict::Billed | CatalogVerdict::SubscriptionOnly => billing.spends_money(),
         CatalogVerdict::Unknown => true,
     };
     (!agrees).then_some(verdict)

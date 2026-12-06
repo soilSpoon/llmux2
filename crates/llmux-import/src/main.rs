@@ -23,6 +23,7 @@ fn run() -> Result<(), String> {
     let mut trusted_config = None;
     let mut free_providers = None;
     let mut deepai_code_state = None;
+    let mut google_tier_state = None;
     let mut deepai_code_token = None;
     let mut canonical_map = None;
     let mut workers_rpm: Option<u32> = None;
@@ -98,6 +99,7 @@ fn run() -> Result<(), String> {
             Some("--trusted-config") => &mut trusted_config,
             Some("--free-providers") => &mut free_providers,
             Some("--deepai-code-state") => &mut deepai_code_state,
+            Some("--google-tier-state") => &mut google_tier_state,
             Some("--deepai-code-token-file") => &mut deepai_code_token,
             Some("--canonical-map") => &mut canonical_map,
             Some("--scan-free") => &mut scan_free,
@@ -167,6 +169,7 @@ fn run() -> Result<(), String> {
         trusted_config: trusted_config.as_deref(),
         free_providers: free_providers.as_deref(),
         deepai_code_state: deepai_code_state.as_deref(),
+        google_tier_state: google_tier_state.as_deref(),
         deepai_code_token_file: deepai_code_token.as_deref(),
         canonical_map: canonical_map.as_deref(),
     };
