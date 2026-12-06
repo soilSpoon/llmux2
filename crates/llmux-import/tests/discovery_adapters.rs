@@ -240,17 +240,22 @@ fn cantrust_claude_haiku_5_5_is_a_free_adoption_candidate() {
 #[test]
 fn iteracompute_is_free_true_is_a_free_candidate_and_the_real_catalog_yields_none() {
     let mut body = catalog("iteracompute");
-    let rows_body = body.as_array_mut().unwrap();
-    rows_body[0]["is_free"] = json!(true);
+    let free_id = {
+        let entries = body.as_array_mut().unwrap();
+        entries[0]["is_free"] = json!(true);
+        entries[0]["id"].as_str().unwrap().to_string()
+    };
     let rows = discovery::classify_catalog(&body, &adapter("iteracompute"));
     let free: Vec<&str> = rows
         .iter()
         .filter(|row| row.verdict == CatalogVerdict::Free)
         .map(|row| row.id.as_str())
         .collect();
-    assert_eq!(free, vec![rows_body[0]["id"].as_str().unwrap()]);
+    assert_eq!(free, vec![free_id.as_str()]);
     let candidates = discovery::with_adoption_state(rows, &[]);
-    assert!(candidates[0].adoption_candidate);
+    assert!(candidates
+        .iter()
+        .any(|row| row.id == free_id && row.adoption_candidate));
 }
 
 #[test]
