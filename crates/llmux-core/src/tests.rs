@@ -4717,6 +4717,7 @@ async fn siblings_with_other_billing_draw_on_one_route_window() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 2);
 }
 
+#[tokio::test]
 async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
