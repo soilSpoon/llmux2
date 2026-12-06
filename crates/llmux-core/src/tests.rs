@@ -4406,6 +4406,90 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
 /// to free-only traffic: the request skips it with a recorded reason and
 /// makes no upstream call. The same leg with a token cap is used.
 #[tokio::test]
+async fn a_free_leg_keeps_its_token_ceiling_when_a_billed_sibling_shares_the_route() {
+    // dep0 and dep1 serve one upstream route under one fixed token
+    // quota of 1,000. The free leg's window is a ceiling; the billed
+    // leg's is soft. Whichever binding comes first must not decide the
+    // other's admission.
+    let quota = llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    };
+    let build = |billing: [Billing; 3]| {
+        let quota = quota.clone();
+        async move {
+            fixture_full_billing(
+                Vec::new(),
+                false,
+                [None; 3],
+                &[("model", &[0, 1])],
+                quota,
+                Default::default(),
+                false,
+                None,
+                [None; 3],
+                [None; 3],
+                billing,
+                [None; 3],
+            )
+            .await
+        }
+    };
+    // Free first: the free leg is the only candidate for a free-only
+    // request, and its ceiling refuses an oversized request before any
+    // upstream call.
+    let (executor, adapter, _, _server) =
+        build([Billing::Free, Billing::Billed, Billing::Billed]).await;
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            max_output_tokens: Some(2_000),
+            ..request()
+        })
+        .await
+        .err()
+        .expect("an oversized request is refused on the free ceiling");
+    assert!(
+        matches!(
+            error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+    drop(executor);
+
+    // Billed first: the same free leg, now the second binding.
+    let (executor, adapter, _, _server) =
+        build([Billing::Billed, Billing::Free, Billing::Billed]).await;
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            max_output_tokens: Some(2_000),
+            ..request()
+        })
+        .await
+        .err()
+        .expect("an oversized request is refused on the free ceiling");
+    assert!(
+        matches!(
+            error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "the billed sibling must not soften the free ceiling: {error:?}"
+    );
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "no oversized request reaches the free upstream"
+    );
+}
+
 async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");

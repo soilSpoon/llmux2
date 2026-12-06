@@ -707,6 +707,11 @@ impl Executor {
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
+        // Billing is part of the key: a free leg's fixed token windows are
+        // ceilings and a billed leg's are soft (`Window::for_leg`), so two
+        // bindings on one route with different billing keep their own
+        // limits. Sharing would let the first binding in the config decide
+        // the other's admission.
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
@@ -714,6 +719,7 @@ impl Executor {
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
+                && other.billing == dep.billing
         };
         if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
             return limits.clone();
@@ -723,14 +729,18 @@ impl Executor {
             .map_or(&[][..], Vec::as_slice);
         // Route-local quota budgets the route, not each binding variant:
         // siblings differing only in `shared_quota` draw on one local window
-        // set — separate windows would double the route's allowance. The
-        // family windows below stay per-binding by contrast.
+        // set — separate windows would double the route's allowance. Billing
+        // is part of the key, though: a free leg's fixed token windows are
+        // ceilings and a billed leg's are soft, so the first binding must
+        // not decide the other's admission. The family windows below stay
+        // per-binding by contrast.
         let same_local_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
+                && other.billing == dep.billing
         };
         let local = match local_windows
             .iter()
