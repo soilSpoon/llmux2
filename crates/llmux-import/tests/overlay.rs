@@ -510,6 +510,10 @@ fn rows_the_scan_does_not_cover_are_kept() {
 /// provider; `numes-kimi` and `numes-deepseek` are on Numes, which the
 /// scan does not look at.
 const CONFIG_TWO_PROVIDERS: &str = r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["synthetic"]
+
 [[credentials]]
 id = "or-key"
 kind = "api_key"
