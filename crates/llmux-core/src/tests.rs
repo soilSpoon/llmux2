@@ -5947,47 +5947,52 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>) {
     (executor, adapter)
 }
 
-/// Send one request for "model" while `dep0`, its only candidate, answers
-/// `n` 5xx in a row and then succeeds: the request retries the same leg up
-/// to `max_attempts` (4) times, so `n` is at most 3 and the request ends
-/// on the success that follows. The park count is per 5xx answer, not per
-/// request. Returns the deployment that served the request.
-async fn n_503_then_ok(executor: &mut Executor, adapter: &Arc<Adapter>, n: usize) -> Arc<str> {
+/// One request for "model", whose only candidate is `dep0`: a transient
+/// error moves the request on to the next candidate, and there is none, so
+/// one request makes `dep0` answer exactly one 5xx. The park count is per
+/// 5xx answer, not per request: the helper below sends one request per
+/// answer.
+async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
     adapter
         .errors
         .lock()
         .unwrap()
-        .extend((0..n).map(|_| service_unavailable()));
-    let routed = executor.execute(request()).await.unwrap();
+        .push_back(service_unavailable());
+    let _ = executor.execute(request()).await;
     assert!(
         adapter.errors.lock().unwrap().is_empty(),
-        "every queued 503 was answered by dep0"
+        "the queued 503 was answered by dep0"
     );
-    routed.deployment
 }
 
-/// Send one request for "model" while `dep0` is down for the whole request:
-/// every send is answered 503 and the request is refused.
+/// `n` consecutive 5xx from `dep0`, one request each, then a request it
+/// answers with a success. Returns the deployment that served the request
+/// that succeeded.
+async fn n_503_then_ok(executor: &mut Executor, adapter: &Arc<Adapter>, n: usize) -> Arc<str> {
+    for _ in 0..n {
+        one_503(executor, adapter).await;
+    }
+    executor.execute(request()).await.unwrap().deployment
+}
+
+/// Enough consecutive 5xx from `dep0` to park it, one request each.
 async fn all_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
-    adapter
-        .errors
-        .lock()
-        .unwrap()
-        .extend((0..4).map(|_| service_unavailable()));
-    let _ = executor.execute(request()).await;
-    adapter.errors.lock().unwrap().clear();
+    for _ in 0..FREE_5XX_PARK_AFTER {
+        one_503(executor, adapter).await;
+    }
 }
 
 #[tokio::test]
 async fn a_free_leg_is_parked_after_consecutive_5xx() {
     let (mut executor, adapter) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
-    // Two answers in a row, then the third: the request that reaches the
-    // threshold parks the leg; a request that stops one short does not.
+    // A 5xx answered, then a success: the success resets the count, so
+    // the leg stays a candidate.
     for _ in 0..FREE_5XX_PARK_AFTER - 2 {
         n_503_then_ok(&mut executor, &adapter, 1).await;
         assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     }
+    // The threshold reached without a success in between parks the leg.
     all_503(&mut executor, &adapter).await;
     assert_eq!(
         executor.leg_state("dep0"),
@@ -6009,7 +6014,7 @@ async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
     executor.set_leg_state_path(path.clone());
-    // One below the threshold, in one request.
+    // One below the threshold, then a success.
     let n = FREE_5XX_PARK_AFTER as usize - 1;
     assert_eq!(
         n_503_then_ok(&mut executor, &adapter, n).await,
@@ -6041,8 +6046,8 @@ async fn a_parked_free_leg_is_a_candidate_again_when_the_park_expires() {
 async fn a_success_resets_the_consecutive_5xx_count_of_a_free_leg() {
     let (mut executor, adapter) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
-    // Two in a row, a success, two in a row: without a success in between
-    // the second request would be the fourth answer and park the leg.
+    // Two in a row, a success, three times: without a success in between
+    // the answers would reach the threshold and park the leg.
     let n = FREE_5XX_PARK_AFTER as usize - 1;
     for _ in 0..3 {
         assert_eq!(
@@ -6055,7 +6060,7 @@ async fn a_success_resets_the_consecutive_5xx_count_of_a_free_leg() {
             "a success in between keeps the leg a candidate"
         );
     }
-    // The same two answers without a success between them do park it.
+    // The threshold reached without a success in between does park it.
     all_503(&mut executor, &adapter).await;
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
 }
