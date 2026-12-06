@@ -878,6 +878,17 @@ mod tests {
         );
     }
 
+    /// A spec whose hour ceiling is off, for the tests about the day's
+    /// park alone: with the default eighth, a small cap parks on the hour
+    /// first and the day's reason never shows.
+    fn spec_without_hourly(
+        cap: u64,
+        unit: LedgerUnit,
+        reset: LedgerReset,
+    ) -> llmux_types::FreeQuotaLedger {
+        spec_with_hourly(cap, Some(0))
+    }
+
     fn spec_with_hourly(cap: u64, hourly: Option<u64>) -> llmux_types::FreeQuotaLedger {
         let mut ledger = spec(cap, LedgerUnit::Tokens, LedgerReset::DailyUtc);
         ledger.hourly_cap = hourly;
@@ -1030,7 +1041,7 @@ mod tests {
         // passes it zeroes the usage and releases the park with it.
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
             None,
@@ -1105,7 +1116,7 @@ mod tests {
         let started = dec(0) - Duration::from_secs(3600);
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             95,
             RECHECK,
             Some(
@@ -1250,7 +1261,15 @@ mod tests {
 
     #[test]
     fn a_park_lands_in_the_covered_legs_slots_with_its_reason() {
-        let tokens = ledger(100, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        let tokens = Ledger::at(
+            "t",
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         let a = Arc::new(AtomicU64::new(0));
         let b = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&a), "dep0");
@@ -1286,7 +1305,17 @@ mod tests {
         // then lasts one re-check interval, like a balance 402: the leg is
         // let out for one attempt and parked again if the ledger is still
         // at or past 90%.
-        let fixed = ledger(100, LedgerUnit::Requests, LedgerReset::None);
+        // The hour's ceiling is off here: this test is about the day's park
+        // alone (an hour ceiling of 12 would park first, until the next hour).
+        let fixed = Ledger::at(
+            "fixed",
+            &spec_without_hourly(100, LedgerUnit::Requests, LedgerReset::None),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         let a = Arc::new(AtomicU64::new(0));
         fixed.cover(Arc::clone(&a), "dep0");
         let now = dec(10);
