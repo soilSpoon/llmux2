@@ -224,6 +224,7 @@ impl AccountTrip {
         if let Some(
             UpstreamError::BadRequest { body, .. }
             | UpstreamError::ModelNotFound { body, .. }
+            | UpstreamError::ProviderRejected { body, .. }
             | UpstreamError::Server { body, .. },
         ) = error
         {

@@ -87,12 +87,32 @@ pub trait ProviderAdapter: Send + Sync + 'static {
         None
     }
 
+    /// The client-identity tracker this adapter stamps on every request, when
+    /// the provider insists on a current app marker. The executor re-reads it
+    /// once when the upstream refuses the client version (HTTP 426).
+    fn version_tracker(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::client_version::ClientVersionTracker>> {
+        None
+    }
+
     /// Provider-side request id found in response `headers`, then in the
     /// response body's `id`/`request_id` when the body is the provider's
     /// own payload. Adapters that synthesize the body must override this
     /// to look at headers only.
     fn upstream_request_id(&self, headers: &HeaderMap, body: Option<&Bytes>) -> Option<Arc<str>> {
         header_request_id(headers).or_else(|| body.and_then(body_request_id))
+    }
+
+    /// Bounded provider-native error evidence safe to attach to one attempt's
+    /// request log. Implementations must return fixed allowlisted values or a
+    /// bounded unknown marker, never arbitrary upstream text.
+    fn provider_error_code(
+        &self,
+        _dep: &Deployment,
+        _error: &UpstreamError,
+    ) -> Option<&'static str> {
+        None
     }
 
     /// Provider-native model id this adapter puts on one upstream attempt.

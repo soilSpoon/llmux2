@@ -516,6 +516,21 @@ windows remain the conservative choice — a sliding span never admits more in
 any interval of that length than its cap, whatever the provider's real
 boundaries.
 
+A leg MAY stop short of a fixed window's `max` by a `park_at_percent`
+below 100, so a window whose crossing bills the account is not spent to
+the last unit. The park point SHALL never be zero while `max` is positive:
+90 percent of a one-cent spend window parks at one cent, not none.
+
+A leg's own fixed windows are normally soft: a request larger than the whole
+window is admitted to an idle leg rather than refused, so an undersized
+quota cannot idle a deployment. Two kinds are ceilings instead, and a
+request that does not fit an empty one SHALL be refused before any upstream
+call: a spend window (`usd_cents`), wherever it is configured, and a fixed
+TOKEN window on a leg whose billing is `free`. Free supply is an allowance
+the provider cuts off, so a request larger than the whole allowance must
+never reach the upstream; a billed leg's token window stays soft. A
+credential's fixed windows are hard in all units, as before.
+
 #### Scenario: Weekly window front-loads after reset
 
 WHEN a credential carries a fixed weekly window anchored at the provider's
@@ -528,6 +543,14 @@ for last week's usage to age out of a sliding window.
 WHEN usage within the current fixed window reaches `max`
 THEN further requests skip the window's deployments until the next boundary,
 and the reported retry time is that boundary.
+
+#### Scenario: Request larger than a free leg's token allowance
+
+WHEN a leg with `billing = "free"` carries a fixed `tokens` window with
+`max = 1000` and its window is empty, and a free-only request needs 2000
+tokens
+THEN the request is refused with zero attempts, the upstream is not called,
+and the same request against a billed leg with the same window is admitted.
 
 ### Requirement: Quota-expiry-first priority
 
@@ -734,9 +757,17 @@ configured name their policy allows.
 
 Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
 (canonical or alias, never the catch-all) with at least one free,
-non-fallback deployment that config keeps eligible — it has not expired, and
+non-fallback deployment that config keeps eligible — it has not expired, it
+states an allowance, and
 its credential does not start disabled unless an admin override has
-re-enabled it until the next reload. Any other name, including one that
+re-enabled it until the next reload. A free deployment states an allowance
+when any one of these holds: its own quota carries a token cap or a priced
+spend cap; its credential's quota does; the shared group it draws on does;
+or the credit pool it draws on states a `budget_micros`. A credit pool
+without a budget states no allowance. The load-time unknown-allowance
+list, the `/v1/models` list, the request admission check and the doctor's
+inventory SHALL read the allowance from these same places, so they never
+disagree about a free leg. Any other name, including one that
 would only reach the catch-all, SHALL get the unknown-model 404
 `model_not_found` before any upstream call, so the requestable set matches
 what `/v1/models` can ever advertise and recomputes on every config load.
@@ -770,6 +801,21 @@ first.
 WHEN a model's only free deployment draws on a disabled credential
 THEN the model drops out of a free-only key's `/v1/models` list until a
 usable free leg returns.
+
+#### Scenario: Free leg on a budgeted credit pool states an allowance
+
+WHEN a model's only free deployment states no cap of its own and draws on a
+credit pool that sets `budget_micros`
+THEN it stays off the load-time unknown-allowance list, appears in a
+free-only key's `/v1/models` list, and its requests reach the upstream.
+
+#### Scenario: Free leg on an unbudgeted credit pool states no allowance
+
+WHEN a model's only free deployment states no cap of its own and draws on a
+credit pool with no `budget_micros`
+THEN it is on the load-time unknown-allowance list, omitted from a
+free-only key's `/v1/models` list, and its requests get 404
+`model_not_found` without an upstream call.
 
 #### Scenario: Exhausted free leg stops counting
 
