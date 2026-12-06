@@ -94,10 +94,12 @@ pub const KNOWN_MODEL_TIERS: &[KnownModelTier] = &[
         id: "glm-5.4",
         verdict: CatalogVerdict::Billed,
     },
+    // HunYuan 4 Flash is the assumed counterpart of `hy4-flash` on the
+    // public unlimited list; a dashboard price on it moves it to included.
     KnownModelTier {
         provider: "opendesign",
         id: "hy4-flash",
-        verdict: CatalogVerdict::Billed,
+        verdict: CatalogVerdict::Free,
     },
     KnownModelTier {
         provider: "apinex",

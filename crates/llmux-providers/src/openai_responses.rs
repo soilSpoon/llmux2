@@ -366,7 +366,7 @@ fn stream_error(
         code,
         "subscription_sharing_usage_limit_exceeded" | "subscription_sharing_usage_unavailable"
     ) {
-        return UpstreamError::QuotaExhausted { reset_at: None };
+        return UpstreamError::QuotaExhausted { reset_at: None, .. };
     }
     // `usage_limit_reached` is the Codex backend's spent plan window; as a
     // 429 the shared classifier parks it until its `resets_at`.

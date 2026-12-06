@@ -350,7 +350,7 @@ fn client_error(status: StatusCode, body: Bytes, convert: bool) -> UpstreamError
             message.starts_with("Your credit balance is too low to access the Anthropic API.")
         })
     {
-        return UpstreamError::QuotaExhausted { reset_at: None };
+        return UpstreamError::QuotaExhausted { reset_at: None, .. };
     }
     let model_not_found = crate::openai_compat::is_model_not_found(status, details);
     if !model_not_found

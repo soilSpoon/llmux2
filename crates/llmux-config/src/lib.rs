@@ -307,7 +307,13 @@ impl ConfigInventory {
                     &dep.base_url,
                     &dep.upstream_model,
                     dep.billing,
-                )?;
+                )
+                // A leg the operator marked as drawing on a balance is not
+                // free supply, whatever list its model is on.
+                .or_else(|| {
+                    (dep.balance_consuming && !dep.billing.spends_money())
+                        .then_some(CatalogVerdict::Billed)
+                })?;
                 Some(BillingDisagreement {
                     deployment: Arc::clone(&dep.id),
                     provider: llmux_types::known_tiers::provider_for_base_url(&dep.base_url)
@@ -5277,7 +5283,7 @@ billing = "free"
             .iter()
             .map(|row| row.upstream_model.as_ref())
             .collect();
-        assert_eq!(named, vec!["glm-5.4", "hy4-flash"]);
+        assert_eq!(named, vec!["glm-5.4"]);
     }
 
     /// A leg the provider's meter prices although it is marked free
@@ -5344,6 +5350,16 @@ billing = "free"
             .expect("the leg is loaded");
         assert!(glm.balance_consuming);
         assert!(!glm.billing.spends_money());
+        // A leg the lint does not name is free supply; a priced leg marked
+        // free is named, so it is not advertised as free whatever list its
+        // model is on. Signal source: the operator's reading of the
+        // provider dashboard (`balance_consuming = true`).
+        let named: Vec<_> = inventory
+            .billing_disagreements()
+            .iter()
+            .map(|row| row.deployment.as_ref())
+            .collect();
+        assert_eq!(named, ["opendesign-glm-5-4"]);
     }
 
     /// The same rule for a model the provider metadata calls paid: a leg

@@ -248,7 +248,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 .entry((
                     dep.provider.0.to_string(),
                     credential_scope,
-                    billing_mode(dep.billing),
+                    billing_mode(dep),
                     model.name.to_string(),
                 ))
                 .or_default()
@@ -392,7 +392,17 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
     }
 }
 
-fn billing_mode(billing: Billing) -> &'static str {
+/// The doctor's billing word for a leg. A leg marked free whose rows the
+/// operator saw priced on the provider's dashboard is `included`: a
+/// benefit-paid leg that draws on a balance, not unlimited free supply.
+fn billing_mode(dep: &DeploymentInventory) -> &'static str {
+    if dep.balance_consuming && dep.billing == Billing::Free {
+        return "included";
+    }
+    billing_word(dep.billing)
+}
+
+fn billing_word(billing: Billing) -> &'static str {
     match billing {
         Billing::Free => "free",
         Billing::Billed => "billed",

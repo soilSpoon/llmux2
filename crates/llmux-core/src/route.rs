@@ -892,7 +892,9 @@ impl Executor {
             }
             (
                 _,
-                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted { reset_at })),
+                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted {
+                    reset_at, ..
+                })),
             ) => cool_deployment(
                 &attempt.binding.limits,
                 reset_at,
@@ -900,7 +902,7 @@ impl Executor {
                 self.cfg.cooldown.max,
                 self.cfg.cooldown.quota_max,
             ),
-            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at }))) => {
+            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at, .. }))) => {
                 cool_credential(
                     &attempt.binding.limits,
                     &attempt.binding.observed,
@@ -914,9 +916,36 @@ impl Executor {
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
             }
-            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { subscription_only }))) => {
-                // A 402 parks every leg on the credential through the
-                // ledger: `balance_402` for a re-check, `subscription_only`
+            (
+                _,
+                Err(GatewayError::Client(UpstreamError::BalanceSpent {
+                    subscription_only,
+                    body,
+                })),
+            ) => {
+                // A 402 whose body carries the free-tier quota metric is a
+                // verdict about this model on the key (the free tier does
+                // not serve it, or its allowance is used up), not about
+                // the key's balance: only the leg that answered parks,
+                // for a re-check, and the request moves to the next
+                // candidate. The buyer is not refused.
+                if llmux_types::free_tier_metric(&body) && !subscription_only {
+                    self.park_free_tier_refused(
+                        &attempt.dep,
+                        trace
+                            .upstream_model
+                            .as_deref()
+                            .expect("attempt model before send"),
+                    );
+                    state.last_transient =
+                        Some(GatewayError::Client(UpstreamError::BalanceSpent {
+                            subscription_only,
+                            body,
+                        }));
+                    return;
+                }
+                // Any other 402 parks every leg on the credential through
+                // the ledger: `balance_402` for a re-check, `subscription_only`
                 // for good.
                 self.park_balance_spent(&attempt.dep.credential, subscription_only);
                 // The leg that answered is also recorded in the runtime
@@ -1076,9 +1105,11 @@ fn record_sent_attempt(
                 _ => None,
             }),
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => {
-                    request_log::UpstreamErrorSummary::from_error(error, &attempt_secrets(attempt))
-                }
+                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
+                    error,
+                    &attempt_secrets(attempt),
+                    trace.current_leg_status,
+                ),
                 _ => None,
             }),
         });

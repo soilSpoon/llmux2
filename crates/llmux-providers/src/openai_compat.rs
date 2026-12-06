@@ -1202,10 +1202,12 @@ fn classify_error_details(
         {
             UpstreamError::BalanceSpent {
                 subscription_only: llmux_types::subscription_only_402(&body),
+                body: body.clone(),
             }
         }
         402 => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
+            body: body.clone(),
         },
         429 if quota
             || free_allowance
@@ -1224,6 +1226,7 @@ fn classify_error_details(
         }
         429 if usage_limit => UpstreamError::QuotaExhausted {
             reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
+            body: body.clone(),
         },
         429 if free_reason.as_deref() == Some("err_free_rate") => {
             // Only the free window's own end parks the credential: the body's
@@ -1238,6 +1241,7 @@ fn classify_error_details(
                 // shorten it and retry while the window is still closed.
                 Some(wait) => UpstreamError::QuotaExhausted {
                     reset_at: now.checked_add(wait),
+                    body: body.clone(),
                 },
                 // No window end means free capacity is saturated upstream, not
                 // that our window is full: stay a deployment-local limit, but
@@ -1318,6 +1322,7 @@ fn classify_error_details(
         // codes keep the generic 403 handling.
         403 if envelope_code == Some(810_000) => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, false, false, wait_raw),
+            body: body.clone(),
         },
         403 if envelope_code == Some(810_001) => UpstreamError::RateLimited { retry_after: wait },
         403 if matches!(envelope_code, Some(410_004 | 410_005)) => {
@@ -1325,7 +1330,7 @@ fn classify_error_details(
         }
         403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
             status,
-            body: Bytes::new(),
+            body: body.clone(),
         },
         403 => UpstreamError::Auth { refreshable: false },
         408 => UpstreamError::Timeout,
@@ -1656,7 +1661,7 @@ fn explicit_error_status(error: &serde_json::Value) -> Option<StatusCode> {
 pub(crate) fn bad_gateway() -> UpstreamError {
     UpstreamError::Server {
         status: StatusCode::BAD_GATEWAY,
-        body: Bytes::new(),
+        body: body.clone(),
     }
 }
 
@@ -1886,7 +1891,7 @@ mod tests {
                         Bytes::copy_from_slice(body.as_bytes()),
                         now
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: None }
+                    UpstreamError::QuotaExhausted { reset_at: None, .. }
                 ),
                 "{body}"
             );
@@ -2109,7 +2114,7 @@ mod tests {
             );
             let wait = Duration::from_millis(wait);
             match error {
-                UpstreamError::QuotaExhausted { reset_at } if daily => {
+                UpstreamError::QuotaExhausted { reset_at, .. } if daily => {
                     assert_eq!(reset_at, Some(now + wait))
                 }
                 UpstreamError::RateLimited { retry_after } if !daily => {
@@ -2170,7 +2175,7 @@ mod tests {
         // 810000: credit spent, a quota with no reported reset time.
         assert!(matches!(
             classify(403, r#"{"code":810000,"msg":"credit exhausted"}"#),
-            UpstreamError::QuotaExhausted { reset_at: None }
+            UpstreamError::QuotaExhausted { reset_at: None, .. }
         ));
         // 410004 / 410005: banned or deleted account, never refreshable.
         for code in [410004, 410005] {
@@ -2437,6 +2442,7 @@ mod tests {
             matches!(
                 balance,
                 UpstreamError::BalanceSpent {
+                    ..
                     subscription_only: false
                 }
             ),
@@ -2453,6 +2459,7 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
+                        ..
                         subscription_only: true
                     }
                 ),
@@ -2474,6 +2481,7 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
+                        ..
                         subscription_only: false
                     }
                 ),
@@ -2758,7 +2766,7 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: None }
+            UpstreamError::QuotaExhausted { reset_at: None, .. }
         ));
         // A spent balance still carries the account's refresh hint, so the
         // credential-wide park ends when the upstream says the balance refills
@@ -2949,6 +2957,7 @@ mod tests {
                 r#"{"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}}"#
             ),
             UpstreamError::BalanceSpent {
+                body: Bytes::new(),
                 subscription_only: false
             }
         ));
@@ -2964,6 +2973,7 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
+                        ..
                         subscription_only: true
                     }
                 ),
@@ -3884,7 +3894,7 @@ mod tests {
         fn actual(error: &UpstreamError) -> Expected {
             match error {
                 UpstreamError::Server { status, .. } => Expected::Server(status.as_u16()),
-                UpstreamError::QuotaExhausted { reset_at } => {
+                UpstreamError::QuotaExhausted { reset_at, .. } => {
                     Expected::QuotaUntil(reset_at.expect("a stated reset"))
                 }
                 UpstreamError::RateLimited { retry_after } => Expected::Limited(*retry_after),

@@ -92,7 +92,7 @@ pub(crate) fn rpc_error(error: &Value) -> UpstreamError {
         .iter()
         .any(|needle| text.contains(needle))
     {
-        UpstreamError::QuotaExhausted { reset_at: None }
+        UpstreamError::QuotaExhausted { reset_at: None, .. }
     } else if text.contains("rate limit") || text.contains("429") {
         UpstreamError::RateLimited { retry_after: None }
     } else if text.contains("model") && (text.contains("not found") || text.contains("unknown")) {

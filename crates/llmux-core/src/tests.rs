@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
 use llmux_types::ErrorKind;
@@ -1324,8 +1325,8 @@ async fn exhaustion_after_transient_then_quota_returns_limits() {
     let (executor, _, _, _server) = fixture(
         vec![
             UpstreamError::Timeout,
-            UpstreamError::QuotaExhausted { reset_at: None },
-            UpstreamError::QuotaExhausted { reset_at: None },
+            UpstreamError::QuotaExhausted { reset_at: None, .. },
+            UpstreamError::QuotaExhausted { reset_at: None, .. },
         ],
         false,
     )
@@ -2082,7 +2083,7 @@ async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
         .errors
         .lock()
         .unwrap()
-        .push_back(UpstreamError::QuotaExhausted { reset_at: None });
+        .push_back(UpstreamError::QuotaExhausted { reset_at: None, .. });
     let first = executor
         .execute(GatewayRequest {
             model: "a".into(),
@@ -3082,6 +3083,7 @@ async fn limit_error_after_stream_start_cools_down_the_deployment() {
         },
         UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(3)),
+            body: Bytes::new(),
         },
     ] {
         let (executor, adapter, _, _server) = fixture(Vec::new(), false).await;
@@ -3110,10 +3112,11 @@ async fn limit_error_after_stream_start_cools_down_the_deployment() {
 #[tokio::test]
 async fn committed_stream_quota_cools_shared_credential_without_replay() {
     for (error, expected) in [
-        (UpstreamError::QuotaExhausted { reset_at: None }, "dep2"),
+        (UpstreamError::QuotaExhausted { reset_at: None, .. }, "dep2"),
         (
             UpstreamError::QuotaExhausted {
                 reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+                body: Bytes::new(),
             },
             "dep2",
         ),
@@ -3339,6 +3342,7 @@ async fn a_cancelled_stream_still_records_the_spent_balance_park() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         });
     let routed = executor
         .execute(GatewayRequest {
@@ -3402,6 +3406,7 @@ async fn a_spent_balance_park_row_records_the_model_sent_upstream() {
                 .unwrap()
                 .push_back(UpstreamError::BalanceSpent {
                     subscription_only: false,
+                    body: Bytes::new(),
                 });
         } else {
             adapter
@@ -3410,6 +3415,7 @@ async fn a_spent_balance_park_row_records_the_model_sent_upstream() {
                 .unwrap()
                 .push_back(UpstreamError::BalanceSpent {
                     subscription_only: false,
+                    body: Bytes::new(),
                 });
         }
         let routed = executor
@@ -3650,7 +3656,7 @@ async fn credential_quota_limits_the_credentials_deployments() {
 #[tokio::test]
 async fn exhausted_quota_cools_every_deployment_on_the_credential() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::QuotaExhausted { reset_at: None }],
+        vec![UpstreamError::QuotaExhausted { reset_at: None, .. }],
         false,
         [None; 3],
         &[("a", &[0]), ("b", &[1, 2])],
@@ -3685,7 +3691,7 @@ async fn exhausted_quota_cools_every_deployment_on_the_credential() {
 #[tokio::test]
 async fn deployment_quota_exhaustion_cools_only_the_refusing_deployment() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::DeploymentQuotaExhausted { reset_at: None }],
+        vec![UpstreamError::DeploymentQuotaExhausted { reset_at: None, .. }],
         false,
         [None; 3],
         &[("a", &[0]), ("b", &[1, 2])],
@@ -6706,6 +6712,7 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         });
     executor.ledger_recheck = Duration::from_millis(600);
     let routed = executor.execute(request()).await.unwrap();
@@ -6736,10 +6743,49 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         });
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_free_tier_402_parks_only_the_leg_that_answered() {
+    // Google Free Tier: a 402 whose body carries the free-tier quota
+    // metric says this model is not served on the free tier of this key
+    // (or its free allowance is used up). That is the provider refusing
+    // the model, not the buyer: the leg parks for a re-check, the next
+    // candidate is tried, and the credential's other legs keep serving.
+    let (mut executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        });
+    executor.ledger_recheck = Duration::from_millis(600);
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor.execute(request()).await.unwrap();
+    // The request is served, by the next candidate: no buyer refusal.
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    // Only the leg that answered parks, with the 402 reason.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Balance402)
+    );
+    // The same credential's other leg is untouched.
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(executor.ledger_park_reason("dep1"), None);
+    // The re-check releases the leg for one attempt.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
 }
 
 #[tokio::test]
@@ -6752,6 +6798,7 @@ async fn subscription_only_402_is_never_revived_by_the_recheck() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: true,
+            body: Bytes::new(),
         });
     executor.ledger_recheck = Duration::from_millis(100);
     executor.execute(request()).await.unwrap();
