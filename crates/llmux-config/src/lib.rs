@@ -5354,8 +5354,8 @@ billing = "free"
         // free is named, so it is not advertised as free whatever list its
         // model is on. Signal source: the operator's reading of the
         // provider dashboard (`balance_consuming = true`).
-        let named: Vec<_> = inventory
-            .billing_disagreements()
+        let disagreements = inventory.billing_disagreements();
+        let named: Vec<_> = disagreements
             .iter()
             .map(|row| row.deployment.as_ref())
             .collect();

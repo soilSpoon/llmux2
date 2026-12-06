@@ -378,7 +378,10 @@ mod tests {
 
         for account_wide in [
             UpstreamError::RateLimited { retry_after: None },
-            UpstreamError::QuotaExhausted { reset_at: None, .. },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
         ] {
             let (trip, disabled) = (account(), AtomicBool::new(false));
             assert!(!trip.observe(&disabled, Some(&account_wide), false, None));
