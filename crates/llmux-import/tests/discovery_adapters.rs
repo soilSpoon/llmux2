@@ -219,18 +219,17 @@ fn cantrust_tier_free_yields_free_ids_and_marks_paid_billed() {
 /// pins only fable-5.1 and haiku-4.5 as billed; this id is not pinned.
 #[test]
 fn cantrust_claude_haiku_5_5_is_a_free_adoption_candidate() {
-    let configured: Vec<String> = Vec::new();
-    let rows = discovery::with_adoption_state(rows("cantrust"), &configured);
-    let row = row(&rows, "anthropic/claude-haiku-5.5");
-    assert_eq!(row.verdict, CatalogVerdict::Free);
+    let unwired = discovery::with_adoption_state(rows("cantrust"), &[]);
+    let candidate = row(&unwired, "anthropic/claude-haiku-5.5");
+    assert_eq!(candidate.verdict, CatalogVerdict::Free);
     assert!(
-        row.adoption_candidate,
+        candidate.adoption_candidate,
         "not wired yet: offered for adoption"
     );
     // Once wired, the same row is free and no longer a candidate.
-    let wired = vec!["anthropic/claude-haiku-5.5".to_string()];
-    let rows = discovery::with_adoption_state(rows("cantrust"), &wired);
-    assert!(!row(&rows, "anthropic/claude-haiku-5.5").adoption_candidate);
+    let wired = ["anthropic/claude-haiku-5.5".to_string()];
+    let adopted = discovery::with_adoption_state(rows("cantrust"), &wired);
+    assert!(!row(&adopted, "anthropic/claude-haiku-5.5").adoption_candidate);
 }
 
 #[test]
