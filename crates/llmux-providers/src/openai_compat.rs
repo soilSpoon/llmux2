@@ -2847,6 +2847,24 @@ mod tests {
         ));
     }
 
+    /// The 401 `not_available`: the provider classed this server's address
+    /// as VPN or proxy traffic. No retry from the same address changes the
+    /// answer, so the leg parks and the key stays enabled: a 401 that is
+    /// not an auth failure must not disable a key that is valid.
+    #[test]
+    fn deepai_code_401_not_available_is_a_network_location_refusal_not_an_auth_failure() {
+        let now = SystemTime::UNIX_EPOCH;
+        let error = classify_error(
+            StatusCode::UNAUTHORIZED,
+            &HeaderMap::new(),
+            Bytes::from_static(
+                br#"{"error":{"code":"not_available","message":"Service not available from your network location."}}"#,
+            ),
+            now,
+        );
+        assert!(matches!(error, UpstreamError::NotProvisioned), "{error:?}");
+    }
+
     /// A refusal DeepAI Code ties to the client's machine or check-in
     /// (`machine_required`, `check_in_refused`) is not repaired by a lane
     /// value. The gateway does not imitate the app's check-in or its proof
@@ -2862,7 +2880,6 @@ mod tests {
                 r#"{"error":{"type":"check_in_refused","message":"Check in again."}}"#,
                 r#"{"error":{"code":"machine_bound","message":"This key is bound to another machine."}}"#,
                 r#"{"error":{"code":"network_bound","message":"This key is bound to another network."}}"#,
-                r#"{"error":{"code":"not_available","message":"Service not available from your network location."}}"#,
             ] {
                 let error = classify_error(
                     status,
