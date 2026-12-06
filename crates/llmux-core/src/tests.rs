@@ -6038,11 +6038,38 @@ async fn fixture_with_leg_state(
     fixture_with_leg_state_full(leg_state, credential_disabled, [None; 3]).await
 }
 
+/// The fixture with the ledger re-check interval the server would run
+/// with: the ledgers take it at construction, so a test that waits for a
+/// re-check park to lapse sets it here and not on the executor afterwards.
+async fn fixture_with_leg_state_recheck(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    ledger_recheck: Duration,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full_recheck(leg_state, credential_disabled, [None; 3], ledger_recheck)
+        .await
+}
+
 /// The same fixture with the three legs' config `expires_at` set to `expiry`.
 async fn fixture_with_leg_state_full(
     leg_state: llmux_types::LegStateFile,
     credential_disabled: &[&str],
     expiry: [Option<SystemTime>; 3],
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full_recheck(
+        leg_state,
+        credential_disabled,
+        expiry,
+        Duration::from_secs(6 * 3600),
+    )
+    .await
+}
+
+async fn fixture_with_leg_state_full_recheck(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    expiry: [Option<SystemTime>; 3],
+    ledger_recheck: Duration,
 ) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
     let (mut executor, adapter, _credential, server) = fixture_full(
         Vec::new(),
@@ -6062,6 +6089,7 @@ async fn fixture_with_leg_state_full(
         .iter()
         .map(|id| Arc::from(*id))
         .collect();
+    cfg.server.ledger_recheck = ledger_recheck;
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -6442,8 +6470,8 @@ async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_r
             },
         ],
     };
-    let (mut executor, adapter, _server) = fixture_with_leg_state(file, &[]).await;
-    executor.ledger_recheck = Duration::from_millis(600);
+    let (executor, adapter, _server) =
+        fixture_with_leg_state_recheck(file, &[], Duration::from_millis(600)).await;
     *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
     // The spent model is parked, with the 90% reason; the key's other
     // model (same credential) is active and serves the request.
@@ -6456,8 +6484,9 @@ async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_r
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep1");
     // The re-check lets the spent leg out for one attempt: a park, not a
-    // removal.
+    // removal. The server's ledger loop ticks; the test ticks by hand.
     tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.ledger_tick(SystemTime::now()), 0);
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     // The console shows a fresh allowance for dep0: the operator's update
     // zeroes the row's usage and the leg stays a free candidate.
