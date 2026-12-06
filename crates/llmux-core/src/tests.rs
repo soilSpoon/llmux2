@@ -1476,6 +1476,51 @@ async fn a_refusal_returned_to_the_client_masks_the_static_authorization_header(
     assert!(body.contains("<masked>"), "{body}");
 }
 
+#[tokio::test]
+async fn a_masked_refusal_stays_valid_json_when_the_key_ends_the_message() {
+    // A key echoed as the last thing in the message: masking must take
+    // the key and nothing else, or the closing quote and brace go with it
+    // and the server cannot read the provider's details.
+    let key = "sk-RED-KEY-000";
+    let (executor, _adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::ProviderRejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: Bytes::from(format!(
+                r#"{{"error":{{"message":"bad key {key}","type":"invalid_request_error"}}}}"#
+            )),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+        [Some("Bearer sk-RED-KEY-000"), None, None],
+    )
+    .await;
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the refusal ends the request");
+    let GatewayError::Client(UpstreamError::ProviderRejected { body, .. }) = &error else {
+        panic!("expected the provider's refusal, got {error:?}");
+    };
+    let text = String::from_utf8_lossy(body);
+    assert!(
+        !text.contains(key),
+        "the client's refusal body must not carry the key: {text}"
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&text).is_ok(),
+        "the refusal must stay JSON: {text}"
+    );
+}
+
 /// A provider refusal (422 / 404 without `model_not_found`) is the last
 /// word about the request even when the candidates after it are cooling:
 /// the spec promises the last refusal's status and body, not a generic 429.

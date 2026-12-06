@@ -467,6 +467,20 @@ impl UpstreamErrorSummary {
 /// upstream echoed it back without a recognized prefix. Everything after a
 /// marker up to the first whitespace is replaced. A marker only counts at a
 /// word boundary, so `profile:` or `task-` are left alone.
+/// `text` with every occurrence of each secret replaced by `<masked>`,
+/// and nothing else touched. For a body that goes to a client as JSON:
+/// the marker heuristic of [`mask_secret_fragments`] eats the closing
+/// punctuation after a key, where here only the key itself goes.
+pub fn mask_exact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        if out.contains(secret) {
+            out = out.replace(secret, "<masked>");
+        }
+    }
+    out
+}
+
 pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
     let mut out = mask_markers(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {

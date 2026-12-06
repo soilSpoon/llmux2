@@ -1100,7 +1100,9 @@ fn mask_refusal(error: UpstreamError, secrets: &[String]) -> UpstreamError {
         .iter()
         .any(|secret| body.as_ref() == secret.as_bytes() || contains(&body, secret))
     {
-        body = request_log::mask_secret_fragments(&String::from_utf8_lossy(&body), &secrets).into();
+        // Only the secrets themselves go: the provider's JSON around them
+        // stays readable by the gateway's client.
+        body = request_log::mask_exact_secrets(&String::from_utf8_lossy(&body), &secrets).into();
     }
     match error {
         UpstreamError::ProviderRejected { status, .. } => {
