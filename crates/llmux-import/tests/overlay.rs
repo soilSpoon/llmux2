@@ -435,12 +435,15 @@ fn a_new_free_variant_outside_the_range_is_a_candidate_only() {
 }
 
 /// The configured leg's id is gone and a free variant of the same version
-/// is listed: the leg parks `gone` and the variant is reported as the
-/// adoption that would replace it.
+/// in another grade is listed: the leg parks `gone` and the variant is
+/// reported as the adoption that would replace it. The variant is another
+/// grade (`-fast`), not the same id with the free marker: that one is the
+/// same model still listed (see
+/// `a_free_marker_on_one_side_only_is_the_same_model_not_a_gone_leg`).
 #[test]
 fn a_gone_leg_and_its_free_replacement_are_both_reported() {
     let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
-    let scan = vec![free("recursive/flint-v1.1:free")];
+    let scan = vec![free("recursive/flint-v1.1-fast:free")];
     let (_, diff) = reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
     assert_eq!(
         diff,
@@ -450,7 +453,7 @@ fn a_gone_leg_and_its_free_replacement_are_both_reported() {
                 reason: ParkReason::Gone,
             },
             OverlayDiff::Adopt {
-                id: "recursive/flint-v1.1:free".into(),
+                id: "recursive/flint-v1.1-fast:free".into(),
                 for_leg: "kilo-flint-1-1".into(),
             },
         ]
