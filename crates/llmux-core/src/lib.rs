@@ -3094,7 +3094,12 @@ fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
         return false;
     }
     match effective_expiry(dep) {
-        Some(at) => now < at && at - now <= DRAIN_BEFORE_EXPIRY,
+        Some(at) => {
+            now < at
+                && at
+                    .duration_since(now)
+                    .is_ok_and(|left| left <= DRAIN_BEFORE_EXPIRY)
+        }
         None => false,
     }
 }

@@ -9,9 +9,9 @@ use http::{
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use llmux_types::{
-    provider, AuthError, AuthMaterial, Billing, BoxStream, BuildError, ChatRequestField,
-    CredentialSource, Deployment, GatewayRequest, GatewayResponse, InboundFormat, LimitObservation,
-    ProviderAdapter, ProviderKind, SseEvent, Support, UpstreamError,
+    provider, AuthError, AuthMaterial, BoxStream, BuildError, ChatRequestField, CredentialSource,
+    Deployment, GatewayRequest, GatewayResponse, InboundFormat, LimitObservation, ProviderAdapter,
+    ProviderKind, SseEvent, Support, UpstreamError,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;

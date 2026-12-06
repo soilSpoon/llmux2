@@ -13,7 +13,7 @@ pub mod discovery;
 mod fallback;
 pub mod fallback_policy;
 mod free_conditions;
-mod google_tier;
+pub mod google_tier;
 mod morph;
 mod nous;
 mod policy;

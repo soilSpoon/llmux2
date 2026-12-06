@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 /// Builtin provider identities whose legs never bill or hit a shared quota at
@@ -533,6 +533,7 @@ mod tests {
     use super::*;
     use crate::upstream::ProviderIdentity;
     use serde_json::json;
+    use std::time::Duration;
 
     fn connection(provider: ProviderIdentity, policy: ModelPolicy) -> crate::Connection {
         crate::Connection {

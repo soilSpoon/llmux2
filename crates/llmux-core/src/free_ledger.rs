@@ -475,6 +475,7 @@ impl Ledger {
         *start = hour;
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let mut released = false;
         for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
             if *stored == Some(ParkReason::HourlyCap) {
                 slot.store(0, Ordering::Relaxed);
