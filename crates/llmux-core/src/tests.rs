@@ -6460,11 +6460,11 @@ async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_r
                 window_start: None,
                 checked_in_window: None,
             },
-            // dep1: 912K of 1M used, below the park level.
+            // dep1: 800K of 1M used, below the 90% park line.
             llmux_types::LedgerRow {
                 id: "dep1".into(),
                 ledger: allowance,
-                used: 912_000,
+                used: 800_000,
                 window_start: None,
                 checked_in_window: None,
             },
@@ -6487,13 +6487,7 @@ async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_r
     // removal. The server's ledger loop ticks; the test ticks by hand.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(executor.ledger_tick(SystemTime::now()), 0);
-    assert_eq!(
-        executor.leg_state("dep0"),
-        Some(LegState::Active),
-        "reason now {:?}, executor recheck {:?}",
-        executor.ledger_park_reason("dep0"),
-        executor.ledger_recheck
-    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     // The console shows a fresh allowance for dep0: the operator's update
     // zeroes the row's usage and the leg stays a free candidate.
     executor.ledger_of("dep0").unwrap().reset_used();
