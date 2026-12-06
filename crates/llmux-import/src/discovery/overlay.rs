@@ -104,6 +104,36 @@ pub fn reconcile_with_diff(
     (file, diff)
 }
 
+/// The park row this scan writes for a leg already in the file: the scan
+/// decides the state and the reason, and the merge rule of the runtime
+/// writer decides the rest, so the row keeps its upstream model and a
+/// longer park already in the file (with the reason that goes with it).
+fn parked_over(
+    id: &str,
+    reason: ParkReason,
+    until: Option<SystemTime>,
+    prior: &LegRow,
+    now: SystemTime,
+) -> LegRow {
+    let mut file = LegStateFile {
+        leg: vec![prior.clone()],
+        ..Default::default()
+    };
+    let mut row = LegRow::parked(id, reason, until, now);
+    // The upstream model is a fact about the leg, not about this park.
+    row.upstream_model = prior.upstream_model.clone();
+    LegStateFile::merge_park(&mut file, row);
+    file.leg.remove(0)
+}
+
+/// [`parked_over`] for a candidate row: the upstream model is the leg's,
+/// not the verdict's.
+fn candidate_over(id: &str, reason: ParkReason, prior: &LegRow, now: SystemTime) -> LegRow {
+    let mut candidate = LegRow::candidate(id, reason, now);
+    candidate.upstream_model = prior.upstream_model.clone();
+    candidate
+}
+
 fn upsert(file: &mut LegStateFile, row: LegRow) {
     match file.leg.iter_mut().find(|r| r.id == row.id) {
         Some(existing) => *existing = row,
@@ -170,7 +200,7 @@ fn decide(
             id: leg.id.clone(),
             reason: ParkReason::Gone,
         });
-        return LegRow::parked(&leg.id, ParkReason::Gone, None, now);
+        return parked_over(&leg.id, ParkReason::Gone, None, &next, now);
     };
     let Some(verdict) = row.verdict.clone() else {
         // No evidence (no key): keep the prior state, refresh `free_until`.
@@ -186,7 +216,7 @@ fn decide(
                 reason: ParkReason::Expired,
             });
         }
-        let mut expired = LegRow::parked(&leg.id, ParkReason::Expired, None, now);
+        let mut expired = parked_over(&leg.id, ParkReason::Expired, None, &next, now);
         expired.free_until = free_until;
         expired.free_until_source = next.free_until_source.clone();
         return expired;
@@ -213,7 +243,7 @@ fn decide(
             });
         }
         let until = (reason == ParkReason::Balance402).then(|| now + BALANCE_402_RECHECK);
-        let mut parked = LegRow::parked(&leg.id, reason, until, now);
+        let mut parked = parked_over(&leg.id, reason, until, &next, now);
         parked.free_until = free_until;
         parked.free_until_source = next.free_until_source.clone();
         return parked;
@@ -235,7 +265,8 @@ fn decide(
                     id: leg.id.clone(),
                     reason: ParkReason::CorrectionToFree,
                 });
-                let mut candidate = LegRow::candidate(&leg.id, ParkReason::CorrectionToFree, now);
+                let mut candidate =
+                    candidate_over(&leg.id, ParkReason::CorrectionToFree, &next, now);
                 candidate.free_until = free_until;
                 candidate.free_until_source = next.free_until_source.clone();
                 return candidate;
@@ -250,7 +281,7 @@ fn decide(
                     reason: ParkReason::PaidNow,
                 });
             }
-            let mut parked = LegRow::parked(&leg.id, ParkReason::PaidNow, None, now);
+            let mut parked = parked_over(&leg.id, ParkReason::PaidNow, None, &next, now);
             parked.free_until = free_until;
             parked.free_until_source = next.free_until_source.clone();
             parked
@@ -264,7 +295,7 @@ fn decide(
                     reason: ParkReason::Gone,
                 });
             }
-            let mut parked = LegRow::parked(&leg.id, ParkReason::Gone, None, now);
+            let mut parked = parked_over(&leg.id, ParkReason::Gone, None, &next, now);
             parked.free_until = free_until;
             parked.free_until_source = next.free_until_source.clone();
             parked
