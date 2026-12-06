@@ -465,6 +465,7 @@ mod tests {
                 free_until: None,
                 free_until_source: None,
                 billing: Billing::Free,
+                balance_consuming: false,
             }
         }
 

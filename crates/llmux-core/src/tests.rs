@@ -380,6 +380,7 @@ async fn fixture_full_billing(
             free_until: None,
             free_until_source: None,
             billing: billing[i as usize],
+            balance_consuming: false,
         })
         .collect();
     let cfg = RuntimeConfig {
@@ -1908,6 +1909,7 @@ async fn fixture_shared_group(
                 free_until: None,
                 free_until_source: None,
                 billing: Billing::Billed,
+                balance_consuming: false,
             }
         })
         .collect();
@@ -2797,6 +2799,7 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
         free_until: None,
         free_until_source: None,
         billing: Billing::Billed,
+        balance_consuming: false,
     }
 }
 

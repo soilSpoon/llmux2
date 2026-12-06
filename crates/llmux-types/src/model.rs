@@ -617,6 +617,7 @@ mod free_until_tests {
             priority_boost: None,
             priority_boost_until: None,
             billing: super::Billing::Free,
+            balance_consuming: false,
         }
     }
 

@@ -872,6 +872,7 @@ mod tests {
             priority_boost: None,
             priority_boost_until: None,
             billing: Billing::Free,
+            balance_consuming: false,
         }
     }
 

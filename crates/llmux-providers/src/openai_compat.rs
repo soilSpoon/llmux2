@@ -1751,6 +1751,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let client = Client::builder(TokioExecutor::new()).build_http();
@@ -2251,6 +2252,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -2339,6 +2341,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         // The deployment header carries the value the bundle shipped with;
@@ -3674,6 +3677,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -4415,6 +4419,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Free,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -4689,6 +4694,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let send = |adapter: &OpenAiCompat, dep: &Deployment| {
