@@ -232,6 +232,27 @@ fn cantrust_claude_haiku_5_5_is_a_free_adoption_candidate() {
     assert!(!row(&adopted, "anthropic/claude-haiku-5.5").adoption_candidate);
 }
 
+/// WO-SUPPLY-REPAIR (Iteracompute general rule): the provider is off now
+/// because no model is free. Discovery keeps reading the list whatever the
+/// credential's state, so a model that turns `is_free = true` is a free
+/// candidate on the next run and the import can raise it without a code
+/// change; the real catalog (every `is_free` false) yields none.
+#[test]
+fn iteracompute_is_free_true_is_a_free_candidate_and_the_real_catalog_yields_none() {
+    let mut body = catalog("iteracompute");
+    let rows_body = body.as_array_mut().unwrap();
+    rows_body[0]["is_free"] = json!(true);
+    let rows = discovery::classify_catalog(&body, &adapter("iteracompute"));
+    let free: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.verdict == CatalogVerdict::Free)
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(free, vec![rows_body[0]["id"].as_str().unwrap()]);
+    let candidates = discovery::with_adoption_state(rows, &[]);
+    assert!(candidates[0].adoption_candidate);
+}
+
 #[test]
 fn apinex_free_excludes_subscription_only_and_non_chat_rows() {
     let free = free_ids("apinex");
