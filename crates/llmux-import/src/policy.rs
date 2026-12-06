@@ -829,13 +829,20 @@ mod tests {
             .insert("google-2".to_string(), vec!["gemini-4-argon".to_string()]);
         assert!(!billed(&key("google-2"), "gemini-4-argon", &policy));
         // A stale state is not applied: a not-free verdict outside the
-        // documented list lapses and the evidence row rules again.
-        policy
-            .google_tier
-            .as_mut()
-            .unwrap()
-            .not_free
-            .insert("google-1".to_string(), vec!["gemma-4-31b-it".to_string()]);
+        // documented list lapses and the evidence row rules again. The
+        // key's free list no longer names the model, so the verdict is the
+        // one word on it.
+        {
+            let state = policy.google_tier.as_mut().unwrap();
+            state
+                .free
+                .get_mut("google-1")
+                .unwrap()
+                .retain(|model| model != "gemma-4-31b-it");
+            state
+                .not_free
+                .insert("google-1".to_string(), vec!["gemma-4-31b-it".to_string()]);
+        }
         assert!(billed(&key("google-1"), "gemma-4-31b-it", &policy));
         policy.google_tier.as_mut().unwrap().judged_at =
             SystemTime::UNIX_EPOCH + Duration::from_secs(1);
