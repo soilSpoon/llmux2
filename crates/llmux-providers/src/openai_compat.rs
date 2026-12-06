@@ -1222,6 +1222,7 @@ fn classify_error_details(
                 reset_at: quota_reset(now, cf_daily || ultra_daily, monthly, wait_raw)
                     .or_else(|| free_allowance.then(|| next_utc_monday(now)))
                     .or_else(|| daily_quota.then(|| next_utc_midnight(now))),
+                body: body.clone(),
             }
         }
         429 if usage_limit => UpstreamError::QuotaExhausted {
@@ -1276,6 +1277,7 @@ fn classify_error_details(
         401 | 403 if arrearage => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
+            body: body.clone(),
         },
         // DeepAI Code refuses a client it cannot attest (`machine_required`,
         // `check_in_refused`). The key is valid and no lane value repairs
@@ -1297,6 +1299,7 @@ fn classify_error_details(
             UpstreamError::QuotaExhausted {
                 reset_at: theos_refresh_at(details, now)
                     .or_else(|| quota_reset(now, false, false, wait_raw)),
+                body: body.clone(),
             }
         }
         403 if matches!(code, "theos_insufficient") || matches!(kind, "theos_insufficient") => {
@@ -1344,6 +1347,7 @@ fn classify_error_details(
         400..=499 if arrearage => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
+            body: body.clone(),
         },
         400 | 413 | 422
             if code == "context_length_exceeded"
@@ -1661,7 +1665,7 @@ fn explicit_error_status(error: &serde_json::Value) -> Option<StatusCode> {
 pub(crate) fn bad_gateway() -> UpstreamError {
     UpstreamError::Server {
         status: StatusCode::BAD_GATEWAY,
-        body: body.clone(),
+        body: Bytes::new(),
     }
 }
 

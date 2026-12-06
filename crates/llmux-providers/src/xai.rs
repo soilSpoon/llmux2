@@ -101,14 +101,20 @@ fn proxy_forbidden(headers: &HeaderMap, body: Bytes) -> UpstreamError {
         .iter()
         .any(|marker| text.contains(marker))
     {
-        UpstreamError::QuotaExhausted { reset_at: None, .. }
+        UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        }
     } else if PROXY_TOKEN_REJECTED
         .iter()
         .any(|marker| text.contains(marker))
     {
         UpstreamError::Auth { refreshable: true }
     } else {
-        UpstreamError::QuotaExhausted { reset_at: None, .. }
+        UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        }
     }
 }
 

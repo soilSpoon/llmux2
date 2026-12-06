@@ -937,11 +937,10 @@ impl Executor {
                             .as_deref()
                             .expect("attempt model before send"),
                     );
-                    state.last_transient =
-                        Some(GatewayError::Client(UpstreamError::BalanceSpent {
-                            subscription_only,
-                            body,
-                        }));
+                    state.last_transient = Some(UpstreamError::BalanceSpent {
+                        subscription_only,
+                        body,
+                    });
                     return;
                 }
                 // Any other 402 parks every leg on the credential through

@@ -1325,8 +1325,14 @@ async fn exhaustion_after_transient_then_quota_returns_limits() {
     let (executor, _, _, _server) = fixture(
         vec![
             UpstreamError::Timeout,
-            UpstreamError::QuotaExhausted { reset_at: None, .. },
-            UpstreamError::QuotaExhausted { reset_at: None, .. },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
         ],
         false,
     )
@@ -2083,7 +2089,10 @@ async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
         .errors
         .lock()
         .unwrap()
-        .push_back(UpstreamError::QuotaExhausted { reset_at: None, .. });
+        .push_back(UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        });
     let first = executor
         .execute(GatewayRequest {
             model: "a".into(),
@@ -3112,7 +3121,13 @@ async fn limit_error_after_stream_start_cools_down_the_deployment() {
 #[tokio::test]
 async fn committed_stream_quota_cools_shared_credential_without_replay() {
     for (error, expected) in [
-        (UpstreamError::QuotaExhausted { reset_at: None, .. }, "dep2"),
+        (
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
+            "dep2",
+        ),
         (
             UpstreamError::QuotaExhausted {
                 reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
@@ -3656,7 +3671,10 @@ async fn credential_quota_limits_the_credentials_deployments() {
 #[tokio::test]
 async fn exhausted_quota_cools_every_deployment_on_the_credential() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::QuotaExhausted { reset_at: None, .. }],
+        vec![UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        }],
         false,
         [None; 3],
         &[("a", &[0]), ("b", &[1, 2])],
