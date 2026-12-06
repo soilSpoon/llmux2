@@ -979,6 +979,20 @@ fn gemini_retry_delay(value: &str) -> Option<Duration> {
     (!duration.is_zero()).then_some(duration.min(MAX_RESET_HINT))
 }
 
+/// DeepAI Code's refusal codes: a retry with the same key, lane or
+/// address cannot change the answer, so the leg parks for a person.
+fn deepai_refusal(marker: &str) -> bool {
+    matches!(
+        marker,
+        "machine_required"
+            | "check_in_refused"
+            | "machine_bound"
+            | "network_bound"
+            | "theos_exhausted"
+            | "theos_insufficient"
+    )
+}
+
 fn classify_error_details(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1279,14 +1293,21 @@ fn classify_error_details(
                 .or_else(|| Some(next_utc_midnight(now))),
             body: body.clone(),
         },
-        // DeepAI Code refuses a client it cannot attest (`machine_required`,
-        // `check_in_refused`). The key is valid and no lane value repairs
-        // it: the gateway does not imitate the app's check-in or its proof
-        // headers, so the leg parks until someone decides, with no retry and
-        // the key untouched.
+        // DeepAI Code refuses a client it cannot attest, or one it places on
+        // a network it does not serve: `machine_required`, `check_in_refused`,
+        // `machine_bound`, `network_bound`, and the 401 `not_available` (the
+        // provider classed this server's address as VPN or proxy traffic).
+        // The key is valid and no lane value repairs it: the gateway does
+        // not imitate the app's check-in or its proof headers, and it does
+        // not retry from the same address, so the leg parks until someone
+        // decides, with no retry and the key untouched. `theos_exhausted`
+        // and `theos_insufficient` (the daily metered balance) park the
+        // same way: a refusal a retry cannot change.
         _status
-            if matches!(code, "machine_required" | "check_in_refused")
-                || matches!(kind, "machine_required" | "check_in_refused") =>
+            if deepai_refusal(code)
+                || deepai_refusal(kind)
+                || (status == StatusCode::UNAUTHORIZED
+                    && matches!(code, "not_available" | "not_available_region")) =>
         {
             UpstreamError::NotProvisioned
         }
@@ -2839,6 +2860,9 @@ mod tests {
             for body in [
                 r#"{"error":{"code":"machine_required","message":"Restart DeepAI Code."}}"#,
                 r#"{"error":{"type":"check_in_refused","message":"Check in again."}}"#,
+                r#"{"error":{"code":"machine_bound","message":"This key is bound to another machine."}}"#,
+                r#"{"error":{"code":"network_bound","message":"This key is bound to another network."}}"#,
+                r#"{"error":{"code":"not_available","message":"Service not available from your network location."}}"#,
             ] {
                 let error = classify_error(
                     status,
