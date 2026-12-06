@@ -6141,7 +6141,8 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
             refused,
             Err(GatewayError::Client(UpstreamError::Server { .. }))
         ),
-        "a free-only request ends with the free leg's 503, got {refused:?}"
+        "a free-only request ends with the free leg's 503 (got {:?})",
+        refused.as_ref().err().map(GatewayError::kind)
     );
     assert_eq!(
         adapter.calls.lock().unwrap()[sent..],
