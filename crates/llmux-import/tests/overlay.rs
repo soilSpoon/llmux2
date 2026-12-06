@@ -497,3 +497,205 @@ fn rows_the_scan_does_not_cover_are_kept() {
         Some(ParkReason::Manual)
     );
 }
+
+// --- The scan is one provider's; a row keeps what the scan does not
+// decide; `:free` is a price marker, not a different model --------------
+
+/// A config with two providers. `or-gemma` is on OpenRouter, the scanned
+/// provider; `numes-kimi` and `numes-deepseek` are on Numes, which the
+/// scan does not look at.
+const CONFIG_TWO_PROVIDERS: &str = r#"
+[[credentials]]
+id = "or-key"
+kind = "api_key"
+provider = "openrouter"
+key = "synthetic"
+
+[[credentials]]
+id = "numes-key"
+kind = "api_key"
+provider = "numes"
+key = "synthetic"
+
+[[models]]
+name = "gemma"
+[[models.deployments]]
+id = "or-gemma"
+credential = "or-key"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "google/gemma-4-31b-it:free"
+
+[[models]]
+name = "kimi"
+[[models.deployments]]
+id = "numes-kimi"
+credential = "numes-key"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "moonshotai/kimi-k2.5"
+
+[[models]]
+name = "deepseek"
+[[models.deployments]]
+id = "numes-deepseek"
+credential = "numes-key"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "deepseek/deepseek-v4"
+"#;
+
+/// The leg state before the scan: Numes's `kimi` leg is parked by an
+/// operator until a stated end, `deepseek` is active; OpenRouter's leg is
+/// active.
+fn state_before_the_scan() -> String {
+    r#"
+[[leg]]
+id = "numes-kimi"
+state = "parked"
+reason = "manual"
+parked_until = "2026-12-13T00:00:00Z"
+observed_at = 2026-12-05T00:00:00Z
+
+[[leg]]
+id = "numes-deepseek"
+state = "active"
+observed_at = 2026-12-05T00:00:00Z
+
+[[leg]]
+id = "or-gemma"
+state = "active"
+observed_at = 2026-12-05T00:00:00Z
+"#
+    .to_owned()
+}
+
+/// The command-line scan of OpenRouter, with the config and the leg state
+/// file the server re-reads, against a local copy of the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_of_one_provider_leaves_the_legs_of_another_provider_as_they_were() {
+    use llmux_testkit::TestServer;
+    let catalog_path = format!(
+        "{}/tests/fixtures/discovery/openrouter.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let catalog = std::fs::read_to_string(&catalog_path).unwrap();
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let catalog = catalog.clone();
+            async move { catalog }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(&leg_state, state_before_the_scan()).unwrap();
+    std::fs::write(&config, CONFIG_TWO_PROVIDERS).unwrap();
+    let before = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Read the file back, as the server does on its next reload.
+    let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    for id in ["numes-kimi", "numes-deepseek"] {
+        let (was, now) = (before.leg(id).unwrap(), after.leg(id).unwrap());
+        assert_eq!(now.state, was.state, "{id}: state");
+        assert_eq!(now.reason, was.reason, "{id}: reason");
+        assert_eq!(now.parked_until, was.parked_until, "{id}: parked_until");
+        assert_eq!(
+            now.upstream_model, was.upstream_model,
+            "{id}: upstream_model"
+        );
+    }
+    // The scanned provider's own leg is untouched by a free catalog row.
+    assert_eq!(after.leg("or-gemma").unwrap().state, LegState::Active);
+}
+
+/// A leg parked by an operator until a later end, with its upstream model
+/// in the row, that the scan now parks for its own reason: the row keeps
+/// the upstream model and the later end.
+#[test]
+fn a_park_from_the_scan_keeps_the_rows_upstream_model_and_a_later_end() {
+    let mut prior = LegRow::parked("kilo-glm", ParkReason::Manual, Some(at(86_400)), observed());
+    prior.upstream_model = Some("z-ai/glm-4.5".into());
+    let mut previous = LegStateFile::default();
+    previous.leg.push(prior);
+    let configured = vec![kilo_leg("kilo-glm", "z-ai/glm-4.5")];
+    let (file, diff) = reconcile_with_diff(
+        &configured,
+        &[billed("z-ai/glm-4.5")],
+        &previous,
+        observed(),
+    );
+    let row = file.leg("kilo-glm").unwrap();
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.reason, Some(ParkReason::PaidNow));
+    assert_eq!(
+        row.upstream_model.as_deref(),
+        Some("z-ai/glm-4.5"),
+        "the upstream model in the row is kept"
+    );
+    assert_eq!(
+        row.parked_until,
+        Some(at(86_400)),
+        "the operator's later end is kept"
+    );
+    assert!(
+        diff.iter().any(|change| matches!(
+            change,
+            OverlayDiff::Parked {
+                reason: ParkReason::PaidNow,
+                ..
+            }
+        )),
+        "the scan's park is still reported"
+    );
+}
+
+/// `:free` on one side only is the same model: the leg `x-1.2:free` matches
+/// the catalog row `x-1.2`, and the other way round, and is not gone. A
+/// model that is really absent, and a different model, still are.
+#[test]
+fn a_free_marker_on_one_side_only_is_the_same_model_not_a_gone_leg() {
+    let empty = LegStateFile::default();
+    for (leg_model, catalog_model) in [("x-1.2:free", "x-1.2"), ("x-1.2", "x-1.2:free")] {
+        let configured = vec![kilo_leg("leg", leg_model)];
+        let (file, diff) =
+            reconcile_with_diff(&configured, &[free(catalog_model)], &empty, observed());
+        assert_eq!(
+            file.leg("leg").unwrap().state,
+            LegState::Active,
+            "{leg_model} is listed as {catalog_model}"
+        );
+        assert!(
+            !diff
+                .iter()
+                .any(|change| matches!(change, OverlayDiff::Parked { .. })),
+            "{leg_model} is not gone"
+        );
+    }
+    let gone = reconcile_with_diff(
+        &[kilo_leg("leg", "x-1.2:free")],
+        &[free("x-1.3")],
+        &empty,
+        observed(),
+    )
+    .0;
+    assert_eq!(
+        gone.leg("leg").unwrap().reason,
+        Some(ParkReason::Gone),
+        "a model that is really absent is gone"
+    );
+}
