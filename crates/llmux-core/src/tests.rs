@@ -5902,3 +5902,269 @@ async fn priority_boost_from_free_until_applies_before_and_stops_at_the_instant(
         vec![("dep0".into(), "0".into())]
     );
 }
+
+// --- A free leg is parked after consecutive upstream 5xx ---------------
+//
+// A free upstream that answers 5xx again and again is out, not busy. The
+// gateway counts the consecutive 5xx of each free or included leg and parks
+// it for a while once the count reaches `FREE_5XX_PARK_AFTER`; a success or
+// any other outcome resets the count. A billed or owned-subscription leg
+// keeps today's behaviour (fall back, cool down, no park).
+
+/// A 503 from the upstream, the shape of the aihorde incident.
+fn service_unavailable() -> UpstreamError {
+    UpstreamError::Server {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        body: Bytes::new(),
+    }
+}
+
+/// Three legs on one model: `dep0` first, `dep1` and `dep2` after it, all
+/// on the test adapter. `dep0` and `dep1` are free, `dep2` is billed.
+/// `dep1` and `dep2` serve model "other" only, so a request for "model"
+/// reaches `dep0` alone and the test counts its 5xx exactly. The upstream
+/// the legs send to is returned too: it stops as soon as it is dropped, and
+/// every request would then fail to connect instead of reaching the queued
+/// answers.
+async fn free_leg_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0]), ("other", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    for idx in [0, 1] {
+        cfg.deployments[idx].billing = Billing::Free;
+    }
+    // The billing of a leg is read from the config at route time; the
+    // executor built above already carries that config, so no rebuild is
+    // needed.
+    (executor, adapter, server)
+}
+
+/// One request for "model" while `dep0` answers one 503. `dep0` is the
+/// only candidate, and a transient error moves a request on to the next
+/// candidate rather than retrying the same leg, so one request draws
+/// exactly one answer from `dep0`. The park count is per 5xx answer, not
+/// per request: the helpers below send one request per answer.
+async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(service_unavailable());
+    let _ = executor.execute(request()).await;
+    assert!(
+        adapter.errors.lock().unwrap().is_empty(),
+        "the queued 503 was answered by dep0"
+    );
+}
+
+/// `n` consecutive 5xx from `dep0`, one request each, then a request it
+/// answers with a success. Returns the deployment that served the request
+/// that succeeded.
+async fn n_503_then_ok(executor: &mut Executor, adapter: &Arc<Adapter>, n: usize) -> Arc<str> {
+    for _ in 0..n {
+        one_503(executor, adapter).await;
+    }
+    executor.execute(request()).await.unwrap().deployment
+}
+
+/// Enough consecutive 5xx from `dep0` to park it, one request each.
+async fn all_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
+    for _ in 0..FREE_5XX_PARK_AFTER {
+        one_503(executor, adapter).await;
+    }
+}
+
+#[tokio::test]
+async fn a_free_leg_is_parked_after_consecutive_5xx() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    // A 5xx answered, then a success: the success resets the count, so
+    // the leg stays a candidate.
+    for _ in 0..FREE_5XX_PARK_AFTER - 2 {
+        n_503_then_ok(&mut executor, &adapter, 1).await;
+        assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    }
+    // The threshold reached without a success in between parks the leg.
+    all_503(&mut executor, &adapter).await;
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the 5xx that reaches the threshold parks the leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // The parked leg sends nothing: the next request for "model" has no
+    // candidate and is refused without an upstream call.
+    let before = adapter.calls.lock().unwrap().len();
+    assert!(executor.execute(request()).await.is_err());
+    assert_eq!(adapter.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // One below the threshold, then a success.
+    let n = FREE_5XX_PARK_AFTER as usize - 1;
+    assert_eq!(
+        n_503_then_ok(&mut executor, &adapter, n).await,
+        Arc::from("dep0")
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    super::park_writes_idle(&path).await;
+    assert!(!path.exists(), "below the threshold no park row is written");
+}
+
+#[tokio::test]
+async fn a_parked_free_leg_is_a_candidate_again_when_the_park_expires() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_millis(400);
+    all_503(&mut executor, &adapter).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // Past the park the leg is a candidate again, by itself.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // And it takes the next request: the upstream is healthy again.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+}
+
+#[tokio::test]
+async fn a_success_resets_the_consecutive_5xx_count_of_a_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    // Two in a row, a success, three times: without a success in between
+    // the answers would reach the threshold and park the leg.
+    let n = FREE_5XX_PARK_AFTER as usize - 1;
+    for _ in 0..3 {
+        assert_eq!(
+            n_503_then_ok(&mut executor, &adapter, n).await,
+            Arc::from("dep0")
+        );
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "a success in between keeps the leg a candidate"
+        );
+    }
+    // The threshold reached without a success in between does park it.
+    all_503(&mut executor, &adapter).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_billed_leg_is_never_parked_for_consecutive_5xx() {
+    // Billed legs keep today's behaviour: a 503 fails over, no park.
+    let (mut executor, adapter, _credential, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0]), ("other", &[1, 2])],
+        Default::default(),
+    )
+    .await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..4 {
+        all_503(&mut executor, &adapter).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+#[tokio::test]
+async fn a_5xx_park_writes_a_parked_row_with_its_reason_and_end() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the parked leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.reason, Some(ParkReason::Server5xx));
+    assert!(row
+        .parked_until
+        .is_some_and(|until| until > SystemTime::now()));
+}
+
+#[tokio::test]
+async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchanged() {
+    // dep0 (free) fails its way to a park; dep1 (free) and dep2 (billed)
+    // serve "other".
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    all_503(&mut executor, &adapter).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    let other = GatewayRequest {
+        model: "other".into(),
+        ..request()
+    };
+    // A free-only request is served by the healthy free leg.
+    let free_only = GatewayRequest {
+        free_only: true,
+        ..other.clone()
+    };
+    let routed = executor.execute(free_only.clone()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    // The healthy free leg answers 503 once (below its own threshold).
+    // dep1 is the only free candidate, so the free-only request ends with
+    // that 503: it is never sent to the billed leg, which stays untouched.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(service_unavailable());
+    let sent = adapter.calls.lock().unwrap().len();
+    let refused = executor.execute(free_only).await;
+    assert!(
+        matches!(
+            refused,
+            Err(GatewayError::Client(UpstreamError::Server { .. }))
+        ),
+        "a free-only request ends with the free leg's 503 (got {:?})",
+        refused.as_ref().err()
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap()[sent..],
+        [("dep1".into(), "0".into())],
+        "only the free leg was sent the request"
+    );
+    assert_eq!(
+        executor.leg_state("dep1"),
+        Some(LegState::Active),
+        "one 503 is below the threshold: the healthy free leg is not parked"
+    );
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Active),
+        "the billed leg was not touched"
+    );
+    // A plain request may still use the billed leg: the paid path is intact.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(service_unavailable());
+    let routed = executor.execute(other).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep2");
+}
