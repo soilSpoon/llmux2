@@ -1869,7 +1869,12 @@ observed_at = 2026-12-04T00:00:00Z
     fn the_free_tier_metric_is_found_in_a_body_and_nowhere_else() {
         let measured = br#"{"error":{"code":400,"message":"...gemini-3.1-pro-preview_free_tier_input_token_count, limit: 0"}}"#;
         assert!(free_tier_metric(measured));
-        assert!(free_tier_metric(b"free_TIER_output_token_count"));
+        // Case does not matter; the leading underscore is part of the
+        // metric's shape (`<model>_free_tier_...`).
+        assert!(free_tier_metric(
+            b"gemini-3.1-pro-preview_free_TIER_output_token_count"
+        ));
+        assert!(!free_tier_metric(b"free_TIER_output_token_count"));
         assert!(!free_tier_metric(b"insufficient balance"));
         assert!(!free_tier_metric(b""));
     }
