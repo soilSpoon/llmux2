@@ -62,7 +62,9 @@ pub fn judge(status: u16, body: &str) -> Option<GoogleTier> {
 pub(crate) struct State {
     pub free: HashMap<String, Vec<String>>,
     pub not_free: HashMap<String, Vec<String>>,
-    judged_at: SystemTime,
+    /// When the file's newest verdict was made; `pub(crate)` so the policy
+    /// tests can age a state without a clock.
+    pub(crate) judged_at: SystemTime,
 }
 
 impl State {

@@ -5272,8 +5272,8 @@ upstream_model = "hy4-flash"
 billing = "free"
 "#;
         let inventory = ConfigInventory::parse(config).expect("the config loads");
-        let named: Vec<_> = inventory
-            .billing_disagreements()
+        let disagreements = inventory.billing_disagreements();
+        let named: Vec<_> = disagreements
             .iter()
             .map(|row| row.upstream_model.as_ref())
             .collect();

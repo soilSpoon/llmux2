@@ -3818,7 +3818,7 @@ mod tests {
             QuotaUntil(SystemTime),
             Limited(Option<Duration>),
         }
-        let rows: [(&str, StatusCode, &HeaderMap, Bytes, Expected); 7] = [
+        let rows: [(&str, StatusCode, &HeaderMap, Bytes, Expected); 8] = [
             (
                 "Runcrate 529 Free capacity is full right now",
                 StatusCode::from_u16(529).unwrap(),
