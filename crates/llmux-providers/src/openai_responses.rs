@@ -542,7 +542,10 @@ mod tests {
                         SystemTime::now(),
                         SystemTime::now(),
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(_) }
+                    UpstreamError::QuotaExhausted {
+                        reset_at: Some(_),
+                        ..
+                    }
                 ),
                 "{field}"
             );

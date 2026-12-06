@@ -1878,7 +1878,7 @@ mod tests {
         let body = br#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1018000}}"#;
         assert!(matches!(
             classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), Bytes::from_static(body), now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == SystemTime::UNIX_EPOCH + Duration::from_secs(1_018_000)
         ));
         // Without a usable reset it is still a spent window, not a throttle;
@@ -1918,7 +1918,7 @@ mod tests {
                 Bytes::copy_from_slice(body.as_bytes()),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(28_800)
         ));
 
@@ -1934,7 +1934,7 @@ mod tests {
                 Bytes::copy_from_slice(body.as_bytes()),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(37)
         ));
     }
@@ -1980,7 +1980,7 @@ mod tests {
                 now,
                 received
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(30)
         ));
     }
@@ -2446,8 +2446,8 @@ mod tests {
             matches!(
                 balance,
                 UpstreamError::BalanceSpent {
+                    subscription_only: false,
                     ..
-                    subscription_only: false
                 }
             ),
             "{balance:?}"
@@ -2463,8 +2463,8 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
+                        subscription_only: true,
                         ..
-                        subscription_only: true
                     }
                 ),
                 "{body} -> {error:?}"
@@ -2485,8 +2485,8 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
+                        subscription_only: false,
                         ..
-                        subscription_only: false
                     }
                 ),
                 "{body} -> {error:?}"
@@ -2784,7 +2784,7 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(100)
         ));
         assert!(matches!(
@@ -2807,7 +2807,7 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::DeploymentQuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::DeploymentQuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(100)
         ));
     }
@@ -2938,7 +2938,7 @@ mod tests {
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         check(&headers, Some(Duration::from_secs(2)));
         assert!(
-            matches!(classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, Bytes::from_static(br#"{"error":{"code":"insufficient_quota"}}"#), now), UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(2))
+            matches!(classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, Bytes::from_static(br#"{"error":{"code":"insufficient_quota"}}"#), now), UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now + Duration::from_secs(2))
         );
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("bad"));
         headers.insert("retry-after-ms", HeaderValue::from_static("NaN"));
@@ -2961,8 +2961,8 @@ mod tests {
                 r#"{"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}}"#
             ),
             UpstreamError::BalanceSpent {
-                body: Bytes::new(),
-                subscription_only: false
+                subscription_only: false,
+                ..
             }
         ));
         // "subscription", any case, anywhere: the model needs a plan this
@@ -2977,8 +2977,8 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
+                        subscription_only: true,
                         ..
-                        subscription_only: true
                     }
                 ),
                 "{body:?} -> {error:?}"
@@ -2995,7 +2995,7 @@ mod tests {
         // cooldown policy's quota_max — not the generic retry cap — bounds it.
         assert!(matches!(
             classify_error(StatusCode::PAYMENT_REQUIRED, &headers, Bytes::from_static(br#"{"error":{"message":"quota"}}"#), now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(2_592_000)
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now + Duration::from_secs(2_592_000)
         ));
         // Proactive reset headers keep their full length too.
         let adapter = OpenAiCompat::new("test");
@@ -3176,7 +3176,7 @@ mod tests {
                         Bytes::from(body.clone()),
                         now,
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
                 ),
                 "{body}"
             );
@@ -3240,7 +3240,7 @@ mod tests {
                         Bytes::from(body.as_bytes()),
                         now,
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
                 ),
                 "{body} must park the credential until UTC midnight, got {:?}",
                 classify_error(
@@ -3266,7 +3266,7 @@ mod tests {
                     Bytes::from_static(daily.as_bytes()),
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(3_600)
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now + Duration::from_secs(3_600)
             ),
             "a Retry-After shorter than the daily boundary is honored, got {:?}",
             classify_error(
@@ -3291,7 +3291,7 @@ mod tests {
                     Bytes::from_static(daily.as_bytes()),
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
             ),
             "a generic throttle hint must not shorten the daily park, got {:?}",
             classify_error(
@@ -3331,7 +3331,7 @@ mod tests {
                     Bytes::from_static(body.as_bytes()),
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
             ),
             "morph ultra daily budget exhaustion must park until UTC midnight"
         );
@@ -3377,7 +3377,7 @@ mod tests {
             assert!(
                 matches!(
                     classify_error(status, &HeaderMap::new(), Bytes::from_static(body.as_bytes()), now),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == next_month
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == next_month
                 ),
                 "{status} {body}"
             );
@@ -3398,7 +3398,7 @@ mod tests {
                 Bytes::from_static(br#"{"error":{"message":"monthly quota exceeded"}}"#),
                 SystemTime::from(december),
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == SystemTime::from(january)
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == SystemTime::from(january)
         ));
     }
 
@@ -3500,14 +3500,14 @@ mod tests {
             assert!(
                 matches!(
                     classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, body.clone(), now),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == monday
                 ),
                 "Retry-After {hint} must not preempt the weekly reset"
             );
         }
         assert!(matches!(
             classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), body, now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == monday
         ));
     }
 
@@ -3550,7 +3550,7 @@ mod tests {
                         body.clone(),
                         SystemTime::from(now),
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == SystemTime::from(monday)
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == SystemTime::from(monday)
                 ),
                 "free_allowance_used must park until the next Monday 00:00 UTC"
             );
@@ -3584,7 +3584,7 @@ mod tests {
                     body,
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == expected
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == expected
             ),
             "error.free_tier.resets_at must be honored as the provider-reported reset"
         );
@@ -3610,7 +3610,7 @@ mod tests {
                     body,
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now
             ),
             "a past error.free_tier.resets_at means the allowance has already reset"
         );
@@ -3642,7 +3642,7 @@ mod tests {
                     body,
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == monday
             ),
             "a malformed error.free_tier.resets_at is not exact quota evidence"
         );
@@ -4402,7 +4402,10 @@ mod tests {
             } else {
                 assert!(matches!(
                     error,
-                    UpstreamError::QuotaExhausted { reset_at: Some(_) }
+                    UpstreamError::QuotaExhausted {
+                        reset_at: Some(_),
+                        ..
+                    }
                 ));
             }
         }

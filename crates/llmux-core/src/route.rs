@@ -931,7 +931,7 @@ impl Executor {
                 // candidate. The buyer is not refused.
                 if llmux_types::free_tier_metric(&body) && !subscription_only {
                     self.park_free_tier_refused(
-                        &attempt.dep,
+                        attempt.dep,
                         trace
                             .upstream_model
                             .as_deref()
