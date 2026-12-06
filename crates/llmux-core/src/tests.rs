@@ -5922,9 +5922,12 @@ fn service_unavailable() -> UpstreamError {
 /// Three legs on one model: `dep0` first, `dep1` and `dep2` after it, all
 /// on the test adapter. `dep0` and `dep1` are free, `dep2` is billed.
 /// `dep1` and `dep2` serve model "other" only, so a request for "model"
-/// reaches `dep0` alone and the test counts its 5xx exactly.
-async fn free_leg_fixture() -> (Executor, Arc<Adapter>) {
-    let (mut executor, adapter, _credential, _server) = fixture_full(
+/// reaches `dep0` alone and the test counts its 5xx exactly. The upstream
+/// the legs send to is returned too: it stops as soon as it is dropped, and
+/// every request would then fail to connect instead of reaching the queued
+/// answers.
+async fn free_leg_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
         Vec::new(),
         false,
         [None; 3],
@@ -5944,14 +5947,14 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>) {
     // The billing of a leg is read from the config at route time; the
     // executor built above already carries that config, so no rebuild is
     // needed.
-    (executor, adapter)
+    (executor, adapter, server)
 }
 
-/// One request for "model", whose only candidate is `dep0`: a transient
-/// error moves the request on to the next candidate, and there is none, so
-/// one request makes `dep0` answer exactly one 5xx. The park count is per
-/// 5xx answer, not per request: the helper below sends one request per
-/// answer.
+/// One request for "model" while `dep0` answers one 503. `dep0` is the
+/// only candidate, and a transient error moves a request on to the next
+/// candidate rather than retrying the same leg, so one request draws
+/// exactly one answer from `dep0`. The park count is per 5xx answer, not
+/// per request: the helpers below send one request per answer.
 async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
     adapter
         .errors
@@ -5959,12 +5962,9 @@ async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
         .unwrap()
         .push_back(service_unavailable());
     let _ = executor.execute(request()).await;
-    let left = adapter.errors.lock().unwrap().len();
     assert!(
-        left == 0,
-        "the queued 503 was answered by dep0 (left in the queue: {left}, dep0 state: {:?}, calls: {:?})",
-        executor.leg_state("dep0"),
-        adapter.calls.lock().unwrap().len()
+        adapter.errors.lock().unwrap().is_empty(),
+        "the queued 503 was answered by dep0"
     );
 }
 
@@ -5987,7 +5987,7 @@ async fn all_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
 
 #[tokio::test]
 async fn a_free_leg_is_parked_after_consecutive_5xx() {
-    let (mut executor, adapter) = free_leg_fixture().await;
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
     // A 5xx answered, then a success: the success resets the count, so
     // the leg stays a candidate.
@@ -6012,7 +6012,7 @@ async fn a_free_leg_is_parked_after_consecutive_5xx() {
 
 #[tokio::test]
 async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
-    let (mut executor, adapter) = free_leg_fixture().await;
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
@@ -6031,7 +6031,7 @@ async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
 
 #[tokio::test]
 async fn a_parked_free_leg_is_a_candidate_again_when_the_park_expires() {
-    let (mut executor, adapter) = free_leg_fixture().await;
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_millis(400);
     all_503(&mut executor, &adapter).await;
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
@@ -6047,7 +6047,7 @@ async fn a_parked_free_leg_is_a_candidate_again_when_the_park_expires() {
 
 #[tokio::test]
 async fn a_success_resets_the_consecutive_5xx_count_of_a_free_leg() {
-    let (mut executor, adapter) = free_leg_fixture().await;
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
     // Two in a row, a success, three times: without a success in between
     // the answers would reach the threshold and park the leg.
@@ -6089,7 +6089,7 @@ async fn a_billed_leg_is_never_parked_for_consecutive_5xx() {
 
 #[tokio::test]
 async fn a_5xx_park_writes_a_parked_row_with_its_reason_and_end() {
-    let (mut executor, adapter) = free_leg_fixture().await;
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
@@ -6109,7 +6109,7 @@ async fn a_5xx_park_writes_a_parked_row_with_its_reason_and_end() {
 async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchanged() {
     // dep0 (free) fails its way to a park; dep1 (free) and dep2 (billed)
     // serve "other".
-    let (mut executor, adapter) = free_leg_fixture().await;
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
     all_503(&mut executor, &adapter).await;
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
