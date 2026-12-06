@@ -509,22 +509,29 @@ fn rows_the_scan_does_not_cover_are_kept() {
 /// A config with two providers. `or-gemma` is on OpenRouter, the scanned
 /// provider; `numes-kimi` and `numes-deepseek` are on Numes, which the
 /// scan does not look at.
-const CONFIG_TWO_PROVIDERS: &str = r#"
+fn config_two_providers(dir: &std::path::Path) -> String {
+    // Secrets are `env:` or `file:` references; the gateway refuses literal
+    // values. The same synthetic key stands in for both providers.
+    let key = dir.join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let key = format!("file:{}", key.display());
+    format!(
+        r#"
 [server]
 listen = "127.0.0.1:0"
-client_keys = ["synthetic"]
+client_keys = ["{key}"]
 
 [[credentials]]
 id = "or-key"
 kind = "api_key"
 provider = "openrouter"
-key = "synthetic"
+key = "{key}"
 
 [[credentials]]
 id = "numes-key"
 kind = "api_key"
 provider = "numes"
-key = "synthetic"
+key = "{key}"
 
 [[models]]
 name = "gemma"
@@ -549,7 +556,9 @@ id = "numes-deepseek"
 credential = "numes-key"
 base_url = "http://127.0.0.1:1/v1"
 upstream_model = "deepseek/deepseek-v4"
-"#;
+"#
+    )
+}
 
 /// The leg state before the scan: Numes's `kimi` leg is parked by an
 /// operator until a stated end, `deepseek` is active; OpenRouter's leg is
@@ -599,7 +608,7 @@ async fn a_scan_of_one_provider_leaves_the_legs_of_another_provider_as_they_were
     let leg_state = dir.path().join("llmux-leg-state.toml");
     let config = dir.path().join("llmux.toml");
     std::fs::write(&leg_state, state_before_the_scan()).unwrap();
-    std::fs::write(&config, CONFIG_TWO_PROVIDERS).unwrap();
+    std::fs::write(&config, config_two_providers(dir.path())).unwrap();
     let before = llmux_types::LegStateFile::load(&leg_state).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
         .args(["--scan-free", "openrouter"])
