@@ -28,8 +28,11 @@ code `model_not_found`, an OpenAI-compatible non-streaming success status
 contains that explicit error instead of a completion, or the Anthropic adapter
 receives HTTP 408
 THEN the gateway SHALL try the next eligible deployment within the existing
-attempt and time budgets, before committing a response. An ordinary upstream
-400 or generic 404 SHALL remain terminal.
+attempt and time budgets, before committing a response. An upstream 400 or 404
+SHALL remain terminal only when it describes the request itself; the 404
+without the code `model_not_found` and the other provider-side 4xx that refuse
+only the leg move to the next eligible deployment, as the next scenario
+describes.
 
 #### Scenario: A provider-side 4xx refuses the leg, not the request
 
