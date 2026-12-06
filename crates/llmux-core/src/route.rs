@@ -284,6 +284,8 @@ impl Executor {
                     // unused is wasted. It never reaches a class it could not
                     // serve (a closed or expired leg is filtered before this
                     // ordering), it only goes first inside the eligible set.
+                    // `false` sorts first, so a draining leg's key starts
+                    // with `!draining`.
                     let draining = draining_before_expiry(dep, now);
                     // `spends_money` is the one question the order asks of
                     // billing, so a class added to `Billing` is placed by its
@@ -300,7 +302,7 @@ impl Executor {
                     if has_upgrades {
                         if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                             (
-                                draining,
+                                !draining,
                                 !exact.contains(&idx),
                                 !dep.billing.eligible(true, false),
                                 spends,
@@ -308,7 +310,7 @@ impl Executor {
                             )
                         } else {
                             (
-                                draining,
+                                !draining,
                                 !dep.billing.eligible(true, false),
                                 !exact.contains(&idx),
                                 spends,
@@ -318,7 +320,7 @@ impl Executor {
                     } else {
                         let billed = plan.billed_allowed && spends;
                         (
-                            draining,
+                            !draining,
                             billed,
                             false,
                             billed,
