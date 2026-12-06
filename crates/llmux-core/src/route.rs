@@ -582,7 +582,17 @@ impl Executor {
         {
             state.unavailable = true;
         }
-        if cooling {
+        // A cooling candidate says nothing about the request: it was not
+        // asked. A transient that was never answered (a timeout, a 429 on
+        // another leg) is dropped, since the cooling is the fresher fact;
+        // a provider refusal is an answer the request did receive, and the
+        // reliability spec promises the last refusal's status and body.
+        if cooling
+            && !matches!(
+                state.last_transient,
+                Some(UpstreamError::ProviderRejected { .. })
+            )
+        {
             state.last_transient = None;
         }
     }
@@ -1045,7 +1055,7 @@ fn record_sent_attempt(
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
                 GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
                     error,
-                    &request_log::auth_secrets(attempt_secrets(attempt)),
+                    &request_log::sent_secrets(attempt_secrets(attempt), &attempt.dep.headers),
                 ),
                 _ => None,
             }),

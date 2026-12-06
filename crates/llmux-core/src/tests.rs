@@ -277,6 +277,7 @@ async fn fixture_full(
         expiry,
         boost,
         [Billing::Billed; 3],
+        [None; 3],
     )
     .await
 }
@@ -295,6 +296,10 @@ async fn fixture_full_billing(
     expiry: [Option<SystemTime>; 3],
     boost: [Option<(i32, SystemTime)>; 3],
     billing: [Billing; 3],
+    // `static_auth[i]` is dep i's static `Authorization` header value;
+    // `None` leaves the deployment without one. A leg with one authenticates
+    // by that header alone: it names no credential.
+    static_auth: [Option<&'static str>; 3],
 ) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
@@ -335,12 +340,21 @@ async fn fixture_full_billing(
     });
     let deployments = (0..3)
         .map(|i| Deployment {
-            headers: Default::default(),
+            headers: static_auth[i as usize].map_or_else(HeaderMap::new, |value| {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::AUTHORIZATION,
+                    http::HeaderValue::from_str(value).unwrap(),
+                );
+                headers
+            }),
             fallback: false,
             idx: DeploymentIdx(i),
             id: format!("dep{i}").into(),
             provider: adapter.kind.clone(),
-            credential: if i < 2 {
+            credential: if static_auth[i as usize].is_some() {
+                "".into()
+            } else if i < 2 {
                 "first".into()
             } else {
                 "second".into()
@@ -1363,6 +1377,108 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
             assert_eq!(calls, ["dep0", "dep2"], "{name}");
         }
     }
+}
+
+/// A leg that authenticates with a static `Authorization` header and no
+/// credential is sent with `AuthMaterial::None`, so the credential's
+/// secrets cannot mask anything. The key is still on the wire: an upstream
+/// that echoes it in an error body must not get it into `requests.jsonl`.
+#[tokio::test]
+async fn an_error_summary_masks_a_static_authorization_header() {
+    let key = "live-RED-STATIC-KEY-789";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        // The upstream answers the anonymous leg with a 422 whose body
+        // echoes the static key without its scheme.
+        vec![UpstreamError::ProviderRejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: Bytes::from(format!(r#"{{"error":{{"message":"bad key {key}"}}}}"#)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+        [Some("Bearer live-RED-STATIC-KEY-789"), None, None],
+    )
+    .await;
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the refusal ends the request");
+    assert!(
+        matches!(
+            error,
+            GatewayError::Client(UpstreamError::ProviderRejected { .. })
+        ),
+        "the refusal ends the request: {error:?}"
+    );
+    // dep0 was built with no credential material: only the static header
+    // carried the key.
+    assert_eq!(adapter.calls.lock().unwrap()[0].1.as_ref(), "anon");
+    // The writer thread drains on drop; the record is on disk after it.
+    drop(executor);
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let logged = serde_json::to_string(&lines[0]["legs"][0]["error_summary"]).unwrap();
+    assert!(
+        !logged.contains(key),
+        "the static header's key must be masked in {logged}"
+    );
+    assert!(logged.contains("<masked>"), "{logged}");
+}
+
+/// A provider refusal (422 / 404 without `model_not_found`) is the last
+/// word about the request even when the candidates after it are cooling:
+/// the spec promises the last refusal's status and body, not a generic 429.
+#[tokio::test]
+async fn a_provider_rejection_survives_a_cooling_next_candidate() {
+    let rejected = || UpstreamError::ProviderRejected {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        body: Bytes::from_static(br#"{"error":{"message":"shape not served"}}"#),
+    };
+    // The model's candidates are dep0 and dep2: dep1 shares dep0's
+    // credential, and a leg's limits are shared across one credential.
+    let (executor, adapter, _, _server) = fixture_with_models(
+        vec![rejected()],
+        false,
+        [None; 3],
+        &[("model", &[0, 2])],
+        Default::default(),
+    )
+    .await;
+    // dep2 is cooling before the request runs; dep0 answers 422.
+    executor.bindings[2]
+        .limits
+        .cool_down(Duration::from_secs(30));
+    let result = executor.execute(request()).await;
+    let calls: Vec<String> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep0"], "no cooling candidate is sent");
+    let error = result.err().expect("the request ends with the 422 refusal");
+    assert!(
+        matches!(
+            error,
+            GatewayError::Client(UpstreamError::ProviderRejected { status, .. })
+                if status == StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "the last refusal is returned, not a generic exhaustion: {error:?}"
+    );
 }
 
 /// G: a buyer's malformed 400 ends the request at once; the other
@@ -4222,6 +4338,7 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
         [None; 3],
         [None; 3],
         [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
     )
     .await;
 
@@ -4274,6 +4391,7 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
         [None; 3],
         [None; 3],
         [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
     )
     .await;
     let response = executor
@@ -4310,6 +4428,7 @@ async fn an_error_summary_masks_the_token_the_request_was_sent_with() {
             [None; 3],
             [None; 3],
             [Billing::Billed, Billing::Billed, Billing::Billed],
+            [None; 3],
         )
         .await;
         adapter.echo_auth_error.store(true, Ordering::Relaxed);
@@ -4390,6 +4509,7 @@ async fn a_free_only_request_larger_than_the_free_leg_token_cap_never_reaches_up
         [None; 3],
         [None; 3],
         [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
     )
     .await;
     let error = executor
@@ -4438,6 +4558,7 @@ async fn a_billed_allow_exception_reaches_the_billed_leg_of_a_free_only_request(
         [None; 3],
         [None; 3],
         [Billing::Billed, Billing::Billed, Billing::Billed],
+        [None; 3],
     )
     .await;
     let response = executor

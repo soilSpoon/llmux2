@@ -544,6 +544,24 @@ fn mask_markers(text: &str) -> String {
     out
 }
 
+/// A single header value: the whole value, and for `<scheme> <token>` the
+/// bare token after the scheme word.
+fn header_secrets<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+    let Ok(value) = value.to_str() else {
+        return;
+    };
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value);
+    // `<scheme> <token>`: the token runs to the end of the value.
+    if let Some((scheme, token)) = value.split_once(' ') {
+        if !scheme.is_empty() && !token.is_empty() {
+            secrets.push(token);
+        }
+    }
+}
+
 /// The secret values of a credential, for redaction from log-bound text.
 ///
 /// A header value of the form `<scheme> <token>` (for example
@@ -551,21 +569,6 @@ fn mask_markers(text: &str) -> String {
 /// token: an upstream that echoes the key without its scheme in an error
 /// body must not survive redaction. The scheme word itself is not a secret.
 pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
-    fn header_secrets<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
-        let Ok(value) = value.to_str() else {
-            return;
-        };
-        if value.is_empty() {
-            return;
-        }
-        secrets.push(value);
-        // `<scheme> <token>`: the token runs to the end of the value.
-        if let Some((scheme, token)) = value.split_once(' ') {
-            if !scheme.is_empty() && !token.is_empty() {
-                secrets.push(token);
-            }
-        }
-    }
     let mut secrets = Vec::new();
     match material {
         AuthMaterial::Bearer(token) => secrets.push(token.as_ref()),
@@ -577,6 +580,32 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
         }
         AuthMaterial::None => {}
     }
+    secrets
+}
+
+/// The secret values among a deployment's static headers: the ones a
+/// provider may echo back. A leg can authenticate with a static
+/// `Authorization` (or `api-key`, `x-api-key`) header and no credential,
+/// in which case `auth_secrets` has nothing to mask with; the log must
+/// still not keep the key an upstream echoes in an error body.
+pub fn static_header_secrets(headers: &http::HeaderMap) -> Vec<&str> {
+    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
+    let mut secrets = Vec::new();
+    for (name, value) in headers {
+        if !CREDENTIAL_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        header_secrets(&mut secrets, value);
+    }
+    secrets
+}
+
+/// Every secret the request carried on the wire, for redaction from
+/// log-bound text: the credential it was built with plus any credential
+/// carried in the deployment's static headers.
+pub fn sent_secrets<'a>(material: &'a AuthMaterial, headers: &'a http::HeaderMap) -> Vec<&'a str> {
+    let mut secrets = auth_secrets(material);
+    secrets.extend(static_header_secrets(headers));
     secrets
 }
 
