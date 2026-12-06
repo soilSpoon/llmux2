@@ -385,20 +385,22 @@ fn a_billed_leg_the_catalog_prices_at_zero_is_a_correction_candidate() {
 
 /// (ii) A new free variant inside the allowed substitution range is
 /// reported for adoption after one probe; the probe is the caller's step.
-/// The configured leg's own id is still listed, so nothing is parked.
+/// The configured leg's own id is still listed, so nothing is parked. The
+/// variant is the same version in another grade: the leg's own id with the
+/// free marker is the same model, not a variant.
 #[test]
 fn a_new_free_variant_inside_the_range_is_marked_for_adoption() {
     let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
     let scan = vec![
         free("recursive/flint-v1.1"),
-        free("recursive/flint-v1.1:free"),
+        free("recursive/flint-v1.1-fast:free"),
     ];
     let (file, diff) =
         reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
     assert_eq!(
         diff,
         vec![OverlayDiff::Adopt {
-            id: "recursive/flint-v1.1:free".into(),
+            id: "recursive/flint-v1.1-fast:free".into(),
             for_leg: "kilo-flint-1-1".into(),
         }]
     );
