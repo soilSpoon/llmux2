@@ -203,6 +203,7 @@ impl ProviderAdapter for Xai {
             free_until: None,
             free_until_source: None,
             billing: dep.billing,
+            balance_consuming: dep.balance_consuming,
         };
         if responses(&model) {
             let mut request = OpenAiResponses::new()

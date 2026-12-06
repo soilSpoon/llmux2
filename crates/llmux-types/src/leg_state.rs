@@ -128,6 +128,25 @@ pub struct FreeQuotaLedger {
     /// decision come first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub daily_checkin_required: bool,
+    /// Ceiling on the usage of any one clock hour, in the ledger's unit.
+    /// Large inputs cluster into a few hours (the measured opendesign
+    /// traffic: 65% of a day's input in three hours), and a day cap alone
+    /// lets those hours take the whole day. `None` means one eighth of
+    /// `cap`, so a day of eight busy hours exactly spends it; `Some(0)`
+    /// turns the hourly ceiling off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly_cap: Option<u64>,
+}
+
+impl FreeQuotaLedger {
+    /// The hourly ceiling in force: the stated one, else one eighth of the
+    /// day cap. `0` when there is no cap to share (nothing is metered).
+    pub fn effective_hourly_cap(&self) -> u64 {
+        match self.hourly_cap {
+            Some(stated) => stated,
+            None => self.cap / 8,
+        }
+    }
 }
 
 /// Routing state of one leg.
@@ -157,6 +176,11 @@ pub enum ParkReason {
     /// The free ledger reached 90% of its cap.
     #[serde(rename = "quota_90")]
     Quota90,
+    /// The free ledger reached its ceiling for the current clock hour; a
+    /// busy hour takes no more than its share, and the leg reopens at the
+    /// next hour with the day's remainder intact.
+    #[serde(rename = "hourly_cap")]
+    HourlyCap,
     /// `free_until` has passed.
     Expired,
     /// A 402 without a subscription marker: the balance ran out.
@@ -215,6 +239,7 @@ impl ParkReason {
             Self::Gone => RecoverySignal::CatalogRelisted,
             Self::PaidNow => RecoverySignal::PriceZeroAgain,
             Self::Quota90 => RecoverySignal::LedgerReset,
+            Self::HourlyCap => RecoverySignal::LedgerReset,
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
             Self::Auth => RecoverySignal::AuthSucceeded,
@@ -1026,6 +1051,7 @@ mod tests {
                     account_requirement: None,
                     account_eligible: None,
                     daily_checkin_required: false,
+                    hourly_cap: None,
                 },
                 used: 12_000,
                 window_start: None,
@@ -1155,6 +1181,7 @@ observed_at = 2026-12-04T00:00:00Z
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used: 0,
             window_start: Some(1),
@@ -1564,6 +1591,7 @@ observed_at = 2026-12-04T00:00:00Z
                     account_requirement: None,
                     account_eligible: None,
                     daily_checkin_required: false,
+                    hourly_cap: None,
                 },
                 used: 0,
                 window_start: None,
@@ -1761,6 +1789,7 @@ observed_at = 2026-12-04T00:00:00Z
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used: 950,
             window_start: None,

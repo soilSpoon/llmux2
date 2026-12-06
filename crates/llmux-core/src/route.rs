@@ -8,9 +8,10 @@
 //! for what one request accumulates across candidates, `Attempt` for one.
 
 use super::{
-    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
-    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
-    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
+    effective_expiry, effective_priority, fits_context, fits_output, hold_permit, index,
+    materialize_attempt_request, rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace,
+    RoutedResponse,
 };
 use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -103,7 +104,7 @@ impl Plan<'_> {
     }
 
     fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing == Billing::Billed && self.billed_allowed)
+        (billing.spends_money() && self.billed_allowed)
             || billing.eligible(self.req.free_only, self.req.owned_subscription)
     }
 
@@ -266,19 +267,28 @@ impl Executor {
             .map(|deployments| &deployments[..])
             .unwrap_or(&[]);
         let has_upgrades = !upgrade_deployments.is_empty();
+        let now = SystemTime::now();
         let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
-            self.cfg.deployments[index(idx)]
-                .priority_boost_until
-                .is_some()
+            let dep = &self.cfg.deployments[index(idx)];
+            dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
         });
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) =
             if boosted || plan.billed_allowed || has_upgrades {
-                let now = SystemTime::now();
                 let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
                 legs.extend(upgrade_deployments.iter().copied());
                 let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
+                    // A leg whose offer lapses within a day is drained first,
+                    // ahead of every class below: an allowance that expires
+                    // unused is wasted. It never reaches a class it could not
+                    // serve (a closed or expired leg is filtered before this
+                    // ordering), it only goes first inside the eligible set.
+                    let draining = draining_before_expiry(dep, now);
+                    // `spends_money` is the one question the order asks of
+                    // billing, so a class added to `Billing` is placed by its
+                    // answer and not by a comparison left behind.
+                    let spends = dep.billing.spends_money();
                     // An ordinary upgrade pair ranks the four candidate classes
                     // as free exact, free upgrade, billed exact, billed upgrade.
                     // An explicitly configured approved-shape exception instead
@@ -290,22 +300,31 @@ impl Executor {
                     if has_upgrades {
                         if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                             (
+                                draining,
                                 !exact.contains(&idx),
-                                dep.billing != Billing::Free,
-                                dep.billing == Billing::Billed,
+                                !dep.billing.eligible(true, false),
+                                spends,
                                 effective_priority(dep, now),
                             )
                         } else {
                             (
-                                dep.billing != Billing::Free,
+                                draining,
+                                !dep.billing.eligible(true, false),
                                 !exact.contains(&idx),
-                                dep.billing == Billing::Billed,
+                                spends,
                                 effective_priority(dep, now),
                             )
                         }
                     } else {
-                        let billed = plan.billed_allowed && dep.billing == Billing::Billed;
-                        (billed, false, billed, effective_priority(dep, now))
+                        let billed = plan.billed_allowed && spends;
+                        (
+                            draining,
+                            billed,
+                            false,
+                            billed,
+                            spends,
+                            effective_priority(dep, now),
+                        )
                     }
                 };
                 legs.sort_by_key(|idx| rank(*idx));

@@ -392,7 +392,7 @@ const FREE_STRIP_FIELDS: &[ChatRequestField] = &[
 ];
 
 fn strip_fields(dep: &Deployment) -> Cow<'_, [ChatRequestField]> {
-    if dep.billing == Billing::Billed {
+    if dep.billing.spends_money() {
         return Cow::Borrowed(&dep.strip_request_fields[..]);
     }
     let mut strip = dep.strip_request_fields.to_vec();
@@ -3849,6 +3849,15 @@ mod tests {
                 &plain,
                 Bytes::from_static(
                     br#"[{"error":{"code":503,"message":"The model is overloaded. Please try again later.","status":"UNAVAILABLE"}}]"#,
+                ),
+                Expected::Server(503),
+            ),
+            (
+                "Google 503 high demand (AI Studio, measured 12/05)",
+                StatusCode::SERVICE_UNAVAILABLE,
+                &plain,
+                Bytes::from_static(
+                    br#"[{"error":{"code":503,"message":"The model is currently experiencing high demand. Please try again later.","status":"UNAVAILABLE"}}]"#,
                 ),
                 Expected::Server(503),
             ),

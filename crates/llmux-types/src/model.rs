@@ -268,6 +268,16 @@ pub struct Deployment {
     /// Whether probing this leg can spend money or quota; `Billed` is the
     /// safe default when the config does not say.
     pub billing: Billing,
+    /// The provider's meter shows a price on this leg's rows even though
+    /// the leg is marked `free`: each call draws down a prepaid balance
+    /// (OpenDesign `glm-5.4`, `hy4-flash`: "Not counted toward Coding Plan
+    /// quota", measured 2026-12-04) rather than an unlimited benefit. A
+    /// marker only in this change: routing, ordering and advertisement
+    /// still go by `billing`; the free/included/metered rule is the next
+    /// change. Read with the ledger cap, whose source is the dashboard
+    /// reading time, as no API reports the balance.
+    #[serde(default)]
+    pub balance_consuming: bool,
 }
 
 /// The one instant after which a leg is no longer eligible: the earlier of
@@ -301,6 +311,17 @@ pub enum Billing {
 }
 
 impl Billing {
+    /// Whether one more request on a leg billed this way costs money. The
+    /// one question routing asks of billing: order, advertisement and the
+    /// free-only gate all go through here, so a class added to the enum is
+    /// placed by its answer, never by a comparison left behind.
+    pub fn spends_money(self) -> bool {
+        match self {
+            Self::Billed => true,
+            Self::Free | Self::OwnedSubscription => false,
+        }
+    }
+
     /// Whether a leg billed this way may serve a request. Free-only requests
     /// see free legs, plus owned-subscription legs when their key opted in.
     pub fn eligible(self, free_only: bool, owned_subscription: bool) -> bool {

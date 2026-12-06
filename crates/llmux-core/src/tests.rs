@@ -6345,6 +6345,7 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used,
             window_start: None,
@@ -7242,4 +7243,93 @@ async fn a_config_disabled_credential_is_never_revived_by_the_runtime() {
     executor.set_credential_disabled("first", true);
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
     assert!(executor.credential_config_disabled("first"));
+}
+
+/// A free leg whose offer expires within a day is tried first, with no
+/// `priority_boost` configured: the last day drains the allowance before
+/// it lapses. The window is 24h.
+#[tokio::test]
+async fn a_leg_expiring_within_a_day_is_drained_first() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(23 * 3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "the expiring leg is drained before its allowance lapses"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// Outside the 24h window the promotion does not apply: the ordinary
+/// priority order stands.
+#[tokio::test]
+async fn a_leg_expiring_in_more_than_a_day_keeps_its_order() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(25 * 3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep0",
+        "an expiry more than a day away does not reorder"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
+    );
+}
+
+/// Two legs both inside the window are drained nearer expiry first.
+#[tokio::test]
+async fn nearer_expiry_is_drained_before_a_farther_one() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[2].billing = Billing::Free;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(2 * 3600));
+        cfg.deployments[2].expires_at = Some(SystemTime::now() + Duration::from_secs(20 * 3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "the leg with the nearer expiry goes first"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// A leg that spends money is never drained, however near its expiry: the
+/// drain exists to use up an allowance before it lapses.
+#[tokio::test]
+async fn a_billed_leg_is_never_drained_before_expiry() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep0",
+        "priority order stands"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
+    );
 }

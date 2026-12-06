@@ -3080,6 +3080,25 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
     }
 }
 
+/// How long before a free leg's offer lapses routing drains it first: an
+/// allowance that expires unused is wasted, so inside this window the leg
+/// outranks the others whatever its `priority`. A leg that spends money is
+/// never drained: there is no allowance to use up before a deadline.
+pub const DRAIN_BEFORE_EXPIRY: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether the leg's free offer lapses within [`DRAIN_BEFORE_EXPIRY`].
+/// Reads `effective_expiry`, so a provider-announced `free_until` drains
+/// the leg exactly as a configured `expires_at` does.
+fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
+    if dep.billing.spends_money() {
+        return false;
+    }
+    match effective_expiry(dep) {
+        Some(at) => now < at && at - now <= DRAIN_BEFORE_EXPIRY,
+        None => false,
+    }
+}
+
 /// The spent-balance writer does its file work off the caller's thread
 /// and gives up on a lock another writer holds within a bound.
 #[cfg(test)]

@@ -79,6 +79,15 @@ pub struct Ledger {
     /// epoch seconds, by index into `covered`. Only this module reads it;
     /// the state file does not carry it.
     parked_window: Mutex<Vec<Option<u64>>>,
+    /// Usage of the current clock hour, in the ledger's unit. Not kept in
+    /// the state file: an hour of use lost to a restart lets one hour run
+    /// over its ceiling, and no more.
+    hour_used: AtomicU64,
+    /// Start of the clock hour `hour_used` belongs to, as epoch seconds.
+    hour_start: Mutex<u64>,
+    /// The hourly ceiling in force (`effective_hourly_cap`); `0` turns it
+    /// off, as a ledger with no cap does.
+    hourly_cap: u64,
 }
 
 /// A leg's park slot: epoch nanos of the park's end, 0 for none.
@@ -146,6 +155,13 @@ impl Ledger {
             covered: Mutex::new(Vec::new()),
             reasons: Mutex::new(Vec::new()),
             parked_window: Mutex::new(Vec::new()),
+            hour_used: AtomicU64::new(0),
+            hour_start: Mutex::new(hour_of(now)),
+            hourly_cap: if qualifies {
+                ledger.effective_hourly_cap()
+            } else {
+                0
+            },
         }
     }
 
@@ -321,6 +337,14 @@ impl Ledger {
         if !matches!(self.charge(self.unit, amount), Charge::Charged) {
             return false;
         }
+        // The hour's ceiling is checked before the window's: a busy hour
+        // parks until the next clock hour, and the day's remainder is kept.
+        if self.charge_hour(amount, now) {
+            let until = next_hour(now).or_else(|| now.checked_add(self.recheck));
+            let set_in = self.window_of(now, *window);
+            self.park_all(ParkReason::HourlyCap, until, set_in);
+            return true;
+        }
         if !self.at_park() {
             return false;
         }
@@ -405,6 +429,62 @@ impl Ledger {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// Usage of the current clock hour, in the ledger's unit.
+    pub fn hour_used(&self) -> u64 {
+        self.hour_used.load(Ordering::Relaxed)
+    }
+
+    /// The hourly ceiling in force; `0` when none is.
+    pub fn hourly_cap(&self) -> u64 {
+        self.hourly_cap
+    }
+
+    /// Add `amount` to the hour's usage, starting a new hour when the
+    /// clock has moved past the one counted. Returns true when the hour's
+    /// ceiling is reached, so the covered legs park until the next hour.
+    fn charge_hour(&self, amount: u64, now: SystemTime) -> bool {
+        if self.hourly_cap == 0 {
+            return false;
+        }
+        let mut start = self
+            .hour_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let hour = hour_of(now);
+        if hour != *start {
+            self.hour_used.store(0, Ordering::Relaxed);
+            *start = hour;
+        }
+        self.hour_used.fetch_add(amount, Ordering::Relaxed);
+        cap_reached(self.hourly_cap, self.hour_used())
+    }
+
+    /// Start a new hour when the clock has moved, and release every
+    /// `hourly_cap` park set in an hour that is over. Returns true when a
+    /// park was released.
+    fn tick_hour(&self, now: SystemTime) -> bool {
+        let hour = hour_of(now);
+        let mut start = self
+            .hour_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if hour == *start {
+            return false;
+        }
+        self.hour_used.store(0, Ordering::Relaxed);
+        *start = hour;
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
+            if *stored == Some(ParkReason::HourlyCap) {
+                slot.store(0, Ordering::Relaxed);
+                *stored = None;
+                released = true;
+            }
+        }
+        released
+    }
+
     pub fn reset(&self) -> &LedgerReset {
         &self.reset
     }
@@ -429,16 +509,18 @@ impl Ledger {
     /// true when that happened. Several missed resets collapse into one
     /// new window (usage is not replayed).
     pub fn tick(&self, now: SystemTime) -> bool {
+        // An hour park ends with its hour, whatever the ledger's reset.
+        let hour_moved = self.tick_hour(now);
         let mut start = self
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(*start);
         let Some(reset) = self.reset.next_reset(started) else {
-            return false;
+            return hour_moved;
         };
         if reset > now {
-            return false;
+            return hour_moved;
         }
         // Parks set for the window that starts at `started` are parks of
         // the window that is over once this tick moves the start.
@@ -538,6 +620,19 @@ impl Ledger {
     }
 }
 
+/// The clock hour `at` belongs to, as epoch seconds (the hour's start).
+fn hour_of(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() / 3600 * 3600)
+}
+
+/// The start of the clock hour after `at`.
+fn next_hour(at: SystemTime) -> Option<SystemTime> {
+    at.checked_add(Duration::from_secs(
+        3600 - (at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() % 3600),
+    ))
+}
+
 /// How much of `unit` one completed request consumed, in ledger units. A
 /// request-based ledger charges one per request whatever its token count.
 pub fn charge_amount(unit: LedgerUnit, tokens: u64) -> u64 {
@@ -577,6 +672,9 @@ pub struct LedgerRow {
     pub checkin_state: Option<CheckinState>,
     /// Whether the legs on this ledger must be parked now.
     pub past_threshold: bool,
+    /// The hour's usage and its ceiling, as `(used, cap)`; `cap` is `0`
+    /// when no hourly ceiling applies.
+    pub hour: (u64, u64),
 }
 
 impl Ledger {
@@ -600,6 +698,7 @@ impl Ledger {
                 }
             }),
             past_threshold: self.at_park(),
+            hour: (self.hour_used(), self.hourly_cap()),
         }
     }
 }
@@ -619,6 +718,7 @@ mod tests {
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             0,
             RECHECK,
@@ -691,6 +791,90 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_hour_parks_until_the_next_hour_and_keeps_the_day() {
+        // Day cap 800, hourly ceiling one eighth of it (100) by default.
+        let tokens = ledger(800, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        assert_eq!(tokens.hourly_cap(), 100);
+        // 10:00 to 10:59: 99 tokens fit, the 100th is the ceiling.
+        assert!(!tokens.charge_and_park(99, dec(10)));
+        assert!(tokens.charge_and_park(1, dec(10) + Duration::from_secs(60)));
+        assert_eq!(tokens.hour_used(), 100);
+        assert_eq!(
+            tokens.reason_on("unused", dec(10)),
+            None,
+            "no leg is covered yet"
+        );
+        // The day's usage is kept: 100 of 800 is far from the 90% line.
+        assert_eq!(tokens.used(), 100);
+        assert!(!tokens.at_park());
+        // 11:00: a new hour. The tick releases the hour park and the
+        // ceiling counts from zero, with the day's 100 still charged.
+        assert!(tokens.tick(dec(11)));
+        assert!(!tokens.tick(dec(11) + Duration::from_secs(1)));
+        assert_eq!(tokens.hour_used(), 0);
+        assert_eq!(tokens.used(), 100);
+        assert!(!tokens.charge_and_park(99, dec(11) + Duration::from_secs(1)));
+        // The stated ceiling wins over the eighth.
+        let stated = Ledger::at(
+            "stated",
+            &spec_with_hourly(800, Some(40)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        assert_eq!(stated.hourly_cap(), 40);
+        assert!(!stated.charge_and_park(39, dec(10)));
+        assert!(stated.charge_and_park(1, dec(10)));
+        // `Some(0)` turns the hourly ceiling off.
+        let off = Ledger::at(
+            "off",
+            &spec_with_hourly(800, Some(0)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        assert_eq!(off.hourly_cap(), 0);
+        assert!(!off.charge_and_park(700, dec(10)));
+    }
+
+    #[test]
+    fn an_hour_park_is_released_on_the_covered_leg_and_names_its_reason() {
+        let tokens = ledger(800, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
+        assert!(tokens.charge_and_park(100, dec(10) + Duration::from_secs(30 * 60)));
+        assert_eq!(
+            tokens.reason_on("dep", dec(10) + Duration::from_secs(30 * 60)),
+            Some(ParkReason::HourlyCap)
+        );
+        assert_ne!(slot.load(Ordering::Relaxed), 0, "the leg is parked");
+        // Still parked at 10:59.
+        assert!(!tokens.tick(dec(10) + Duration::from_secs(59 * 60)));
+        assert_eq!(
+            tokens.reason_on("dep", dec(10) + Duration::from_secs(59 * 60)),
+            Some(ParkReason::HourlyCap)
+        );
+        // Released at 11:00.
+        assert!(tokens.tick(dec(11)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert_eq!(tokens.reason_on("dep", dec(11)), None);
+        assert_eq!(
+            ParkReason::HourlyCap.recovery_signal(),
+            llmux_types::RecoverySignal::LedgerReset
+        );
+    }
+
+    fn spec_with_hourly(cap: u64, hourly: Option<u64>) -> llmux_types::FreeQuotaLedger {
+        let mut ledger = spec(cap, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        ledger.hourly_cap = hourly;
+        ledger
+    }
+
+    #[test]
     fn an_unpublished_cap_meters_nothing() {
         // Google Free Tier: RPM/RPD not public. Nothing is counted, so
         // nothing parks on an invented number.
@@ -747,6 +931,7 @@ mod tests {
             account_requirement: None,
             account_eligible: None,
             daily_checkin_required: false,
+            hourly_cap: None,
         }
     }
 
