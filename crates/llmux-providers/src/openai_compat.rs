@@ -1239,6 +1239,20 @@ fn classify_error_details(
                 body: body.clone(),
             }
         }
+        // Alibaba Cloud Model Studio (DashScope): `AllocationQuota.FreeTierOnly`
+        // means this model's free allowance is spent and the account is set
+        // to "free quota only", so the model is refused, not the key. Each
+        // model has its own allowance, so only the leg that answered parks;
+        // the console may show a fresh allowance later (a new grant), and
+        // the leg then recovers by the ordinary cooldown.
+        _status
+            if matches!(code, "AllocationQuota.FreeTierOnly")
+                || matches!(kind, "AllocationQuota.FreeTierOnly") =>
+        {
+            UpstreamError::DeploymentQuotaExhausted {
+                reset_at: quota_reset(now, false, false, wait_raw),
+            }
+        }
         429 if usage_limit => UpstreamError::QuotaExhausted {
             reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
             body: body.clone(),
@@ -1310,20 +1324,6 @@ fn classify_error_details(
                     && matches!(code, "not_available" | "not_available_region")) =>
         {
             UpstreamError::NotProvisioned
-        }
-        // Alibaba Cloud Model Studio (DashScope): `AllocationQuota.FreeTierOnly`
-        // means this model's free allowance is spent and the account is set
-        // to "free quota only", so the model is refused, not the key. Each
-        // model has its own allowance, so only the leg that answered parks;
-        // the console may show a fresh allowance later (a new grant), and
-        // the leg then recovers by the ordinary cooldown.
-        _status
-            if matches!(code, "AllocationQuota.FreeTierOnly")
-                || matches!(kind, "AllocationQuota.FreeTierOnly") =>
-        {
-            UpstreamError::DeploymentQuotaExhausted {
-                reset_at: quota_reset(now, false, false, wait_raw),
-            }
         }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
