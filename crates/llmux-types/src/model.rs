@@ -276,7 +276,6 @@ pub struct Deployment {
     /// still go by `billing`; the free/included/metered rule is the next
     /// change. Read with the ledger cap, whose source is the dashboard
     /// reading time, as no API reports the balance.
-    #[serde(default)]
     pub balance_consuming: bool,
 }
 
