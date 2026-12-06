@@ -1438,6 +1438,44 @@ async fn an_error_summary_masks_a_static_authorization_header() {
     assert!(logged.contains("<masked>"), "{logged}");
 }
 
+#[tokio::test]
+async fn a_refusal_returned_to_the_client_masks_the_static_authorization_header() {
+    let key = "live-RED-STATIC-KEY-456";
+    let dir = tempfile::tempdir().unwrap();
+    let (executor, _adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::ProviderRejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: Bytes::from(format!(r#"{{"error":{{"message":"bad key {key}"}}}}"#)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(dir.path().join("requests.jsonl")),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+        [Some("Bearer live-RED-STATIC-KEY-456"), None, None],
+    )
+    .await;
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the refusal ends the request");
+    let GatewayError::Client(UpstreamError::ProviderRejected { body, .. }) = &error else {
+        panic!("expected the provider's refusal, got {error:?}");
+    };
+    let body = String::from_utf8_lossy(body);
+    assert!(
+        !body.contains(key),
+        "the client's refusal body must not carry the key: {body}"
+    );
+    assert!(body.contains("<masked>"), "{body}");
+}
+
 /// A provider refusal (422 / 404 without `model_not_found`) is the last
 /// word about the request even when the candidates after it are cooling:
 /// the spec promises the last refusal's status and body, not a generic 429.

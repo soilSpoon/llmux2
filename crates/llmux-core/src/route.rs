@@ -7,6 +7,8 @@
 //! machine any other way. Mutable state lives in two structs: `RouteState`
 //! for what one request accumulates across candidates, `Attempt` for one.
 
+use bytes::Bytes;
+
 use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
     effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
@@ -46,6 +48,9 @@ struct RouteState {
     /// and fallback legs stay blocked behind it.
     terminal_quota_until: Option<Instant>,
     last_transient: Option<UpstreamError>,
+    /// Secret values this request's legs were sent with: credential and
+    /// static sensitive headers alike.
+    sent_secrets: Vec<String>,
     incompatible: Vec<usize>,
     unavailable: bool,
 }
@@ -59,6 +64,7 @@ impl RouteState {
             credit_limited: Vec::new(),
             terminal_quota_until: None,
             last_transient: None,
+            sent_secrets: Vec::new(),
             incompatible: Vec::new(),
             unavailable: false,
         }
@@ -761,6 +767,13 @@ impl Executor {
             Err(_) => timed_out,
         };
         record_sent_attempt(attempt, trace, sent, &attempt_model);
+        if sent {
+            state.sent_secrets.extend(
+                request_log::sent_secrets(attempt_secrets(attempt), &attempt.dep.headers)
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+        }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
         state.last_transient = None;
@@ -1071,6 +1084,41 @@ fn record_sent_attempt(
     }
 }
 
+/// The refusal that ends the request, with every secret the request was
+/// sent with masked from its body. The body otherwise reaches the gateway's
+/// client as the provider wrote it, and a provider that echoes the key it
+/// was given would hand that client the credential.
+fn mask_refusal(error: UpstreamError, secrets: &[String]) -> UpstreamError {
+    let mut body = match &error {
+        UpstreamError::ProviderRejected { body, .. }
+        | UpstreamError::BadRequest { body, .. }
+        | UpstreamError::ModelNotFound { body, .. } => body.clone(),
+        _ => return error,
+    };
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    if secrets
+        .iter()
+        .any(|secret| body.as_ref() == secret.as_bytes() || contains(&body, secret))
+    {
+        body = request_log::mask_secret_fragments(&String::from_utf8_lossy(&body), &secrets).into();
+    }
+    match error {
+        UpstreamError::ProviderRejected { status, .. } => {
+            UpstreamError::ProviderRejected { status, body }
+        }
+        UpstreamError::BadRequest { status, .. } => UpstreamError::BadRequest { status, body },
+        UpstreamError::ModelNotFound { status, .. } => {
+            UpstreamError::ModelNotFound { status, body }
+        }
+        _ => unreachable!("the body was read from a refusal above"),
+    }
+}
+
+/// Whether the UTF-8 text of `body` contains `secret`.
+fn contains(body: &Bytes, secret: &str) -> bool {
+    String::from_utf8_lossy(body).contains(secret)
+}
+
 /// The secret values of the credential the attempt was sent with, for
 /// redaction from the request log. It is the material the request was
 /// built with, never a fresh read: a credential that expired or rotated
@@ -1090,7 +1138,7 @@ impl Executor {
         trace: &mut RouteTrace,
     ) -> Result<RoutedResponse, GatewayError> {
         if let Some(err) = state.last_transient.take() {
-            return Err(GatewayError::Client(err));
+            return Err(GatewayError::Client(mask_refusal(err, &state.sent_secrets)));
         }
         if state.machine.attempts == 0 && !state.unavailable && !state.incompatible.is_empty() {
             return Err(GatewayError::InvalidRequest);
