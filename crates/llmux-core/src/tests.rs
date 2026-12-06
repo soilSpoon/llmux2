@@ -5959,9 +5959,12 @@ async fn one_503(executor: &mut Executor, adapter: &Arc<Adapter>) {
         .unwrap()
         .push_back(service_unavailable());
     let _ = executor.execute(request()).await;
+    let left = adapter.errors.lock().unwrap().len();
     assert!(
-        adapter.errors.lock().unwrap().is_empty(),
-        "the queued 503 was answered by dep0"
+        left == 0,
+        "the queued 503 was answered by dep0 (left in the queue: {left}, dep0 state: {:?}, calls: {:?})",
+        executor.leg_state("dep0"),
+        adapter.calls.lock().unwrap().len()
     );
 }
 
