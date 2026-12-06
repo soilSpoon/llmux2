@@ -6403,6 +6403,70 @@ fn usage_body(input: u64) -> Bytes {
     ))
 }
 
+/// Alibaba Cloud Model Studio: each model has its own free allowance
+/// (1M tokens) and its own expiry. The ledger row is per leg, so a model
+/// that spent its allowance parks alone; the key's other models keep
+/// serving. A spent allowance is a park, not a removal: the park lasts one
+/// re-check interval, and when the console shows the allowance again the
+/// leg is a free candidate again with no code change.
+#[tokio::test]
+async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_recheck() {
+    let allowance = llmux_types::FreeQuotaLedger {
+        cap: 1_000_000,
+        unit: llmux_types::LedgerUnit::Tokens,
+        reset: llmux_types::LedgerReset::None,
+        free_until: None,
+        account_requirement: None,
+        account_eligible: Some(true),
+        daily_checkin_required: false,
+        hourly_cap: None,
+    };
+    let file = llmux_types::LegStateFile {
+        leg: Vec::new(),
+        ledger: vec![
+            // dep0 (kimi-k2.7-code-shaped): 1M of 1M used.
+            llmux_types::LedgerRow {
+                id: "dep0".into(),
+                ledger: allowance.clone(),
+                used: 1_000_000,
+                window_start: None,
+                checked_in_window: None,
+            },
+            // dep1: 912K of 1M used, below the park level.
+            llmux_types::LedgerRow {
+                id: "dep1".into(),
+                ledger: allowance,
+                used: 912_000,
+                window_start: None,
+                checked_in_window: None,
+            },
+        ],
+    };
+    let (mut executor, adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    executor.ledger_recheck = Duration::from_millis(600);
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    // The spent model is parked, with the 90% reason; the key's other
+    // model (same credential) is active and serves the request.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    // The re-check lets the spent leg out for one attempt: a park, not a
+    // removal.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // The console shows a fresh allowance for dep0: the operator's update
+    // zeroes the row's usage and the leg stays a free candidate.
+    executor.ledger_of("dep0").unwrap().reset_used();
+    assert!(executor.charge_ledger("dep0", 1));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(executor.ledger_park_reason("dep0"), None);
+}
+
 #[tokio::test]
 async fn ledger_parks_the_credential_legs_at_ninety_percent_and_recovers_at_reset() {
     // A token ledger of 1,000 on credential "first" (dep0 and dep1), 80%

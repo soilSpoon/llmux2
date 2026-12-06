@@ -1290,6 +1290,20 @@ fn classify_error_details(
         {
             UpstreamError::NotProvisioned
         }
+        // Alibaba Cloud Model Studio (DashScope): `AllocationQuota.FreeTierOnly`
+        // means this model's free allowance is spent and the account is set
+        // to "free quota only", so the model is refused, not the key. Each
+        // model has its own allowance, so only the leg that answered parks;
+        // the console may show a fresh allowance later (a new grant), and
+        // the leg then recovers by the ordinary cooldown.
+        _status
+            if matches!(code, "AllocationQuota.FreeTierOnly")
+                || matches!(kind, "AllocationQuota.FreeTierOnly") =>
+        {
+            UpstreamError::DeploymentQuotaExhausted {
+                reset_at: quota_reset(now, false, false, wait_raw),
+            }
+        }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the
@@ -2948,6 +2962,24 @@ mod tests {
             HeaderValue::from_static("999999999999999999999999"),
         );
         check(&headers, Some(MAX_RETRY));
+    }
+
+    #[test]
+    fn alibaba_free_tier_only_parks_the_model_leg_not_the_key() {
+        // S1/S2: Alibaba refuses a model whose free allowance is spent while
+        // the account is on "free quota only". Per model, so the leg parks
+        // and the credential's other models keep serving; never a key
+        // refusal, never a buyer refusal.
+        for status in [403, 429] {
+            let error = classify(
+                status,
+                r#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted."}}"#,
+            );
+            assert!(
+                matches!(error, UpstreamError::DeploymentQuotaExhausted { .. }),
+                "{status}: {error:?}"
+            );
+        }
     }
 
     #[test]
