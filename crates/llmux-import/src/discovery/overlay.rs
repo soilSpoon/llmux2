@@ -81,7 +81,7 @@ pub fn reconcile_with_diff(
     let mut diff = Vec::new();
     for leg in configured {
         let prior = previous.leg(&leg.id).cloned();
-        let row = scan.iter().find(|r| r.id == leg.upstream_model);
+        let row = scan.iter().find(|r| same_model(&r.id, &leg.upstream_model));
         let next = decide(leg, row, prior.as_ref(), now, &mut diff);
         upsert(&mut file, next);
     }
@@ -91,7 +91,10 @@ pub fn reconcile_with_diff(
         if row.verdict != Some(ProbeVerdict::Free) || row.park_reason.is_some() {
             continue;
         }
-        if configured.iter().any(|leg| leg.upstream_model == row.id) {
+        if configured
+            .iter()
+            .any(|leg| same_model(&row.id, &leg.upstream_model))
+        {
             continue;
         }
         upsert(&mut file, candidate_for(row, configured, now, &mut diff));
@@ -269,6 +272,15 @@ fn decide(
         // 7. Unknown: no evidence either way; keep the prior state.
         ProbeVerdict::Unknown(_) => next,
     }
+}
+
+/// Whether a catalog id and a configured leg's upstream model are the same
+/// model. The free marker is a price tag, not a version: it is written on
+/// whichever side names the free offer, so it comes off both before the
+/// comparison. Without this a leg configured as `x-1.2:free` was gone as
+/// soon as the catalog listed `x-1.2` (or the other way round).
+fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
+    strip_free_marker(catalog_id) == strip_free_marker(upstream_model)
 }
 
 /// The price markers providers append to a free id. They say the id is
