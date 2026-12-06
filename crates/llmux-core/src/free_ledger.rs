@@ -798,14 +798,20 @@ mod tests {
         // request that crosses a provider's limit is the billed one.
         let tokens = ledger(800, LedgerUnit::Tokens, LedgerReset::DailyUtc);
         assert_eq!(tokens.hourly_cap(), 100);
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
         // 10:00 to 10:59: 89 tokens fit, the 90th is the park line.
         assert!(!tokens.charge_and_park(89, dec(10)));
         assert!(tokens.charge_and_park(1, dec(10) + Duration::from_secs(60)));
         assert_eq!(tokens.hour_used(), 90);
+        assert_ne!(
+            slot.load(Ordering::Relaxed),
+            0,
+            "the leg parks for the hour"
+        );
         assert_eq!(
-            tokens.reason_on("unused", dec(10)),
-            None,
-            "no leg is covered yet"
+            tokens.reason_on("dep", dec(10) + Duration::from_secs(60)),
+            Some(ParkReason::HourlyCap)
         );
         // The day's usage is kept: 90 of 800 is far from the 90% line.
         assert_eq!(tokens.used(), 90);
@@ -813,6 +819,7 @@ mod tests {
         // 11:00: a new hour. The tick releases the hour park and the
         // ceiling counts from zero, with the day's 90 still charged.
         assert!(tokens.tick(dec(11)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0, "the hour park is released");
         assert!(!tokens.tick(dec(11) + Duration::from_secs(1)));
         assert_eq!(tokens.hour_used(), 0);
         assert_eq!(tokens.used(), 90);
