@@ -329,7 +329,12 @@ fn scan_free_candidates(
     if let (Some(state_path), Some(config_path)) =
         (leg_state_file.as_deref(), config_file.as_deref())
     {
-        let configured = configured_legs(config_path)?;
+        // Only the scanned provider's legs: the scan says nothing about
+        // any other provider, so their rows stay as they are.
+        let provider = provider.to_str().ok_or_else(|| {
+            "--scan-free provider must be UTF-8".to_string()
+        })?;
+        let configured = configured_legs(config_path, provider)?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
                 .map(|(file, _)| file)
@@ -361,6 +366,7 @@ fn scan_free_candidates(
 /// provider, as the overlay sees them.
 fn configured_legs(
     config_path: &std::path::Path,
+    provider: &str,
 ) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
     let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
         format!(
@@ -371,6 +377,7 @@ fn configured_legs(
     Ok(config
         .deployments
         .iter()
+        .filter(|dep| &*dep.provider == provider)
         .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
             id: dep.id.to_string(),
             upstream_model: dep.upstream_model.to_string(),
