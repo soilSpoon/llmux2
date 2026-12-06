@@ -6137,7 +6137,10 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
     let sent = adapter.calls.lock().unwrap().len();
     let refused = executor.execute(free_only).await;
     assert!(
-        matches!(refused, Err(GatewayError::Client(UpstreamError::Server { .. }))),
+        matches!(
+            refused,
+            Err(GatewayError::Client(UpstreamError::Server { .. }))
+        ),
         "a free-only request ends with the free leg's 503, got {refused:?}"
     );
     assert_eq!(
