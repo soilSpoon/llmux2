@@ -64,11 +64,19 @@ pub fn judge(status: u16, body: &str) -> Option<GoogleTier> {
             let root: Value = serde_json::from_str(body).ok()?;
             let text = root.to_string();
             let names_metric = text.contains("_free_tier_input_token_count");
-            // `limit: 0` as the metric's quota; a bare "limit" elsewhere in
-            // the body does not count.
-            let zero_limit = ["\"limit\": 0", "\"limit\":\"0\"", "\"limit\": \"0\""]
-                .iter()
-                .any(|shape| text.contains(shape));
+            // `limit: 0` as the metric's quota, as a JSON field or inside
+            // the measured message text ("..._token_count, limit: 0,
+            // model: ..."); a bare "limit" elsewhere in the body does not
+            // count.
+            let zero_limit = [
+                "\"limit\": 0",
+                "\"limit\":\"0\"",
+                "\"limit\": \"0\"",
+                " limit: 0",
+                " limit:0",
+            ]
+            .iter()
+            .any(|shape| text.contains(shape));
             (names_metric && zero_limit).then_some(GoogleTier::NotFree)
         }
         // 503 high demand, 401, 404, 400: the probe decided nothing.
