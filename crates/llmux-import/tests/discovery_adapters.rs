@@ -241,7 +241,7 @@ fn cantrust_claude_haiku_5_5_is_a_free_adoption_candidate() {
 fn iteracompute_is_free_true_is_a_free_candidate_and_the_real_catalog_yields_none() {
     let mut body = catalog("iteracompute");
     let free_id = {
-        let entries = body.as_array_mut().unwrap();
+        let entries = body["data"].as_array_mut().unwrap();
         entries[0]["is_free"] = json!(true);
         entries[0]["id"].as_str().unwrap().to_string()
     };
