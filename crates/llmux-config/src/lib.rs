@@ -2525,7 +2525,6 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
 /// credential is not split between the two readings of the same supply.
 const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] = &[
     "morph-kimik31",
-    "morph-kimik3",
     "morph-dsv41flash",
     "morph-dsv41flash-1017",
 ];
@@ -4673,6 +4672,45 @@ billing = "billed"
         assert!(RuntimeConfig::parse(&legs("free", "free")).is_ok());
         // No Ultra seat: every included leg pays list price and stays billed.
         assert!(RuntimeConfig::parse(&legs("billed", "billed")).is_ok());
+    }
+
+    #[test]
+    fn a_billed_morph_kimik3_next_to_a_free_ultra_leg_loads() {
+        // `morph-kimik3` is a distinct model outside the Ultra-included
+        // scope (provider-quota spec): the same credential may serve the
+        // Ultra subset free and this model at list price.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-kimik31"
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "free"
+
+[[models]]
+name = "morph-kimik3"
+[[models.deployments]]
+id = "morph-kimik3"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik3"
+billing = "billed"
+"#;
+        RuntimeConfig::parse(text)
+            .expect("a billed out-of-scope model next to a free Ultra leg loads");
     }
 
     fn free_leg_config(quota: &str) -> String {
