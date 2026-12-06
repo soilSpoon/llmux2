@@ -1638,6 +1638,7 @@ async fn response_outcome_recovery_table() {
         server(529), // 1
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(reset_in(4)),
+            body: Bytes::new(),
         }], // 2
         limited(),   // 3
         server(503), // 4
@@ -3709,7 +3710,7 @@ async fn exhausted_quota_cools_every_deployment_on_the_credential() {
 #[tokio::test]
 async fn deployment_quota_exhaustion_cools_only_the_refusing_deployment() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::DeploymentQuotaExhausted { reset_at: None, .. }],
+        vec![UpstreamError::DeploymentQuotaExhausted { reset_at: None }],
         false,
         [None; 3],
         &[("a", &[0]), ("b", &[1, 2])],
@@ -3752,6 +3753,7 @@ async fn credential_peers_cool_only_until_the_quota_resets() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_millis(50)),
+            body: Bytes::new(),
         }],
         false,
         [None; 3],
@@ -3799,6 +3801,7 @@ async fn an_explicit_quota_reset_outlasts_the_backoff_cap() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(3 * 86_400)),
+            body: Bytes::new(),
         }],
         false,
         [None; 3],
@@ -3839,6 +3842,7 @@ async fn a_quota_reset_beyond_the_quota_cap_is_clamped_there() {
     let (executor, _, _, _server) = fixture_full(
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(40 * 86_400)),
+            body: Bytes::new(),
         }],
         false,
         [None; 3],

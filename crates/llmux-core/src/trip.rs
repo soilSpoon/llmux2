@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn deployment_quota_insufficiency_does_not_count_toward_account_trip() {
         let (trip, disabled) = (account(), AtomicBool::new(false));
-        let insufficient = UpstreamError::DeploymentQuotaExhausted { reset_at: None, .. };
+        let insufficient = UpstreamError::DeploymentQuotaExhausted { reset_at: None };
         for attempt in 1..=3 {
             assert!(
                 !trip.observe(&disabled, Some(&insufficient), false, None),

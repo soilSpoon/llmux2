@@ -3721,6 +3721,7 @@ mod tests {
             .unwrap();
         let Err(UpstreamError::QuotaExhausted {
             reset_at: Some(reset),
+            ..
         }) = adapter.parse_response(&req, &dep, response).await
         else {
             panic!("expected a credential quota exhaustion with a reset")
@@ -4239,6 +4240,7 @@ mod tests {
         .await;
         let UpstreamError::QuotaExhausted {
             reset_at: Some(reset),
+            ..
         } = error
         else {
             panic!("expected a quota error with its reset, got {error:?}");
@@ -4267,6 +4269,7 @@ mod tests {
         .await;
         let UpstreamError::QuotaExhausted {
             reset_at: Some(reset),
+            ..
         } = error
         else {
             panic!("expected a quota error with its reset, got {error:?}");
