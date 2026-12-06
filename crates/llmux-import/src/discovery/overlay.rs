@@ -1,0 +1,367 @@
+//! The discovery loop's runtime overlay: what one scan of a provider's
+//! catalog does to the leg state file the server re-reads.
+//!
+//! [`reconcile_with_diff`] is pure. It takes the configured legs that
+//! share a provider, the scan's rows and the previous state, and returns
+//! the next state plus the diff that explains every change. It never
+//! deletes a leg (park-only policy), never probes and never touches the
+//! network; whether an adoption candidate is probed is the caller's step.
+//!
+//! Rows the scan gives no evidence about (a `None` verdict: no key was
+//! given) are left exactly as they were.
+
+use super::{ProbeVerdict, ScanRow};
+use llmux_types::{
+    judge_substitution, Billing, LegRow, LegState, LegStateFile, ParkReason, SubstitutionVerdict,
+};
+use std::time::{Duration, SystemTime};
+
+/// How long a `balance_402` park lasts before the runtime re-checks the
+/// credential (the server's `ledger_recheck_secs` default).
+pub const BALANCE_402_RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// One configured leg as the overlay sees it: enough to match a scan row
+/// and to judge a new free variant, nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfiguredLeg {
+    pub id: String,
+    pub upstream_model: String,
+    pub billing: Billing,
+}
+
+/// One change the scan made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayDiff {
+    Parked {
+        id: String,
+        reason: ParkReason,
+    },
+    Recovered {
+        id: String,
+    },
+    /// The free offer's end moved; `to = None` means the provider no
+    /// longer states one.
+    FreeUntil {
+        id: String,
+        from: Option<SystemTime>,
+        to: Option<SystemTime>,
+    },
+    /// A free id inside the allowed substitution range of a configured
+    /// leg: probe it once, then adopt.
+    Adopt {
+        id: String,
+        for_leg: String,
+    },
+    /// A free id outside the range, or a billed leg now priced at zero:
+    /// listed for review, never adopted by the loop.
+    Candidate {
+        id: String,
+        reason: ParkReason,
+    },
+}
+
+/// Reconcile without a diff.
+pub fn reconcile(
+    configured: &[ConfiguredLeg],
+    scan: &[ScanRow],
+    previous: &LegStateFile,
+    now: SystemTime,
+) -> LegStateFile {
+    reconcile_with_diff(configured, scan, previous, now).0
+}
+
+/// The next leg state after one scan.
+pub fn reconcile_with_diff(
+    configured: &[ConfiguredLeg],
+    scan: &[ScanRow],
+    previous: &LegStateFile,
+    now: SystemTime,
+) -> (LegStateFile, Vec<OverlayDiff>) {
+    let mut file = previous.clone();
+    let mut diff = Vec::new();
+    for leg in configured {
+        let prior = previous.leg(&leg.id).cloned();
+        let row = scan.iter().find(|r| same_model(&r.id, &leg.upstream_model));
+        let next = decide(leg, row, prior.as_ref(), now, &mut diff);
+        upsert(&mut file, next);
+    }
+    // Free ids no configured leg uses: adoption candidates or review
+    // candidates. Rows for other providers' legs are left alone.
+    for row in scan {
+        if row.verdict != Some(ProbeVerdict::Free) || row.park_reason.is_some() {
+            continue;
+        }
+        if configured
+            .iter()
+            .any(|leg| same_model(&row.id, &leg.upstream_model))
+        {
+            continue;
+        }
+        upsert(&mut file, candidate_for(row, configured, now, &mut diff));
+    }
+    file.leg.sort_by(|a, b| a.id.cmp(&b.id));
+    file.leg.dedup_by(|a, b| a.id == b.id);
+    (file, diff)
+}
+
+/// The park row this scan writes for a leg already in the file: the scan
+/// decides the state and the reason, and the merge rule of the runtime
+/// writer decides the rest, so the row keeps its upstream model and a
+/// longer park already in the file (with the reason that goes with it).
+fn parked_over(
+    id: &str,
+    reason: ParkReason,
+    until: Option<SystemTime>,
+    prior: &LegRow,
+    now: SystemTime,
+) -> LegRow {
+    let mut file = LegStateFile {
+        leg: vec![prior.clone()],
+        ..Default::default()
+    };
+    let mut row = LegRow::parked(id, reason, until, now);
+    // The upstream model is a fact about the leg, not about this park.
+    row.upstream_model = prior.upstream_model.clone();
+    // A park until the recovery signal has no end of its own. Over a park
+    // the operator ended, it must not drop that end: the leg stays parked
+    // until then, and the reason says why it is parked now.
+    if row.parked_until.is_none() && prior.state == LegState::Parked {
+        row.parked_until = prior.parked_until;
+    }
+    LegStateFile::merge_park(&mut file, row);
+    file.leg.remove(0)
+}
+
+/// [`parked_over`] for a candidate row: the upstream model is the leg's,
+/// not the verdict's.
+fn candidate_over(id: &str, reason: ParkReason, prior: &LegRow, now: SystemTime) -> LegRow {
+    let mut candidate = LegRow::candidate(id, reason, now);
+    candidate.upstream_model = prior.upstream_model.clone();
+    candidate
+}
+
+fn upsert(file: &mut LegStateFile, row: LegRow) {
+    match file.leg.iter_mut().find(|r| r.id == row.id) {
+        Some(existing) => *existing = row,
+        None => file.leg.push(row),
+    }
+}
+
+fn active_row(id: &str, observed_at: SystemTime) -> LegRow {
+    LegRow {
+        id: id.into(),
+        state: LegState::Active,
+        reason: None,
+        parked_until: None,
+        free_until: None,
+        free_until_source: None,
+        upstream_model: None,
+        observed_at,
+    }
+}
+
+/// The row one configured leg gets after this scan.
+fn decide(
+    leg: &ConfiguredLeg,
+    row: Option<&ScanRow>,
+    prior: Option<&LegRow>,
+    now: SystemTime,
+    diff: &mut Vec<OverlayDiff>,
+) -> LegRow {
+    let prior = prior.cloned();
+    let was_parked = prior.as_ref().is_some_and(|p| p.state == LegState::Parked);
+    let parked_reason = prior.as_ref().and_then(|p| p.reason).filter(|_| was_parked);
+
+    // The free offer's end, from this scan's metadata or the prior row.
+    let free_until = match row {
+        Some(row) => row.free_until,
+        None => prior.as_ref().and_then(|p| p.free_until),
+    };
+    let free_until_source = match row {
+        Some(row) => row.free_until_source.map(str::to_owned),
+        None => prior.as_ref().and_then(|p| p.free_until_source.clone()),
+    };
+    let mut next = prior.clone().unwrap_or_else(|| active_row(&leg.id, now));
+    if next.free_until != free_until
+        || (free_until.is_some() && next.free_until_source != free_until_source)
+    {
+        diff.push(OverlayDiff::FreeUntil {
+            id: leg.id.clone(),
+            from: next.free_until,
+            to: free_until,
+        });
+    }
+    next.free_until = free_until;
+    next.free_until_source = free_until_source;
+    next.observed_at = now;
+
+    // 1. Gone from the catalog: the scan has no row for the id at all.
+    //    Only a scan that could see it proves absence; a `None` verdict
+    //    row is a row without evidence and changes nothing.
+    let Some(row) = row else {
+        if parked_reason == Some(ParkReason::Gone) {
+            return next;
+        }
+        diff.push(OverlayDiff::Parked {
+            id: leg.id.clone(),
+            reason: ParkReason::Gone,
+        });
+        return parked_over(&leg.id, ParkReason::Gone, None, &next, now);
+    };
+    let Some(verdict) = row.verdict.clone() else {
+        // No evidence (no key): keep the prior state, refresh `free_until`.
+        return next;
+    };
+
+    // 2. Expired: the free offer's end has passed. Nothing but a later
+    //    `free_until` revives it.
+    if free_until.is_some_and(|end| end <= now) {
+        if parked_reason != Some(ParkReason::Expired) {
+            diff.push(OverlayDiff::Parked {
+                id: leg.id.clone(),
+                reason: ParkReason::Expired,
+            });
+        }
+        let mut expired = parked_over(&leg.id, ParkReason::Expired, None, &next, now);
+        expired.free_until = free_until;
+        expired.free_until_source = next.free_until_source.clone();
+        return expired;
+    }
+    if parked_reason == Some(ParkReason::Expired) {
+        diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
+        next.state = LegState::Active;
+        next.reason = None;
+        next.parked_until = None;
+    }
+
+    // 3. A billing park from the scan (a 402): park with a lapse, never
+    //    delete. The park lifts by itself at `parked_until`.
+    if let Some(reason) = row.park_reason {
+        let map = |r: super::ParkReason| match r {
+            super::ParkReason::SubscriptionOnly => ParkReason::SubscriptionOnly,
+            super::ParkReason::Balance402 => ParkReason::Balance402,
+        };
+        let reason = map(reason);
+        if parked_reason != Some(reason) {
+            diff.push(OverlayDiff::Parked {
+                id: leg.id.clone(),
+                reason,
+            });
+        }
+        let until = (reason == ParkReason::Balance402).then(|| now + BALANCE_402_RECHECK);
+        let mut parked = parked_over(&leg.id, reason, until, &next, now);
+        parked.free_until = free_until;
+        parked.free_until_source = next.free_until_source.clone();
+        return parked;
+    }
+
+    match verdict {
+        // 4. Free again (or still free): a parked leg revives by its
+        //    recovery signal; a billed leg priced at zero is a correction
+        //    candidate, never an automatic free leg.
+        ProbeVerdict::Free => {
+            if was_parked {
+                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
+                next.state = LegState::Active;
+                next.reason = None;
+                next.parked_until = None;
+            }
+            if leg.billing != Billing::Free && prior.is_none() {
+                diff.push(OverlayDiff::Candidate {
+                    id: leg.id.clone(),
+                    reason: ParkReason::CorrectionToFree,
+                });
+                let mut candidate =
+                    candidate_over(&leg.id, ParkReason::CorrectionToFree, &next, now);
+                candidate.free_until = free_until;
+                candidate.free_until_source = next.free_until_source.clone();
+                return candidate;
+            }
+            next
+        }
+        // 5. The price is no longer zero.
+        ProbeVerdict::Billed => {
+            if parked_reason != Some(ParkReason::PaidNow) {
+                diff.push(OverlayDiff::Parked {
+                    id: leg.id.clone(),
+                    reason: ParkReason::PaidNow,
+                });
+            }
+            let mut parked = parked_over(&leg.id, ParkReason::PaidNow, None, &next, now);
+            parked.free_until = free_until;
+            parked.free_until_source = next.free_until_source.clone();
+            parked
+        }
+        // 6. Unavailable (404 / model_not_allowed): the provider no longer
+        //    serves the id.
+        ProbeVerdict::Unavailable(_) => {
+            if parked_reason != Some(ParkReason::Gone) {
+                diff.push(OverlayDiff::Parked {
+                    id: leg.id.clone(),
+                    reason: ParkReason::Gone,
+                });
+            }
+            let mut parked = parked_over(&leg.id, ParkReason::Gone, None, &next, now);
+            parked.free_until = free_until;
+            parked.free_until_source = next.free_until_source.clone();
+            parked
+        }
+        // 7. Unknown: no evidence either way; keep the prior state.
+        ProbeVerdict::Unknown(_) => next,
+    }
+}
+
+/// Whether a catalog id and a configured leg's upstream model are the same
+/// model. The free marker is a price tag, not a version: it is written on
+/// whichever side names the free offer, so it comes off both before the
+/// comparison. Without this a leg configured as `x-1.2:free` was gone as
+/// soon as the catalog listed `x-1.2` (or the other way round).
+fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
+    strip_free_marker(catalog_id) == strip_free_marker(upstream_model)
+}
+
+/// The price markers providers append to a free id. They say the id is
+/// free, not which version it is, so they come off before the #248
+/// version comparison (`x-1.2:free` may stand in for `x-1.2`).
+fn strip_free_marker(id: &str) -> &str {
+    [":free", "-free"]
+        .iter()
+        .find_map(|marker| id.strip_suffix(marker))
+        .unwrap_or(id)
+}
+
+/// The row for a free id that no configured leg uses.
+fn candidate_for(
+    row: &ScanRow,
+    configured: &[ConfiguredLeg],
+    now: SystemTime,
+    diff: &mut Vec<OverlayDiff>,
+) -> LegRow {
+    // A configured leg whose canonical model this id may stand in for:
+    // same version after the grade suffixes are removed (#248 rule).
+    let substitute = configured.iter().find(|leg| {
+        judge_substitution(&leg.upstream_model, strip_free_marker(&row.id))
+            == SubstitutionVerdict::Allowed
+    });
+    let mut candidate = LegRow::candidate(&row.id, ParkReason::OutOfSubstitutionRange, now);
+    candidate.free_until = row.free_until;
+    candidate.free_until_source = row.free_until_source.map(str::to_owned);
+    match substitute {
+        Some(leg) => {
+            diff.push(OverlayDiff::Adopt {
+                id: row.id.clone(),
+                for_leg: leg.id.clone(),
+            });
+            // An adoption candidate is a marker, not a park: it changes no
+            // routing until the reviewed adoption lands.
+            candidate
+        }
+        None => {
+            diff.push(OverlayDiff::Candidate {
+                id: row.id.clone(),
+                reason: ParkReason::OutOfSubstitutionRange,
+            });
+            candidate
+        }
+    }
+}

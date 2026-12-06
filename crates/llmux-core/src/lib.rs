@@ -23,7 +23,6 @@ use hyper_util::{
 use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
-    effective_expiry,
     leg_state::{park_until, LegStateFile, ParkReason},
     provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
     FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
@@ -1260,7 +1259,9 @@ impl Executor {
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
-            || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+            || self
+                .leg_expiry(dep)
+                .is_some_and(|end| SystemTime::now() >= end)
             || self.devin_upstream_missing(dep)
             || !fits_context(dep, needed)
         {
@@ -1370,6 +1371,22 @@ impl Executor {
         }
     }
 
+    /// When this leg's free offer ends: the config's `free_until` or
+    /// `expires_at` (the earlier), else the `free_until` of its leg state
+    /// row, which the discovery overlay writes from the provider's own
+    /// `expiration_date`. `None` when neither is known.
+    ///
+    /// One reader for routing, `deployment_available`, `leg_state` and the
+    /// trip observer, so they all close the leg at the same instant.
+    pub fn leg_expiry(&self, dep: &Deployment) -> Option<SystemTime> {
+        llmux_types::leg_free_until(dep, self.leg_state_file.leg(&dep.id))
+            .map(|free_until| match dep.expires_at {
+                Some(expires_at) => expires_at.min(free_until),
+                None => free_until,
+            })
+            .or(dep.expires_at)
+    }
+
     /// The leg's routing state: config-disabled and tripped legs are never
     /// `Active` regardless of the state file.
     pub fn leg_state(&self, id: &str) -> Option<LegState> {
@@ -1381,7 +1398,9 @@ impl Executor {
                 // selected either way, the same three checks
                 // `deployment_available` and `skip_reason` apply.
                 let dep = &self.cfg.deployments[idx];
-                let expired = effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end);
+                let expired = self
+                    .leg_expiry(dep)
+                    .is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || expired
@@ -1525,7 +1544,7 @@ impl Executor {
         };
         // An expired deployment's auth failure says nothing about the account.
         let auth_fatal = outcome == Outcome::AuthFatal;
-        if trip.observe(&binding.disabled, error, auth_fatal, effective_expiry(dep)) {
+        if trip.observe(&binding.disabled, error, auth_fatal, self.leg_expiry(dep)) {
             park_account(&binding.limits, &binding.key_peers);
         }
     }
@@ -1960,7 +1979,7 @@ impl Executor {
                         binding
                             .trip
                             .clone()
-                            .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
+                            .map(|trip| (trip, binding.disabled.clone(), self.leg_expiry(dep))),
                         self.balance_spent_writer(),
                         // The model of the attempt, not the configured one:
                         // a catch-all deployment names `*`, the adapter

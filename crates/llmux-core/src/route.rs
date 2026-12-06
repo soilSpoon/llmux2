@@ -8,9 +8,9 @@
 //! for what one request accumulates across candidates, `Attempt` for one.
 
 use super::{
-    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
-    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
-    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_priority,
+    fits_context, fits_output, hold_permit, index, materialize_attempt_request, rate_limited,
+    skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
 };
 use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -156,6 +156,9 @@ struct Attempt<'a> {
     attempt_request: Option<GatewayRequest>,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
+    /// When this leg's free offer ends, config or leg state row (see
+    /// `Executor::leg_expiry`); an expired leg never retries.
+    expiry: Option<SystemTime>,
 }
 
 /// Why a candidate ended. `Next` lets the route move on; the other two
@@ -212,7 +215,9 @@ impl Executor {
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
-                || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+                || self
+                    .leg_expiry(dep)
+                    .is_some_and(|end| SystemTime::now() >= end)
             {
                 continue;
             }
@@ -235,7 +240,7 @@ impl Executor {
                 support,
                 plan.fits(dep),
                 plan.output_fits(dep),
-                effective_expiry(dep),
+                self.leg_expiry(dep),
             ) {
                 binding.record_skip(reason);
             }
@@ -452,6 +457,7 @@ impl Executor {
             attempt_request: None,
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
+            expiry: self.leg_expiry(dep),
         };
         loop {
             event = match state.machine.step(event) {
@@ -524,7 +530,7 @@ impl Executor {
             support,
             plan.fits(dep),
             plan.output_fits(dep),
-            effective_expiry(dep),
+            self.leg_expiry(dep),
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
@@ -800,7 +806,10 @@ impl Executor {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
                 // shared disabled flag.
-                if effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end) {
+                if self
+                    .leg_expiry(attempt.dep)
+                    .is_none_or(|end| SystemTime::now() < end)
+                {
                     attempt.binding.disabled.store(true, Ordering::Relaxed);
                 }
                 // A credential that cannot be built or refreshed makes the
@@ -931,7 +940,7 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             Outcome::Refreshable {
                 can_refresh: attempt.binding.auth.is_some()
                     && *refreshable
-                    && effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end),
+                    && attempt.expiry.is_none_or(|end| SystemTime::now() < end),
             }
         }
         Err(GatewayError::Client(UpstreamError::RateLimited { .. })) => Outcome::Limited {
@@ -1038,7 +1047,9 @@ impl Executor {
                 let dep = &self.cfg.deployments[*idx];
                 plan.billing_eligible(dep.billing)
                     && plan.fits(dep)
-                    && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
+                    && self
+                        .leg_expiry(dep)
+                        .is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
             })
             // A leg kept out by another pool's credit denial on the same

@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 use std::time::{Duration, SystemTime};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+pub mod overlay;
+
 pub const EXPERLABS_PAGE: &str = "https://platform.experientiallabs.ai/models";
 pub const EXPERLABS_API: &str = "https://api.experientiallabs.ai/v1";
 
@@ -36,7 +38,7 @@ pub struct Candidate {
     pub evidence: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeVerdict {
     /// `usage.cost == 0` — the key pays nothing for this model.
     Free,
@@ -1110,6 +1112,7 @@ pub fn diff_free_until(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanRow {
     pub id: String,
     pub evidence: String,

@@ -32,6 +32,7 @@ fn run() -> Result<(), String> {
     let mut scan_key_file = None;
     let mut scan_configured = None;
     let mut scan_leg_state = None;
+    let mut scan_config = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -106,10 +107,11 @@ fn run() -> Result<(), String> {
             Some("--scan-key-file") => &mut scan_key_file,
             Some("--scan-configured") => &mut scan_configured,
             Some("--leg-state") => &mut scan_leg_state,
+            Some("--scan-config") => &mut scan_config,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -126,6 +128,7 @@ fn run() -> Result<(), String> {
             scan_key_file,
             scan_configured,
             scan_leg_state,
+            scan_config,
         );
     }
     if let Some(config) = verify_free {
@@ -189,6 +192,7 @@ fn scan_free_candidates(
     key_file: Option<PathBuf>,
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
+    config_file: Option<PathBuf>,
 ) -> Result<(), String> {
     use llmux_import::discovery;
     let provider = provider
@@ -291,9 +295,10 @@ fn scan_free_candidates(
             );
         }
     }
-    for row in rows {
+    for row in &rows {
         let verdict = row
             .verdict
+            .as_ref()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
         // A 402 parks the leg; name which kind so the operator can tell a
@@ -319,7 +324,63 @@ fn scan_free_candidates(
             row.id, row.listed, verdict, free_until, row.evidence
         );
     }
+    // Close the loop: with the gateway's config and the leg state file,
+    // this scan becomes the state the server re-reads on its next reload.
+    if let (Some(state_path), Some(config_path)) =
+        (leg_state_file.as_deref(), config_file.as_deref())
+    {
+        // Only the scanned provider's legs: the scan says nothing about
+        // any other provider, so their rows stay as they are.
+        let configured = configured_legs(config_path, provider)?;
+        let previous = match fs::read_to_string(state_path) {
+            Ok(text) => llmux_types::LegStateFile::parse(&text)
+                .map(|(file, _)| file)
+                .map_err(|e| format!("--leg-state {}: {e}", state_path.display()))?,
+            // A missing file is an empty state: the first scan writes it.
+            Err(_) => llmux_types::LegStateFile::default(),
+        };
+        let (next, diff) = discovery::overlay::reconcile_with_diff(
+            &configured,
+            &rows,
+            &previous,
+            std::time::SystemTime::now(),
+        );
+        // Write through a sibling temporary file, so a crash mid-write
+        // leaves the previous state whole and the server never reads a
+        // half-written file.
+        let tmp = state_path.with_extension("toml.tmp");
+        fs::write(&tmp, next.to_toml()).map_err(|e| format!("could not write leg state: {e}"))?;
+        fs::rename(&tmp, state_path)
+            .map_err(|e| format!("could not replace leg state {}: {e}", state_path.display()))?;
+        for change in &diff {
+            eprintln!("leg state: {change:?}");
+        }
+    }
     Ok(())
+}
+
+/// The configured legs of the gateway's config that share the scanned
+/// provider, as the overlay sees them.
+fn configured_legs(
+    config_path: &std::path::Path,
+    provider: &str,
+) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
+    let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
+        format!(
+            "could not load --scan-config {}: {e}",
+            config_path.display()
+        )
+    })?;
+    Ok(config
+        .deployments
+        .iter()
+        .filter(|dep| &*dep.provider.0 == provider)
+        .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
+            id: dep.id.to_string(),
+            upstream_model: dep.upstream_model.to_string(),
+            billing: dep.billing,
+        })
+        .collect())
 }
 
 /// One upstream model id per line; blank lines and `#` comments are
