@@ -289,6 +289,7 @@ impl AccountTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use std::time::{Duration, SystemTime};
 
     fn account() -> AccountTrip {
@@ -341,7 +342,6 @@ mod tests {
 
     #[test]
     fn server_error_bodies_are_scanned_without_turning_every_server_error_into_a_trip() {
-        use bytes::Bytes;
         use http::StatusCode;
 
         let warning = UpstreamError::Server {
