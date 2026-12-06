@@ -556,7 +556,7 @@ fn state_before_the_scan() -> String {
 id = "numes-kimi"
 state = "parked"
 reason = "manual"
-parked_until = "2026-12-13T00:00:00Z"
+parked_until = 2026-12-13T00:00:00Z
 observed_at = 2026-12-05T00:00:00Z
 
 [[leg]]
