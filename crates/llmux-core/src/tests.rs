@@ -4556,6 +4556,7 @@ async fn a_free_only_request_too_long_for_every_usable_free_leg_is_a_context_err
     );
 }
 
+#[tokio::test]
 async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
