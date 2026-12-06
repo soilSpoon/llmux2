@@ -5289,6 +5289,7 @@ billing = "free"
         let config = r#"
 [server]
 listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
 
 [[models]]
 name = "glm-5.4"
@@ -5322,7 +5323,7 @@ billing = "free"
             .expect("the leg is inventoried");
         assert!(glm.balance_consuming);
         assert!(
-            glm.billing.spends_money() == false,
+            !glm.billing.spends_money(),
             "a marker only: still free to routing"
         );
         let deepseek = inventory
