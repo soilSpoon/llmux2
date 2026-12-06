@@ -216,13 +216,19 @@ impl Executor {
             let binding = &self.bindings[index(idx)];
             // Legs routing can never use for this request do not define
             // its context limit: a parked leg, or a billed leg under
-            // free-only (truncating would not make either usable).
+            // free-only (truncating would not make either usable), or a
+            // free leg under free-only whose allowance is not stated,
+            // which the prefilter skips for the same request.
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+                || (plan.req.free_only
+                    && dep.billing == Billing::Free
+                    && !self
+                        .free_allowance_known(DeploymentIdx(index(idx) as u32), SystemTime::now()))
             {
                 continue;
             }

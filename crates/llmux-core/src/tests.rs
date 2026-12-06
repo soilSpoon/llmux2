@@ -4490,6 +4490,72 @@ async fn a_free_leg_keeps_its_token_ceiling_when_a_billed_sibling_shares_the_rou
     );
 }
 
+#[tokio::test]
+async fn a_free_only_request_too_long_for_every_usable_free_leg_is_a_context_error() {
+    // dep0 is free with an 8K context and a stated token allowance; dep1
+    // is free with a 128K context and no allowance stated, so routing
+    // never sends to it. A 16K prompt fits only the leg that cannot be
+    // used: the client must hear that the request is too long, not a
+    // retryable exhaustion.
+    let quota = llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    };
+    // Both free legs state an allowance through the shared quota at
+    // build time; the 128K one loses it afterwards, so the prefilter
+    // drops it as `free_allowance_unknown` while its windows stay built.
+    let (mut executor, _adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [Some(8_000), Some(128_000), None],
+        &[("model", &[0, 1])],
+        quota,
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    Arc::get_mut(&mut executor.cfg)
+        .expect("the test holds the only reference to the config")
+        .deployments[1]
+        .quota = Default::default();
+    let oversized = GatewayRequest {
+        free_only: true,
+        est_input_tokens: 16_000,
+        ..request()
+    };
+    assert!(
+        executor.free_allowance_known(DeploymentIdx(0), SystemTime::now()),
+        "dep0 states an allowance"
+    );
+    assert!(
+        !executor.free_allowance_known(DeploymentIdx(1), SystemTime::now()),
+        "dep1 states none"
+    );
+    let error = executor
+        .execute(oversized)
+        .await
+        .err()
+        .expect("the request is too long for every usable leg");
+    assert!(
+        matches!(
+            error,
+            GatewayError::ContextLengthExceeded { limit: 8_000, .. }
+        ),
+        "the client must hear the context limit: {error:?}"
+    );
+}
+
 async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
