@@ -807,8 +807,9 @@ mod tests {
         // Green: the gemma legs are free, one per key that probed 200.
         assert!(!billed(&key("google-1"), "gemma-4-26b-a4b-it", &policy));
         assert!(!billed(&key("google-1"), "gemma-4-31b-it", &policy));
-        // A key with no verdict keeps the evidence rule it had.
-        assert!(!billed(&key("google-2"), "gemma-4-26b-a4b-it", &policy));
+        // A key with no verdict keeps the evidence rule it had: no
+        // evidence row for `google-2`, so its legs stay billed.
+        assert!(billed(&key("google-2"), "gemma-4-26b-a4b-it", &policy));
         // The documented "Not available" models are never free on a key
         // with no verdict for them, whatever the evidence row says.
         for model in [
