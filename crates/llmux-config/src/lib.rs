@@ -2523,11 +2523,8 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
 /// of the account's seat, not of the model, so the loader cannot tell a free
 /// Ultra leg from a list-price leg on its own; it only enforces that one
 /// credential is not split between the two readings of the same supply.
-const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] = &[
-    "morph-kimik31",
-    "morph-dsv41flash",
-    "morph-dsv41flash-1017",
-];
+const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] =
+    &["morph-kimik31", "morph-dsv41flash", "morph-dsv41flash-1017"];
 
 fn ultra_included_model(base_url: &http::Uri, upstream_model: &str) -> bool {
     let host = base_url.host().unwrap_or_default();
