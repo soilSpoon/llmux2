@@ -1521,6 +1521,92 @@ async fn a_masked_refusal_stays_valid_json_when_the_key_ends_the_message() {
     );
 }
 
+#[tokio::test]
+async fn a_refusal_masks_the_json_escaped_copies_of_a_sent_key() {
+    // A provider may echo the key once literally and once as a JSON string
+    // with escapes (`\u003c` for `<`). Masking the literal copy alone
+    // leaves the escaped one, which decodes to the whole key.
+    let key = "k-\"<x>\\-RED-ESCAPE-1";
+    let escaped = serde_json::to_string(key).unwrap();
+    let escaped = &escaped[1..escaped.len() - 1];
+    assert_ne!(key, escaped, "the fixture key must need JSON escapes");
+    let (executor, _adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::ProviderRejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: Bytes::from(format!(
+                r#"{{"error":{{"message":"bad key {key} and {escaped}","type":"invalid_request_error"}}}}"#
+            )),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+        [Some("Bearer k-\"<x>\\-RED-ESCAPE-1"), None, None],
+    )
+    .await;
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the refusal ends the request");
+    let GatewayError::Client(UpstreamError::ProviderRejected { body, .. }) = &error else {
+        panic!("expected the provider's refusal, got {error:?}");
+    };
+    let text = String::from_utf8_lossy(body);
+    assert!(
+        !text.contains(key) && !text.contains(escaped),
+        "the client's refusal body must carry neither copy of the key: {text}"
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&text).is_ok(),
+        "the refusal must stay JSON: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_error_body_returned_to_the_client_masks_a_sent_key() {
+    // A 5xx body is a transient outcome: when it is the last one, its body
+    // goes to the client like a refusal's and must be masked the same way.
+    let key = "sk-RED-SERVER-KEY-000";
+    let (executor, _adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::Server {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: Bytes::from(format!(r#"{{"error":{{"message":"key {key} blew up"}}}}"#)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+        [Some("Bearer sk-RED-SERVER-KEY-000"), None, None],
+    )
+    .await;
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the server error ends the request");
+    let GatewayError::Client(UpstreamError::Server { body, .. }) = &error else {
+        panic!("expected the upstream's server error, got {error:?}");
+    };
+    let text = String::from_utf8_lossy(body);
+    assert!(
+        !text.contains(key),
+        "the client's error body must not carry the key: {text}"
+    );
+}
+
 /// A provider refusal (422 / 404 without `model_not_found`) is the last
 /// word about the request even when the candidates after it are cooling:
 /// the spec promises the last refusal's status and body, not a generic 429.
@@ -4557,6 +4643,80 @@ async fn a_free_only_request_too_long_for_every_usable_free_leg_is_a_context_err
 }
 
 #[tokio::test]
+async fn a_route_cooldown_reaches_the_sibling_binding_with_other_billing() {
+    // dep0 (billed) and dep1 (free) share one upstream route. A 429 on the
+    // route must cool the route for both bindings: the second must not
+    // keep sending to a rate-limited upstream.
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::RateLimited { retry_after: None }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    let first = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the route is rate limited");
+    assert!(
+        matches!(first, GatewayError::AllCandidatesExhausted { .. }),
+        "{first:?}"
+    );
+    let served = adapter.calls.lock().unwrap().len();
+    assert_eq!(served, 1, "one 429 cools the route for both bindings");
+}
+
+#[tokio::test]
+async fn siblings_with_other_billing_draw_on_one_route_window() {
+    // dep0 (billed) and dep1 (free) share one upstream route with a
+    // two-request window. The window is the route's: after two requests
+    // neither binding may take a third, whichever binding they went to.
+    let quota = llmux_types::QuotaSpec {
+        rpm: Some(2),
+        ..Default::default()
+    };
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        quota,
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    for _ in 0..2 {
+        executor.execute(request()).await.unwrap();
+    }
+    let third = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the route's window is spent");
+    assert!(
+        matches!(
+            third,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{third:?}"
+    );
+    assert_eq!(adapter.calls.lock().unwrap().len(), 2);
+}
+
 async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");

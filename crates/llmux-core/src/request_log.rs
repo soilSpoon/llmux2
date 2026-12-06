@@ -477,8 +477,43 @@ pub fn mask_exact_secrets(text: &str, secrets: &[&str]) -> String {
         if out.contains(secret) {
             out = out.replace(secret, "<masked>");
         }
+        // A JSON document carries a string with its quotes, backslashes and
+        // control characters escaped (`\"`, `\\`, `\u003c`). A copy of
+        // the key in that form decodes to the whole key, so it goes too.
+        for escaped in json_escapes(secret) {
+            if out.contains(&escaped) {
+                out = out.replace(&escaped, "<masked>");
+            }
+        }
     }
     out
+}
+
+/// The forms a JSON string encoder may write `text` in: the compact one
+/// every encoder produces (`\"`, `\\`, `\n`, ...), and the one that
+/// escapes every non-ASCII character as `\uXXXX`, which some providers'
+/// error serializers emit. Both without the enclosing quotes.
+fn json_escapes(text: &str) -> Vec<String> {
+    let compact = serde_json::to_string(text)
+        .ok()
+        .map(|json| json[1..json.len() - 1].to_owned());
+    // The all-ASCII form: every character outside printable ASCII leaves
+    // as `\uXXXX`, so a serializer that escapes `<` or `é` is covered.
+    let mut ascii = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => ascii.push_str("\\\""),
+            '\\' => ascii.push_str("\\\\"),
+            c if c.is_ascii_graphic() || c == ' ' => ascii.push(c),
+            c => {
+                use std::fmt::Write;
+                let _ = write!(ascii, "\\u{:04x}", c as u32);
+            }
+        }
+    }
+    let mut forms = vec![compact, Some(ascii)];
+    forms.retain(|form| form.as_ref().is_some_and(|form| form != text));
+    forms.into_iter().flatten().collect()
 }
 
 pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {

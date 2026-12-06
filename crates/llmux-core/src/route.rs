@@ -1098,7 +1098,8 @@ fn mask_refusal(error: UpstreamError, secrets: &[String]) -> UpstreamError {
     let mut body = match &error {
         UpstreamError::ProviderRejected { body, .. }
         | UpstreamError::BadRequest { body, .. }
-        | UpstreamError::ModelNotFound { body, .. } => body.clone(),
+        | UpstreamError::ModelNotFound { body, .. }
+        | UpstreamError::Server { body, .. } => body.clone(),
         _ => return error,
     };
     let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -1118,6 +1119,7 @@ fn mask_refusal(error: UpstreamError, secrets: &[String]) -> UpstreamError {
         UpstreamError::ModelNotFound { status, .. } => {
             UpstreamError::ModelNotFound { status, body }
         }
+        UpstreamError::Server { status, .. } => UpstreamError::Server { status, body },
         _ => unreachable!("the body was read from a refusal above"),
     }
 }

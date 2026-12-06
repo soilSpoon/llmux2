@@ -496,7 +496,9 @@ impl DeploymentLimits {
         self.not_provisioned.load(Ordering::Relaxed)
     }
 
-    pub fn available_at(&self, now: Instant, tokens: u64) -> Instant {
+    /// `free` is whether the binding this read is for is a free leg: its
+    /// fixed token windows are ceilings, a billed leg's are soft.
+    pub fn available_at(&self, now: Instant, tokens: u64, free: bool) -> Instant {
         let mut ready = self.cooldown_until(now).unwrap_or(now);
         for window in self.windows.iter() {
             let used = window.lock(now);
@@ -504,7 +506,7 @@ impl DeploymentLimits {
             // The same ceiling admission applies, so a parked window
             // reports its reset rather than an immediate retry.
             let ceiling = window.ceiling();
-            if used.total() + cost > ceiling && window.refuses_on_empty(used.total()) {
+            if used.total() + cost > ceiling && window.refuses_on_empty(used.total(), free) {
                 ready = ready.max(window.free_at(&used, ceiling.saturating_sub(cost), now));
             }
         }
@@ -521,10 +523,14 @@ impl DeploymentLimits {
 
     #[cfg(test)]
     pub fn admit(self: &Arc<Self>, tokens: u64) -> Option<Permit> {
-        self.admit_with_reason(tokens).ok()
+        self.admit_with_reason(tokens, false).ok()
     }
 
-    pub fn admit_with_reason(self: &Arc<Self>, tokens: u64) -> Result<Permit, AdmissionDenial> {
+    pub fn admit_with_reason(
+        self: &Arc<Self>,
+        tokens: u64,
+        free: bool,
+    ) -> Result<Permit, AdmissionDenial> {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         if self.cooldown_until(now).is_some() {
@@ -567,7 +573,7 @@ impl DeploymentLimits {
             }
             permit.2 = Some(gate.clone());
         }
-        let charged_in = self.charge_windows(tokens, Instant::now())?;
+        let charged_in = self.charge_windows(tokens, Instant::now(), free)?;
         permit.1 = probe.1.take();
         permit.3 = Some((self.clone(), tokens, charged_in));
         Ok(permit)
@@ -576,10 +582,15 @@ impl DeploymentLimits {
     pub fn admit_repair(&self, tokens: u64) -> bool {
         let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
-        self.cooldown_until(now).is_none() && self.charge_windows(tokens, now).is_ok()
+        self.cooldown_until(now).is_none() && self.charge_windows(tokens, now, false).is_ok()
     }
 
-    fn charge_windows(&self, tokens: u64, now: Instant) -> Result<Vec<i64>, AdmissionDenial> {
+    fn charge_windows(
+        &self,
+        tokens: u64,
+        now: Instant,
+        free: bool,
+    ) -> Result<Vec<i64>, AdmissionDenial> {
         let mut windows: Vec<_> = self
             .windows
             .iter()
@@ -587,7 +598,8 @@ impl DeploymentLimits {
             .collect();
         for (window, used) in &windows {
             let cost = window.unit.cost(tokens);
-            if used.total() + cost > window.ceiling() && window.refuses_on_empty(used.total()) {
+            if used.total() + cost > window.ceiling() && window.refuses_on_empty(used.total(), free)
+            {
                 return Err(window.denial());
             }
         }
@@ -688,6 +700,11 @@ pub(super) struct Window {
     /// Deployment windows admit one oversized request to an idle deployment
     /// so an undersized quota cannot deadlock it.
     hard: bool,
+    /// A fixed token window of a free leg: a ceiling like `hard` when read
+    /// for a free binding, soft for a billed one. Set on the route's shared
+    /// window so bindings on one route keep one counter while each keeps
+    /// its own admission rule.
+    free_token: bool,
     kind: WindowKind,
 }
 
@@ -827,8 +844,9 @@ impl Window {
     /// spent nothing. A soft window's empty-window exception is for a
     /// request larger than the whole allowance; a park level below the
     /// cap is an explicit reserve that the first request keeps too.
-    fn refuses_on_empty(&self, used: u64) -> bool {
-        self.hard || used > 0 || self.park_at < self.max
+    /// `free` is whether the binding this read is for is a free leg.
+    fn refuses_on_empty(&self, used: u64, free: bool) -> bool {
+        self.hard || (self.free_token && free) || used > 0 || self.park_at < self.max
     }
 
     fn denial(&self) -> AdmissionDenial {
@@ -879,6 +897,7 @@ impl Window {
                     span,
                     unit: Unit::Requests,
                     hard: true,
+                    free_token: false,
                     park_at: u64::from(max),
                     kind: WindowKind::Sliding(Mutex::default()),
                 })
@@ -915,6 +934,7 @@ impl Window {
                     span,
                     unit,
                     hard,
+                    free_token: false,
                     kind: WindowKind::Sliding(Mutex::default()),
                 })
             })
@@ -934,9 +954,7 @@ impl Window {
             // credential or on a single leg, a request that costs more
             // than the whole allowance is never admitted, not even to an
             // idle leg.
-            let hard = hard
-                || matches!(unit, Unit::UsdCents(_))
-                || (free_token_ceiling && matches!(window.unit, FixedUnit::Tokens));
+            let hard = hard || matches!(unit, Unit::UsdCents(_));
             // Spend windows are configured in cents and metered in
             // micro-cents.
             let scale = if matches!(unit, Unit::UsdCents(_)) {
@@ -950,6 +968,7 @@ impl Window {
                 span: Duration::from_secs(u64::from(window.span_secs)),
                 unit,
                 hard,
+                free_token: free_token_ceiling && matches!(window.unit, FixedUnit::Tokens),
                 kind: WindowKind::Fixed {
                     anchor: window.anchor,
                     used: Mutex::new(FixedUsage::new()),
@@ -1174,7 +1193,7 @@ mod tests {
         let max = Duration::from_secs(86_400);
         let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
         let slot = ObservedSlot::default();
-        let admit = || slot.admit(|| limits.admit_with_reason(0)).map(drop);
+        let admit = || slot.admit(|| limits.admit_with_reason(0, false)).map(drop);
         let start = Instant::now();
         slot.observe(header(2, 30), max);
         let window = slot.window(start).expect("header window");
@@ -1225,7 +1244,7 @@ mod tests {
         }));
         let slot = ObservedSlot::default();
         slot.observe(header(2, 30), Duration::from_secs(86_400));
-        let admit = || slot.admit(|| limits.admit_with_reason(0)).map(drop);
+        let admit = || slot.admit(|| limits.admit_with_reason(0, false)).map(drop);
         assert!(admit().is_ok());
         assert_eq!(admit().err(), Some(AdmissionDenial::RequestsPerMinute));
         assert_eq!(slot.window(Instant::now()).unwrap().remaining(), 1);
@@ -1239,7 +1258,7 @@ mod tests {
         let slot = ObservedSlot::default();
         slot.observe(header(2, 30), Duration::from_secs(86_400));
         assert!(
-            slot.admit(|| limits.admit_with_reason(0)).is_ok(),
+            slot.admit(|| limits.admit_with_reason(0, false)).is_ok(),
             "first send"
         );
         assert!(
@@ -1251,7 +1270,7 @@ mod tests {
             "repair resend"
         );
         assert_eq!(
-            slot.admit(|| limits.admit_with_reason(0)).err(),
+            slot.admit(|| limits.admit_with_reason(0, false)).err(),
             Some(AdmissionDenial::ObservedQuota),
             "the repair spent the second reported request"
         );
@@ -1393,7 +1412,7 @@ mod tests {
         let now = Instant::now();
         let permit = limits.admit(0).unwrap();
         assert!(limits.admit(0).is_none());
-        assert_eq!(limits.available_at(now, 1), now + CONCURRENCY_RETRY);
+        assert_eq!(limits.available_at(now, 1, false), now + CONCURRENCY_RETRY);
         drop(permit);
         assert!(limits.admit(0).is_some());
     }
@@ -1495,7 +1514,7 @@ mod tests {
             let now = Instant::now();
             assert!(limits.admit(10).is_some());
             assert!(limits.admit(1).is_none(), "{spec:?} is a daily quota");
-            assert!(limits.available_at(now, 1) >= now + Duration::from_secs(86_399));
+            assert!(limits.available_at(now, 1, false) >= now + Duration::from_secs(86_399));
         }
     }
 
@@ -1517,8 +1536,8 @@ mod tests {
         }));
         let now = Instant::now();
         assert!(limits.admit(60).is_some());
-        assert!(limits.available_at(now, 60) >= now + Duration::from_secs(59));
-        assert_eq!(limits.available_at(now, 40), now);
+        assert!(limits.available_at(now, 60, false) >= now + Duration::from_secs(59));
+        assert_eq!(limits.available_at(now, 40, false), now);
     }
 
     #[test]
@@ -1581,15 +1600,15 @@ mod tests {
         tokio::time::advance(default).await;
         let _probe = limits.admit(0).expect("one probe after the cooldown");
         assert_eq!(
-            limits.admit_with_reason(0).err(),
+            limits.admit_with_reason(0, false).err(),
             Some(AdmissionDenial::Probe)
         );
 
         tokio::time::advance(max).await;
         let now = Instant::now();
-        assert_eq!(limits.available_at(now, 0), now);
+        assert_eq!(limits.available_at(now, 0, false), now);
         let _admitted = limits
-            .admit_with_reason(0)
+            .admit_with_reason(0, false)
             .expect("stale strikes no longer gate admission");
     }
 
@@ -1601,13 +1620,13 @@ mod tests {
         let until = limits.quota_limited(Some(reset), default, max, reset);
         tokio::time::advance(max).await;
         assert_eq!(
-            limits.admit_with_reason(0).err(),
+            limits.admit_with_reason(0, false).err(),
             Some(AdmissionDenial::Cooldown)
         );
         tokio::time::advance(reset - max).await;
         let probe = limits.admit(0).expect("one probe after the quota reset");
         assert_eq!(
-            limits.admit_with_reason(0).err(),
+            limits.admit_with_reason(0, false).err(),
             Some(AdmissionDenial::Probe)
         );
         drop(probe);
@@ -1662,7 +1681,7 @@ mod tests {
         );
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         assert_eq!(
-            limits.admit_with_reason(950).err(),
+            limits.admit_with_reason(950, false).err(),
             Some(AdmissionDenial::FixedTokens),
             "950 of a 1,000 cap is past the 900 park level"
         );
@@ -1688,7 +1707,7 @@ mod tests {
             "exactly the park level still fits"
         );
         assert_eq!(
-            limits.admit_with_reason(1).err(),
+            limits.admit_with_reason(1, false).err(),
             Some(AdmissionDenial::FixedTokens),
             "one more token is past the park level and refused"
         );
@@ -1779,7 +1798,7 @@ mod tests {
         let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
         let _first = limits.admit(900).expect("the park level fits");
         assert_eq!(
-            limits.admit_with_reason(1).err(),
+            limits.admit_with_reason(1, false).err(),
             Some(AdmissionDenial::FixedTokens),
             "past the park level the leg is parked"
         );
@@ -1819,7 +1838,7 @@ mod tests {
                 .expect("a sub-cent request fits the one-cent allowance");
         }
         assert_eq!(
-            limits.admit_with_reason(200).err(),
+            limits.admit_with_reason(200, false).err(),
             Some(AdmissionDenial::FixedTokens),
             "5 sub-cent requests add up to the cent"
         );
@@ -1854,7 +1873,7 @@ mod tests {
             limits.admit(200_000_000).is_none(),
             "200 cents of estimated tokens never fit a 100-cent allowance"
         );
-        let ready = limits.available_at(Instant::now(), 200_000_000);
+        let ready = limits.available_at(Instant::now(), 200_000_000, false);
         assert!(ready > Instant::now(), "the refusal points at the reset");
     }
 
@@ -1883,7 +1902,7 @@ mod tests {
         ));
         let _first = limits.admit(1).expect("the first request fits");
         assert_eq!(
-            limits.admit_with_reason(1).err(),
+            limits.admit_with_reason(1, false).err(),
             Some(AdmissionDenial::RequestsPerMinute),
             "the second request in the minute is a rate refusal"
         );
@@ -1959,7 +1978,7 @@ mod tests {
         assert!(limits.admit(1).is_none(), "past the park level");
         let now = Instant::now();
         assert!(
-            limits.available_at(now, 1) > now,
+            limits.available_at(now, 1, false) > now,
             "a parked window is closed until its reset"
         );
     }
@@ -1977,7 +1996,7 @@ mod tests {
         let now = Instant::now();
         assert!(shared.admit(150).is_none());
         assert!(
-            shared.available_at(now, 150) >= now + Duration::from_secs(86_399),
+            shared.available_at(now, 150, false) >= now + Duration::from_secs(86_399),
             "a request that can never fit waits the whole window"
         );
     }
@@ -2003,7 +2022,7 @@ mod tests {
             b.admit(10).is_none(),
             "the key's rpm is shared across its deployments"
         );
-        assert!(b.available_at(now, 1) >= now + Duration::from_secs(59));
+        assert!(b.available_at(now, 1, false) >= now + Duration::from_secs(59));
     }
 
     #[test]
@@ -2025,7 +2044,7 @@ mod tests {
             limits.admit(0).is_none(),
             "a header cooldown must not hide the limit"
         );
-        assert_eq!(limits.available_at(now, 0), now + CONCURRENCY_RETRY);
+        assert_eq!(limits.available_at(now, 0, false), now + CONCURRENCY_RETRY);
     }
 
     fn fixed_requests_at(span_secs: u32, max: u32, anchor: SystemTime) -> QuotaSpec {
@@ -2057,7 +2076,7 @@ mod tests {
         assert!(limits.admit(0).is_some());
         assert!(limits.admit(0).is_none(), "the window budget is spent");
         let now = Instant::now();
-        let ready = limits.available_at(now, 0);
+        let ready = limits.available_at(now, 0, false);
         assert!(
             ready > now + Duration::from_secs(3_500) && ready <= now + Duration::from_secs(3_601),
             "the retry is the window boundary, not a gradual expiry: {ready:?} vs {now:?}"
@@ -2087,7 +2106,7 @@ mod tests {
         let scan = Instant::now();
         tokio::time::advance(Duration::from_secs(101)).await;
 
-        let ready = limits.available_at(scan, 0);
+        let ready = limits.available_at(scan, 0, false);
         assert!(
             ready > scan + Duration::from_secs(90) && ready <= scan + Duration::from_secs(101),
             "the scan-time estimate is the anchored boundary, not the later lock-acquisition time: {ready:?} vs {scan:?}"
@@ -2152,7 +2171,7 @@ mod tests {
         assert!(limits.admit(0).is_none(), "the window budget is spent");
 
         let now = Instant::now();
-        let ready = limits.available_at(now, 0);
+        let ready = limits.available_at(now, 0, false);
         assert!(
             ready > now + Duration::from_secs(2_490) && ready <= now + Duration::from_secs(2_501),
             "retry is the next anchored boundary, not either charge's sliding expiry: {ready:?} vs {now:?}"
@@ -2223,18 +2242,27 @@ mod tests {
             }],
             ..QuotaSpec::default()
         };
-        let free = Arc::new(DeploymentLimits::for_leg(spec.clone(), true));
+        // The windows are the route's; the binding's billing decides how
+        // they are read.
+        let limits = Arc::new(DeploymentLimits::for_leg(spec.clone(), true));
         assert!(
-            free.admit(2_000).is_none(),
+            limits.admit_with_reason(2_000, true).is_err(),
             "an oversized request is refused on an empty free window"
         );
-        assert!(free.admit(600).is_some());
-        assert!(free.admit(600).is_none(), "600 + 600 exceeds the window");
-        assert!(free.admit(400).is_some());
-        let billed = Arc::new(DeploymentLimits::for_leg(spec, false));
+        // The permit is kept: dropping it returns the charge.
+        let first = limits
+            .admit_with_reason(600, true)
+            .expect("600 fits the empty window");
         assert!(
-            billed.admit(2_000).is_some(),
-            "a billed leg's token window is still soft when idle"
+            limits.admit_with_reason(600, true).is_err(),
+            "600 + 600 exceeds the window"
+        );
+        assert!(limits.admit_with_reason(400, true).is_ok());
+        drop(first);
+        let idle = Arc::new(DeploymentLimits::for_leg(spec.clone(), true));
+        assert!(
+            idle.admit_with_reason(2_000, false).is_ok(),
+            "a billed binding reads the same window as soft when idle"
         );
     }
 }

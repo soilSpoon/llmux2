@@ -168,6 +168,10 @@ struct Binding {
     /// Account-safety trips when the credential is an owned subscription.
     trip: Option<Arc<trip::AccountTrip>>,
     stats: Option<Arc<AttemptStats>>,
+    /// A free leg's fixed token windows are ceilings; a billed leg's are
+    /// soft. The windows themselves are shared across a route, so this is
+    /// read per binding at admission.
+    free: bool,
 }
 
 impl Binding {
@@ -176,7 +180,7 @@ impl Binding {
     /// three have to be carried into every wait, or the retry hint silently
     /// loses one of them.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
-        let ready = self.limits.available_at(now, tokens);
+        let ready = self.limits.available_at(now, tokens, self.free);
         let ready = self
             .observed
             .spent_until(now)
@@ -191,7 +195,7 @@ impl Binding {
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
         let admit = || {
             self.observed
-                .admit(|| self.limits.admit_with_reason(tokens))
+                .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
         match &self.credit {
             Some(credit) => credit.admit(admit),
@@ -707,11 +711,6 @@ impl Executor {
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
-        // Billing is part of the key: a free leg's fixed token windows are
-        // ceilings and a billed leg's are soft (`Window::for_leg`), so two
-        // bindings on one route with different billing keep their own
-        // limits. Sharing would let the first binding in the config decide
-        // the other's admission.
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
@@ -719,7 +718,6 @@ impl Executor {
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
-                && other.billing == dep.billing
         };
         if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
             return limits.clone();
@@ -730,17 +728,15 @@ impl Executor {
         // Route-local quota budgets the route, not each binding variant:
         // siblings differing only in `shared_quota` draw on one local window
         // set — separate windows would double the route's allowance. Billing
-        // is part of the key, though: a free leg's fixed token windows are
-        // ceilings and a billed leg's are soft, so the first binding must
-        // not decide the other's admission. The family windows below stay
-        // per-binding by contrast.
+        // is no part of the key either: the windows are shared, and the
+        // free-leg ceiling is read per binding (`Binding::free`). The family
+        // windows below stay per-binding by contrast.
         let same_local_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
-                && other.billing == dep.billing
         };
         let local = match local_windows
             .iter()
@@ -749,8 +745,8 @@ impl Executor {
             Some((_, windows)) => windows.clone(),
             None => {
                 // A free leg's fixed token windows are ceilings; see
-                // `Window::for_leg`.
-                let windows = Window::for_leg(dep.quota.clone(), dep.billing == Billing::Free);
+                // `Window::for_leg` and `Binding::free`.
+                let windows = Window::for_leg(dep.quota.clone(), true);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -1059,6 +1055,7 @@ impl Executor {
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
+                    free: dep.billing == Billing::Free,
                 })
             })
             .collect::<Result<Box<[_]>, _>>()?;
