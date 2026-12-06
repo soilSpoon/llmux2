@@ -5286,6 +5286,8 @@ billing = "free"
     /// prepaid-balance leg from an unlimited benefit.
     #[test]
     fn a_priced_leg_marked_free_carries_the_balance_marker() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
         let config = r#"
 [server]
 listen = "127.0.0.1:8080"

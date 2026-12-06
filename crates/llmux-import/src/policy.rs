@@ -97,6 +97,11 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
                     None => {}
                 }
             }
+            // No verdict for this key and model: the documented "Not
+            // available" list decides, and only a probe's 200 overrides it.
+            if crate::google_tier::documented_unavailable(model) {
+                return true;
+            }
             !FREE_PROVIDERS.contains(&id.as_str())
                 && !evidence_free(
                     policy,
@@ -804,10 +809,38 @@ mod tests {
         assert!(!billed(&key("google-1"), "gemma-4-31b-it", &policy));
         // A key with no verdict keeps the evidence rule it had.
         assert!(!billed(&key("google-2"), "gemma-4-26b-a4b-it", &policy));
-        // A stale state is not applied.
+        // The documented "Not available" models are never free on a key
+        // with no verdict for them, whatever the evidence row says.
+        for model in [
+            "gemini-3.1-pro-preview",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+        ] {
+            assert!(billed(&key("google-2"), model, &policy), "{model}");
+        }
+        // A probe's 200 on such a model still wins over the document.
+        policy
+            .google_tier
+            .as_mut()
+            .unwrap()
+            .free
+            .insert("google-2".to_string(), vec!["gemini-4-argon".to_string()]);
+        assert!(!billed(&key("google-2"), "gemini-4-argon", &policy));
+        // A stale state is not applied: a not-free verdict outside the
+        // documented list lapses and the evidence row rules again.
+        policy
+            .google_tier
+            .as_mut()
+            .unwrap()
+            .not_free
+            .insert("google-1".to_string(), vec!["gemma-4-31b-it".to_string()]);
+        assert!(billed(&key("google-1"), "gemma-4-31b-it", &policy));
         policy.google_tier.as_mut().unwrap().judged_at =
             SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        assert!(!billed(&key("google-1"), "gemini-3.1-pro-preview", &policy));
+        assert!(!billed(&key("google-1"), "gemma-4-31b-it", &policy));
+        // The documented seed needs no fresh state.
+        assert!(billed(&key("google-1"), "gemini-4-neon", &policy));
     }
 
     #[test]

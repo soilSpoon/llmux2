@@ -25,6 +25,26 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 /// about once a day, so a row nobody refreshed is a row nobody re-probed.
 pub const MAX_AGE: Duration = Duration::from_secs(36 * 3600);
 
+/// Models the public Free Tier table marks "Not available" (ai.google.dev,
+/// `/gemini-api/docs/pricing`, read 2026-12-04). A Google key on the free
+/// tier cannot call them, whatever any model list says, so they seed the
+/// verdict as not free on every key. A probe's own 200 still wins: the
+/// seed is the starting value, the probe is the evidence.
+pub const DOCUMENTED_UNAVAILABLE: &[&str] = &[
+    "gemini-3.1-pro-preview",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+];
+
+/// Whether `model` is in the documented "Not available" list. Suffixes a
+/// request adds (`-fast`, `-no-think`) do not take a model off it.
+pub fn documented_unavailable(model: &str) -> bool {
+    DOCUMENTED_UNAVAILABLE
+        .iter()
+        .any(|listed| model == *listed || model.starts_with(&format!("{listed}-")))
+}
+
 /// What one minimal probe of a key on a model says about the free tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoogleTier {
@@ -153,6 +173,17 @@ mod tests {
 
     /// The measured 429 of 2026-12-05, five keys, `gemini-3.1-pro-preview`.
     const MEASURED_429: &str = r#"{"error":{"code":429,"message":"Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 0, model: gemini-3.1-pro-preview. Please try again later.","status":"RESOURCE_EXHAUSTED"}}"#;
+
+    #[test]
+    fn the_documented_unavailable_models_seed_as_not_free() {
+        for model in DOCUMENTED_UNAVAILABLE {
+            assert!(documented_unavailable(model), "{model}");
+            assert!(documented_unavailable(&format!("{model}-fast")));
+        }
+        assert!(!documented_unavailable("gemini-4-hydrogen"));
+        assert!(!documented_unavailable("gemini-3.8-flash"));
+        assert!(!documented_unavailable("gemma-4-26b-a4b-it"));
+    }
 
     #[test]
     fn a_200_is_free_and_the_measured_429_is_not() {
