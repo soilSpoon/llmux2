@@ -331,9 +331,6 @@ fn scan_free_candidates(
     {
         // Only the scanned provider's legs: the scan says nothing about
         // any other provider, so their rows stay as they are.
-        let provider = provider.to_str().ok_or_else(|| {
-            "--scan-free provider must be UTF-8".to_string()
-        })?;
         let configured = configured_legs(config_path, provider)?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
@@ -377,7 +374,7 @@ fn configured_legs(
     Ok(config
         .deployments
         .iter()
-        .filter(|dep| &*dep.provider == provider)
+        .filter(|dep| &*dep.provider.0 == provider)
         .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
             id: dep.id.to_string(),
             upstream_model: dep.upstream_model.to_string(),
