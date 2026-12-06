@@ -1362,9 +1362,12 @@ fn classify_error_details(
         403 if matches!(envelope_code, Some(410_004 | 410_005)) => {
             UpstreamError::Auth { refreshable: false }
         }
+        // The markup is transient upstream noise and is not handed to the
+        // account-trip scan: its "rule violation" and "terms" words are not
+        // the provider speaking about this account.
         403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
             status,
-            body: body.clone(),
+            body: Bytes::new(),
         },
         403 => UpstreamError::Auth { refreshable: false },
         408 => UpstreamError::Timeout,
