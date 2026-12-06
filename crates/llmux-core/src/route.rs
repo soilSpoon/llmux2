@@ -301,7 +301,6 @@ impl Executor {
                         if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                             (
                                 draining,
-                                !dep.billing.eligible(true, false),
                                 !exact.contains(&idx),
                                 !dep.billing.eligible(true, false),
                                 spends,
@@ -323,7 +322,6 @@ impl Executor {
                             billed,
                             false,
                             billed,
-                            spends,
                             effective_priority(dep, now),
                         )
                     }
