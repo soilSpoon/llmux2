@@ -585,15 +585,40 @@ fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
 }
 
 #[test]
+fn handoff_probe_rejects_workers_model_refusal() {
+    let reply = r#"{"choices":[{"message":{"content":null,"refusal":"request refused"},"finish_reason":"stop"}],"usage":{"output_tokens":1}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_rejects_workers_failed_finish_reason() {
+    let reply = r#"{"choices":[{"message":{"content":null},"finish_reason":"failed"}],"usage":{"output_tokens":1}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
 fn handoff_probe_logs_refusal_metadata_without_reply_text_or_credentials() {
-    let reply = r#"{"choices":[{"message":{"content":"  ","reasoning":"private reasoning","reasoning_content":"never-print"},"finish_reason":"content_filter"},{"message":{"content":false},"finish_reason":"synthetic-test-key"}],"usage":{"prompt_tokens":70,"output_tokens":1,"synthetic-test-key":99}}"#;
+    let reply = r#"{"choices":[{"message":{"content":"  ","reasoning":"private reasoning","reasoning_content":"never-print","refusal":"private refusal"},"finish_reason":"content_filter"},{"message":{"content":false},"finish_reason":"synthetic-test-key"}],"usage":{"prompt_tokens":70,"output_tokens":1,"synthetic-test-key":99}}"#;
     let log = workers_usage(0, "workers-probe-two-leg", Some(50));
     let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
     assert!(!output.status.success());
     assert_eq!(chats, ["workers-probe-one"]);
     assert!(!calls.contains("stop llmux2@a.service"));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for hidden in ["never-print", "private reasoning", "synthetic-test-key"] {
+    for hidden in [
+        "never-print",
+        "private reasoning",
+        "private refusal",
+        "synthetic-test-key",
+    ] {
         assert!(!stderr.contains(hidden), "{stderr}");
     }
     let fields = stderr
@@ -612,8 +637,9 @@ fn handoff_probe_logs_refusal_metadata_without_reply_text_or_credentials() {
     assert_eq!(fields["choices"][0]["content_length"], 2);
     assert_eq!(
         fields["choices"][0]["message_fields"],
-        serde_json::json!(["content", "reasoning", "reasoning_content"])
+        serde_json::json!(["content", "reasoning", "reasoning_content", "refusal"])
     );
+    assert_eq!(fields["choices"][0]["refusal_length"], 15);
     assert_eq!(fields["choices"][1]["finish_reason"], "other");
     assert_eq!(fields["choices"][1]["content_type"], "boolean");
 }

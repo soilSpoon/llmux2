@@ -533,12 +533,20 @@ fn completion_failure(response: &probe::Response, workers: bool) -> Option<&'sta
     (!completion["choices"].as_array().is_some_and(|choices| {
         choices.iter().any(|choice| {
             let finish_reason = &choice["finish_reason"];
-            if workers && matches!(finish_reason.as_str(), Some("content_filter" | "error")) {
-                return false;
-            }
             let Some(message) = choice["message"].as_object() else {
                 return false;
             };
+            if workers
+                && (matches!(
+                    finish_reason.as_str(),
+                    Some("content_filter" | "error" | "failed")
+                ) || message
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|refusal| !refusal.is_empty()))
+            {
+                return false;
+            }
             let accepts_blank =
                 workers_generated_output && (finish_reason.is_null() || finish_reason.is_string());
             match message.get("content") {
@@ -593,6 +601,7 @@ fn refusal_metadata(response: &probe::Response) -> Value {
                     "eos",
                     "content_filter",
                     "error",
+                    "failed",
                     "tool_calls",
                     "function_call",
                 ]
@@ -603,7 +612,7 @@ fn refusal_metadata(response: &probe::Response) -> Value {
             };
             let message = &choice["message"];
             let content = message.get("content");
-            let present = ["content", "reasoning", "reasoning_content"]
+            let present = ["content", "reasoning", "reasoning_content", "refusal"]
                 .into_iter()
                 .filter(|field| message.get(*field).is_some())
                 .collect::<Vec<_>>();
@@ -612,6 +621,7 @@ fn refusal_metadata(response: &probe::Response) -> Value {
                 "message_type": json_type(choice.get("message")),
                 "content_type": json_type(content),
                 "content_length": content.and_then(Value::as_str).map(str::len),
+                "refusal_length": message.get("refusal").and_then(Value::as_str).map(str::len),
                 "message_fields": present,
             })
         })

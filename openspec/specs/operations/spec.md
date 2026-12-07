@@ -53,8 +53,9 @@ free-only, Workers AI, or upstream checks. The tool SHALL log each attempted mod
 its possible free upstream hosts and outcome, without credentials or
 response bodies. A refused chat reply SHALL also log the HTTP status,
 recognized usage keys and counts, a safe finish-reason label, and content
-type, byte length, and content/reasoning field presence for up to three
-choices, without logging arbitrary keys or text. An unsuccessful attempt
+type, byte length, and content, reasoning and refusal field presence for up
+to three choices, including refusal byte length when available, without
+logging arbitrary keys or text. An unsuccessful attempt
 SHALL advance to the next selected model unless the candidate indicates it
 is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
@@ -70,8 +71,9 @@ window. This probe MAY also pass on HTTP 200 with no chat error and a
 choice with a message whose content is absent, null, empty, or
 whitespace-only, provided `usage.completion_tokens` or
 `usage.output_tokens` reports at least one token and the finish reason is
-absent, null, or a string other than `content_filter` or `error`. A Workers
-choice with either of those explicit failure reasons SHALL NOT pass.
+absent, null, or a string other than `content_filter`, `error`, or `failed`.
+A Workers choice with any of those explicit failure reasons or a nonempty
+message refusal SHALL NOT pass.
 It SHALL sum today's reported input usage from the configured
 request logs across outgoing and candidate sibling routes, including removed
 routes, and skip the Workers AI attempt if that estimate leaves less than 10%
