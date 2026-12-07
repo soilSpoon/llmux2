@@ -458,7 +458,6 @@ mod leg_state_poll {
         tokio::spawn(async move {
             let Some(app) = state.upgrade() else { return };
             let wake = Arc::clone(&app.leg_state_wake);
-            let config_path = app.config_path.clone();
             drop(app);
             loop {
                 let Some(app) = state.upgrade() else { return };
