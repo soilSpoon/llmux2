@@ -462,15 +462,7 @@ mod leg_state_poll {
             drop(app);
             loop {
                 let Some(app) = state.upgrade() else { return };
-                let active = app.active.load();
-                let period = active.config.server.leg_state_poll_interval;
-                // The file is read with the period on every pass: a reload
-                // can repoint `server.leg_state_path`, and the poll follows
-                // it without a restart. The binary always records its config
-                // path; an embedded use has no path and reads the configured
-                // file, as startup does.
-                let path = super::leg_state_path(&active.config, config_path.as_deref());
-                drop(active);
+                let period = app.active.load().config.server.leg_state_poll_interval;
                 drop(app);
                 match period {
                     Some(period) => {
@@ -481,11 +473,22 @@ mod leg_state_poll {
                     }
                     None => wake.notified().await,
                 }
-                // The executor is taken after the wait, at poll time: a
-                // reload during the wait replaced it, and a poll of the
-                // generation before the wait changes no routing.
-                let executor = match state.upgrade() {
-                    Some(app) => Arc::clone(&app.active.load().executor),
+                // The executor and the file are taken together after the
+                // wait, at poll time, from the one active generation: a
+                // reload during the wait replaced the executor and may have
+                // repointed `server.leg_state_path`, and a poll of the
+                // generation before the wait changes no routing. Taking the
+                // path from the config the executor came from keeps a poll
+                // from applying an old file to new routes. The binary always
+                // records its config path; an embedded use has no path and
+                // reads the configured file, as startup does.
+                let (executor, path) = match state.upgrade() {
+                    Some(app) => {
+                        let active = app.active.load();
+                        let path =
+                            super::leg_state_path(&active.config, app.config_path.as_deref());
+                        (Arc::clone(&active.executor), path)
+                    }
                     None => return,
                 };
                 match poll(&executor, &path) {

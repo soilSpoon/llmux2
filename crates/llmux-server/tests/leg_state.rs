@@ -205,6 +205,55 @@ async fn one_reload_that_enables_polling_wakes_the_leg_state_poll() {
     assert_eq!(seen, "from-b", "the reload did not wake the leg state poll");
 }
 
+/// With polling off, the poll is woken only by a reload. A reload that
+/// moves `server.leg_state_path` must move that poll's read too: the
+/// woken poll takes the path from the config it takes the executor from,
+/// so a park left in the file named before the reload applies to nothing.
+/// With a one-second period the next pass re-reads the path and hides this;
+/// here nothing but the woken pass reads the file.
+#[tokio::test]
+async fn a_woken_poll_reads_the_path_of_the_reload_that_woke_it() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let startup_path = dir.path().join("startup-leg-state.toml");
+    let moved_path = dir.path().join("moved-leg-state.toml");
+    let text =
+        config(&a.url(), &b.url(), &startup_path).replace("leg_state_poll_interval_secs = 1\n", "");
+    std::fs::write(&path, text).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // The old file parks leg-a; the config then names a new, empty file.
+    // The reload reads the new file, so leg-a still serves.
+    std::fs::write(&startup_path, parked("leg-a")).unwrap();
+    std::fs::write(&moved_path, "").unwrap();
+    std::fs::write(
+        &path,
+        config(&a.url(), &b.url(), &moved_path).replace("leg_state_poll_interval_secs = 1\n", ""),
+    )
+    .unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // The reload woke the poll. Give it time to run, then ask: the park in
+    // the old file must not have reached the routes.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        chat(&client, &gateway).await,
+        "from-a",
+        "the poll woken by the reload read the file named before it"
+    );
+}
+
 #[tokio::test]
 async fn park_and_recover_in_the_leg_state_file_apply_on_reload() {
     env();
