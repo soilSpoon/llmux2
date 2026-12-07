@@ -1195,8 +1195,25 @@ impl ScanPlan {
         key: Option<&str>,
         known: &[String],
     ) -> Result<Vec<ScanRow>, String> {
+        self.run_reported(client, key, known)
+            .await
+            .map(|(rows, _)| rows)
+    }
+
+    /// `run`, and also the note of a catalog the scan could not read. Such
+    /// a note means the rows are empty because nothing could be read, not
+    /// because the provider lists nothing: the caller that writes a state
+    /// file from the rows must treat it as a failure.
+    pub async fn run_reported(
+        &self,
+        client: &HttpClient,
+        key: Option<&str>,
+        known: &[String],
+    ) -> Result<(Vec<ScanRow>, Option<String>), String> {
         match self {
-            Self::Experlabs { page, base } => scan_experlabs(client, page, base, key, known).await,
+            Self::Experlabs { page, base } => scan_experlabs(client, page, base, key, known)
+                .await
+                .map(|rows| (rows, None)),
             Self::Catalog {
                 provider,
                 adapter,
@@ -1225,9 +1242,10 @@ impl ScanPlan {
 /// Read one provider's model catalog with its real key and decide each row
 /// from the provider's own free signal. A public endpoint is read without
 /// the key; a key-only endpoint refuses to run keyless rather than sending
-/// an anonymous request that would 401. A response of an unknown shape
-/// is an error whose message names the host and the top-level keys, never
-/// the key or the body: it is a failed read, not an empty catalog.
+/// an anonymous request that would 401. A response of an unknown shape is
+/// no rows and the note of it, in that order: a failed read is told apart
+/// from a catalog that lists nothing. The note names the host and the
+/// top-level keys, never the key or the body.
 pub async fn scan_catalog(
     client: &HttpClient,
     provider: &'static str,
@@ -1238,7 +1256,7 @@ pub async fn scan_catalog(
     // `Some(answers)` when the operator gave a leg state file (possibly
     // holding no balance park); `None` when no file was given.
     balance_402: Option<&[Balance402Answer]>,
-) -> Result<Vec<ScanRow>, String> {
+) -> Result<(Vec<ScanRow>, Option<String>), String> {
     if key.is_none() && !adapter.public {
         return Err(format!(
             "--scan-free {provider} needs --scan-key-file: its catalog is not public"
@@ -1283,11 +1301,10 @@ pub async fn scan_catalog(
         )
     })?;
     if !is_catalog_shape(&body) {
-        // Nothing recognisable. This is a failed read, not an empty
-        // catalog: said as an error, so no caller mistakes it for evidence
-        // that the provider lists nothing. The note names the provider,
-        // the host and the top-level keys, never the key or the body.
-        return Err(unknown_shape_note(provider, url, &body));
+        // Nothing recognisable: a failed read, not an empty catalog. The
+        // note is returned with no rows so that no caller mistakes it for
+        // evidence that the provider lists nothing.
+        return Ok((Vec::new(), Some(unknown_shape_note(provider, url, &body))));
     }
     let rows = with_adoption_state(classify_catalog(&body, adapter), known);
     // The rows the 402 answers demote, by id: the balance marker and the
@@ -1298,43 +1315,46 @@ pub async fn scan_catalog(
         // No leg state file: the free verdicts carry no balance evidence.
         None => (rows, Vec::new()),
     };
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let balance_spent = demoted.iter().any(|id| id == &row.id);
-            let mut evidence = format!("{provider} catalog {:?} {}", adapter.kind, row.evidence());
-            if let Some(until) = row.free_until {
-                evidence.push_str(&format!(
-                    " free_until={} ({})",
-                    crate::verify_free::rfc3339(until),
-                    row.free_until_source.unwrap_or("?")
-                ));
-            }
-            // A free row with no balance evidence for its id says so, whether
-            // the operator gave no leg state file or one without a
-            // `balance_402` park for that id.
-            if balance_spent {
-                evidence.push_str(" leg state: parked balance_402");
-            } else if row.verdict == CatalogVerdict::Free {
-                evidence.push_str(" no-402-evidence");
-            }
-            ScanRow {
-                listed: known.iter().any(|k| k == &row.id),
-                id: row.id,
-                park_reason: balance_spent.then_some(ParkReason::Balance402),
-                free_until: row.free_until,
-                free_until_source: row.free_until_source,
-                evidence,
-                verdict: Some(match row.verdict {
-                    CatalogVerdict::Free => ProbeVerdict::Free,
-                    CatalogVerdict::Billed => ProbeVerdict::Billed,
-                    CatalogVerdict::Unknown => {
-                        ProbeVerdict::Unknown("no free signal in catalog".to_string())
-                    }
-                }),
-            }
-        })
-        .collect())
+    Ok((
+        rows.into_iter()
+            .map(|row| {
+                let balance_spent = demoted.iter().any(|id| id == &row.id);
+                let mut evidence =
+                    format!("{provider} catalog {:?} {}", adapter.kind, row.evidence());
+                if let Some(until) = row.free_until {
+                    evidence.push_str(&format!(
+                        " free_until={} ({})",
+                        crate::verify_free::rfc3339(until),
+                        row.free_until_source.unwrap_or("?")
+                    ));
+                }
+                // A free row with no balance evidence for its id says so, whether
+                // the operator gave no leg state file or one without a
+                // `balance_402` park for that id.
+                if balance_spent {
+                    evidence.push_str(" leg state: parked balance_402");
+                } else if row.verdict == CatalogVerdict::Free {
+                    evidence.push_str(" no-402-evidence");
+                }
+                ScanRow {
+                    listed: known.iter().any(|k| k == &row.id),
+                    id: row.id,
+                    park_reason: balance_spent.then_some(ParkReason::Balance402),
+                    free_until: row.free_until,
+                    free_until_source: row.free_until_source,
+                    evidence,
+                    verdict: Some(match row.verdict {
+                        CatalogVerdict::Free => ProbeVerdict::Free,
+                        CatalogVerdict::Billed => ProbeVerdict::Billed,
+                        CatalogVerdict::Unknown => {
+                            ProbeVerdict::Unknown("no free signal in catalog".to_string())
+                        }
+                    }),
+                }
+            })
+            .collect(),
+        None,
+    ))
 }
 
 /// Scan one provider for free-model candidates and verify each against

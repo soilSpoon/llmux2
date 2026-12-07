@@ -285,18 +285,20 @@ fn scan_free_candidates(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    // A catalog the scan could not read is a failed read, not evidence
-    // that the provider lists nothing. A run that only lists candidates
-    // says so and ends; a run that would write the leg state file fails
-    // instead of parking every leg of the provider as gone.
-    let rows = match runtime.block_on(scan.run(&client, key.as_deref(), &known)) {
-        Ok(rows) => rows,
-        Err(note) if leg_state_file.is_some() => return Err(note),
-        Err(note) => {
-            eprintln!("llmux-import: {note}");
-            return Ok(());
+    // A catalog the scan could not read comes back as no rows and a note
+    // of it. That is a failed read, not evidence that the provider lists
+    // nothing: a run that only lists candidates says so and ends, and a
+    // run that would write the leg state file fails instead of parking
+    // every leg of the provider as gone.
+    let (rows, unreadable) =
+        runtime.block_on(scan.run_reported(&client, key.as_deref(), &known))?;
+    if let Some(note) = unreadable {
+        if leg_state_file.is_some() {
+            return Err(note);
         }
-    };
+        eprintln!("llmux-import: {note}");
+        return Ok(());
+    }
     // A park row keyed by a deployment id changes no verdict; say so, once
     // per row, so the operator can map it to the model id.
     if let Some(file) = &leg_state {
