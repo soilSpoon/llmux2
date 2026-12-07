@@ -3000,7 +3000,6 @@ billing = "billed"
             ("NVIDIA_API_KEY", "example-nvidia-key"),
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
-            ("OPENROUTER_API_KEY", "example-openrouter-key"),
             ("MORPH_API_KEY", "example-morph-key"),
         ] {
             std::env::set_var(name, value);
@@ -3008,6 +3007,13 @@ billing = "billed"
         let example = include_str!("../../../examples/llmux.free-providers.example.toml");
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
+            "the shipped free-provider example must not route through OpenRouter"
+        );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let expected = [
             "explabs-gpt-6-luna",
@@ -3037,21 +3043,9 @@ billing = "billed"
             "nvidia-nemotron-3-nano-omni",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
-            "freemodel-grok-4.6",
-            "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
             "freemodel-deepseek-v4.1-flash-1017",
-            "openrouter-ernie-5.5-flash-preview",
-            "openrouter-lfm-3-1.7b",
-            "openrouter-flint-v1.0",
-            "openrouter-nemotron-3.5-super-vl",
-            "openrouter-nemotron-3.5-lightning",
-            "openrouter-nemotron-3-ultra",
-            "openrouter-nemotron-3-nano-omni",
-            "openrouter-gemma-4-26b-a4b-it",
-            "openrouter-gemma-4-31b-it",
-            "openrouter-free-router",
             "morph-kimik31",
             "morph-dsv41flash",
             "morph-dsv41flash-1017",
@@ -3122,8 +3116,6 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
         for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
             assert!(
                 parsed.model_names.contains_key(name),

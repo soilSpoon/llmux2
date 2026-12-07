@@ -310,11 +310,6 @@ impl Connection {
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("openai", KIND_OPENAI, "https://api.openai.com/v1"),
     ("anthropic", KIND_ANTHROPIC, "https://api.anthropic.com/v1"),
-    (
-        "openrouter",
-        KIND_OPENAI_COMPAT,
-        "https://openrouter.ai/api/v1",
-    ),
     ("groq", KIND_OPENAI_COMPAT, "https://api.groq.com/openai/v1"),
     ("deepseek", KIND_OPENAI_COMPAT, "https://api.deepseek.com"),
     ("mistral", KIND_OPENAI_COMPAT, "https://api.mistral.ai/v1"),
@@ -1602,6 +1597,9 @@ pub fn import_with_options(
     };
     let fallback = options.omniroute_fallback;
     if let Some(options) = &fallback {
+        if upstream::openrouter_url(options.base_url) {
+            return Err("--omniroute-fallback cannot target OpenRouter".into());
+        }
         if !["env:", "file:"].iter().any(|prefix| {
             options
                 .key
@@ -1702,6 +1700,15 @@ pub fn import_with_options(
             )
         })
         .transpose()?;
+    if overlay.as_ref().is_some_and(|overlay| {
+        array(overlay, "models").iter().any(|model| {
+            array(model, "deployments")
+                .iter()
+                .any(|dep| upstream::openrouter_url(string(dep, "base_url")))
+        })
+    }) {
+        return Err("site overlay cannot target OpenRouter".into());
+    }
     let trusted = options
         .trusted_config
         .map(|path| regen_guard::load(path, &dir, &mut warnings))
@@ -1721,17 +1728,16 @@ pub fn import_with_options(
             .and_then(|listen| listen.parse::<std::net::SocketAddr>().ok())
             .map_or(8080, |addr| addr.port()),
     };
+    let nodes = array(&root, "providerNodes");
     for (index, c) in array(&root, "providerConnections").iter().enumerate() {
         let label = format!("connection {index} ({})", string(c, "id"));
-        let identity = connection::identity(c, array(&root, "providerNodes"));
+        let identity = connection::identity(c, nodes);
         if let Some(reason) = devin::excluded(identity) {
             warnings.push(format!("{label}: skipped {reason}"));
             continue;
         }
-        if policy.openrouter_replacements && identity == "openrouter" {
-            warnings.push(format!(
-                "{label}: skipped OpenRouter; only verified connected replacements enabled"
-            ));
+        if upstream::openrouter_connection(c, nodes) {
+            warnings.push(format!("{label}: skipped OpenRouter"));
             continue;
         }
         let auth = match connection::select_auth(
@@ -2038,14 +2044,12 @@ pub fn import_with_options(
     let fallback_exclusions = fallback
         .map(|_| {
             let mut excluded = fallback::exclusions(&root, &combos, &combo_ids, "codex")?;
-            if policy.openrouter_replacements {
-                excluded.extend(fallback::exclusions(
-                    &root,
-                    &combos,
-                    &combo_ids,
-                    "openrouter",
-                )?);
-            }
+            excluded.extend(fallback::exclusions(
+                &root,
+                &combos,
+                &combo_ids,
+                "openrouter",
+            )?);
             Ok::<_, String>(excluded)
         })
         .transpose()?;
@@ -2064,7 +2068,6 @@ pub fn import_with_options(
             }
         }
     }
-    let nodes = array(&root, "providerNodes");
     let mut context = context::Overrides::load(&root, &mut warnings);
     let mut direct = direct::collect(&combos, nodes, &connections);
     replacements::seed_antigravity(&mut direct, &connections);
