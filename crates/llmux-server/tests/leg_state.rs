@@ -188,14 +188,7 @@ async fn one_reload_that_enables_polling_wakes_the_leg_state_poll() {
     assert_eq!(chat(&client, &gateway).await, "from-a");
 
     // Polling off at start; one reload turns it on (one second).
-    std::fs::write(
-        &path,
-        config(&a.url(), &b.url(), &state_path).replace(
-            "leg_state_poll_interval_secs = 1",
-            "leg_state_poll_interval_secs = 1",
-        ),
-    )
-    .unwrap();
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
