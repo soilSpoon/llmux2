@@ -314,6 +314,34 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "opencode-subq-savant-1.4-free"
+capabilities = { stream = true, max_context = 4194304 }
+
+[[models.deployments]]
+id = "opencode-subq-savant-1.4-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "subq-savant-1.4-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-tinsel-alpha-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-tinsel-alpha-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "tinsel-alpha-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "nvidia-kimi-k3.1-pro"
 capabilities = { stream = true, max_context = 1048576 }
 
@@ -502,34 +530,6 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "freemodel-grok-4.6"
-capabilities = { stream = true, max_context = 500000 }
-
-[[models.deployments]]
-id = "freemodel-grok-4.6"
-credential = "freemodel-key"
-base_url = "https://freemodel.in/v1"
-upstream_model = "grok-4.6"
-billing = "free"
-shared_quota = "freemodel-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "freemodel-grok-4.7"
-capabilities = { stream = true }
-
-[[models.deployments]]
-id = "freemodel-grok-4.7"
-credential = "freemodel-key"
-base_url = "https://freemodel.in/v1"
-upstream_model = "grok-4.7"
-billing = "free"
-shared_quota = "freemodel-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
 name = "freemodel-claude-haiku-5.5"
 capabilities = { stream = true, max_context = 1000000 }
 
@@ -600,14 +600,42 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "openrouter-flint-v1.0"
+name = "openrouter-flint-latest"
 capabilities = { stream = true, max_context = 262144 }
 
 [[models.deployments]]
-id = "openrouter-flint-v1.0"
+id = "openrouter-flint-latest"
 credential = "openrouter-key"
 base_url = "https://openrouter.ai/api/v1"
-upstream_model = "recursive/flint-v1.0:free"
+upstream_model = "~recursive/flint-latest:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-flint-v1.1"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "openrouter-flint-v1.1"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "recursive/flint-v1.1:free"
+billing = "free"
+shared_quota = "openrouter-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "openrouter-particle-1"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "openrouter-particle-1"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "particle-ai/particle-1:free"
 billing = "free"
 shared_quota = "openrouter-free"
 priority = 0
