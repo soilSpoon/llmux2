@@ -46,6 +46,49 @@ fn run(root: &Value, args: &[&str]) -> (tempfile::TempDir, std::process::Output)
 }
 
 #[test]
+fn openrouter_routes_are_excluded_from_fallback_without_replacements() {
+    let mut root = fixture();
+    root["providerNodes"] = json!([{"id":"relay","prefix":"proxy","type":"openai-compatible","baseUrl":"https://openrouter.ai/api/v1"}]);
+    root["combos"].as_array_mut().unwrap().push(json!({
+        "name":"with-router","models":["openrouter/vendor/model","proxy/vendor/model","openai/first"]
+    }));
+    root["modelAliases"]["router-alias"] = json!("with-router");
+    let (dir, result) = run(
+        &root,
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = fs::read_to_string(dir.path().join("out.toml")).unwrap();
+    let config: toml::Value = toml::from_str(&output).unwrap();
+    let models = config["models"].as_array().unwrap();
+    let catch_all = models
+        .iter()
+        .find(|m| m["name"].as_str() == Some("*"))
+        .unwrap();
+    let excludes = catch_all["exclude"].as_array().unwrap();
+    for name in ["openrouter/*", "proxy/*", "with-router", "router-alias"] {
+        assert!(
+            excludes.iter().any(|value| value.as_str() == Some(name)),
+            "missing fallback exclusion {name}"
+        );
+    }
+    let mixed = models
+        .iter()
+        .find(|m| m["name"].as_str() == Some("with-router"))
+        .unwrap();
+    assert_eq!(mixed["deployments"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn fallback_is_last_and_codex_routes_are_excluded() {
     let (dir, result) = run(
         &fixture(),
@@ -130,6 +173,7 @@ fn fallback_is_last_and_codex_routes_are_excluded() {
             "mapped-owner",
             "moonshotai/kimi-k2.6",
             "nested-owner",
+            "openrouter/*",
             "owner",
             "owner-alias",
             "private-*"
@@ -352,6 +396,12 @@ fn validates_fallback_flags_without_exposing_key_values() {
         ],
         vec![
             "--omniroute-fallback",
+            "https://openrouter.ai/api/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+        vec![
+            "--omniroute-fallback",
             "https://example.com/v1",
             "--omniroute-key",
             "env:",
@@ -423,6 +473,7 @@ fn fallback_only_import_preserves_env_reference() {
             toml::Value::String("gpt-5.6-luna".into()),
             toml::Value::String("kimi-k2.6".into()),
             toml::Value::String("moonshotai/kimi-k2.6".into()),
+            toml::Value::String("openrouter/*".into()),
         ]
     );
 }

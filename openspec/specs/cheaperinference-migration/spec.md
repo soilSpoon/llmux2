@@ -762,12 +762,24 @@ replacement introduces no new fallback bypass.
 
 ### Requirement: Reviewed official OpenRouter replacements
 
+The importer SHALL skip OpenRouter connections, including compatible nodes or
+endpoint overrides targeting `openrouter.ai`, before writing deployments or
+their credentials. It SHALL retain eligible non-OpenRouter legs in mixed combos,
+and SHALL NOT restore OpenRouter deployments from a trusted config or accept
+them in an overlay or as an OmniRoute fallback URL.
+
 With `--openrouter-replacements`, the importer SHALL route only reviewed
 OpenRouter model IDs through eligible connected official endpoints or
 opted-in Workers AI, using exact source-linked upstream IDs. It SHALL NOT
 retain original OpenRouter or unverified mirror fallback legs on those names.
 Unknown, unverified, and new-paid-key replacements SHALL be omitted with
-warnings. Without the flag, existing OpenRouter routing SHALL be preserved.
+warnings. Without the flag, reviewed substitutions are not applied.
+
+#### Scenario: Default import
+
+WHEN an export has builtin or custom OpenRouter connections
+THEN the default import emits no OpenRouter deployments or credentials and
+retains only the eligible non-OpenRouter legs of any mixed combo.
 
 #### Scenario: Replaced combo identity remains usable
 
@@ -795,7 +807,7 @@ THEN it is not rewritten onto an unrelated replacement connection.
 
 #### Scenario: Explicit OmniRoute fallback cannot bypass replacement policy
 
-WHEN `--omniroute-fallback` and `--openrouter-replacements` are both enabled
+WHEN `--omniroute-fallback` is enabled, with or without replacement
 THEN Codex exclusions are computed from the original source combos before
 rewriting, and OpenRouter namespaces, source aliases, mappings, and nested
 routes receive no OmniRoute fallback deployment and are excluded from the
@@ -803,9 +815,9 @@ catch-all, whether their replacement was accepted or rejected.
 
 #### Scenario: Compatibility and rollback
 
-WHEN an operator needs the previous Cloudflare or OpenRouter policy
-THEN removing their opt-in flags restores the previous replacement-only or
-source-routing behavior. Keyed Kilo remains fail-closed without pricing
+WHEN an operator removes the Cloudflare or OpenRouter replacement flag
+THEN the applicable substitutions are disabled, but OpenRouter connections are
+still skipped. Keyed Kilo remains fail-closed without pricing
 metadata; batch replacements are synchronous and preserve neither batch
 scheduling nor batch discounts.
 

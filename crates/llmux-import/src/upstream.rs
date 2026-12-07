@@ -309,6 +309,21 @@ pub(super) fn declares_no_endpoint(connection: &Value, nodes: &[Value]) -> bool 
     declared_endpoint(connection, nodes).is_ok_and(|(_, url)| url.trim_matches('/').is_empty())
 }
 
+pub(super) fn openrouter_url(base_url: &str) -> bool {
+    base_url.parse::<Uri>().is_ok_and(|uri| {
+        uri.host().is_some_and(|host| {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "openrouter.ai" || host.ends_with(".openrouter.ai")
+        })
+    })
+}
+
+pub(super) fn openrouter_connection(connection: &Value, nodes: &[Value]) -> bool {
+    string(connection, "provider") == "openrouter"
+        || crate::connection::identity(connection, nodes) == "openrouter"
+        || declared_endpoint(connection, nodes).is_ok_and(|(_, url)| openrouter_url(&url))
+}
+
 pub(super) fn resolve(
     connection: &Value,
     nodes: &[Value],

@@ -9,13 +9,16 @@ struct SourceRoutes<'a> {
     aliases: BTreeMap<String, String>,
     restricted: &'static str,
     label: &'static str,
+    openrouter_providers: HashSet<&'a str>,
 }
 
 impl SourceRoutes<'_> {
     fn provider(&self, provider: &str) -> bool {
         let nodes = array(self.root, "providerNodes");
         let canonical = upstream::canonical_provider(provider, nodes);
-        canonical.as_str() == self.restricted || nodes.iter().any(|node| {
+        canonical.as_str() == self.restricted
+            || self.openrouter_providers.contains(canonical.as_str())
+            || nodes.iter().any(|node| {
             matches!(&canonical, upstream::ProviderIdentity::Custom(id) if id == string(node, "id"))
                 && string(node, "prefix") == self.restricted
         })
@@ -140,6 +143,22 @@ pub(super) fn exclusions(
         aliases: aliases::alias_map(root, &mut Vec::new()),
         restricted,
         label,
+        openrouter_providers: if restricted == "openrouter" {
+            let nodes = array(root, "providerNodes");
+            nodes
+                .iter()
+                .filter(|node| upstream::openrouter_url(string(node, "baseUrl")))
+                .map(|node| string(node, "id"))
+                .chain(
+                    array(root, "providerConnections")
+                        .iter()
+                        .filter(|connection| upstream::openrouter_connection(connection, nodes))
+                        .map(|connection| string(connection, "provider")),
+                )
+                .collect()
+        } else {
+            HashSet::new()
+        },
     };
     let mut excluded = BTreeSet::from([format!("{restricted}/*")]);
     for (alias, provider) in upstream::PROVIDER_ALIASES {
