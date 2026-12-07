@@ -1432,8 +1432,12 @@ async fn an_error_summary_masks_a_static_authorization_header() {
         "the refusal ends the request: {error:?}"
     );
     // dep0 was built with no credential material: only the static header
-    // carried the key.
-    assert_eq!(adapter.calls.lock().unwrap()[0].1.as_ref(), "anon");
+    // carried the key, and the fake adapter records the header's value as
+    // the real adapters send it.
+    assert_eq!(
+        adapter.calls.lock().unwrap()[0].1.as_ref(),
+        "live-RED-STATIC-KEY-789"
+    );
     // The writer thread drains on drop; the record is on disk after it.
     drop(executor);
     let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
