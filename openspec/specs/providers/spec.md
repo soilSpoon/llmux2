@@ -30,7 +30,8 @@ in-memory rotation that could not be persisted.
 
 WHEN another process holds the shared token lock through the refresh timeout
 THEN the gateway SHALL report a timeout without sending an unlocked grant or
-disabling the credential for later requests.
+disabling the credential for later requests. Time spent waiting for the lock
+SHALL NOT reduce the timeout for the subsequent grant exchange.
 
 ### Requirement: Dahl account-key rotation
 

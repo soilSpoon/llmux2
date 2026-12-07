@@ -87,7 +87,6 @@ struct RefreshState {
 enum RefreshError {
     Rejected,
     Failed,
-    TimedOut,
 }
 
 struct Inner {
@@ -194,9 +193,7 @@ impl Inner {
     }
 
     async fn refresh_shared(&self, state: &mut RefreshState) -> Result<(), AuthError> {
-        let started = Instant::now();
         let timeout = self.config.request_timeout;
-        let remaining = || timeout.saturating_sub(started.elapsed());
         let _file_lock = match self.config.refresh_token_path.clone() {
             Some(path) => tokio::time::timeout(timeout, lock_token_file(path))
                 .await
@@ -204,16 +201,15 @@ impl Inner {
             None => None,
         };
         self.reload_refresh_token(state).await;
-        let mut result = self.refresh_once(state, remaining()).await;
+        let started = Instant::now();
+        let mut result = self.refresh_once(state, timeout).await;
         if matches!(result, Err(RefreshError::Rejected)) && self.reload_refresh_token(state).await {
-            result = self.refresh_once(state, remaining()).await;
-        }
-        result.map_err(|error| match error {
-            RefreshError::TimedOut if self.config.refresh_token_path.is_some() => {
-                AuthError::RefreshTimedOut
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                result = self.refresh_once(state, remaining).await;
             }
-            _ => AuthError::RefreshFailed,
-        })
+        }
+        result.map_err(|_| AuthError::RefreshFailed)
     }
 
     async fn reload_refresh_token(&self, state: &mut RefreshState) -> bool {
@@ -245,13 +241,10 @@ impl Inner {
         state: &mut RefreshState,
         timeout: Duration,
     ) -> Result<(), RefreshError> {
-        if timeout.is_zero() {
-            return Err(RefreshError::TimedOut);
-        }
         let (mut response, started, success) =
             tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
                 .await
-                .map_err(|_| RefreshError::TimedOut)??;
+                .map_err(|_| RefreshError::Failed)??;
         if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
             state.refresh_token = rotated;
             if let Some(path) = self.config.refresh_token_path.clone() {

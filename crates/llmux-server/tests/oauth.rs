@@ -284,6 +284,47 @@ async fn oauth_shared_file_lock_timeout_does_not_disable_credential() {
 }
 
 #[tokio::test]
+async fn oauth_shared_file_lock_wait_leaves_a_full_grant_timeout() {
+    use std::time::Duration;
+
+    let secrets = tempfile::tempdir().unwrap();
+    let refresh = secrets.path().join("refresh");
+    fs::write(&refresh, "refresh-secret").unwrap();
+    let lock = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(secrets.path().join("refresh.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let upstream = TestServer::start(Router::new().route(
+        "/token",
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Json(json!({
+                "access_token": "access", "token_type": "Bearer",
+                "expires_in": 3600, "refresh_token": "rotated"
+            }))
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut cfg = config(&upstream.url());
+    let oauth = cfg.oauth.get_mut("oauth").unwrap();
+    oauth.refresh_token_path = Some(refresh.clone());
+    oauth.request_timeout = Duration::from_secs(1);
+
+    let (result, ()) = tokio::join!(llmux_server::app(cfg), async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(lock);
+    });
+    assert!(
+        result.is_ok(),
+        "grant lost its timeout budget to the lock wait"
+    );
+    assert_eq!(fs::read_to_string(&refresh).unwrap(), "rotated");
+}
+
+#[tokio::test]
 async fn oauth_startup_rejects_failed_or_empty_token_responses_without_leaking_secrets() {
     for (status, body) in [
         (
