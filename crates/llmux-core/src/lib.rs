@@ -2293,18 +2293,23 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
 
 /// A 429 from a leg, before or after its response committed. On an owned
 /// subscription it is an account signal: every leg on the account parks until
-/// the provider's `Retry-After` (capped by `quota_max`) or, without a hint,
-/// the strike backoff, so no sibling model bursts retries at it. Any other leg
+/// the provider's `Retry-After` (capped by `max`) or, without a hint, the
+/// strike backoff, so no sibling model bursts retries at it. Any other leg
 /// cools down alone.
 fn rate_limited(
     billing: Billing,
     limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
     retry_after: Option<Duration>,
-    (default, max, quota_max): (Duration, Duration, Duration),
+    (default, max, _quota_max): (Duration, Duration, Duration),
 ) {
     if billing == Billing::OwnedSubscription {
-        park_credential(limits, peers, retry_after, default, max, quota_max);
+        park_credential(
+            peers,
+            retry_after,
+            |hint| limits.limited_credential(hint, default, max),
+            max,
+        );
     } else {
         limits.limited(retry_after, default, max);
     }
@@ -2360,7 +2365,12 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    let until = park_credential(limits, peers, hint, default, max, quota_max);
+    let until = park_credential(
+        peers,
+        hint,
+        |hint| limits.quota_limited(hint, default, max, quota_max),
+        quota_max,
+    );
     if hint.is_some() {
         // An explicit reset is a known, empty window; an unhinted backoff is
         // only an estimate and records none.
@@ -2368,23 +2378,23 @@ fn cool_credential(
     }
 }
 
-/// Parks `limits` and cools every peer on the same credential; returns when
-/// `limits` reopens.
+/// Cools a limit and every peer on the same credential; returns when the
+/// limit reopens. `cool` is the limit's own cooldown (a quota reset or a
+/// transient 429, each with its own backoff rule); an explicit hint applies
+/// to the peers too, capped by `hint_max`.
 fn park_credential(
-    limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
     hint: Option<Duration>,
-    default: Duration,
-    max: Duration,
-    quota_max: Duration,
+    cool: impl FnOnce(Option<Duration>) -> Instant,
+    hint_max: Duration,
 ) -> Instant {
-    let until = limits.quota_limited(hint, default, max, quota_max);
+    let until = cool(hint);
     for peer in peers {
         match hint {
-            // An explicit reset is authoritative: the peers' cooldowns follow
-            // the same quota cap, not the backoff estimate cap.
+            // An explicit hint (a reset or a retry-after) is the provider's
+            // own statement about the credential, and applies to it whole.
             Some(wait) => {
-                peer.cool_down_credential(wait.min(quota_max));
+                peer.cool_down_credential(wait.min(hint_max));
             }
             None => {
                 peer.cool_down_credential(until.saturating_duration_since(Instant::now()));

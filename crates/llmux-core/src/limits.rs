@@ -417,7 +417,20 @@ impl DeploymentLimits {
     /// Cools down after a 429. Without a provider hint, each consecutive limit doubles the wait;
     /// a limit that lands while the deployment is already cooling does not count as another one.
     pub fn limited(&self, hint: Option<Duration>, default: Duration, max: Duration) -> Instant {
-        self.cool_down_after_limit(hint, default, max, max, false)
+        self.cool_down_after_limit(hint, default, max, max, false, false)
+    }
+
+    /// Cools down after a transient 429 that belongs to the credential, as
+    /// an owned subscription's does: every deployment on the credential
+    /// parks for the same wait. The wait backs off like `limited` does; a
+    /// transient limit is a fault of the route, not the account's state.
+    pub fn limited_credential(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+    ) -> Instant {
+        self.cool_down_after_limit(hint, default, max, max, true, false)
     }
 
     /// Cools down after a credential-quota exhaustion. An explicit reset is
@@ -431,7 +444,7 @@ impl DeploymentLimits {
         max: Duration,
         quota_max: Duration,
     ) -> Instant {
-        self.cool_down_after_limit(hint, default, max, quota_max, true)
+        self.cool_down_after_limit(hint, default, max, quota_max, true, true)
     }
 
     /// Cools down after a quota refusal that belongs only to this deployment.
@@ -444,7 +457,7 @@ impl DeploymentLimits {
         max: Duration,
         quota_max: Duration,
     ) -> Instant {
-        self.cool_down_after_limit(hint, default, max, quota_max, false)
+        self.cool_down_after_limit(hint, default, max, quota_max, false, false)
     }
 
     fn cool_down_after_limit(
@@ -454,6 +467,7 @@ impl DeploymentLimits {
         max: Duration,
         hint_max: Duration,
         credential: bool,
+        quota: bool,
     ) -> Instant {
         let mut strikes = self
             .route
@@ -464,15 +478,17 @@ impl DeploymentLimits {
         // A quota refusal is the account's state, not a transient fault of
         // the route: it parks that account and leaves the route's strike
         // count to the transient faults, so a sibling account on the same
-        // route does not start its own backoff one strike higher.
-        if !credential {
+        // route does not start its own backoff one strike higher. A
+        // credential-scope transient limit (an owned subscription's 429)
+        // is still a transient fault and still counts.
+        if !quota {
             if !self.strikes_fresh(now) {
                 *strikes = 1;
             } else if self.cooldown_until(now).is_none() {
                 *strikes = strikes.saturating_add(1);
             }
         }
-        let strikes = if credential { 1 } else { *strikes };
+        let strikes = if quota { 1 } else { *strikes };
         let wait = match hint {
             Some(reset) => reset.min(hint_max),
             None => default
@@ -480,7 +496,7 @@ impl DeploymentLimits {
                 .min(max),
         };
         let until = self.register_cooldown(now + wait, credential);
-        if !credential {
+        if !quota {
             let reset = self.cooldown_until(now).unwrap_or(now);
             self.route
                 .strike_expires_ns
@@ -1531,6 +1547,13 @@ mod tests {
     /// the provider's reset; it is not a transient fault of the route, so the
     /// sibling account's own first unhinted limit still starts at the base
     /// wait instead of the second strike's doubled one.
+    fn near_dur(actual: Duration, expected: Duration) {
+        assert!(
+            actual.abs_diff(expected) < Duration::from_millis(50),
+            "{actual:?} vs {expected:?}"
+        );
+    }
+
     #[test]
     fn a_quota_refusal_does_not_escalate_a_sibling_account_s_backoff() {
         let route = DeploymentLimits::new(QuotaSpec::default());
@@ -1547,6 +1570,25 @@ mod tests {
             wait.abs_diff(default) < Duration::from_millis(50),
             "the sibling's first unhinted wait is {wait:?}, not {default:?}"
         );
+    }
+
+    /// An owned subscription's unhinted 429 is a credential-scope
+    /// transient limit: it still backs off exponentially like any other
+    /// transient limit. Only a quota refusal, the account's state, leaves
+    /// the route's strikes alone.
+    #[test]
+    fn a_credential_scope_transient_limit_keeps_its_backoff() {
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        let (default, max) = (Duration::from_secs(1), Duration::from_secs(5));
+        let wait = |hint| {
+            let start = Instant::now();
+            limits
+                .limited_credential(hint, default, max)
+                .duration_since(start)
+        };
+        near_dur(wait(None), default);
+        limits.clear_cooldowns();
+        near_dur(wait(None), 2 * default);
     }
 
     #[test]
