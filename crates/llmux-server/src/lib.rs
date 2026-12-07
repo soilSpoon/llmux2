@@ -79,9 +79,6 @@ struct Active {
 
 struct AppState {
     active: arc_swap::ArcSwap<Active>,
-    /// The runtime leg state file the running routes were built from; the
-    /// poll loop re-reads it.
-    leg_state_path: Option<std::path::PathBuf>,
     spool: SpoolStore,
     dashboard: Option<dashboard::Dashboard>,
     config_path: Option<std::path::PathBuf>,
@@ -265,14 +262,20 @@ mod leg_state_poll {
         tokio::spawn(async move {
             let Some(app) = state.upgrade() else { return };
             let wake = Arc::clone(&app.budget_wake);
-            let Some(path) = app.leg_state_path.clone() else {
-                return;
-            };
+            let config_path = app.config_path.clone();
             drop(app);
             loop {
                 let Some(app) = state.upgrade() else { return };
-                let period = app.active.load().config.server.leg_state_poll_interval;
-                let executor = Arc::clone(&app.active.load().executor);
+                let active = app.active.load();
+                let period = active.config.server.leg_state_poll_interval;
+                // The file is read with the period on every pass: a reload
+                // can repoint `server.leg_state_path`, and the poll follows
+                // it without a restart. The binary always records its config
+                // path; an embedded use has no path and reads the configured
+                // file, as startup does.
+                let path = super::leg_state_path(&active.config, config_path.as_deref());
+                let executor = Arc::clone(&active.executor);
+                drop(active);
                 drop(app);
                 match period {
                     Some(period) => {
@@ -336,7 +339,6 @@ async fn app_with_state(
         .then(dashboard::Dashboard::new);
     budget_guard::close_allowance_guards(&config, &executor);
     let state = Arc::new(AppState {
-        leg_state_path: Some(leg_state_path.clone()),
         active: arc_swap::ArcSwap::from_pointee(Active {
             config,
             executor: Arc::new(executor),

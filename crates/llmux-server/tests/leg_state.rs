@@ -216,11 +216,8 @@ async fn a_malformed_leg_state_file_rejects_the_reload_and_keeps_routing() {
 
     // Malformed TOML must not load as "no park": the reload is refused and
     // the previous routing (leg-a parked) stays in place.
-    std::fs::write(
-        &state_path,
-        "[[leg]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n",
-    )
-    .unwrap();
+    let malformed = "[[leg]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n";
+    std::fs::write(&state_path, malformed).unwrap();
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_leg_state");
@@ -233,6 +230,9 @@ async fn a_malformed_leg_state_file_rejects_the_reload_and_keeps_routing() {
         body["error"]["message"]
     );
     assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
+    // The refused file is the operator's to fix: the gateway neither
+    // rewrites nor removes it.
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), malformed);
 }
 
 #[tokio::test]
@@ -753,14 +753,70 @@ async fn a_malformed_leg_state_file_changes_nothing_on_poll() {
     let client = Client::builder(TokioExecutor::new()).build_http();
     assert_eq!(chat(&client, &gateway).await, "from-b");
 
-    std::fs::write(
-        &state_path,
-        r#"[[leg]]
-id = "leg-a"
-state = "#,
-    )
-    .unwrap();
+    let malformed = "[[leg]]\nid = \"leg-a\"\nstate = ";
+    std::fs::write(&state_path, malformed).unwrap();
     // Longer than one poll: the bad file must not un-park leg-a.
     tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
     assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
+    // The refused file is the operator's to fix: a poll that rejects it
+    // neither rewrites nor removes it.
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), malformed);
+}
+
+/// A reload that changes `server.leg_state_path` moves the poll to the
+/// new file. The poll re-reads its period from the active config on every
+/// pass; the path is a runtime setting the same way, so a park written to
+/// the reloaded file applies without another reload, and a park written to
+/// the file named before the reload no longer moves routing.
+#[tokio::test]
+async fn a_reload_that_moves_the_leg_state_path_moves_the_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let startup_path = dir.path().join("startup-leg-state.toml");
+    let moved_path = dir.path().join("moved-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &startup_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // Repoint the file and reload: the reload itself reads the new file.
+    std::fs::write(&path, config(&a.url(), &b.url(), &moved_path)).unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // A park in the new file applies on the next poll, with no reload.
+    std::fs::write(&moved_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-b" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-b", "the poll did not follow the reloaded path");
+
+    // A park in the file named before the reload is no longer read.
+    std::fs::write(&moved_path, "").unwrap();
+    std::fs::write(&startup_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-a" {
+            break;
+        }
+    }
+    assert_eq!(
+        seen, "from-a",
+        "the poll still reads the file named before the reload"
+    );
 }

@@ -1950,9 +1950,12 @@ impl RawConfig {
                         .ledger_recheck_secs
                         .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
                 ),
-                leg_state_poll_interval: server
-                    .leg_state_poll_interval_secs
-                    .map(Duration::from_secs),
+                leg_state_poll_interval: match server.leg_state_poll_interval_secs {
+                    Some(0) => {
+                        return Err(invalid("leg_state_poll_interval_secs must be positive"))
+                    }
+                    secs => secs.map(Duration::from_secs),
+                },
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),
@@ -3947,6 +3950,18 @@ strip_request_fields = {fields}
             "{err}"
         );
         assert!(RuntimeConfig::parse(&with("max_request_bytes = -1")).is_err());
+        let err = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0"))
+            .err()
+            .expect("zero leg state poll interval");
+        assert!(
+            err.to_string()
+                .contains("leg_state_poll_interval_secs must be positive"),
+            "{err}"
+        );
+        assert!(
+            RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 1")).is_ok(),
+            "one second is a valid poll interval"
+        );
     }
 
     #[test]
