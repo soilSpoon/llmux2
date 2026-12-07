@@ -762,7 +762,7 @@ async fn a_catalog_of_unknown_shape_changes_no_leg() {
         );
     }
     assert!(
-        out.stderr.contains("unknown shape"),
+        out.stderr.contains(b"returned an unknown shape"),
         "the scan says what came back: {}",
         String::from_utf8_lossy(&out.stderr)
     );
