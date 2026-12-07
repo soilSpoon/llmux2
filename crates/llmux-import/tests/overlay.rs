@@ -922,11 +922,14 @@ fn a_gone_id_does_not_write_over_an_operator_park() {
 /// end already recorded for the leg stays, on every park the scan writes.
 #[test]
 fn a_park_from_a_row_without_a_free_end_keeps_the_legs_free_end() {
-    let mut before = LegStateFile::default();
-    let mut row = LegRow::active("leg", observed());
-    row.free_until = Some(at(3_600));
-    row.free_until_source = Some("expiration_date".into());
-    before.upsert_leg(row);
+    // The leg is active and its free end is known from an earlier scan.
+    let before = reconcile(
+        &[kilo_leg("leg", "x")],
+        &[free_until(free("x"), at(3_600), "expiration_date")],
+        &LegStateFile::default(),
+        observed(),
+    );
+    assert_eq!(before.leg("leg").unwrap().free_until, Some(at(3_600)));
     let cases: Vec<(&str, Vec<ScanRow>, ParkReason)> = vec![
         ("gone", Vec::new(), ParkReason::Gone),
         ("paid_now", vec![billed("x")], ParkReason::PaidNow),
