@@ -386,7 +386,8 @@ impl DeploymentLimits {
 
     /// The limit set a sibling leg of this route shares outright: the same
     /// account, so the same windows and the same route state.
-    pub(super) fn shares_route_with(&self, other: &DeploymentLimits) -> bool {
+    #[cfg(test)]
+    pub(crate) fn shares_route_with(&self, other: &DeploymentLimits) -> bool {
         Arc::ptr_eq(&self.route, &other.route)
     }
 
