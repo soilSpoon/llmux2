@@ -531,23 +531,64 @@ billing = 'free'
 }
 
 #[test]
-fn handoff_probe_skips_workers_when_truncated_log_starts_with_late_stream() {
-    let mut log = workers_usage(0, "workers-probe-two-leg", Some(5851));
-    assert_eq!(log.pop(), Some('\n'));
-    log.push_str(&" ".repeat(16 << 20));
-    log.push('\n');
+fn handoff_probe_oversized_log_counts_workers_usage_at_the_reserve() {
+    let mut log = oversized_workers_log_padding();
+    let prefix_len = log.len();
+    for (tokens, should_probe) in [(5850, true), (5851, false)] {
+        log.truncate(prefix_len);
+        log.push_str(&workers_usage(0, "workers-probe-two-leg", Some(tokens)));
+        let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+        if should_probe {
+            assert_eq!(chats, ["workers-probe-one"], "{output:?}");
+        } else {
+            assert!(chats.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+        }
+        assert_eq!(output.status.success(), should_probe);
+        assert_eq!(calls.contains("stop llmux2@a.service"), should_probe);
+    }
+}
+
+fn oversized_workers_log_padding() -> String {
+    let mut row = workers_usage(1, "workers-probe-one-leg", Some(6500));
+    assert_eq!(row.pop(), Some('\n'));
+    row.push_str(&" ".repeat(64 << 10));
+    row.push('\n');
+    row.repeat(540)
+}
+
+#[test]
+fn handoff_probe_oversized_log_allows_workers_when_no_sibling_routed_today() {
+    let log = oversized_workers_log_padding() + &workers_usage(0, "ordinary-leg", None);
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert_eq!(chats, ["workers-probe-one"], "{output:?}");
+    assert!(output.status.success());
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_oversized_log_counts_late_stream_near_start() {
+    let mut log = workers_usage(0, "ordinary-leg", None);
+    log.push_str(&workers_usage(0, "workers-probe-two-leg", Some(5851)));
+    log.push_str(&oversized_workers_log_padding());
     log.push_str(&workers_usage(1, "workers-probe-three-leg", Some(1)));
     let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
     assert!(!output.status.success());
     assert!(chats.is_empty());
     assert!(!calls.contains("stop llmux2@a.service"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token usage unavailable"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
 }
 
 #[test]
 fn handoff_probe_skips_workers_when_usage_is_unknown() {
     let incomplete = workers_usage(0, "workers-probe-four-leg", None);
-    for log in [None, Some(""), Some(incomplete.as_str())] {
+    let unterminated = workers_usage(0, "workers-probe-four-leg", Some(1));
+    for log in [
+        None,
+        Some(""),
+        Some(incomplete.as_str()),
+        Some(unterminated.trim_end()),
+    ] {
         let (output, calls, chats) = handoff_workers_probe(CHAT_OK, log);
         assert!(!output.status.success());
         assert!(chats.is_empty());

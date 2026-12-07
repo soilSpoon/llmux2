@@ -20,7 +20,8 @@ pub(super) const MAX_FREE_PROBES: usize = 3;
 const CLOUDFLARE_HOST: &str = "api.cloudflare.com";
 const UTC_DAY_SECS: u32 = 86_400;
 const WORKERS_RESERVE_PERCENT: u64 = 10;
-const WORKERS_LOG_BYTES: u64 = 16 << 20;
+const WORKERS_LOG_BYTES: u64 = 256 << 20;
+const WORKERS_LOG_LINE_BYTES: u64 = 16 << 20;
 
 struct Candidate {
     addr: SocketAddr,
@@ -352,29 +353,41 @@ impl WorkersProbe {
         .ok()?;
         let start = now_ms / day_ms * day_ms;
         let log = fs::canonicalize(root.join(self.log.as_ref()?)).ok()?;
-        let mut usage = self.usage_since(&log, start)?;
+        let mut usage = self.usage_since(&log, start, WORKERS_LOG_BYTES)?;
         if let Some(outgoing) = &self.outgoing_log {
             let outgoing = fs::canonicalize(root.join(outgoing.as_ref()?)).ok()?;
             if outgoing != log {
-                usage = usage.saturating_add(self.usage_since(&outgoing, start)?);
+                usage =
+                    usage.saturating_add(self.usage_since(&outgoing, start, WORKERS_LOG_BYTES)?);
             }
         }
         Some(usage)
     }
 
-    fn usage_since(&self, log: &Path, start: u64) -> Option<u64> {
+    fn usage_since(&self, log: &Path, start: u64, byte_limit: u64) -> Option<u64> {
         let file = File::open(log).ok()?;
+        let len = file.metadata().ok()?.len();
         // Stream records may be appended out of timestamp order.
-        if file.metadata().ok()?.len() > WORKERS_LOG_BYTES {
+        if len == 0 || len > byte_limit {
             return None;
         }
-        let mut reader = BufReader::new(file.take(WORKERS_LOG_BYTES + 1));
+        let mut reader = BufReader::new(file.take(len));
+        let mut line = Vec::new();
         let mut usage = 0u64;
-        let mut read = false;
-        for line in reader.by_ref().lines() {
-            let value: Value = serde_json::from_str(&line.ok()?).ok()?;
+        loop {
+            line.clear();
+            let bytes = (&mut reader)
+                .take(WORKERS_LOG_LINE_BYTES)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if bytes == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                return None;
+            }
+            let value: Value = serde_json::from_slice(&line).ok()?;
             let ts = value["ts_ms"].as_u64()?;
-            read = true;
             if ts < start {
                 continue;
             }
@@ -397,7 +410,7 @@ impl WorkersProbe {
             }
             usage = usage.saturating_add(value["usage"]["input_tokens"].as_u64()?);
         }
-        (read && reader.into_inner().limit() > 0).then_some(usage)
+        (reader.into_inner().limit() == 0).then_some(usage)
     }
 
     fn skip_reason(&self, root: &Path) -> Option<&'static str> {
@@ -690,6 +703,24 @@ mod tests {
             url::Url::parse("https://api.cloudflare.com/client/v4/accounts/example/ai/v1/")
                 .unwrap();
         assert_eq!(workers_account(&endpoint), Some("example"));
+    }
+
+    #[test]
+    fn workers_usage_rejects_a_log_over_its_byte_bound() {
+        let log = crate::Temporary(
+            std::env::temp_dir().join(format!("llmux2-workers-usage-{}.jsonl", std::process::id())),
+        );
+        let rows = b"{\"ts_ms\":1,\"legs\":[]}\n{\"ts_ms\":2,\"legs\":[]}\n";
+        fs::write(&log.0, rows).unwrap();
+        let probe = WorkersProbe {
+            log: None,
+            outgoing_log: None,
+            siblings: BTreeSet::new(),
+            daily_cap: 6500,
+        };
+        let bytes = rows.len() as u64;
+        assert_eq!(probe.usage_since(&log.0, 1, bytes), Some(0));
+        assert_eq!(probe.usage_since(&log.0, 1, bytes - 1), None);
     }
 
     #[test]

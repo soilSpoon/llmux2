@@ -65,8 +65,12 @@ SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
 window. It SHALL sum today's reported input usage from the configured
 request logs across outgoing and candidate sibling routes, including removed
 routes, and skip the Workers AI attempt if that estimate leaves less than 10%
-of the shared cap or cannot be established. The tool SHALL NOT infer a
-complete day from a truncated log because streams may be logged out of order.
+of the shared cap or cannot be established. The tool SHALL stream each
+entire log in bounded memory because streams may be logged out of order.
+It SHALL fail closed for logs over 256 MiB, rows over 16 MiB, truncated or
+unreadable rows, and missing or ambiguous sibling usage. Operators SHALL
+plan rotation before logs reach 256 MiB, retaining a complete UTC day in
+the active log. Readiness SHALL NOT rotate or read rotated logs.
 The estimate is against llmux2's token cap, not an exact reconstruction of
 admitted tokens or Cloudflare's account-wide neuron balance. A skipped chat
 SHALL NOT count as a readiness pass. The free-only allowance rule is unchanged.
