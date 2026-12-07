@@ -717,3 +717,125 @@ fn a_free_marker_on_one_side_only_is_the_same_model_not_a_gone_leg() {
         "a model that is really absent is gone"
     );
 }
+
+/// The catalog answers with JSON of an unknown shape (a maintenance page
+/// that is not a catalog). The scan has no evidence, so the state file is
+/// left as it was: no leg of the provider is parked `gone`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_of_unknown_shape_changes_no_leg() {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async move { r#"{"status":"maintenance"}"# }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    let config = dir.path().join("llmux.toml");
+    let before = state_before_the_scan();
+    std::fs::write(&leg_state, &before).unwrap();
+    std::fs::write(&config, config_two_providers(dir.path())).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Read the file back, as the server does on its next reload.
+    let after = std::fs::read_to_string(&leg_state).unwrap();
+    let after = llmux_types::LegStateFile::parse(&after).unwrap().0;
+    for id in ["or-gemma", "numes-kimi", "numes-deepseek"] {
+        assert_eq!(
+            after.leg(id).unwrap().state,
+            LegState::Active,
+            "{id}: an unknown catalog shape is not evidence that the model is gone"
+        );
+    }
+    assert!(
+        out.stderr.contains("unknown shape"),
+        "the scan says what came back: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A leg the operator routes as billed stays active when the catalog
+/// agrees that it costs money: the scan only parks a free leg that
+/// started billing.
+#[test]
+fn a_billed_leg_the_catalog_bills_stays_active() {
+    let (file, diff) = reconcile_with_diff(
+        &[configured("paid", "openai/gpt-5", Billing::Billed)],
+        &[billed("openai/gpt-5")],
+        &LegStateFile::default(),
+        observed(),
+    );
+    let leg = file.leg("paid").expect("row");
+    assert_eq!(leg.state, LegState::Active, "a billed leg is not parked");
+    assert_eq!(leg.reason, None);
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Parked { .. })),
+        "no park is reported"
+    );
+}
+
+/// The catalog lists the paid id before its `:free` twin. The free leg
+/// follows the row that matches its own price tag, not the first row of
+/// the model.
+#[test]
+fn a_free_leg_follows_the_free_row_of_a_model_listed_billed_first() {
+    let (file, diff) = reconcile_with_diff(
+        &[kilo_leg("leg", "x:free")],
+        &[billed("x"), free("x:free")],
+        &LegStateFile::default(),
+        observed(),
+    );
+    let leg = file.leg("leg").expect("row");
+    assert_eq!(leg.state, LegState::Active, "the free leg stays active");
+    assert_eq!(leg.reason, None);
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Parked { .. })),
+        "the billed row of the paid id is not the leg's"
+    );
+}
+
+/// Only the operator lifts a manual, subscription-only or allowance park.
+/// A free catalog row is the recovery signal of `gone`, `paid_now` and
+/// `expired` alone, as `ParkReason::recovery_signal` says.
+#[test]
+fn a_free_row_does_not_lift_an_operator_park() {
+    for reason in [
+        ParkReason::Manual,
+        ParkReason::SubscriptionOnly,
+        ParkReason::Allowance,
+    ] {
+        let (file, diff) = reconcile_with_diff(
+            &[kilo_leg("leg", "x")],
+            &[free("x")],
+            &parked("leg", reason),
+            observed(),
+        );
+        let leg = file.leg("leg").expect("row");
+        assert_eq!(leg.state, LegState::Parked, "{reason:?} stays parked");
+        assert_eq!(leg.reason, Some(reason), "{reason:?} keeps its reason");
+        assert!(
+            !diff
+                .iter()
+                .any(|change| matches!(change, OverlayDiff::Recovered { .. })),
+            "{reason:?} is not reported as recovered"
+        );
+    }
+}
