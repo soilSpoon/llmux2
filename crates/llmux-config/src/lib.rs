@@ -2839,6 +2839,13 @@ billing = "billed"
         let example = include_str!("../../../examples/llmux.free-providers.example.toml");
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
+            "the shipped free-provider example must not route through OpenRouter"
+        );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let expected = [
             "explabs-gpt-6-luna",
