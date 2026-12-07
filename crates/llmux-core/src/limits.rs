@@ -461,22 +461,31 @@ impl DeploymentLimits {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
-        if !self.strikes_fresh(now) {
-            *strikes = 1;
-        } else if self.cooldown_until(now).is_none() {
-            *strikes = strikes.saturating_add(1);
+        // A quota refusal is the account's state, not a transient fault of
+        // the route: it parks that account and leaves the route's strike
+        // count to the transient faults, so a sibling account on the same
+        // route does not start its own backoff one strike higher.
+        if !credential {
+            if !self.strikes_fresh(now) {
+                *strikes = 1;
+            } else if self.cooldown_until(now).is_none() {
+                *strikes = strikes.saturating_add(1);
+            }
         }
+        let strikes = if credential { 1 } else { *strikes };
         let wait = match hint {
             Some(reset) => reset.min(hint_max),
             None => default
-                .saturating_mul(1u32.checked_shl(*strikes - 1).unwrap_or(u32::MAX))
+                .saturating_mul(1u32.checked_shl(strikes - 1).unwrap_or(u32::MAX))
                 .min(max),
         };
         let until = self.register_cooldown(now + wait, credential);
-        let reset = self.cooldown_until(now).unwrap_or(now);
-        self.route
-            .strike_expires_ns
-            .store(self.offset_ns(reset + max), Ordering::Relaxed);
+        if !credential {
+            let reset = self.cooldown_until(now).unwrap_or(now);
+            self.route
+                .strike_expires_ns
+                .store(self.offset_ns(reset + max), Ordering::Relaxed);
+        }
         until
     }
 
@@ -1515,6 +1524,29 @@ mod tests {
         assert_eq!(limits.cool_down(Duration::from_secs(1)), reset);
         assert_eq!(limits.cooldown_until(Instant::now()), Some(reset));
         assert_eq!(limits.cooldown_until(reset), None);
+    }
+
+    /// Two legs on one route under separate accounts share the route's
+    /// strikes, not its quota. A quota refusal parks the first account for
+    /// the provider's reset; it is not a transient fault of the route, so the
+    /// sibling account's own first unhinted limit still starts at the base
+    /// wait instead of the second strike's doubled one.
+    #[test]
+    fn a_quota_refusal_does_not_escalate_a_sibling_account_s_backoff() {
+        let route = DeploymentLimits::new(QuotaSpec::default());
+        let sibling = route.on_route_of(Window::for_quota(QuotaSpec::default()), None);
+        let (default, max, quota_max) = (
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(3_600),
+        );
+        route.quota_limited(Some(Duration::from_secs(600)), default, max, quota_max);
+        let start = Instant::now();
+        let wait = sibling.limited(None, default, max).duration_since(start);
+        assert!(
+            wait.abs_diff(default) < Duration::from_millis(50),
+            "the sibling's first unhinted wait is {wait:?}, not {default:?}"
+        );
     }
 
     #[test]
