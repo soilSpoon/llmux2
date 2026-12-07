@@ -654,12 +654,14 @@ pub fn static_header_secrets(headers: &http::HeaderMap) -> Vec<&str> {
 /// credential. The order is fixed because the config parser fills a
 /// `HeaderMap` from a map, so the iteration order of two legs with the
 /// same headers is not guaranteed to match.
-pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &str)> {
+pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
     const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
-    let mut key: Vec<(&str, &str)> = headers
+    // Bytes, not `to_str`: a key may carry bytes outside visible ASCII,
+    // and `to_str` would drop the header and merge two accounts into one.
+    let mut key: Vec<(&str, &[u8])> = headers
         .iter()
         .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
-        .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
         .collect();
     key.sort_unstable();
     key

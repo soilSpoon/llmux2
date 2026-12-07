@@ -3432,6 +3432,40 @@ fn credential_header_order_does_not_split_an_account() {
     );
 }
 
+/// A credential header may carry bytes outside visible ASCII (an opaque
+/// key). The account key keeps them, so two legs with different such keys
+/// are two accounts and never share a spend window.
+#[test]
+fn non_ascii_credential_values_still_split_accounts() {
+    let mut one = route_leg(0, "", "unused", 10);
+    let mut two = route_leg(1, "", "unused", 10);
+    one.headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_bytes(b"Bearer \xc3\xa9-key-one").unwrap(),
+    );
+    two.headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_bytes(b"Bearer \xc3\xa9-key-two").unwrap(),
+    );
+    assert_ne!(
+        request_log::account_key(&one.headers),
+        request_log::account_key(&two.headers),
+        "keys that differ outside ASCII are different accounts"
+    );
+    let limits = limits_of(&[one, two]);
+    let windows = |i: usize| {
+        limits[i]
+            .window_ptrs()
+            .iter()
+            .map(|window| Arc::as_ptr(window))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        windows(0).iter().all(|window| !windows(1).contains(window)),
+        "a non-ASCII key must not share another key's windows"
+    );
+}
+
 /// Two legs that differ only in their static credential header share one
 /// route: a cooldown, a strike or the concurrency cap on one is the
 /// route's, so the other must not keep sending while the first is cooling.
