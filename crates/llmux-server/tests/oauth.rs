@@ -301,9 +301,15 @@ async fn oauth_shared_file_lock_timeout_does_not_disable_credential() {
     assert_eq!(send().await.unwrap().status(), StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn oauth_shared_file_lock_wait_leaves_a_full_grant_timeout() {
     use std::time::Duration;
+
+    fn hold_clock_for_loopback_io() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || held.recv().ok());
+        release
+    }
 
     let secrets = tempfile::tempdir().unwrap();
     let refresh = secrets.path().join("refresh");
@@ -314,14 +320,36 @@ async fn oauth_shared_file_lock_wait_leaves_a_full_grant_timeout() {
         .open(secrets.path().join("refresh.lock"))
         .unwrap();
     lock.lock().unwrap();
+    let clock_guard = Arc::new(std::sync::Mutex::new(None));
+    let endpoint_guard = clock_guard.clone();
     let upstream = TestServer::start(Router::new().route(
         "/token",
-        post(|| async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            Json(json!({
-                "access_token": "access", "token_type": "Bearer",
-                "expires_in": 3600, "refresh_token": "rotated"
-            }))
+        post(move |body: String| {
+            let clock_guard = endpoint_guard.clone();
+            async move {
+                if !body
+                    .split('&')
+                    .any(|field| field == "refresh_token=peer-refresh")
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_grant"})),
+                    );
+                }
+                clock_guard.lock().unwrap().take();
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                clock_guard
+                    .lock()
+                    .unwrap()
+                    .replace(hold_clock_for_loopback_io());
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "access_token": "access", "token_type": "Bearer",
+                        "expires_in": 3600, "refresh_token": "rotated"
+                    })),
+                )
+            }
         }),
     ))
     .await
@@ -331,10 +359,17 @@ async fn oauth_shared_file_lock_wait_leaves_a_full_grant_timeout() {
     oauth.refresh_token_path = Some(refresh.clone());
     oauth.request_timeout = Duration::from_secs(1);
 
-    let (result, ()) = tokio::join!(llmux_server::app(cfg), async move {
+    let (result, ()) = tokio::join!(llmux_server::app(cfg), async {
         tokio::time::sleep(Duration::from_millis(600)).await;
+        fs::write(&refresh, "peer-refresh").unwrap();
+        clock_guard
+            .lock()
+            .unwrap()
+            .replace(hold_clock_for_loopback_io());
         drop(lock);
+        tokio::time::advance(Duration::from_millis(40)).await;
     });
+    clock_guard.lock().unwrap().take();
     assert!(
         result.is_ok(),
         "grant lost its timeout budget to the lock wait"
