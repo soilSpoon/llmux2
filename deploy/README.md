@@ -74,14 +74,19 @@ selected models must have nonoverlapping sets of configured free upstream
 hostnames (ports and paths do not distinguish upstreams). A failed chat
 tries the next selected model; the first HTTP 200 with nonempty assistant
 content passes. Each attempt has its own 30-second deadline and logs its
-model, possible hosts and outcome, not credentials or response bodies.
+model, possible hosts and outcome. For a refused chat reply it also logs
+status, recognized usage keys and token counts, finish reason, and the
+content type, byte length and presence of content/reasoning fields for up
+to three choices. Unknown finish reasons and usage keys are summarized
+without printing their text. Credentials and response text are not logged.
 If no ordinary chat passes, one of the three attempts may use an official
 Workers AI model with exactly one free-only leg and a shared credential token
 cap that resets at 00:00 UTC. It sends `Hi` with `max_tokens: 1` and does not
 try another Workers AI leg on failure. This probe also accepts an HTTP 200
-chat choice with empty or whitespace-only content if its finish reason is
-absent, null, `length`, or `stop`; either `usage.completion_tokens` or
-`usage.output_tokens` reports at least one token; and there is no error.
+chat choice with a message whose content is absent, null, empty or
+whitespace-only if either `usage.completion_tokens` or `usage.output_tokens`
+reports at least one token and there is no error. Finish reasons
+`content_filter` and `error` do not pass, even with visible content.
 Mixed models that could route to
 Workers AI are not eligible. The helper adds today's reported input token
 usage for sibling routes in both slot configurations, including removed

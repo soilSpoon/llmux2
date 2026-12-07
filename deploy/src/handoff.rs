@@ -532,18 +532,100 @@ fn completion_failure(response: &probe::Response, workers: bool) -> Option<&'sta
             });
     (!completion["choices"].as_array().is_some_and(|choices| {
         choices.iter().any(|choice| {
-            choice["message"]["content"]
-                .as_str()
-                .is_some_and(|content| {
-                    let finish_reason = &choice["finish_reason"];
-                    !content.trim().is_empty()
-                        || workers_generated_output
-                            && (finish_reason.is_null()
-                                || matches!(finish_reason.as_str(), Some("length" | "stop")))
-                })
+            let finish_reason = &choice["finish_reason"];
+            if workers && matches!(finish_reason.as_str(), Some("content_filter" | "error")) {
+                return false;
+            }
+            let Some(message) = choice["message"].as_object() else {
+                return false;
+            };
+            let accepts_blank =
+                workers_generated_output && (finish_reason.is_null() || finish_reason.is_string());
+            match message.get("content") {
+                Some(Value::String(content)) => !content.trim().is_empty() || accepts_blank,
+                None | Some(Value::Null) => accepts_blank,
+                _ => false,
+            }
         })
     }))
     .then_some("no completion")
+}
+
+fn json_type(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array",
+        Some(Value::Object(_)) => "object",
+    }
+}
+
+fn refusal_metadata(response: &probe::Response) -> Value {
+    let Ok(body) = serde_json::from_slice::<Value>(&response.body) else {
+        return json!({"status": response.status, "body_type": "invalid_json"});
+    };
+    let usage = body["usage"].as_object();
+    let counts = [
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+    ]
+    .into_iter()
+    .filter_map(|key| Some((key.to_owned(), json!(usage?.get(key)?.as_u64()))))
+    .collect::<serde_json::Map<_, _>>();
+    let other_usage_keys = usage.map_or(0, |fields| fields.len() - counts.len());
+    let choices = body["choices"].as_array();
+    let choice_fields = choices
+        .into_iter()
+        .flatten()
+        .take(3)
+        .map(|choice| {
+            let reason = choice.get("finish_reason");
+            let reason_label = match reason.and_then(Value::as_str) {
+                Some(reason) => [
+                    "stop",
+                    "length",
+                    "eos",
+                    "content_filter",
+                    "error",
+                    "tool_calls",
+                    "function_call",
+                ]
+                .into_iter()
+                .find(|&known| reason == known)
+                .unwrap_or("other"),
+                None => json_type(reason),
+            };
+            let message = &choice["message"];
+            let content = message.get("content");
+            let present = ["content", "reasoning", "reasoning_content"]
+                .into_iter()
+                .filter(|field| message.get(*field).is_some())
+                .collect::<Vec<_>>();
+            json!({
+                "finish_reason": reason_label,
+                "message_type": json_type(choice.get("message")),
+                "content_type": json_type(content),
+                "content_length": content.and_then(Value::as_str).map(str::len),
+                "message_fields": present,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "status": response.status,
+        "usage_type": json_type(body.get("usage")),
+        "usage": counts,
+        "other_usage_keys": other_usage_keys,
+        "choices_type": json_type(body.get("choices")),
+        "choice_count": choices.map_or(0, Vec::len),
+        "choices": choice_fields,
+        "output_type": json_type(body.get("output")),
+    })
 }
 
 pub(super) fn inference(
@@ -678,12 +760,12 @@ pub(super) fn inference(
             Some(&body),
             Instant::now() + INFERENCE_TIMEOUT,
         );
-        let (outcome, success, is_draining) = match result {
-            Ok(response) if draining(&response) => ("candidate draining".to_owned(), false, true),
+        let (outcome, success, is_draining) = match &result {
+            Ok(response) if draining(response) => ("candidate draining".to_owned(), false, true),
             Ok(response) if response.status != 200 => {
                 (format!("HTTP {}", response.status), false, false)
             }
-            Ok(response) => match completion_failure(&response, workers.is_some()) {
+            Ok(response) => match completion_failure(response, workers.is_some()) {
                 Some(reason) => (format!("HTTP 200: {reason}"), false, false),
                 None => ("HTTP 200: completion".to_owned(), true, false),
             },
@@ -693,6 +775,12 @@ pub(super) fn inference(
             "llmux2: readiness chat {}/{count} model={model:?} free_upstreams={hosts:?}: {outcome}",
             attempted
         );
+        if let (false, Ok(response)) = (success, &result) {
+            eprintln!(
+                "llmux2: readiness chat refusal: {}",
+                refusal_metadata(response)
+            );
+        }
         if is_draining {
             return Err("new slot began draining during the inference probe".into());
         }
