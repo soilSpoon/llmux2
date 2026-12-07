@@ -515,15 +515,32 @@ fn free_probe_upstreams(
     Ok(routes)
 }
 
-fn completion_failure(response: &probe::Response) -> Option<&'static str> {
+fn completion_failure(response: &probe::Response, workers: bool) -> Option<&'static str> {
     let Ok(completion) = serde_json::from_slice::<Value>(&response.body) else {
         return Some("invalid chat response");
     };
+    if workers && !completion["error"].is_null() {
+        return Some("chat error");
+    }
+    let workers_generated_output = workers
+        && ["completion_tokens", "output_tokens"]
+            .into_iter()
+            .any(|field| {
+                completion["usage"][field]
+                    .as_u64()
+                    .is_some_and(|tokens| tokens > 0)
+            });
     (!completion["choices"].as_array().is_some_and(|choices| {
         choices.iter().any(|choice| {
             choice["message"]["content"]
                 .as_str()
-                .is_some_and(|content| !content.trim().is_empty())
+                .is_some_and(|content| {
+                    let finish_reason = &choice["finish_reason"];
+                    !content.trim().is_empty()
+                        || workers_generated_output
+                            && (finish_reason.is_null()
+                                || matches!(finish_reason.as_str(), Some("length" | "stop")))
+                })
         })
     }))
     .then_some("no completion")
@@ -666,7 +683,7 @@ pub(super) fn inference(
             Ok(response) if response.status != 200 => {
                 (format!("HTTP {}", response.status), false, false)
             }
-            Ok(response) => match completion_failure(&response) {
+            Ok(response) => match completion_failure(&response, workers.is_some()) {
                 Some(reason) => (format!("HTTP 200: {reason}"), false, false),
                 None => ("HTTP 200: completion".to_owned(), true, false),
             },

@@ -78,7 +78,11 @@ model, possible hosts and outcome, not credentials or response bodies.
 If no ordinary chat passes, one of the three attempts may use an official
 Workers AI model with exactly one free-only leg and a shared credential token
 cap that resets at 00:00 UTC. It sends `Hi` with `max_tokens: 1` and does not
-try another Workers AI leg on failure. Mixed models that could route to
+try another Workers AI leg on failure. This probe also accepts an HTTP 200
+chat choice with empty or whitespace-only content if its finish reason is
+absent, null, `length`, or `stop`; either `usage.completion_tokens` or
+`usage.output_tokens` reports at least one token; and there is no error.
+Mixed models that could route to
 Workers AI are not eligible. The helper adds today's reported input token
 usage for sibling routes in both slot configurations, including removed
 routes, from their configured server request logs (relative paths are under

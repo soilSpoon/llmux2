@@ -48,6 +48,7 @@ fn executable(path: &Path, text: &str) {
 }
 
 const CHAT_OK: (u16, &str) = (200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+const WORKERS_ONE_TOKEN: &str = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":70,"completion_tokens":1,"total_tokens":71}}"#;
 type ModelReply = (&'static str, (u16, &'static str));
 
 fn serve_handoff_probe(
@@ -499,6 +500,62 @@ fn handoff_probe_uses_one_tiny_workers_request_with_headroom() {
 }
 
 #[test]
+fn handoff_probe_accepts_workers_one_token_without_visible_content() {
+    let whitespace = r#"{"choices":[{"message":{"content":" \n"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}"#;
+    for reply in [WORKERS_ONE_TOKEN, whitespace] {
+        assert_workers_probe_accepts(reply);
+    }
+}
+
+fn assert_workers_probe_accepts(reply: &'static str) {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_accepts_workers_output_tokens_without_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":""}}],"usage":{"input_tokens":70,"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_null_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":" "},"finish_reason":null}],"usage":{"completion_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    for reply in [
+        "{",
+        r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":0}}"#,
+        r#"{"choices":[{"message":{"content":""}}],"usage":{"output_tokens":0}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}],"usage":{"output_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":false}],"usage":{"output_tokens":1}}"#,
+        r#"{"error":{"message":"failed"},"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
+    ] {
+        let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+        assert!(!output.status.success(), "{reply}");
+        assert_eq!(chats, ["workers-probe-one"]);
+        assert!(!calls.contains("stop llmux2@a.service"));
+    }
+}
+
+#[test]
 fn handoff_probe_skips_workers_when_siblings_share_nearly_spent_cap() {
     let log = workers_usage(0, "workers-probe-two-leg", Some(3000))
         + &workers_usage(0, "workers-probe-three-leg", Some(2851));
@@ -654,6 +711,16 @@ fn handoff_probe_rejects_200_without_a_chat_message() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no completion"));
     assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@b.service"));
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_keeps_requiring_visible_content_for_ordinary_free_routes() {
+    let (output, calls, chats) =
+        handoff_probe_case(false, vec![("probe", (200, WORKERS_ONE_TOKEN))]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no completion"));
+    assert_eq!(chats, ["probe"]);
     assert!(!calls.contains("stop llmux2@a.service"));
 }
 
