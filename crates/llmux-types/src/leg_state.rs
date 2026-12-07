@@ -992,9 +992,7 @@ id = "dep0"
 state = "active"
 observed_at = 2026-12-04T00:00:00Z
 "#;
-        let err = LegStateFile::parse(text)
-            .err()
-            .expect("a repeated leg id is an error");
+        let err = LegStateFile::parse(text).expect_err("a repeated leg id is an error");
         assert!(
             err.to_string().contains("repeats the deployment id `dep0`"),
             "{err}"
