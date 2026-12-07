@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, Semaphore},
     task::JoinHandle,
     time::Instant,
 };
@@ -100,6 +100,7 @@ struct Inner {
     token: ArcSwapOption<Token>,
     generation: AtomicU64,
     state: Mutex<RefreshState>,
+    token_read: Arc<Semaphore>,
     changed: Notify,
 }
 
@@ -146,6 +147,7 @@ impl OAuthCredentialSource {
                 last_disk_token,
                 result: Err(AuthError::RefreshFailed),
             }),
+            token_read: Arc::new(Semaphore::new(1)),
         });
         inner.refresh().await?;
         let task = tokio::spawn(background(Arc::downgrade(&inner)));
@@ -233,7 +235,13 @@ impl Inner {
         let Some(path) = self.config.refresh_token_path.clone() else {
             return Ok(false);
         };
+        let permit = self
+            .token_read
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError::RefreshTimedOut)?;
         let read = tokio::task::spawn_blocking(move || -> io::Result<String> {
+            let _permit = permit;
             let mut raw = String::new();
             fs::File::open(path)?
                 .take(MAX_TOKEN_FILE_BYTES + 1)
@@ -684,6 +692,11 @@ mod tests {
         let sidecar = open_token_lock(&path).unwrap();
         let file_unlocked = sidecar.try_lock().is_ok();
         let mutex_unlocked = source.inner.state.try_lock().is_ok();
+        drop(sidecar);
+
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "peer-refresh").unwrap();
+        let second = source.refresh().await;
         drop(pipe);
 
         assert!(
@@ -691,6 +704,10 @@ mod tests {
             "stalled token read must return RefreshTimedOut before the pipe closes: {result:?}"
         );
         assert!(file_unlocked && mutex_unlocked);
+        assert!(
+            matches!(second, Err(AuthError::RefreshTimedOut)),
+            "a read is still in flight, so another read must not start: {second:?}"
+        );
         assert_eq!(endpoint.bodies.lock().await.len(), 1);
     }
 

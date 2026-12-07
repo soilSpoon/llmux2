@@ -34,8 +34,9 @@ THEN the gateway SHALL report a timeout without sending an unlocked grant or
 disabling the credential for later requests. Time spent waiting for the lock
 SHALL NOT reduce the timeout for the subsequent grant exchange. The initial
 token-file read SHALL share the lock deadline; a retry read SHALL share the
-grant deadline. A read timeout SHALL NOT disable the credential. Reads SHALL
-ignore token files larger than 64 KiB.
+grant deadline. A read timeout SHALL NOT disable the credential. A credential
+source SHALL NOT start another token-file read while its prior read is still
+in flight. Reads SHALL ignore token files larger than 64 KiB.
 
 ### Requirement: Dahl account-key rotation
 
