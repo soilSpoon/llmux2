@@ -534,6 +534,34 @@ fn handoff_probe_accepts_workers_null_finish_reason() {
 }
 
 #[test]
+fn handoff_probe_accepts_workers_null_content() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_missing_content() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_reasoning_without_content() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"role":"assistant","reasoning_content":"one token"}}],"usage":{"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_nonfailure_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"eos"}],"usage":{"output_tokens":1}}"#,
+    );
+}
+
+#[test]
 fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
     let log = workers_usage(0, "workers-probe-two-leg", Some(50));
     for reply in [
@@ -545,6 +573,7 @@ fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
         r#"{"choices":[{"message":{"content":""}}],"usage":{"output_tokens":0}}"#,
         r#"{"choices":[{"message":{"content":""},"finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
         r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}],"usage":{"output_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"content_filter"}],"usage":{"output_tokens":1}}"#,
         r#"{"choices":[{"message":{"content":""},"finish_reason":false}],"usage":{"output_tokens":1}}"#,
         r#"{"error":{"message":"failed"},"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
     ] {
@@ -553,6 +582,66 @@ fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
         assert_eq!(chats, ["workers-probe-one"]);
         assert!(!calls.contains("stop llmux2@a.service"));
     }
+}
+
+#[test]
+fn handoff_probe_rejects_workers_model_refusal() {
+    let reply = r#"{"choices":[{"message":{"content":null,"refusal":"request refused"},"finish_reason":"stop"}],"usage":{"output_tokens":1}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_rejects_workers_failed_finish_reason() {
+    let reply = r#"{"choices":[{"message":{"content":null},"finish_reason":"failed"}],"usage":{"output_tokens":1}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_logs_refusal_metadata_without_reply_text_or_credentials() {
+    let reply = r#"{"choices":[{"message":{"content":"  ","reasoning":"private reasoning","reasoning_content":"never-print","refusal":"private refusal"},"finish_reason":"content_filter"},{"message":{"content":false},"finish_reason":"synthetic-test-key"}],"usage":{"prompt_tokens":70,"output_tokens":1,"synthetic-test-key":99}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for hidden in [
+        "never-print",
+        "private reasoning",
+        "private refusal",
+        "synthetic-test-key",
+    ] {
+        assert!(!stderr.contains(hidden), "{stderr}");
+    }
+    let fields = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("llmux2: readiness chat refusal: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let fields: serde_json::Value = serde_json::from_str(fields).unwrap();
+    assert_eq!(fields["status"], 200);
+    assert_eq!(
+        fields["usage"],
+        serde_json::json!({"prompt_tokens":70,"output_tokens":1})
+    );
+    assert_eq!(fields["other_usage_keys"], 1);
+    assert_eq!(fields["choices"][0]["finish_reason"], "content_filter");
+    assert_eq!(fields["choices"][0]["content_type"], "string");
+    assert_eq!(fields["choices"][0]["content_length"], 2);
+    assert_eq!(
+        fields["choices"][0]["message_fields"],
+        serde_json::json!(["content", "reasoning", "reasoning_content", "refusal"])
+    );
+    assert_eq!(fields["choices"][0]["refusal_length"], 15);
+    assert_eq!(fields["choices"][1]["finish_reason"], "other");
+    assert_eq!(fields["choices"][1]["content_type"], "boolean");
 }
 
 #[test]

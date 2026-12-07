@@ -51,8 +51,13 @@ upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
 restrict eligibility and set preference within ordinary and Workers AI selections, without bypassing the
 free-only, Workers AI, or upstream checks. The tool SHALL log each attempted model,
 its possible free upstream hosts and outcome, without credentials or
-response bodies. An unsuccessful attempt SHALL advance to the next
-selected model unless the candidate indicates it is draining. An explicit
+response bodies. A refused chat reply SHALL also log the HTTP status,
+recognized usage keys and counts, a safe finish-reason label, and content
+type, byte length, and content, reasoning and refusal field presence for up
+to three choices, including refusal byte length when available, without
+logging arbitrary keys or text. An unsuccessful attempt
+SHALL advance to the next selected model unless the candidate indicates it
+is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
 request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
@@ -62,10 +67,13 @@ If no ordinary chat passes, the tool MAY use one of its three free-only
 attempts on a model with exactly one free-only leg at the official Workers
 AI API and a credential-level token cap that resets at 00:00 UTC. The tool
 SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
-window. This probe MAY also pass on HTTP 200 with no chat error and an
-empty or whitespace-only chat choice whose finish reason is absent, null,
-`length`, or `stop`, provided `usage.completion_tokens` or
-`usage.output_tokens` reports at least one token.
+window. This probe MAY also pass on HTTP 200 with no chat error and a
+choice with a message whose content is absent, null, empty, or
+whitespace-only, provided `usage.completion_tokens` or
+`usage.output_tokens` reports at least one token and the finish reason is
+absent, null, or a string other than `content_filter`, `error`, or `failed`.
+A Workers choice with any of those explicit failure reasons or a nonempty
+message refusal SHALL NOT pass.
 It SHALL sum today's reported input usage from the configured
 request logs across outgoing and candidate sibling routes, including removed
 routes, and skip the Workers AI attempt if that estimate leaves less than 10%
