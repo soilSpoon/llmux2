@@ -279,8 +279,13 @@ fn decide(
             }
             next
         }
-        // 5. The price is no longer zero.
+        // 5. The price is no longer zero. Only a leg the operator routes
+        //    as free can start billing: a leg routed as billed, or as
+        //    included capacity, is priced as the operator expects.
         ProbeVerdict::Billed => {
+            if leg.billing != Billing::Free {
+                return next;
+            }
             if parked_reason != Some(ParkReason::PaidNow) {
                 diff.push(OverlayDiff::Parked {
                     id: leg.id.clone(),
