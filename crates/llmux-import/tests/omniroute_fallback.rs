@@ -89,6 +89,44 @@ fn openrouter_routes_are_excluded_from_fallback_without_replacements() {
 }
 
 #[test]
+fn custom_chat_path_does_not_hide_openrouter_override_from_fallback() {
+    let mut root = fixture();
+    root["providerNodes"].as_array_mut().unwrap().push(json!({
+        "id":"relay","prefix":"proxy","type":"openai-compatible",
+        "baseUrl":"https://example.com/v1","chatPath":"/custom/chat"
+    }));
+    root["providerConnections"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"router","provider":"relay","authType":"apikey","apiKey":"synthetic-router",
+            "providerSpecificData":{"baseUrl":"https://openrouter.ai/api/v1"}
+        }));
+    let (dir, result) = run(
+        &root,
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+    assert!(
+        config
+            .catch_all_exclude
+            .iter()
+            .any(|name| name == "proxy/*"),
+        "OpenRouter override escaped the catch-all exclusion"
+    );
+}
+
+#[test]
 fn fallback_is_last_and_codex_routes_are_excluded() {
     let (dir, result) = run(
         &fixture(),

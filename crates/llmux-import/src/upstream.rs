@@ -321,6 +321,7 @@ pub(super) fn openrouter_url(base_url: &str) -> bool {
 pub(super) fn openrouter_connection(connection: &Value, nodes: &[Value]) -> bool {
     string(connection, "provider") == "openrouter"
         || crate::connection::identity(connection, nodes) == "openrouter"
+        || metadata(connection).is_ok_and(|data| openrouter_url(string(&data, "baseUrl")))
         || declared_endpoint(connection, nodes).is_ok_and(|(_, url)| openrouter_url(&url))
 }
 
