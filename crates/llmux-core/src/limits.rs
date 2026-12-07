@@ -1763,27 +1763,46 @@ mod tests {
             .expect("stale strikes no longer gate admission");
     }
 
+    /// A quota reset parks the credential and, once it is over, admits
+    /// again without the single-request recovery probe: the probe gate is
+    /// for rate-limit strikes, and a quota refusal records none.
+    #[tokio::test(start_paused = true)]
+    async fn a_quota_reset_does_not_gate_recovery_behind_a_probe() {
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let (default, max) = (Duration::from_secs(1), Duration::from_secs(5));
+        let reset = Duration::from_secs(10);
+        limits.quota_limited(Some(reset), default, max, reset);
+        tokio::time::advance(reset).await;
+        let (first, second) = (limits.admit(0), limits.admit(0));
+        assert!(
+            first.is_some() && second.is_some(),
+            "a quota reset leaves no recovery probe behind"
+        );
+    }
+
+    /// The recovery probe gate and the strike that feeds it belong to
+    /// rate-limit strikes; a quota reset parks the credential without one
+    /// (a quota refusal is the account's state, not a fault of the route).
     #[tokio::test(start_paused = true)]
     async fn stale_limit_strikes_do_not_extend_backoff() {
         let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
         let (default, max) = (Duration::from_secs(1), Duration::from_secs(5));
-        let reset = Duration::from_secs(10);
-        let until = limits.quota_limited(Some(reset), default, max, reset);
-        tokio::time::advance(max).await;
-        assert_eq!(
-            limits.admit_with_reason(0, false).err(),
-            Some(AdmissionDenial::Cooldown)
-        );
-        tokio::time::advance(reset - max).await;
-        let probe = limits.admit(0).expect("one probe after the quota reset");
+        limits.limited(None, default, max);
+        tokio::time::advance(default).await;
+        let probe = limits.admit(0).expect("one probe after the cooldown");
         assert_eq!(
             limits.admit_with_reason(0, false).err(),
             Some(AdmissionDenial::Probe)
         );
         drop(probe);
 
+        // No further rate-limit response or success by `max` after the
+        // cooldown deadline: the stale strike neither gates admission nor
+        // raises the next backoff.
         tokio::time::advance(max).await;
-        assert_eq!(limits.limited(None, default, max), until + max + default);
+        let now = Instant::now();
+        assert_eq!(limits.available_at(now, 0, false), now);
+        assert_eq!(limits.limited(None, default, max), now + default);
     }
 
     /// Credential windows are hard ceilings: an oversized request is rejected
