@@ -147,6 +147,21 @@ type HttpClient = llmux_types::HttpClient;
 struct BuiltRequest {
     upstream: Request<Bytes>,
     auth: AuthMaterial,
+    /// The sensitive header values the adapter actually put on the wire,
+    /// as strings: the deployment's static credential headers (an
+    /// `Authorization` or key header on an `auth = "none"` leg). Read from
+    /// the built request, not the config, so an adapter that adds or
+    /// overwrites a header is still covered.
+    sent_secrets: Vec<String>,
+}
+
+/// The secrets the sent request carried, for redaction from a rejected
+/// send's summary: the credential's own material and the sensitive header
+/// values that were on the wire.
+fn sent_secrets_for_log<'a>(auth: &'a AuthMaterial, sent_secrets: &'a [String]) -> Vec<&'a str> {
+    let mut secrets = request_log::auth_secrets(auth);
+    secrets.extend(sent_secrets.iter().map(String::as_str));
+    secrets
 }
 
 struct Binding {
@@ -1895,7 +1910,30 @@ impl Executor {
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
         let upstream = binding.adapter.build_request(req, dep, &auth).await?;
-        Ok(BuiltRequest { upstream, auth })
+        // Capture what went on the wire, not what the config says: an
+        // adapter may add or overwrite headers on its own.
+        let sent_secrets = upstream
+            .headers()
+            .values()
+            .filter(|value| value.is_sensitive())
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| {
+                // The whole value, and the token of a `<scheme> <token>`
+                // pair, as `header_secret` lists them.
+                let token = value
+                    .split_once(' ')
+                    .filter(|(scheme, token)| !scheme.is_empty() && !token.is_empty())
+                    .map(|(_, token)| token);
+                std::iter::once(value).chain(token)
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(BuiltRequest {
+            upstream,
+            auth,
+            sent_secrets,
+        })
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1930,6 +1968,7 @@ impl Executor {
         let BuiltRequest {
             upstream,
             auth: sent_auth,
+            sent_secrets,
         } = built;
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
@@ -1994,7 +2033,7 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
-                                    &request_log::auth_secrets(&sent_auth),
+                                    &sent_secrets_for_log(&sent_auth, &sent_secrets),
                                 ),
                                 upstream_request_id: trace
                                     .upstream_request_id
