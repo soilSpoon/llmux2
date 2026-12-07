@@ -329,6 +329,13 @@ fn scan_free_candidates(
     if let (Some(state_path), Some(config_path)) =
         (leg_state_file.as_deref(), config_file.as_deref())
     {
+        // An empty scan is no evidence: a catalog the scan could not
+        // read (an unknown shape) has no rows, and writing them would
+        // park every leg of the provider as gone.
+        if rows.is_empty() {
+            eprintln!("leg state: the scan returned no rows; the state file is left as it was");
+            return Ok(());
+        }
         // Only the scanned provider's legs: the scan says nothing about
         // any other provider, so their rows stay as they are.
         let configured = configured_legs(config_path, provider)?;
