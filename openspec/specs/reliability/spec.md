@@ -414,7 +414,11 @@ value of the credential the request was sent with. A header credential sent
 as `<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
 both the whole header value and the bare token treated as secrets, so an
 upstream that echoes the key without its scheme in a 400 or 500 body does
-not place it in the log in plain text. A body carrying no secret SHALL be
+not place it in the log in plain text, also when the body carries the key
+with JSON string escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case),
+whether the body is JSON or not, so a backslash the credential holds is
+masked as a literal character too.
+A body carrying no secret SHALL be
 summarised unchanged.
 
 The redaction SHALL use the credential material the gateway built the sent
@@ -422,6 +426,22 @@ request with, kept with the attempt until its leg is recorded, and SHALL NOT
 re-read the credential source when the summary is written. A credential
 that expires or rotates between the send and the response must not change
 what is masked.
+
+The secrets SHALL also include every sensitive header value on the request
+that was sent: a deployment with no credential (`auth = "none"`) MAY carry
+its key as a static `Authorization` or key header, and the config loader
+marks every deployment header value sensitive. The gateway SHALL mask the
+values of the deployment's static credential headers (`Authorization`,
+`api-key`, `x-api-key`), and the leg recorded when a rejected send is
+repaired and resent SHALL be masked the same way.
+
+#### Scenario: Key sent as a deployment header
+
+WHEN a deployment with `auth = "none"` carries `Authorization: Bearer <key>`
+in its static headers and the upstream's error body echoes `<key>`
+THEN the logged `error_summary` contains `<masked>` in its place and no
+copy of the key, both for a leg that fails outright and for the rejected
+leg of a repaired and resent attempt.
 
 #### Scenario: Bare key echoed without its scheme
 

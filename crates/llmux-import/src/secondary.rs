@@ -7,10 +7,6 @@ struct ReviewedSecondary {
     base_url: &'static str,
     models: &'static [&'static str],
     builtin: bool,
-    /// The reviewed billing marker; Morph's free ids are free supply and a
-    /// billed default would hide the leg from free-only traffic (and is
-    /// refused by the config loader).
-    billing: &'static str,
 }
 
 // OCI verified Responses JSON and SSE on the direct Respan route.
@@ -21,19 +17,17 @@ const ROUTES: &[ReviewedSecondary] = &[
         base_url: "https://api.respan.ai/api/v1",
         models: &["gpt-6-luna", "openai/gpt-6-luna", "perplexity/gpt-6-luna"],
         builtin: false,
-        billing: "billed",
     },
     // kimi-k3.1-pro's cfpd leg resolves to a pod-internal Cloudflare sidecar
     // the llmux2 host cannot reach (Workers policy also gates the model).
     // OCI verified Morph's morph-kimik31 serves this traffic; appended last so
-    // free-first routing keeps the declared numes leg primary.
+    // the declared numes leg stays primary.
     ReviewedSecondary {
         combo: "kimi-k3.1-pro",
         prefix: "morph",
         base_url: "https://api.morphllm.com/v1",
         models: &["morph-kimik31"],
         builtin: true,
-        billing: "free",
     },
 ];
 
@@ -108,9 +102,12 @@ pub(super) fn steps(
         .map(|model| {
             let mut step = connection.provider.step(model);
             step["connectionId"] = json!(connection.source_id);
-            // The importer trusts this `billing` only because these steps
-            // are expanded with `reviewed_free` set; see `Expander`.
-            step["billing"] = json!(route.billing);
+            // No `billing` here: the secondary takes the billing the
+            // Expander's policy gives every other leg on the same
+            // credential, so one credential never reads its supply two
+            // ways (the loader's `consistent_free_billing` check). An
+            // operator marks the leg free in the config when the account's
+            // plan says so.
             step
         })
         .collect();

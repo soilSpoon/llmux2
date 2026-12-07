@@ -117,6 +117,14 @@ impl FileClientVersionTracker {
         if value.is_empty() {
             return Err(TrackerError::Unavailable);
         }
+        // The version is sent as an HTTP header. A value a header cannot
+        // carry (an internal newline or other control byte) would make every
+        // request's header conversion fail and fall back to the deployment's
+        // stale configured value, so it is no observation: the last known
+        // working version stays.
+        if http::HeaderValue::from_str(&value).is_err() {
+            return Err(TrackerError::Unavailable);
+        }
         Ok(value)
     }
 
@@ -298,6 +306,40 @@ mod tests {
         assert_eq!(
             FileClientVersionTracker::parse_feed(&serde_json::json!({"lane": "  \t "}), &spec),
             Err(TrackerError::Unavailable)
+        );
+    }
+
+    /// A version is sent as an HTTP header value. A feed value holding a
+    /// character a header cannot carry (an internal newline, a control
+    /// byte) would make every request's `HeaderValue` conversion fail and
+    /// silently fall back to the deployment's stale configured header, so
+    /// it is refused as an observation and the last known value stays.
+    #[test]
+    fn a_feed_value_that_cannot_be_a_header_is_a_failed_refresh() {
+        let spec = FeedSpec {
+            url: Some("https://example.invalid/feed".into()),
+            field_path: Some("lane".into()),
+        };
+        for value in [
+            "8\n9",
+            "8\r\nx-injected: 1",
+            "8\u{0}9",
+            "8\u{7f}",
+            "lane\u{1f}",
+        ] {
+            assert_eq!(
+                FileClientVersionTracker::parse_feed(&serde_json::json!({ "lane": value }), &spec),
+                Err(TrackerError::Unavailable),
+                "{value:?} cannot be sent as a header"
+            );
+        }
+        // An outer trim keeps a printable value usable.
+        assert_eq!(
+            FileClientVersionTracker::parse_feed(
+                &serde_json::json!({"lane": " 2026.12.1 "}),
+                &spec
+            ),
+            Ok("2026.12.1".into())
         );
     }
 

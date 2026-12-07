@@ -518,8 +518,11 @@ boundaries.
 
 A leg MAY stop short of a fixed window's `max` by a `park_at_percent`
 below 100, so a window whose crossing bills the account is not spent to
-the last unit. The park point SHALL never be zero while `max` is positive:
-90 percent of a one-cent spend window parks at one cent, not none.
+the last unit. The park point SHALL never be zero while `max` is positive,
+whatever the percentage: 90 percent of a one-cent spend window parks at
+one cent, not none, and a `park_at_percent` of 0 parks a positive cap at
+its first unit rather than closing a window that still has room. A `max`
+of 0 parks at 0.
 
 A leg's own fixed windows are normally soft: a request larger than the whole
 window is admitted to an idle leg rather than refused, so an undersized
@@ -530,6 +533,23 @@ TOKEN window on a leg whose billing is `free`. Free supply is an allowance
 the provider cuts off, so a request larger than the whole allowance must
 never reach the upstream; a billed leg's token window stays soft. A
 credential's fixed windows are hard in all units, as before.
+
+The bindings of one route (same provider, credential, endpoint, upstream
+model and quota) share one set of route-local windows, and SHALL read that
+set one way: when any binding of the route is free, its fixed token windows
+carry the free-leg ceiling, and a free-only request is refused before any
+upstream call whichever binding was built first. A billed binding reads the
+same windows as soft, as the next paragraph says. The importer and the
+gateway SHALL NOT split a route's windows by billing, which would double the
+route's allowance.
+
+#### Scenario: Billed binding built before a free binding on the same route
+
+WHEN a route has a billed binding and a free binding, the billed binding is
+built first, and a free-only request needs more tokens than the route's
+whole fixed token window
+THEN the request is refused before any upstream call with no attempt made,
+exactly as it would be if the free binding had been built first.
 
 #### Scenario: Weekly window front-loads after reset
 
@@ -777,6 +797,57 @@ Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
 credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
 while parked, its requests stay retryable (429), and both return without
 a config change once a free leg is usable again.
+
+A free leg that states no allowance SHALL be excluded from a free-only
+request's context limit by the same rule that keeps it out of admission, so
+it never widens the limit. A free-only request too long for every eligible
+free leg SHALL fail as `context_length_exceeded` at the eligible legs'
+largest context (so a client that allows middle-out truncation can shrink
+and retry), never as all-candidates-exhausted merely because an ineligible
+wider leg would have fit it.
+
+#### Scenario: Wider free leg without an allowance does not hide the limit
+
+WHEN a free-only key requests 2000 tokens, one free leg with a stated
+allowance has a 1000-token context and another free leg with no stated
+allowance has a 10000-token context
+THEN the request fails as `context_length_exceeded` with limit 1000 and no
+upstream is called, and the same request with middle-out allowed reports
+the limit as truncatable.
+
+The same rule SHALL cover the retry hint. A free leg with no stated
+allowance contributes no recovery instant, whether it is idle or a budget
+guard has parked it: the admission test refuses it for free-only traffic
+before, during and after the park, so a retry at the park's end is
+refused the same way and the hint would be false. An idle ineligible leg
+SHALL NOT shorten the hint below the reset of an eligible leg whose
+allowance is spent, and a parked ineligible leg SHALL NOT lend its park's
+end. A free leg that states an allowance and is parked contributes its
+park's end as usual.
+
+#### Scenario: Idle free leg without an allowance does not shorten the hint
+
+WHEN a free-only key's eligible free leg has spent its fixed token
+allowance and a free sibling with no stated allowance is idle
+THEN the exhausted request's `retry_after` is the eligible leg's reset, not
+zero, and no request is sent to the sibling.
+
+#### Scenario: Parked free leg without an allowance gives no retry hint
+
+WHEN a free-only key's only fitting free leg states no allowance and a
+budget guard has parked it
+THEN the request is exhausted with `attempts = 0` and no `retry_after`,
+during the park and after it, and never as `context_length_exceeded`
+because the billed legs are narrower. A retry after the park ends is
+refused as the same 429 without `Retry-After`.
+
+#### Scenario: Parked free leg with an allowance waits for the park
+
+WHEN a free-only key's only fitting free leg states an allowance and a
+budget guard has parked it until a reset an hour away
+THEN the request is exhausted with `attempts = 0` and a `retry_after` that
+waits for the park's end, and never as `context_length_exceeded` because
+the billed legs are narrower.
 
 #### Scenario: Billed-only model hidden from a free-only key
 

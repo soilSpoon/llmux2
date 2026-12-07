@@ -831,11 +831,6 @@ struct Expander<'a> {
     policy: &'a policy::Policy,
     dead: &'a HashSet<String>,
     fallback_blocked: &'a mut HashSet<String>,
-    /// Set only while expanding the steps the reviewed-secondary route code
-    /// produced: there a `billing: "free"` step is a reviewed decision. A
-    /// source combo step's own marker is never read, so raw JSON cannot
-    /// declare a leg free.
-    reviewed_free: bool,
 }
 
 fn interrupted_direct_model(
@@ -1117,18 +1112,12 @@ impl Expander<'_> {
                     continue;
                 }
                 let mut deployment = json!({"base_url":c.base_url,"upstream_model":model});
-                // A reviewed secondary declares its own marker; its Morph
-                // ids are free supply and the generic billed heuristics
-                // would hide them from free-only traffic.
-                // Only the reviewed-secondary route code may declare a leg
-                // free, through `reviewed_free`; its steps carry the decision
-                // as `billing`. A source combo step's `billing` or
-                // `_reviewed_free` is source data and falls to the policy.
-                deployment["billing"] = if self.reviewed_free
-                    && step.get("billing").and_then(Value::as_str) == Some("free")
-                {
-                    "free".into()
-                } else if morph::is_included(c, &model) {
+                // A step's own `billing` or `_reviewed_free` is source data
+                // and is never read: raw JSON cannot declare a leg free. A
+                // reviewed secondary takes the same verdict as every other
+                // leg on its credential, so one credential is not read two
+                // ways (the loader's `consistent_free_billing` check).
+                deployment["billing"] = if morph::is_included(c, &model) {
                     "included".into()
                 } else if policy::billed(c, &model, self.policy) {
                     "billed".into()
@@ -2099,7 +2088,6 @@ pub fn import_with_options(
                     policy: &policy,
                     dead: &dead,
                     fallback_blocked: &mut fallback_blocked,
-                    reviewed_free: false,
                 }
                 .expand(target, &mut Vec::new(), &mut deployments);
                 if deployments.is_empty() {
@@ -2122,7 +2110,6 @@ pub fn import_with_options(
                                 policy: &policy,
                                 dead: &dead,
                                 fallback_blocked: &mut fallback_blocked,
-                                reviewed_free: false,
                             }
                             .expand(
                                 target,
@@ -2263,7 +2250,6 @@ pub fn import_with_options(
             policy: &policy,
             dead: &dead,
             fallback_blocked: &mut fallback_blocked,
-            reviewed_free: false,
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
         // Discovered DeepAI Code legs are catalog-free and expand before the
@@ -2285,7 +2271,6 @@ pub fn import_with_options(
                         policy: &policy,
                         dead: &dead,
                         fallback_blocked: &mut fallback_blocked,
-                        reviewed_free: false,
                     }
                     .expand(&name, &mut Vec::new(), &mut discovered);
                     let mut added = false;
@@ -2339,7 +2324,6 @@ pub fn import_with_options(
                 policy: &policy,
                 dead: &dead,
                 fallback_blocked: &mut fallback_blocked,
-                reviewed_free: false,
             }
             .expand(&name, &mut Vec::new(), &mut free);
             xplabs::place(&name, &mut deployments, free, &connections, &mut warnings);
@@ -2368,7 +2352,6 @@ pub fn import_with_options(
                     policy: &policy,
                     dead: &dead,
                     fallback_blocked: &mut fallback_blocked,
-                    reviewed_free: true,
                 }
                 .expand(&name, &mut Vec::new(), &mut deployments);
             }

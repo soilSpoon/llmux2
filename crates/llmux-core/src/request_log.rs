@@ -448,7 +448,9 @@ impl UpstreamErrorSummary {
                 .filter(|value| !value.is_empty())
                 .map(|value| mask_secret_fragments(value, secrets).into_boxed_str())
         };
-        let head: String = mask_secret_fragments(&text, secrets)
+        // The head keeps the body's own text, so a secret the body carries
+        // JSON-escaped is masked in that spelling, not after decoding.
+        let head: String = mask_secrets_in_json(&text, secrets)
             .chars()
             .take(UPSTREAM_ERROR_BODY_HEAD_CHARS)
             .collect();
@@ -527,6 +529,108 @@ pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+/// [`mask_secret_fragments`] for text that is JSON, such as an upstream
+/// error body: a secret in it may be written plain or with JSON string
+/// escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case, a surrogate
+/// pair), so the plain replace alone misses it. Each place where the text,
+/// read as a JSON string, spells a secret is replaced as a whole; the
+/// text is not decoded, so the rest of the body keeps its bytes.
+///
+/// The text may also not be JSON (an HTML block page), where a backslash
+/// is a literal character: after the escaped spellings are replaced, the
+/// plain secret is replaced too. A secret whose escaped spelling ends in
+/// `\\` would otherwise survive a plain replace that runs first, since
+/// the replace would cut the escape in half.
+pub fn mask_secrets_in_json(text: &str, secrets: &[&str]) -> String {
+    let mut out = mask_markers(text);
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        out = mask_one_secret_in_json(&out, secret);
+        // The text may not be JSON, where a backslash of the secret is a
+        // literal character that the JSON reading above does not match.
+        out = out.replace(secret, "<masked>");
+    }
+    out
+}
+
+fn mask_one_secret_in_json(text: &str, secret: &str) -> String {
+    let wanted: Vec<char> = secret.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut rest_start = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(end) = json_escaped_span_end(&text[at..], &wanted) else {
+            // Step over one whole character so `at` stays a char boundary.
+            at += text[at..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        out.push_str(&text[rest_start..at]);
+        out.push_str("<masked>");
+        at += end;
+        rest_start = at;
+    }
+    out.push_str(&text[rest_start..]);
+    out
+}
+
+/// When `text` starts with `wanted` written as JSON string content, plain
+/// or escaped, returns the byte length of that spelling.
+fn json_escaped_span_end(text: &str, wanted: &[char]) -> Option<usize> {
+    let mut rest = text;
+    for wanted in wanted {
+        let (ch, len) = json_char_at(rest)?;
+        if ch != *wanted {
+            return None;
+        }
+        rest = &rest[len..];
+    }
+    Some(text.len() - rest.len())
+}
+
+/// The character that JSON string content starting at `text[0]` denotes,
+/// and the byte length of its spelling: a plain character, a short escape
+/// such as `\n`, a `\uXXXX` escape in either hex case, or a surrogate pair.
+fn json_char_at(text: &str) -> Option<(char, usize)> {
+    let first = text.chars().next()?;
+    if first != '\\' {
+        return Some((first, first.len_utf8()));
+    }
+    let escaped = text.chars().nth(1)?;
+    let short = match escaped {
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        'b' => '\u{0008}',
+        'f' => '\u{000c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => return json_unicode_escape(text),
+        _ => return None,
+    };
+    Some((short, 2))
+}
+
+fn json_unicode_escape(text: &str) -> Option<(char, usize)> {
+    let unit = |at: usize| -> Option<u32> {
+        let hex = text.get(at..at + 4)?;
+        u32::from_str_radix(hex, 16).ok()
+    };
+    let first = unit(2)?;
+    let scalar = match char::from_u32(first) {
+        Some(ch) => ch,
+        None if (0xd800..0xdc00).contains(&first) => {
+            let low = unit(8)?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return None;
+            }
+            char::from_u32(0x10000 + ((first - 0xd800) << 10) + (low - 0xdc00))?
+        }
+        None => return None,
+    };
+    let len = if scalar.len_utf8() == 4 { 12 } else { 6 };
+    Some((scalar, len))
+}
+
 fn mask_markers(text: &str) -> String {
     const MARKERS: [(&str, usize); 3] = [("sk-", 3), ("file:", 5), ("env:", 4)];
     let lower = text.to_ascii_lowercase();
@@ -593,9 +697,11 @@ fn mask_markers(text: &str) -> String {
     out
 }
 
-/// A single header value: the whole value, and for `<scheme> <token>` the
-/// bare token after the scheme word.
-fn header_secrets<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
+fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
     let Ok(value) = value.to_str() else {
         return;
     };
@@ -621,10 +727,10 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
     let mut secrets = Vec::new();
     match material {
         AuthMaterial::Bearer(token) => secrets.push(token.as_ref()),
-        AuthMaterial::Header { value, .. } => header_secrets(&mut secrets, value),
+        AuthMaterial::Header { value, .. } => header_secret(&mut secrets, value),
         AuthMaterial::Headers(entries) => {
             for (_, value) in entries {
-                header_secrets(&mut secrets, value);
+                header_secret(&mut secrets, value);
             }
         }
         AuthMaterial::None => {}
@@ -642,7 +748,7 @@ pub fn static_header_secrets(headers: &http::HeaderMap) -> Vec<&str> {
     let mut secrets = Vec::new();
     for (name, value) in headers {
         if CREDENTIAL_HEADERS.contains(&name.as_str()) {
-            header_secrets(&mut secrets, value);
+            header_secret(&mut secrets, value);
         }
     }
     secrets
