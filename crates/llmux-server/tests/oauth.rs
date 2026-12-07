@@ -251,7 +251,7 @@ async fn oauth_adopted_peer_token_retry_timeout_does_not_disable_credential() {
                                     );
                                 }
                                 Some("peer-refresh") => {
-                                    if peer_grants.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    if peer_grants.fetch_add(1, Ordering::Relaxed) < 2 {
                                         std::future::pending::<()>().await;
                                     }
                                     ("recovered-access", "next-refresh")
@@ -303,13 +303,16 @@ async fn oauth_adopted_peer_token_retry_timeout_does_not_disable_credential() {
     };
     let first = send().await.unwrap().status();
     assert_eq!(peer_grants.load(Ordering::Relaxed), 1);
+    let second = send().await.unwrap().status();
+    assert_eq!(peer_grants.load(Ordering::Relaxed), 2);
     assert_eq!(
         send().await.unwrap().status(),
         StatusCode::OK,
-        "credential stayed disabled after the adopted-token grant timed out"
+        "credential stayed disabled after two adopted-token grant timeouts"
     );
     assert_eq!(first, StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(peer_grants.load(Ordering::Relaxed), 2);
+    assert_eq!(second, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(peer_grants.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]

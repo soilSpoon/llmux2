@@ -84,6 +84,7 @@ struct TokenResponse {
 struct RefreshState {
     refresh_token: String,
     last_disk_token: Option<String>,
+    peer_token_pending: bool,
     result: Result<(), AuthError>,
 }
 
@@ -145,6 +146,7 @@ impl OAuthCredentialSource {
             state: Mutex::new(RefreshState {
                 refresh_token,
                 last_disk_token,
+                peer_token_pending: false,
                 result: Err(AuthError::RefreshFailed),
             }),
             token_read: Arc::new(Semaphore::new(1)),
@@ -207,13 +209,12 @@ impl Inner {
                 .map_err(|_| AuthError::RefreshTimedOut)?,
             None => None,
         };
-        let mut adopted_token = self.reload_refresh_token(state, preflight).await?;
+        self.reload_refresh_token(state, preflight).await?;
         let deadline = Instant::now() + timeout;
         let mut result = self.refresh_once(state, timeout).await;
         if matches!(result, Err(RefreshError::Rejected))
             && self.reload_refresh_token(state, deadline).await?
         {
-            adopted_token = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
             result = if remaining.is_zero() {
                 Err(RefreshError::TimedOut)
@@ -222,7 +223,7 @@ impl Inner {
             };
         }
         result.map_err(|err| match err {
-            RefreshError::TimedOut if adopted_token => AuthError::RefreshTimedOut,
+            RefreshError::TimedOut if state.peer_token_pending => AuthError::RefreshTimedOut,
             _ => AuthError::RefreshFailed,
         })
     }
@@ -268,6 +269,7 @@ impl Inner {
             return Ok(false);
         }
         state.refresh_token = token.to_owned();
+        state.peer_token_pending = true;
         Ok(true)
     }
 
@@ -277,11 +279,19 @@ impl Inner {
         timeout: Duration,
     ) -> Result<(), RefreshError> {
         let (mut response, started, success) =
-            tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
+            match tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
                 .await
-                .map_err(|_| RefreshError::TimedOut)??;
+                .map_err(|_| RefreshError::TimedOut)?
+            {
+                Err(RefreshError::Rejected) => {
+                    state.peer_token_pending = false;
+                    return Err(RefreshError::Rejected);
+                }
+                other => other?,
+            };
         if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
             state.refresh_token = rotated;
+            state.peer_token_pending = false;
             if let Some(path) = self.config.refresh_token_path.clone() {
                 let token = state.refresh_token.clone();
                 if matches!(
@@ -295,6 +305,7 @@ impl Inner {
         let token = self
             .validate_response(response, started, success)
             .map_err(|_| RefreshError::Failed)?;
+        state.peer_token_pending = false;
         self.token.store(Some(Arc::new(token)));
         self.changed.notify_one();
         Ok(())
