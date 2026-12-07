@@ -257,10 +257,13 @@ fn decide(
 
     match verdict {
         // 4. Free again (or still free): a parked leg revives by its
-        //    recovery signal; a billed leg priced at zero is a correction
-        //    candidate, never an automatic free leg.
+        //    recovery signal. A free row is that signal for `gone`,
+        //    `paid_now` and `expired` alone; a park only the operator
+        //    lifts stays, as `ParkReason::recovery_signal` says. A billed
+        //    leg priced at zero is a correction candidate, never an
+        //    automatic free leg.
         ProbeVerdict::Free => {
-            if was_parked {
+            if was_parked && free_row_lifts(parked_reason) {
                 diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
                 next.state = LegState::Active;
                 next.reason = None;
@@ -323,6 +326,17 @@ fn decide(
 /// soon as the catalog listed `x-1.2` (or the other way round).
 fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
     strip_free_marker(catalog_id) == strip_free_marker(upstream_model)
+}
+
+/// The parks a free catalog row lifts: those whose recovery signal in
+/// `ParkReason::recovery_signal` is a catalog fact (`gone`, `expired`)
+/// or the price (`paid_now`). A park only the operator lifts, and a
+/// balance park with its own re-check, stay.
+fn free_row_lifts(parked_reason: Option<ParkReason>) -> bool {
+    matches!(
+        parked_reason,
+        Some(ParkReason::Gone | ParkReason::PaidNow | ParkReason::Expired)
+    )
 }
 
 /// The catalog row that is this leg's. A provider can list a model
