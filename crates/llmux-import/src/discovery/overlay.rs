@@ -81,7 +81,7 @@ pub fn reconcile_with_diff(
     let mut diff = Vec::new();
     for leg in configured {
         let prior = previous.leg(&leg.id).cloned();
-        let row = scan.iter().find(|r| scan_row_of_leg(r, leg));
+        let row = leg_scan_row(scan, leg);
         let next = decide(leg, row, prior.as_ref(), now, &mut diff);
         upsert(&mut file, next);
     }
@@ -325,19 +325,22 @@ fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
     strip_free_marker(catalog_id) == strip_free_marker(upstream_model)
 }
 
-/// The catalog row that is this leg's: the same model, with the same
-/// price tag. A provider can list a model twice, once billed and once
-/// `:free`; the marker tells the two apart, so a leg configured as
-/// `x:free` follows the free row even when the billed row comes first.
-/// A catalog that marks the free offer another way (a flag, a zero
-/// price) has one row per model, and any row of the model is the leg's.
-fn scan_row_of_leg(row: &ScanRow, leg: &ConfiguredLeg) -> bool {
-    if !same_model(&row.id, &leg.upstream_model) {
-        return false;
-    }
-    let leg_is_free_id = leg.upstream_model.len() != strip_free_marker(&leg.upstream_model).len();
-    let row_is_free_id = row.id.len() != strip_free_marker(&row.id).len();
-    !leg_is_free_id || row_is_free_id
+/// The catalog row that is this leg's. A provider can list a model
+/// twice, once billed and once `:free`; the marker tells the two rows
+/// apart, so a leg configured as `x:free` follows the free row even when
+/// the billed row comes first. When the catalog has one row for the
+/// model, that row is the leg's whichever side carries the marker (D3).
+fn leg_scan_row<'a>(scan: &'a [ScanRow], leg: &ConfiguredLeg) -> Option<&'a ScanRow> {
+    let same_model = |r: &&ScanRow| same_model(&r.id, &leg.upstream_model);
+    let same_marker = |r: &&ScanRow| has_free_marker(&r.id) == has_free_marker(&leg.upstream_model);
+    scan.iter()
+        .find(|r| same_model(r) && same_marker(r))
+        .or_else(|| scan.iter().find(same_model))
+}
+
+/// Whether an id ends in a provider's free marker.
+fn has_free_marker(id: &str) -> bool {
+    id.len() != strip_free_marker(id).len()
 }
 
 /// The price markers providers append to a free id. They say the id is
