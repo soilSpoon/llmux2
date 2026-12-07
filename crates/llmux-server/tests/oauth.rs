@@ -214,6 +214,76 @@ async fn oauth_shared_file_rotation_keeps_running_gateway_routable() {
 }
 
 #[tokio::test]
+async fn oauth_shared_file_lock_timeout_does_not_disable_credential() {
+    let secrets = tempfile::tempdir().unwrap();
+    let refresh = secrets.path().join("refresh");
+    fs::write(&refresh, "refresh-secret").unwrap();
+    let upstream = TestServer::start(
+        Router::new()
+            .route(
+                "/token",
+                post(|body: String| async move {
+                    let access = if body.split('&').any(|f| f == "refresh_token=refresh-secret") {
+                        "initial-access"
+                    } else {
+                        "recovered-access"
+                    };
+                    Json(json!({
+                        "access_token": access, "token_type": "Bearer",
+                        "expires_in": 3600, "refresh_token": "updated-refresh"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap| async move {
+                    if headers[header::AUTHORIZATION] == "Bearer recovered-access" {
+                        (StatusCode::OK, Json(json!({"id":"oauth-response"})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({})))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let mut cfg = config(&upstream.url());
+    let oauth = cfg.oauth.get_mut("oauth").unwrap();
+    oauth.refresh_token_path = Some(refresh);
+    oauth.request_timeout = std::time::Duration::from_millis(250);
+    let gateway = TestServer::start(llmux_server::app(cfg).await.unwrap())
+        .await
+        .unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(secrets.path().join("refresh.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let send = || {
+        client.request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"model":"model","messages":[{"role":"user","content":"Hello"}]}"#,
+                )))
+                .unwrap(),
+        )
+    };
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(2), send()).await;
+    drop(lock);
+    assert_eq!(
+        blocked
+            .expect("refresh exceeded its configured timeout")
+            .unwrap()
+            .status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn oauth_startup_rejects_failed_or_empty_token_responses_without_leaking_secrets() {
     for (status, body) in [
         (

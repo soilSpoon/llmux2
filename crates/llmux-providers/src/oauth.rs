@@ -81,12 +81,13 @@ struct TokenResponse {
 struct RefreshState {
     refresh_token: String,
     last_disk_token: Option<String>,
-    succeeded: bool,
+    result: Result<(), AuthError>,
 }
 
 enum RefreshError {
     Rejected,
     Failed,
+    TimedOut,
 }
 
 struct Inner {
@@ -140,7 +141,7 @@ impl OAuthCredentialSource {
             state: Mutex::new(RefreshState {
                 refresh_token,
                 last_disk_token,
-                succeeded: false,
+                result: Err(AuthError::RefreshFailed),
             }),
         });
         inner.refresh().await?;
@@ -184,38 +185,35 @@ impl Inner {
     async fn refresh_generation(&self, generation: u64) -> Result<(), AuthError> {
         let mut state = self.state.lock().await;
         if self.generation.load(Ordering::Acquire) != generation {
-            return if state.succeeded {
-                Ok(())
-            } else {
-                Err(AuthError::RefreshFailed)
-            };
+            return state.result;
         }
+        let result = self.refresh_shared(&mut state).await;
+        state.result = result;
+        self.generation.fetch_add(1, Ordering::Release);
+        result
+    }
+
+    async fn refresh_shared(&self, state: &mut RefreshState) -> Result<(), AuthError> {
+        let started = Instant::now();
+        let timeout = self.config.request_timeout;
+        let remaining = || timeout.saturating_sub(started.elapsed());
         let _file_lock = match self.config.refresh_token_path.clone() {
-            Some(path) => tokio::task::spawn_blocking(move || lock_token_file(&path))
+            Some(path) => tokio::time::timeout(timeout, lock_token_file(path))
                 .await
-                .ok()
-                .and_then(Result::ok),
+                .map_err(|_| AuthError::RefreshTimedOut)?,
             None => None,
         };
-        self.reload_refresh_token(&mut state).await;
-        let started = Instant::now();
-        let mut result = self
-            .refresh_once(&mut state, self.config.request_timeout)
-            .await;
-        if matches!(result, Err(RefreshError::Rejected))
-            && self.reload_refresh_token(&mut state).await
-        {
-            let remaining = self
-                .config
-                .request_timeout
-                .saturating_sub(started.elapsed());
-            if !remaining.is_zero() {
-                result = self.refresh_once(&mut state, remaining).await;
-            }
+        self.reload_refresh_token(state).await;
+        let mut result = self.refresh_once(state, remaining()).await;
+        if matches!(result, Err(RefreshError::Rejected)) && self.reload_refresh_token(state).await {
+            result = self.refresh_once(state, remaining()).await;
         }
-        state.succeeded = result.is_ok();
-        self.generation.fetch_add(1, Ordering::Release);
-        result.map_err(|_| AuthError::RefreshFailed)
+        result.map_err(|error| match error {
+            RefreshError::TimedOut if self.config.refresh_token_path.is_some() => {
+                AuthError::RefreshTimedOut
+            }
+            _ => AuthError::RefreshFailed,
+        })
     }
 
     async fn reload_refresh_token(&self, state: &mut RefreshState) -> bool {
@@ -247,10 +245,13 @@ impl Inner {
         state: &mut RefreshState,
         timeout: Duration,
     ) -> Result<(), RefreshError> {
+        if timeout.is_zero() {
+            return Err(RefreshError::TimedOut);
+        }
         let (mut response, started, success) =
             tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
                 .await
-                .map_err(|_| RefreshError::Failed)??;
+                .map_err(|_| RefreshError::TimedOut)??;
         if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
             state.refresh_token = rotated;
             if let Some(path) = self.config.refresh_token_path.clone() {
@@ -374,7 +375,23 @@ fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
 }
 
-fn lock_token_file(path: &Path) -> io::Result<fs::File> {
+async fn lock_token_file(path: PathBuf) -> Option<fs::File> {
+    let lock = tokio::task::spawn_blocking(move || open_token_lock(&path))
+        .await
+        .ok()?
+        .ok()?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(fs::TryLockError::Error(_)) => return None,
+        }
+    }
+}
+
+fn open_token_lock(path: &Path) -> io::Result<fs::File> {
     // The token file's inode changes on every atomic replacement.
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
@@ -385,9 +402,7 @@ fn lock_token_file(path: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let lock = options.open(lock_path)?;
-    lock.lock()?;
-    Ok(lock)
+    options.open(lock_path)
 }
 
 async fn background(weak: Weak<Inner>) {

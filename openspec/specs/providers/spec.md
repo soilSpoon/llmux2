@@ -26,6 +26,12 @@ changes again, the gateway SHALL retry once with the changed token within the
 same refresh timeout. A file that has not changed SHALL NOT supersede an
 in-memory rotation that could not be persisted.
 
+#### Scenario: A shared OAuth token lock remains held at the refresh deadline
+
+WHEN another process holds the shared token lock through the refresh timeout
+THEN the gateway SHALL report a timeout without sending an unlocked grant or
+disabling the credential for later requests.
+
 ### Requirement: Dahl account-key rotation
 
 A `dahl` credential SHALL authenticate inference with the current account API
