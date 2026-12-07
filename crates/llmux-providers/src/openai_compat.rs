@@ -773,12 +773,16 @@ fn documented_provider_error_code(dep: &Deployment, error: &UpstreamError) -> Op
                 .get("code")
                 .filter(|code| code.is_string())
                 .or_else(|| error.get("type")),
+            // Groq, Dahl and DeepSeek document the kind in `type`. A body
+            // that also carries an undocumented `code` must not hide it, so
+            // the documented field is read first and `code` only as the
+            // fallback (DeepSeek repeats the kind in both).
             DocumentedErrorTable::Groq
             | DocumentedErrorTable::Dahl
             | DocumentedErrorTable::DeepSeek => error
-                .get("code")
-                .filter(|code| code.is_string())
-                .or_else(|| error.get("type")),
+                .get("type")
+                .filter(|kind| kind.is_string())
+                .or_else(|| error.get("code")),
         };
         raw.and_then(serde_json::Value::as_str).map(str::to_owned)
     };
@@ -2356,6 +2360,38 @@ mod tests {
             refine_rejection(&dashscope, UpstreamError::Timeout),
             UpstreamError::Timeout
         ));
+    }
+
+    /// Groq, Dahl and DeepSeek document the request-level kind in `type`
+    /// (DeepSeek repeats it in `code`). A body that also carries an
+    /// undocumented `code` next to the documented `type` must still read as
+    /// the documented request-level defect: reading `code` first would record
+    /// `unknown` and turn the buyer's own 400 into a failover.
+    #[test]
+    fn a_documented_type_wins_over_an_undocumented_code_on_the_type_only_hosts() {
+        let bad_request = |body: &[u8]| UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::copy_from_slice(body),
+        };
+        for base_url in [
+            "https://api.groq.com/openai/v1",
+            "https://inference.dahl.global/v1",
+            "https://api.deepseek.com/v1",
+        ] {
+            let dep = dashscope_log_deployment(base_url);
+            let error =
+                bad_request(br#"{"error":{"code":"random","type":"invalid_request_error"}}"#);
+            assert!(
+                matches!(
+                    refine_rejection(&dep, error),
+                    UpstreamError::BadRequest {
+                        status: StatusCode::BAD_REQUEST,
+                        ..
+                    }
+                ),
+                "{base_url}: the documented type must keep the 400 terminal"
+            );
+        }
     }
 
     /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
