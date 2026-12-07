@@ -329,13 +329,19 @@ fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
 }
 
 /// The parks a free catalog row lifts: those whose recovery signal in
-/// `ParkReason::recovery_signal` is a catalog fact (`gone`, `expired`)
-/// or the price (`paid_now`). A park only the operator lifts, and a
-/// balance park with its own re-check, stay.
+/// `ParkReason::recovery_signal` is a fact this scan sees — the catalog
+/// (`gone`, `expired`), the price (`paid_now`) or a key that is billed
+/// again (`balance_402`: this scan is the re-check). A park only the
+/// operator lifts (`manual`, `subscription_only`, `allowance`) stays.
 fn free_row_lifts(parked_reason: Option<ParkReason>) -> bool {
     matches!(
         parked_reason,
-        Some(ParkReason::Gone | ParkReason::PaidNow | ParkReason::Expired)
+        Some(
+            ParkReason::Gone
+                | ParkReason::PaidNow
+                | ParkReason::Expired
+                | ParkReason::Balance402
+        )
     )
 }
 
