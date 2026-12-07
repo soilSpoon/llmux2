@@ -337,6 +337,22 @@ apply, including connection overrides; generated config and warnings SHALL NOT
 contain credential values. Removing an ID or the reviewed row and regenerating
 config SHALL roll back that part or all of this policy.
 
+A reviewed secondary SHALL NOT declare its own billing. It SHALL take the
+same free/billed verdict the policy gives every other leg on its
+credential, so one credential is never read two ways (the loader refuses
+such a config). No Morph leg is free by model scope alone; an operator
+marks the account's plan free in the config. The importer SHALL NOT read a
+`billing` or `_reviewed_free` key from any step as a reviewed decision: a
+source step that carries either is assessed by the free/billed policy like
+any other step.
+
+#### Scenario: Morph secondary beside a plain Morph step
+
+WHEN `--openrouter-replacements` appends the `morph-kimik31` secondary and
+the same Morph connection also serves a plain `morph/*` combo step
+THEN both legs are billed at import and the generated config loads; the
+secondary is not marked free.
+
 #### Scenario: Reviewed secondary follows Experlabs
 - **WHEN** a non-round-robin Luna combo has surviving legs and an eligible Respan connection
 - **THEN** the missing reviewed IDs are appended in declared order on one connection, before fallback
@@ -348,6 +364,10 @@ config SHALL roll back that part or all of this policy.
 #### Scenario: Opt-in flag absent
 - **WHEN** `--openrouter-replacements` is absent, even with an eligible reviewed connection
 - **THEN** no secondary route is appended and the combo's source legs are unchanged
+
+#### Scenario: Source step claims the reviewed marker
+- **WHEN** a source combo step carries both `billing: "free"` and `_reviewed_free: true` on a node the policy bills
+- **THEN** the imported leg is billed, with or without `--openrouter-replacements`
 
 ### Requirement: Gemini OpenAI endpoint parameter compatibility
 

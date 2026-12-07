@@ -23,6 +23,7 @@ fn assert_workers_daily_cap(quota: &QuotaSpec) {
             max: 6_500,
             span_secs: 86_400,
             anchor: SystemTime::UNIX_EPOCH,
+            price: None,
         }]
     );
 }
