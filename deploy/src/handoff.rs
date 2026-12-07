@@ -1,21 +1,26 @@
 use crate::{host::socket_address, probe, scoped_address_parts, ProbeModels, Result};
-use llmux_config::ConfigInventory;
-use llmux_types::Billing;
+use llmux_config::{ConfigInventory, DeploymentInventory};
+use llmux_types::{Billing, FixedUnit};
 use serde_json::{json, Value};
 use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashMap},
     fs::{self, File},
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     net::{IpAddr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_FREE_PROBES: usize = 3;
+const CLOUDFLARE_HOST: &str = "api.cloudflare.com";
+const UTC_DAY_SECS: u32 = 86_400;
+const WORKERS_RESERVE_PERCENT: u64 = 10;
+const WORKERS_LOG_BYTES: u64 = 16 << 20;
 
 struct Candidate {
     addr: SocketAddr,
@@ -258,11 +263,141 @@ fn probe_key(keys: &KeyReferences<'_>, config: &[u8]) -> Result<String> {
         .ok_or_else(|| "no usable candidate client key for the deploy probe".into())
 }
 
+enum FreeRoute {
+    Standard(BTreeSet<String>),
+    Workers(WorkersProbe),
+}
+
+struct WorkersProbe {
+    log: Option<PathBuf>,
+    siblings: BTreeSet<Arc<str>>,
+    daily_cap: u64,
+}
+
+fn workers_account(url: &url::Url) -> Option<&str> {
+    if url.scheme() != "https"
+        || url.host_str()?.trim_end_matches('.') != CLOUDFLARE_HOST
+        || url.port().is_some()
+    {
+        return None;
+    }
+    url.path()
+        .strip_prefix("/client/v4/accounts/")?
+        .strip_suffix("/ai/v1")
+        .filter(|account| !account.is_empty() && !account.contains('/'))
+}
+
+impl WorkersProbe {
+    fn new(inventory: &ConfigInventory, leg: &DeploymentInventory, account: &str) -> Option<Self> {
+        let credential = leg.credential.as_ref()?;
+        let quota = &inventory.credentials.get(credential)?.quota;
+        let daily_cap = quota
+            .fixed
+            .iter()
+            .filter(|window| {
+                window.unit == FixedUnit::Tokens
+                    && window.span_secs == UTC_DAY_SECS
+                    && window
+                        .anchor
+                        .duration_since(UNIX_EPOCH)
+                        .is_ok_and(|anchor| {
+                            anchor.as_secs().is_multiple_of(u64::from(UTC_DAY_SECS))
+                                && anchor.subsec_nanos() == 0
+                        })
+            })
+            .map(|window| quota.park_at(window.max))
+            .min()
+            .filter(|&cap| cap > 0)?;
+        let siblings = inventory
+            .models
+            .iter()
+            .flat_map(|model| &model.deployments)
+            .filter(|dep| {
+                dep.credential.as_ref() == Some(credential)
+                    || url::Url::parse(&dep.base_url)
+                        .ok()
+                        .is_some_and(|url| workers_account(&url) == Some(account))
+            })
+            .map(|dep| Arc::clone(&dep.id))
+            .collect();
+        Some(Self {
+            log: inventory.request_log.clone(),
+            siblings,
+            daily_cap,
+        })
+    }
+
+    fn daily_usage(&self, root: &Path) -> Option<u64> {
+        let day_ms = u64::from(UTC_DAY_SECS) * 1000;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+        .ok()?;
+        let start = now_ms / day_ms * day_ms;
+        let mut file = File::open(root.join(self.log.as_ref()?)).ok()?;
+        let offset = file
+            .metadata()
+            .ok()?
+            .len()
+            .saturating_sub(WORKERS_LOG_BYTES);
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut lines = BufReader::new(file.take(WORKERS_LOG_BYTES)).lines();
+        if offset > 0 {
+            lines.next()?.ok()?;
+        }
+        let mut usage = 0u64;
+        let mut read = false;
+        for line in lines {
+            let value: Value = serde_json::from_str(&line.ok()?).ok()?;
+            let ts = value["ts_ms"].as_u64()?;
+            // If the bounded read starts in today's window, earlier charges may be missing.
+            if !read && offset > 0 && ts >= start {
+                return None;
+            }
+            read = true;
+            if ts < start {
+                continue;
+            }
+            let legs = value["legs"].as_array()?;
+            let mut charged_legs = legs.iter().filter(|leg| {
+                leg["deployment"]
+                    .as_str()
+                    .is_some_and(|dep| self.siblings.contains(dep))
+            });
+            let Some(leg) = charged_legs.next() else {
+                continue;
+            };
+            // Usage describes the final successful leg only, not any failed sends.
+            if charged_legs.next().is_some()
+                || leg["outcome"] != "routed"
+                || value["outcome"] != "routed"
+                || value["deployment"] != leg["deployment"]
+            {
+                return None;
+            }
+            usage = usage.saturating_add(value["usage"]["input_tokens"].as_u64()?);
+        }
+        read.then_some(usage)
+    }
+
+    fn skip_reason(&self, root: &Path) -> Option<&'static str> {
+        let Some(used) = self.daily_usage(root) else {
+            return Some("shared daily token usage unavailable");
+        };
+        let reserve = (self.daily_cap * WORKERS_RESERVE_PERCENT).div_ceil(100);
+        (self.daily_cap.saturating_sub(used) < reserve)
+            .then_some("insufficient shared daily token headroom")
+    }
+}
+
 fn free_probe_upstreams(
     keys: &KeyReferences<'_>,
     config: &[u8],
     key: &str,
-) -> Result<HashMap<String, BTreeSet<String>>> {
+) -> Result<HashMap<String, FreeRoute>> {
     let toml = candidate_toml(config)?;
     let upgrades: BTreeSet<_> = upgrade_requests(&toml).collect();
     // Discovery can list models that reject the authenticated key at chat time.
@@ -292,26 +427,50 @@ fn free_probe_upstreams(
         .and_then(|text| ConfigInventory::parse(text).ok())
         .ok_or("cannot read candidate upstream inventory for the deploy probe")?;
     let mut routes = HashMap::new();
-    for model in inventory.models {
+    for model in &inventory.models {
         if upgrades.contains(model.name.as_ref())
             || restricted.contains(model.name.as_ref())
             || probe::scarce_claude(&model.name)
         {
             continue;
         }
-        // Routing can use any free leg, not just the first configured one.
+        let mut free_legs = model
+            .deployments
+            .iter()
+            .filter(|leg| leg.billing.eligible(true, false));
+        let workers = free_legs
+            .next()
+            .filter(|leg| {
+                free_legs.next().is_none() && leg.billing == Billing::Free && !leg.fallback
+            })
+            .and_then(|leg| {
+                let url = url::Url::parse(&leg.base_url).ok()?;
+                WorkersProbe::new(&inventory, leg, workers_account(&url)?)
+            });
+        if let Some(workers) = workers {
+            routes.insert(model.name.to_string(), FreeRoute::Workers(workers));
+            continue;
+        }
+        if !model
+            .deployments
+            .iter()
+            .any(|leg| leg.billing == Billing::Free)
+        {
+            continue;
+        }
+        // Routing can use any free leg, including a fallback.
         let hosts: Option<BTreeSet<_>> = model
             .deployments
-            .into_iter()
-            .filter(|leg| leg.billing == Billing::Free)
+            .iter()
+            .filter(|leg| leg.billing.eligible(true, false))
             .map(|leg| {
                 let url = url::Url::parse(&leg.base_url).ok()?;
                 let host = url.host_str()?.trim_end_matches('.');
-                (host != "api.cloudflare.com").then(|| host.to_owned())
+                (host != CLOUDFLARE_HOST).then(|| host.to_owned())
             })
             .collect();
         if let Some(hosts) = hosts.filter(|hosts| !hosts.is_empty()) {
-            routes.insert(model.name.to_string(), hosts);
+            routes.insert(model.name.to_string(), FreeRoute::Standard(hosts));
         }
     }
     Ok(routes)
@@ -386,6 +545,7 @@ pub(super) fn inference(
         })
         .collect::<Vec<_>>();
     let mut attempts = Vec::new();
+    let mut workers_attempt = None;
     match probes {
         ProbeModels::Billed(_) => {
             if let Some(model) = models.first() {
@@ -405,27 +565,55 @@ pub(super) fn inference(
             };
             let mut used = BTreeSet::new();
             for model in ordered {
-                if let Some(hosts) = routes.remove(model).filter(|hosts| used.is_disjoint(hosts)) {
-                    used.extend(hosts.iter().cloned());
-                    attempts.push((model, hosts));
-                    if attempts.len() == MAX_FREE_PROBES {
-                        break;
+                match routes.remove(model) {
+                    Some(FreeRoute::Standard(hosts)) if used.is_disjoint(&hosts) => {
+                        used.extend(hosts.iter().cloned());
+                        attempts.push((model, hosts));
+                        if attempts.len() == MAX_FREE_PROBES {
+                            workers_attempt = None;
+                            break;
+                        }
                     }
+                    Some(FreeRoute::Workers(probe)) if workers_attempt.is_none() => {
+                        workers_attempt = Some((model, probe));
+                    }
+                    _ => {}
                 }
             }
         }
     }
     drop(keys);
-    if attempts.is_empty() {
+    if attempts.is_empty() && workers_attempt.is_none() {
         return Err(match probes {
             ProbeModels::Billed(_) => "new slot does not list the selected canonical billed model for the deploy probe key",
             ProbeModels::Free(_) => "new slot exposes no eligible free model for the deploy probe key and selected models; only use --probe-billed-model MODEL to authorize a potentially billed chat",
         }.into());
     }
-    let count = attempts.len();
-    for (index, (model, hosts)) in attempts.into_iter().enumerate() {
-        let body = json!({"model": model, "messages": [{"role":"user","content":probe::PROMPT}],
-            "max_tokens":probe::TOKEN_LIMIT, "stream":false})
+    let count = attempts.len() + usize::from(workers_attempt.is_some());
+    let workers = workers_attempt.as_ref().map(|(model, probe)| {
+        (
+            *model,
+            BTreeSet::from([CLOUDFLARE_HOST.to_owned()]),
+            Some(probe),
+        )
+    });
+    let attempts = attempts
+        .into_iter()
+        .map(|(model, hosts)| (model, hosts, None));
+    let mut attempted = 0;
+    for (model, hosts, workers) in attempts.chain(workers) {
+        let (prompt, max_tokens) = if let Some(workers) = workers {
+            if let Some(reason) = workers.skip_reason(root) {
+                eprintln!("llmux2: skipping Workers AI readiness chat: {reason}");
+                break;
+            }
+            ("Hi", 1)
+        } else {
+            (probe::PROMPT, probe::TOKEN_LIMIT)
+        };
+        attempted += 1;
+        let body = json!({"model": model, "messages": [{"role":"user","content":prompt}],
+            "max_tokens":max_tokens, "stream":false})
         .to_string();
         let result = request(
             "POST",
@@ -446,7 +634,7 @@ pub(super) fn inference(
         };
         eprintln!(
             "llmux2: readiness chat {}/{count} model={model:?} free_upstreams={hosts:?}: {outcome}",
-            index + 1
+            attempted
         );
         if is_draining {
             return Err("new slot began draining during the inference probe".into());
@@ -455,7 +643,10 @@ pub(super) fn inference(
             return Ok(());
         }
     }
-    Err(format!("new slot readiness chat failed on all {count} selected model(s)").into())
+    if attempted == 0 {
+        return Err("new slot has no eligible readiness chat with available token headroom".into());
+    }
+    Err(format!("new slot readiness chat failed on all {attempted} selected model(s)").into())
 }
 
 #[cfg(test)]

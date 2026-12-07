@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 struct Home(PathBuf);
 impl Home {
@@ -104,6 +104,11 @@ fn serve_handoff_probe(
             assert_eq!(free_only, !billed_probe);
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let model = body["model"].as_str().unwrap();
+            if model.starts_with("workers-probe-") {
+                assert_eq!(body["max_tokens"], 1);
+                assert_eq!(body["stream"], false);
+                assert_eq!(body["messages"][0]["content"], "Hi");
+            }
             let (_, (status, reply)) = models.iter().find(|(id, _)| *id == model).unwrap();
             chat = Some(model.to_owned());
             (*status, (*reply).to_owned())
@@ -157,6 +162,29 @@ fn handoff_probe_fixture(
     options: &[&str],
     routes: &[(&str, &str, Option<&str>)],
 ) -> (Output, String, Vec<String>) {
+    handoff_probe_fixture_with_log(
+        legacy,
+        models,
+        use_candidate_key,
+        billing,
+        config_extra,
+        options,
+        routes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handoff_probe_fixture_with_log(
+    legacy: bool,
+    models: Vec<ModelReply>,
+    use_candidate_key: bool,
+    billing: &'static str,
+    config_extra: &str,
+    options: &[&str],
+    routes: &[(&str, &str, Option<&str>)],
+    request_log: Option<&str>,
+) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
@@ -166,6 +194,10 @@ fn handoff_probe_fixture(
         ("client.key", "synthetic-test-key")
     };
     let mut toml = format!("[server]\nclient_keys = ['file:{key_file}', 'file:restricted.key']\n");
+    if let Some(log) = request_log {
+        toml.push_str("request_log = 'requests.jsonl'\n");
+        fs::write(root.join("requests.jsonl"), log).unwrap();
+    }
     fs::write(root.join(key_file), format!("{key}\n")).unwrap();
     fs::write(root.join("key-copy"), format!("{key}\r\n")).unwrap();
     fs::write(root.join("restricted.key"), "synthetic-restricted-key\n").unwrap();
@@ -179,9 +211,14 @@ fn handoff_probe_fixture(
         if let Some((_, _, Some(reference))) = route {
             toml.push_str(&format!("allowed_keys = ['{reference}']\n"));
         }
+        let auth = if model.starts_with("workers-probe-") {
+            "credential = 'workers'"
+        } else {
+            "auth = 'none'\nprovider = 'openai_compat'"
+        };
         toml.push_str(&format!(
             "[[models.deployments]]\nid = '{model}-leg'\n\
-             auth = 'none'\nprovider = 'openai_compat'\nbase_url = '{upstream}'\n\
+             {auth}\nbase_url = '{upstream}'\n\
              upstream_model = '{model}'\nbilling = '{billing}'\n",
         ));
     }
@@ -390,6 +427,97 @@ fn handoff_probe_skips_workers_ai_even_when_a_model_has_another_free_leg() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(chats, ["safe"]);
+}
+
+fn handoff_workers_probe(
+    first: (u16, &'static str),
+    log: Option<&str>,
+) -> (Output, String, Vec<String>) {
+    const MODELS: [&str; 4] = [
+        "workers-probe-one",
+        "workers-probe-two",
+        "workers-probe-three",
+        "workers-probe-four",
+    ];
+    const URL: &str = "https://api.cloudflare.com/client/v4/accounts/synthetic/ai/v1";
+    let mut models = MODELS.map(|model| (model, CHAT_OK));
+    models[0].1 = first;
+    handoff_probe_fixture_with_log(
+        false,
+        models.to_vec(),
+        false,
+        "free",
+        "\n[[credentials]]\nid = 'workers'\nkind = 'api_key'\nprovider = 'openai_compat'\nkey = 'synthetic'\n\
+         [credentials.quota]\nfixed = [{ unit = 'tokens', max = 6500, span_secs = 86400, anchor = '1970-01-01T00:00:00Z' }]\n",
+        &[],
+        &MODELS.map(|model| (model, URL, None)),
+        log,
+    )
+}
+
+fn workers_usage(day_offset: u64, deployment: &str, tokens: Option<u64>) -> String {
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    serde_json::json!({
+        "ts_ms": now - day_offset * 86_400_000,
+        "outcome": "routed",
+        "deployment": deployment,
+        "legs": [{"deployment": deployment, "outcome": "routed"}],
+        "usage": tokens.map(|input_tokens| serde_json::json!({"input_tokens": input_tokens})),
+    })
+    .to_string()
+        + "\n"
+}
+
+#[test]
+fn handoff_probe_uses_one_tiny_workers_request_with_headroom() {
+    let log = workers_usage(1, "workers-probe-one-leg", Some(6500))
+        + &workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_skips_workers_when_siblings_share_nearly_spent_cap() {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(3000))
+        + &workers_usage(0, "workers-probe-three-leg", Some(2851));
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert!(!output.status.success());
+    assert!(chats.is_empty());
+    assert!(!calls.contains("stop llmux2@a.service"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+}
+
+#[test]
+fn handoff_probe_skips_workers_when_usage_is_unknown() {
+    let incomplete = workers_usage(0, "workers-probe-four-leg", None);
+    for log in [None, Some(""), Some(incomplete.as_str())] {
+        let (output, calls, chats) = handoff_workers_probe(CHAT_OK, log);
+        assert!(!output.status.success());
+        assert!(chats.is_empty());
+        assert!(!calls.contains("stop llmux2@a.service"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("daily token usage unavailable"));
+    }
+}
+
+#[test]
+fn handoff_probe_does_not_retry_on_another_workers_leg() {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((502, "{}"), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
 }
 
 #[test]
