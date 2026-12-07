@@ -336,12 +336,7 @@ fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
 fn free_row_lifts(parked_reason: Option<ParkReason>) -> bool {
     matches!(
         parked_reason,
-        Some(
-            ParkReason::Gone
-                | ParkReason::PaidNow
-                | ParkReason::Expired
-                | ParkReason::Balance402
-        )
+        Some(ParkReason::Gone | ParkReason::PaidNow | ParkReason::Expired | ParkReason::Balance402)
     )
 }
 
