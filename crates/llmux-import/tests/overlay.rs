@@ -775,6 +775,49 @@ async fn a_catalog_of_unknown_shape_changes_no_leg() {
     );
 }
 
+/// The catalog is a catalog and lists nothing: that is evidence, and the
+/// scanned provider's active leg is parked `gone`. It is the one case in
+/// which an empty result is written; an unreadable catalog is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async move { r#"{"data":[]}"# }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(&leg_state, state_before_the_scan()).unwrap();
+    std::fs::write(&config, config_two_providers(dir.path())).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = std::fs::read_to_string(&leg_state).unwrap();
+    let after = llmux_types::LegStateFile::parse(&after).unwrap().0;
+    let or_gemma = after.leg("or-gemma").expect("row");
+    assert_eq!(
+        or_gemma.state,
+        LegState::Parked,
+        "the catalog lists nothing"
+    );
+    assert_eq!(or_gemma.reason, Some(ParkReason::Gone));
+}
+
 /// A leg the operator routes as billed stays active when the catalog
 /// agrees that it costs money: the scan only parks a free leg that
 /// started billing.
