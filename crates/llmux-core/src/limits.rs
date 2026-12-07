@@ -252,6 +252,20 @@ impl CreditLedger {
 }
 
 pub(super) struct DeploymentLimits {
+    /// The upstream's own state: cooldowns, strikes, probing and the
+    /// in-flight count. Every leg of one route shares it, whatever account
+    /// each leg authenticates as, because the upstream cools, trips and
+    /// limits the route, not the key. The windows below are the account's
+    /// and differ per leg.
+    route: Arc<RouteState>,
+    concurrent: Option<u32>,
+    /// Account-wide concurrency shared with every leg on an owned
+    /// subscription's credential.
+    gate: Option<Arc<Gate>>,
+    windows: Box<[Arc<Window>]>,
+}
+
+struct RouteState {
     baseline: Instant,
     deployment_cooldown_until_ns: AtomicU64,
     credential_cooldown_until_ns: AtomicU64,
@@ -260,21 +274,50 @@ pub(super) struct DeploymentLimits {
     /// The provider does not provision this deployment at all: it stays
     /// parked until a config reload replaces this `DeploymentLimits`.
     not_provisioned: AtomicBool,
-    concurrent: Option<u32>,
     inflight: AtomicU32,
-    /// Account-wide concurrency shared with every leg on an owned
-    /// subscription's credential.
-    gate: Option<Arc<Gate>>,
-    windows: Box<[Arc<Window>]>,
     strike_expires_ns: AtomicU64,
     /// While strikes are fresh, one request at a time probes the deployment.
     probe: AtomicBool,
 }
 
+impl RouteState {
+    fn new() -> Self {
+        Self {
+            baseline: Instant::now(),
+            deployment_cooldown_until_ns: AtomicU64::new(0),
+            credential_cooldown_until_ns: AtomicU64::new(0),
+            admission: Mutex::new(0),
+            not_provisioned: AtomicBool::new(false),
+            inflight: AtomicU32::new(0),
+            strike_expires_ns: AtomicU64::new(0),
+            probe: AtomicBool::new(false),
+        }
+    }
+}
+
 impl DeploymentLimits {
+    /// The windows this limit set spends, for tests that compare which
+    /// legs draw on one window and which on another.
+    /// Forgets every cooldown on the route, for tests that start a step
+    /// from an idle route.
+    #[cfg(test)]
+    pub(crate) fn clear_cooldowns(&self) {
+        self.route
+            .deployment_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
+        self.route
+            .credential_cooldown_until_ns
+            .store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_ptrs(&self) -> Vec<&Arc<Window>> {
+        self.windows.iter().collect()
+    }
+
     pub fn inflight(&self) -> Option<u32> {
         self.concurrent
-            .map(|_| self.inflight.load(Ordering::Relaxed))
+            .map(|_| self.route.inflight.load(Ordering::Relaxed))
     }
 
     /// Headroom left under the request-per-minute and concurrency limits.
@@ -289,7 +332,7 @@ impl DeploymentLimits {
             .min();
         let local = self
             .concurrent
-            .map(|max| max.saturating_sub(self.inflight.load(Ordering::Relaxed)));
+            .map(|max| max.saturating_sub(self.route.inflight.load(Ordering::Relaxed)));
         let account = self.gate.as_ref().map(|gate| gate.remaining());
         let concurrent = match (local, account) {
             (Some(local), Some(account)) => Some(local.min(account)),
@@ -311,19 +354,40 @@ impl DeploymentLimits {
     }
 
     fn with_windows(windows: Box<[Arc<Window>]>, concurrent: Option<u32>) -> Self {
+        Self::with_route_state(Arc::new(RouteState::new()), windows, concurrent, None)
+    }
+
+    fn with_route_state(
+        route: Arc<RouteState>,
+        windows: Box<[Arc<Window>]>,
+        concurrent: Option<u32>,
+        gate: Option<Arc<Gate>>,
+    ) -> Self {
         Self {
-            baseline: Instant::now(),
-            deployment_cooldown_until_ns: AtomicU64::new(0),
-            credential_cooldown_until_ns: AtomicU64::new(0),
-            admission: Mutex::new(0),
-            not_provisioned: AtomicBool::new(false),
+            route,
             concurrent,
-            inflight: AtomicU32::new(0),
-            gate: None,
+            gate,
             windows,
-            strike_expires_ns: AtomicU64::new(0),
-            probe: AtomicBool::new(false),
         }
+    }
+
+    /// The windows and the concurrency cap of this limit set on the route
+    /// state of another: a sibling leg of the same route that spends as
+    /// another account keeps the route's cooldowns, strikes and in-flight
+    /// count and gets its own windows.
+    pub(super) fn on_route_of(&self, windows: Vec<Arc<Window>>, concurrent: Option<u32>) -> Self {
+        Self::with_route_state(
+            Arc::clone(&self.route),
+            windows.into(),
+            concurrent,
+            self.gate.clone(),
+        )
+    }
+
+    /// The limit set a sibling leg of this route shares outright: the same
+    /// account, so the same windows and the same route state.
+    pub(super) fn shares_route_with(&self, other: &DeploymentLimits) -> bool {
+        Arc::ptr_eq(&self.route, &other.route)
     }
 
     #[cfg(test)]
@@ -386,7 +450,11 @@ impl DeploymentLimits {
         hint_max: Duration,
         credential: bool,
     ) -> Instant {
-        let mut strikes = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+        let mut strikes = self
+            .route
+            .admission
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         if !self.strikes_fresh(now) {
             *strikes = 1;
@@ -401,13 +469,14 @@ impl DeploymentLimits {
         };
         let until = self.register_cooldown(now + wait, credential);
         let reset = self.cooldown_until(now).unwrap_or(now);
-        self.strike_expires_ns
+        self.route
+            .strike_expires_ns
             .store(self.offset_ns(reset + max), Ordering::Relaxed);
         until
     }
 
     fn strikes_fresh(&self, now: Instant) -> bool {
-        self.strike_expires_ns.load(Ordering::Relaxed) > self.offset_ns(now)
+        self.route.strike_expires_ns.load(Ordering::Relaxed) > self.offset_ns(now)
     }
 
     /// Skips the deployment until reset when the provider reports no requests or tokens left.
@@ -424,24 +493,28 @@ impl DeploymentLimits {
     }
 
     pub fn succeeded(&self) {
-        if self.strike_expires_ns.load(Ordering::Relaxed) != 0 {
-            let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
-            self.strike_expires_ns.store(0, Ordering::Relaxed);
+        if self.route.strike_expires_ns.load(Ordering::Relaxed) != 0 {
+            let _admission = self
+                .route
+                .admission
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            self.route.strike_expires_ns.store(0, Ordering::Relaxed);
         }
     }
 
     pub fn cooldown_until(&self, now: Instant) -> Option<Instant> {
-        self.scoped_cooldown_until(&self.deployment_cooldown_until_ns, now)
-            .max(self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now))
+        self.scoped_cooldown_until(&self.route.deployment_cooldown_until_ns, now)
+            .max(self.scoped_cooldown_until(&self.route.credential_cooldown_until_ns, now))
     }
 
     fn scoped_cooldown_until(&self, counter: &AtomicU64, now: Instant) -> Option<Instant> {
-        let reset = self.baseline + Duration::from_nanos(counter.load(Ordering::Relaxed));
+        let reset = self.route.baseline + Duration::from_nanos(counter.load(Ordering::Relaxed));
         (reset > now).then_some(reset)
     }
 
     pub fn quota_cooldown_until(&self, now: Instant) -> Option<Instant> {
-        self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now)
+        self.scoped_cooldown_until(&self.route.credential_cooldown_until_ns, now)
     }
 
     pub fn cool_down(&self, wait: Duration) -> Instant {
@@ -454,12 +527,16 @@ impl DeploymentLimits {
     }
 
     fn cool_down_with_scope(&self, wait: Duration, credential: bool) -> Instant {
-        let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+        let _admission = self
+            .route
+            .admission
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         self.register_cooldown(Instant::now() + wait, credential)
     }
 
     fn offset_ns(&self, at: Instant) -> u64 {
-        at.saturating_duration_since(self.baseline)
+        at.saturating_duration_since(self.route.baseline)
             .as_nanos()
             .min(u64::MAX as u128) as u64
     }
@@ -467,12 +544,12 @@ impl DeploymentLimits {
     fn register_cooldown(&self, until: Instant, credential: bool) -> Instant {
         let offset_ns = self.offset_ns(until);
         let counter = if credential {
-            &self.credential_cooldown_until_ns
+            &self.route.credential_cooldown_until_ns
         } else {
-            &self.deployment_cooldown_until_ns
+            &self.route.deployment_cooldown_until_ns
         };
         let previous = counter.fetch_max(offset_ns, Ordering::Relaxed);
-        self.baseline + Duration::from_nanos(offset_ns.max(previous))
+        self.route.baseline + Duration::from_nanos(offset_ns.max(previous))
     }
 
     /// Whether the active cooldown includes a credential-shared quota reset
@@ -483,17 +560,17 @@ impl DeploymentLimits {
         if self.quota_cooldown_until(now).is_some() {
             return Some("credential");
         }
-        self.scoped_cooldown_until(&self.deployment_cooldown_until_ns, now)
+        self.scoped_cooldown_until(&self.route.deployment_cooldown_until_ns, now)
             .map(|_| "deployment")
     }
 
     pub fn mark_not_provisioned(&self) {
-        self.not_provisioned.store(true, Ordering::Relaxed);
+        self.route.not_provisioned.store(true, Ordering::Relaxed);
     }
 
     /// A not-provisioned deployment can never serve until a config reload.
     pub fn not_provisioned(&self) -> bool {
-        self.not_provisioned.load(Ordering::Relaxed)
+        self.route.not_provisioned.load(Ordering::Relaxed)
     }
 
     /// `free` is whether the binding this read is for is a free leg: its
@@ -512,9 +589,9 @@ impl DeploymentLimits {
         }
         if self
             .concurrent
-            .is_some_and(|max| self.inflight.load(Ordering::Relaxed) >= max)
+            .is_some_and(|max| self.route.inflight.load(Ordering::Relaxed) >= max)
             || self.gate.as_ref().is_some_and(|gate| gate.remaining() == 0)
-            || (self.probe.load(Ordering::Relaxed) && self.strikes_fresh(now))
+            || (self.route.probe.load(Ordering::Relaxed) && self.strikes_fresh(now))
         {
             ready = ready.max(now + CONCURRENCY_RETRY);
         }
@@ -531,7 +608,11 @@ impl DeploymentLimits {
         tokens: u64,
         free: bool,
     ) -> Result<Permit, AdmissionDenial> {
-        let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+        let _admission = self
+            .route
+            .admission
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         if self.cooldown_until(now).is_some() {
             return Err(AdmissionDenial::Cooldown);
@@ -539,6 +620,7 @@ impl DeploymentLimits {
         let mut probe = Permit(None, None, None, None);
         if self.strikes_fresh(now) {
             if self
+                .route
                 .probe
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                 .is_err()
@@ -548,12 +630,12 @@ impl DeploymentLimits {
             probe.1 = Some(self.clone());
         }
         let mut permit = if let Some(max) = self.concurrent {
-            let mut inflight = self.inflight.load(Ordering::Relaxed);
+            let mut inflight = self.route.inflight.load(Ordering::Relaxed);
             loop {
                 if inflight >= max {
                     return Err(AdmissionDenial::Concurrency);
                 }
-                match self.inflight.compare_exchange_weak(
+                match self.route.inflight.compare_exchange_weak(
                     inflight,
                     inflight + 1,
                     Ordering::Relaxed,
@@ -580,7 +662,11 @@ impl DeploymentLimits {
     }
 
     pub fn admit_repair(&self, tokens: u64) -> bool {
-        let _admission = self.admission.lock().unwrap_or_else(|err| err.into_inner());
+        let _admission = self
+            .route
+            .admission
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         self.cooldown_until(now).is_none() && self.charge_windows(tokens, now, false).is_ok()
     }
@@ -1094,10 +1180,10 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(limits) = &self.0 {
-            limits.inflight.fetch_sub(1, Ordering::Relaxed);
+            limits.route.inflight.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(limits) = &self.1 {
-            limits.probe.store(false, Ordering::Relaxed);
+            limits.route.probe.store(false, Ordering::Relaxed);
         }
         if let Some(gate) = &self.2 {
             gate.inflight.fetch_sub(1, Ordering::Relaxed);
@@ -1447,39 +1533,25 @@ mod tests {
         near(wait(&limits, None), default);
         // A concurrent 429 that lands during the cooldown does not escalate it.
         near(wait(&limits, None), default);
-        limits
-            .deployment_cooldown_until_ns
-            .store(0, Ordering::Relaxed);
+        limits.clear_cooldowns();
         near(wait(&limits, None), 2 * default);
-        limits
-            .deployment_cooldown_until_ns
-            .store(0, Ordering::Relaxed);
+        limits.clear_cooldowns();
         near(wait(&limits, None), 4 * default);
-        limits
-            .deployment_cooldown_until_ns
-            .store(0, Ordering::Relaxed);
+        limits.clear_cooldowns();
         near(wait(&limits, None), max);
-        limits
-            .deployment_cooldown_until_ns
-            .store(0, Ordering::Relaxed);
+        limits.clear_cooldowns();
         near(
             wait(&limits, Some(Duration::from_millis(300))),
             Duration::from_millis(300),
         );
-        limits
-            .deployment_cooldown_until_ns
-            .store(0, Ordering::Relaxed);
+        limits.clear_cooldowns();
         limits.succeeded();
         near(wait(&limits, None), default);
         for _ in 0..40 {
-            limits
-                .deployment_cooldown_until_ns
-                .store(0, Ordering::Relaxed);
+            limits.clear_cooldowns();
             limits.limited(None, Duration::from_millis(1), Duration::from_secs(3_600));
         }
-        limits
-            .deployment_cooldown_until_ns
-            .store(0, Ordering::Relaxed);
+        limits.clear_cooldowns();
         near(
             wait_with(
                 &limits,

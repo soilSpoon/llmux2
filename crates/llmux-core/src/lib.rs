@@ -712,12 +712,13 @@ impl Executor {
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
         // Legs that authenticate only through different static credential
-        // headers are different upstream accounts: their spend windows are
-        // theirs alone. Cooldowns, strikes and concurrency stay per route,
-        // as before. A non-credential header (an organization) is no account.
+        // headers are different upstream accounts, so each spends its own
+        // windows. They are still one route for everything that describes
+        // the upstream rather than the account — a cooldown, a strike or
+        // the in-flight count on one is the route's. A non-credential
+        // header (an organization) is no account.
         let same_account = |other: &&Deployment| {
-            request_log::credential_headers(&other.headers)
-                == request_log::credential_headers(&dep.headers)
+            request_log::account_key(&other.headers) == request_log::account_key(&dep.headers)
         };
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
@@ -726,9 +727,16 @@ impl Executor {
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
-                && same_account(other)
         };
-        if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
+        let route = shared
+            .iter()
+            .find(|(other, _)| same_route(other))
+            .map(|(_, limits)| limits);
+        // The same account on this route: one limit set outright.
+        if let Some((_, limits)) = shared
+            .iter()
+            .find(|(other, _)| same_route(other) && same_account(other))
+        {
             return limits.clone();
         }
         let key = key_windows
@@ -829,14 +837,19 @@ impl Executor {
         let gate = guard.map(|(_, gate)| gate.clone());
         // `with_gate` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
-        let limits = Arc::new(DeploymentLimits::with_gate(
-            QuotaSpec {
-                concurrent: dep.quota.concurrent,
-                ..Default::default()
-            },
-            &windows,
-            gate,
-        ));
+        let limits = Arc::new(match route {
+            // Another account's leg of a route already seen: the route's
+            // cooldowns, strikes and in-flight count, this account's windows.
+            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
+            None => DeploymentLimits::with_gate(
+                QuotaSpec {
+                    concurrent: dep.quota.concurrent,
+                    ..Default::default()
+                },
+                &windows,
+                gate,
+            ),
+        });
         shared.push((dep, limits.clone()));
         limits
     }

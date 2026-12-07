@@ -112,7 +112,6 @@ const TABLE: &[Conditions] = &[
     // a stated allowance.
     Conditions {
         host: "dashscope-intl.aliyuncs.com",
-        model_suffix: None,
         model_prefix: None,
         anonymous_only: false,
         asserts_free: false,

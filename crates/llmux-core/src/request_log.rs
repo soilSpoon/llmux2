@@ -638,24 +638,31 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
 /// in which case `auth_secrets` has nothing to mask with; the log must
 /// still not keep the key an upstream echoes in an error body.
 pub fn static_header_secrets(headers: &http::HeaderMap) -> Vec<&str> {
+    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
     let mut secrets = Vec::new();
-    for value in credential_headers(headers) {
-        header_secrets(&mut secrets, value);
+    for (name, value) in headers {
+        if CREDENTIAL_HEADERS.contains(&name.as_str()) {
+            header_secrets(&mut secrets, value);
+        }
     }
     secrets
 }
 
-/// The values of the headers that carry a credential, in header-map order.
-/// Two deployments whose values differ here authenticate as different
-/// upstream accounts even when both have no named credential, so their
-/// spend windows must not be merged.
-pub fn credential_headers(headers: &http::HeaderMap) -> Vec<&http::HeaderValue> {
+/// The credential headers as an account key: `(name, value)` pairs in a
+/// fixed order by name, then value. Two deployments whose keys are equal
+/// authenticate as the same upstream account even when both have no named
+/// credential. The order is fixed because the config parser fills a
+/// `HeaderMap` from a map, so the iteration order of two legs with the
+/// same headers is not guaranteed to match.
+pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &str)> {
     const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
-    headers
+    let mut key: Vec<(&str, &str)> = headers
         .iter()
         .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
-        .map(|(_, value)| value)
-        .collect()
+        .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
+        .collect();
+    key.sort_unstable();
+    key
 }
 
 /// Every secret the request carried on the wire, for redaction from

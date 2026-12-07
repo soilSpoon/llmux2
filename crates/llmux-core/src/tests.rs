@@ -3326,10 +3326,10 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
 }
 
 /// Two accounts that authenticate only through different static
-/// `Authorization` headers are different accounts: each keeps its own spend
+/// `Authorization` headers are different accounts: each spends its own
 /// windows, so spending one does not block the other. The same account's
-/// quota variants still share, and a non-credential header (an organization)
-/// under one named credential never splits the windows.
+/// legs share, and a non-credential header (an organization) under one
+/// named credential never splits the windows.
 #[test]
 fn spend_windows_are_not_shared_across_static_auth_accounts() {
     let deps = [
@@ -3339,13 +3339,35 @@ fn spend_windows_are_not_shared_across_static_auth_accounts() {
         route_leg(3, "named", "org-one", 10),
         route_leg(4, "named", "org-two", 10),
     ];
+    let limits = limits_of(&deps);
+    let windows = |i: usize| {
+        limits[i]
+            .window_ptrs()
+            .iter()
+            .map(|window| Arc::as_ptr(window))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        windows(0).iter().all(|window| !windows(1).contains(window)) && !windows(1).is_empty(),
+        "another static-auth account must not spend this account's windows"
+    );
+    assert!(
+        windows(0) == windows(2),
+        "the same static-auth account with the same quota shares one window set"
+    );
+    assert!(
+        windows(3) == windows(4),
+        "an organization header under one named credential keeps shared windows"
+    );
+}
+
+fn limits_of(deps: &[Deployment]) -> Vec<Arc<DeploymentLimits>> {
     let (mut shared, mut caps, mut local) = (Vec::new(), Vec::new(), Vec::new());
     let quota_groups = super::SharedQuotaGroups {
         quotas: &HashMap::new(),
         credits: &HashMap::new(),
     };
-    let limits: Vec<_> = deps
-        .iter()
+    deps.iter()
         .map(|dep| {
             Executor::shared_limits(
                 &mut shared,
@@ -3357,18 +3379,80 @@ fn spend_windows_are_not_shared_across_static_auth_accounts() {
                 dep,
             )
         })
-        .collect();
-    assert!(
-        !Arc::ptr_eq(&limits[0], &limits[1]),
-        "another static-auth account must not spend this account's windows"
-    );
+        .collect()
+}
+
+/// A leg with two static credential headers, built in the given insertion
+/// order: the config parser reads them out of a map, so the order in the
+/// `HeaderMap` is whatever the map's iteration gave.
+fn two_key_leg(idx: u32, api_key_first: bool) -> Deployment {
+    let api_key = || {
+        (
+            http::header::HeaderName::from_static("api-key"),
+            http::HeaderValue::from_static("key-one"),
+        )
+    };
+    let authorization = || {
+        (
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer account-one"),
+        )
+    };
+    let (first, second) = if api_key_first {
+        (api_key(), authorization())
+    } else {
+        (authorization(), api_key())
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(first.0, first.1);
+    headers.insert(second.0, second.1);
+    let mut leg = route_leg(idx, "", "unused", 10);
+    leg.headers = headers;
+    leg
+}
+
+/// The account a leg authenticates as is the set of its credential
+/// headers, not their order: two legs with the same headers in a different
+/// order are one account and share one limit set.
+#[test]
+fn credential_header_order_does_not_split_an_account() {
+    let deps = [
+        two_key_leg(0, true),
+        two_key_leg(1, false),
+        two_key_leg(2, true),
+    ];
+    let limits = limits_of(&deps);
     assert!(
         Arc::ptr_eq(&limits[0], &limits[2]),
-        "the same static-auth account with the same quota shares one window set"
+        "the same insertion order must share one limit set"
     );
     assert!(
-        Arc::ptr_eq(&limits[3], &limits[4]),
-        "an organization header under one named credential keeps shared windows"
+        Arc::ptr_eq(&limits[0], &limits[1]),
+        "the same credential headers in another order are the same account"
+    );
+}
+
+/// Two legs that differ only in their static credential header share one
+/// route: a cooldown, a strike or the concurrency cap on one is the
+/// route's, so the other must not keep sending while the first is cooling.
+#[test]
+fn static_auth_variants_share_the_route_limits() {
+    let deps = [
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 10),
+    ];
+    let limits = limits_of(&deps);
+    assert!(
+        limits[0].shares_route_with(&limits[1]),
+        "static-auth variants of one route must share cooldowns, strikes and concurrency"
+    );
+    // A cooldown set through one leg is the other leg's too.
+    limits[0].cool_down(Duration::from_secs(30));
+    assert!(
+        limits[1]
+            .cooldown_until(Instant::now())
+            .is_some_and(|until| until > Instant::now() + Duration::from_secs(20)),
+        "a cooldown on one static-auth leg must cool the other leg of the route"
     );
 }
 
