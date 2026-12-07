@@ -64,8 +64,9 @@ AI API and a credential-level token cap that resets at 00:00 UTC. The tool
 SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
 window. It SHALL sum today's reported input usage from the configured
 request logs across outgoing and candidate sibling routes, including removed
-routes, and skip the Workers AI attempt if that
-estimate leaves less than 10% of the shared cap or cannot be established.
+routes, and skip the Workers AI attempt if that estimate leaves less than 10%
+of the shared cap or cannot be established. The tool SHALL NOT infer a
+complete day from a truncated log because streams may be logged out of order.
 The estimate is against llmux2's token cap, not an exact reconstruction of
 admitted tokens or Cloudflare's account-wide neuron balance. A skipped chat
 SHALL NOT count as a readiness pass. The free-only allowance rule is unchanged.

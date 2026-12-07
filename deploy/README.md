@@ -83,7 +83,8 @@ Workers AI are not eligible. The helper adds today's reported input token
 usage for sibling routes in both slot configurations, including removed
 routes, from their configured server request logs (relative paths are under
 the deploy root). It skips Workers AI if that estimate leaves
-less than 10% of the cap, or cannot be established. This is an estimate against
+less than 10% of the cap, or cannot be established (including if a log exceeds
+the 16 MiB scan limit or a sibling send did not report usage). This is an estimate against
 the llmux2 token cap, not Cloudflare's account-wide neuron balance or an exact
 reconstruction of llmux2's admission counter. The log may miss in-flight,
 dropped, rotated, or external traffic. A skipped probe does not pass readiness.

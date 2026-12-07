@@ -6,7 +6,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeSet, HashMap},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read},
     net::{IpAddr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
@@ -363,26 +363,17 @@ impl WorkersProbe {
     }
 
     fn usage_since(&self, log: &Path, start: u64) -> Option<u64> {
-        let mut file = File::open(log).ok()?;
-        let offset = file
-            .metadata()
-            .ok()?
-            .len()
-            .saturating_sub(WORKERS_LOG_BYTES);
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut lines = BufReader::new(file.take(WORKERS_LOG_BYTES)).lines();
-        if offset > 0 {
-            lines.next()?.ok()?;
+        let file = File::open(log).ok()?;
+        // Stream records may be appended out of timestamp order.
+        if file.metadata().ok()?.len() > WORKERS_LOG_BYTES {
+            return None;
         }
+        let mut reader = BufReader::new(file.take(WORKERS_LOG_BYTES + 1));
         let mut usage = 0u64;
         let mut read = false;
-        for line in lines {
+        for line in reader.by_ref().lines() {
             let value: Value = serde_json::from_str(&line.ok()?).ok()?;
             let ts = value["ts_ms"].as_u64()?;
-            // If the bounded read starts in today's window, earlier charges may be missing.
-            if !read && offset > 0 && ts >= start {
-                return None;
-            }
             read = true;
             if ts < start {
                 continue;
@@ -406,7 +397,7 @@ impl WorkersProbe {
             }
             usage = usage.saturating_add(value["usage"]["input_tokens"].as_u64()?);
         }
-        read.then_some(usage)
+        (read && reader.into_inner().limit() > 0).then_some(usage)
     }
 
     fn skip_reason(&self, root: &Path) -> Option<&'static str> {
