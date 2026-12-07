@@ -173,14 +173,19 @@ fn decide(
     let was_parked = prior.as_ref().is_some_and(|p| p.state == LegState::Parked);
     let parked_reason = prior.as_ref().and_then(|p| p.reason).filter(|_| was_parked);
 
-    // The free offer's end, from this scan's metadata or the prior row.
+    // The free offer's end. A scan row that states one corrects the leg;
+    // a row that states none says nothing about it, and the end already
+    // recorded for the leg stands (as `merge_park` keeps it for the
+    // runtime writer). The same for the row-less case below.
+    let prior_free_until = prior.as_ref().and_then(|p| p.free_until);
     let free_until = match row {
-        Some(row) => row.free_until,
-        None => prior.as_ref().and_then(|p| p.free_until),
+        Some(row) => row.free_until.or(prior_free_until),
+        None => prior_free_until,
     };
+    let prior_source = prior.as_ref().and_then(|p| p.free_until_source.clone());
     let free_until_source = match row {
-        Some(row) => row.free_until_source.map(str::to_owned),
-        None => prior.as_ref().and_then(|p| p.free_until_source.clone()),
+        Some(row) => row.free_until_source.map(str::to_owned).or(prior_source),
+        None => prior_source,
     };
     let mut next = prior.clone().unwrap_or_else(|| active_row(&leg.id, now));
     if next.free_until != free_until
