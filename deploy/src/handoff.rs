@@ -523,17 +523,23 @@ fn completion_failure(response: &probe::Response, workers: bool) -> Option<&'sta
         return Some("chat error");
     }
     let workers_generated_output = workers
-        && completion["usage"]["completion_tokens"]
-            .as_u64()
-            .is_some_and(|tokens| tokens > 0);
+        && ["completion_tokens", "output_tokens"]
+            .into_iter()
+            .any(|field| {
+                completion["usage"][field]
+                    .as_u64()
+                    .is_some_and(|tokens| tokens > 0)
+            });
     (!completion["choices"].as_array().is_some_and(|choices| {
         choices.iter().any(|choice| {
             choice["message"]["content"]
                 .as_str()
                 .is_some_and(|content| {
+                    let finish_reason = &choice["finish_reason"];
                     !content.trim().is_empty()
                         || workers_generated_output
-                            && matches!(choice["finish_reason"].as_str(), Some("length" | "stop"))
+                            && (finish_reason.is_null()
+                                || matches!(finish_reason.as_str(), Some("length" | "stop")))
                 })
         })
     }))

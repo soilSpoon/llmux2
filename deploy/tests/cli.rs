@@ -502,17 +502,35 @@ fn handoff_probe_uses_one_tiny_workers_request_with_headroom() {
 #[test]
 fn handoff_probe_accepts_workers_one_token_without_visible_content() {
     let whitespace = r#"{"choices":[{"message":{"content":" \n"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}"#;
-    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
     for reply in [WORKERS_ONE_TOKEN, whitespace] {
-        let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(chats, ["workers-probe-one"]);
-        assert!(calls.contains("stop llmux2@a.service"));
+        assert_workers_probe_accepts(reply);
     }
+}
+
+fn assert_workers_probe_accepts(reply: &'static str) {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_accepts_workers_output_tokens_without_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":""}}],"usage":{"input_tokens":70,"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_null_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":" "},"finish_reason":null}],"usage":{"completion_tokens":1}}"#,
+    );
 }
 
 #[test]
@@ -524,7 +542,10 @@ fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
         r#"{"choices":[{"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
         r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#,
         r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":0}}"#,
+        r#"{"choices":[{"message":{"content":""}}],"usage":{"output_tokens":0}}"#,
         r#"{"choices":[{"message":{"content":""},"finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}],"usage":{"output_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":false}],"usage":{"output_tokens":1}}"#,
         r#"{"error":{"message":"failed"},"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
     ] {
         let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
