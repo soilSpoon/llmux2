@@ -964,3 +964,91 @@ fn a_park_from_a_row_without_a_free_end_keeps_the_legs_free_end() {
         );
     }
 }
+
+/// A leg parked by the operator, whose free end has passed, then scanned
+/// with a row that states no end. The row says nothing about the end, so
+/// the scan has no fact to act on: the operator's park stays as it was.
+#[test]
+fn a_row_without_a_free_end_does_not_expire_an_operator_park() {
+    for reason in [
+        ParkReason::Manual,
+        ParkReason::SubscriptionOnly,
+        ParkReason::Allowance,
+    ] {
+        let mut before = parked("leg", reason);
+        before.leg[0].parked_until = Some(at(86_400));
+        before.leg[0].free_until = Some(observed() - Duration::from_secs(1));
+        before.leg[0].free_until_source = Some("expiration_date".into());
+        let (file, diff) =
+            reconcile_with_diff(&[kilo_leg("leg", "x")], &[free("x")], &before, observed());
+        assert_eq!(
+            file.leg("leg"),
+            before.leg("leg"),
+            "{reason:?}: the operator's park is the row, as it was"
+        );
+        assert!(diff.is_empty(), "{reason:?}: nothing changed: {diff:?}");
+    }
+}
+
+/// A billed leg whose recorded free end has passed, scanned with a billed
+/// row that states no end. The leg is priced as the operator routes it
+/// and stays active: an end the row does not state cannot park it.
+#[test]
+fn a_row_without_a_free_end_does_not_expire_a_billed_leg() {
+    let mut before = LegStateFile::default();
+    let mut row = LegRow::parked("leg", ParkReason::Expired, None, observed());
+    row.state = LegState::Active;
+    row.reason = None;
+    row.free_until = Some(observed() - Duration::from_secs(1));
+    row.free_until_source = Some("expiration_date".into());
+    before.upsert_leg(row);
+    let (file, diff) = reconcile_with_diff(
+        &[configured("leg", "x", Billing::Billed)],
+        &[billed("x")],
+        &before,
+        observed(),
+    );
+    let leg = file.leg("leg").expect("row");
+    assert_eq!(leg.state, LegState::Active, "a billed leg stays routable");
+    assert_eq!(leg.reason, None);
+    assert_eq!(
+        leg.free_until,
+        Some(observed() - Duration::from_secs(1)),
+        "the recorded end is kept, not rewritten"
+    );
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Parked { .. })),
+        "no park is reported: {diff:?}"
+    );
+}
+
+/// The server parks a deployment until the `parked_until` of a parked row
+/// in its leg state file. A row that states no free end must not write an
+/// `expired` park, or that past end would hold the leg whatever a later
+/// config says.
+#[test]
+fn a_row_without_a_free_end_writes_no_expired_park() {
+    let mut before = LegStateFile::default();
+    let mut row = LegRow::parked("leg", ParkReason::Expired, None, observed());
+    row.state = LegState::Active;
+    row.reason = None;
+    row.free_until = Some(observed() - Duration::from_secs(1));
+    before.upsert_leg(row);
+    let (file, diff) =
+        reconcile_with_diff(&[kilo_leg("leg", "x")], &[free("x")], &before, observed());
+    let leg = file.leg("leg").expect("row");
+    assert_ne!(
+        leg.state,
+        LegState::Parked,
+        "no park from a row with no end"
+    );
+    assert_ne!(leg.reason, Some(ParkReason::Expired));
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Parked { .. })),
+        "no park is reported: {diff:?}"
+    );
+}
