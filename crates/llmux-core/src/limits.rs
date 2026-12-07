@@ -252,12 +252,21 @@ impl CreditLedger {
 }
 
 pub(super) struct DeploymentLimits {
-    /// The upstream's own state: cooldowns, strikes, probing and the
-    /// in-flight count. Every leg of one route shares it, whatever account
-    /// each leg authenticates as, because the upstream cools, trips and
-    /// limits the route, not the key. The windows below are the account's
-    /// and differ per leg.
+    /// The route's own state: the deployment cooldown (5xx, connection
+    /// failure), strikes, probing and the in-flight count. Every leg of
+    /// one route shares it, whatever account each leg authenticates as,
+    /// because the upstream cools, trips and limits the route, not the
+    /// key. The account's facts — the quota cooldown and whether the
+    /// provider provisions the key — and the windows below are this
+    /// leg's own.
     route: Arc<RouteState>,
+    /// The quota cooldown (402, quota): the account's, so it never cools
+    /// another key's leg on the same route. An offset from the route's
+    /// baseline.
+    credential_cooldown_until_ns: AtomicU64,
+    /// The provider does not provision this key at all: the leg stays
+    /// parked until a config reload replaces this `DeploymentLimits`.
+    not_provisioned: AtomicBool,
     concurrent: Option<u32>,
     /// Account-wide concurrency shared with every leg on an owned
     /// subscription's credential.
@@ -268,12 +277,8 @@ pub(super) struct DeploymentLimits {
 struct RouteState {
     baseline: Instant,
     deployment_cooldown_until_ns: AtomicU64,
-    credential_cooldown_until_ns: AtomicU64,
     /// Serializes admission with cooldown registration and protects the strike count.
     admission: Mutex<u32>,
-    /// The provider does not provision this deployment at all: it stays
-    /// parked until a config reload replaces this `DeploymentLimits`.
-    not_provisioned: AtomicBool,
     inflight: AtomicU32,
     strike_expires_ns: AtomicU64,
     /// While strikes are fresh, one request at a time probes the deployment.
@@ -285,9 +290,7 @@ impl RouteState {
         Self {
             baseline: Instant::now(),
             deployment_cooldown_until_ns: AtomicU64::new(0),
-            credential_cooldown_until_ns: AtomicU64::new(0),
             admission: Mutex::new(0),
-            not_provisioned: AtomicBool::new(false),
             inflight: AtomicU32::new(0),
             strike_expires_ns: AtomicU64::new(0),
             probe: AtomicBool::new(false),
@@ -296,20 +299,19 @@ impl RouteState {
 }
 
 impl DeploymentLimits {
-    /// The windows this limit set spends, for tests that compare which
-    /// legs draw on one window and which on another.
-    /// Forgets every cooldown on the route, for tests that start a step
-    /// from an idle route.
+    /// Forgets every cooldown, for tests that start a step from an idle
+    /// route and an untripped account.
     #[cfg(test)]
     pub(crate) fn clear_cooldowns(&self) {
         self.route
             .deployment_cooldown_until_ns
             .store(0, Ordering::Relaxed);
-        self.route
-            .credential_cooldown_until_ns
+        self.credential_cooldown_until_ns
             .store(0, Ordering::Relaxed);
     }
 
+    /// The windows this limit set spends, for tests that compare which
+    /// legs draw on one window and which on another.
     #[cfg(test)]
     pub(crate) fn window_ptrs(&self) -> Vec<&Arc<Window>> {
         self.windows.iter().collect()
@@ -365,6 +367,8 @@ impl DeploymentLimits {
     ) -> Self {
         Self {
             route,
+            credential_cooldown_until_ns: AtomicU64::new(0),
+            not_provisioned: AtomicBool::new(false),
             concurrent,
             gate,
             windows,
@@ -506,7 +510,7 @@ impl DeploymentLimits {
 
     pub fn cooldown_until(&self, now: Instant) -> Option<Instant> {
         self.scoped_cooldown_until(&self.route.deployment_cooldown_until_ns, now)
-            .max(self.scoped_cooldown_until(&self.route.credential_cooldown_until_ns, now))
+            .max(self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now))
     }
 
     fn scoped_cooldown_until(&self, counter: &AtomicU64, now: Instant) -> Option<Instant> {
@@ -515,7 +519,7 @@ impl DeploymentLimits {
     }
 
     pub fn quota_cooldown_until(&self, now: Instant) -> Option<Instant> {
-        self.scoped_cooldown_until(&self.route.credential_cooldown_until_ns, now)
+        self.scoped_cooldown_until(&self.credential_cooldown_until_ns, now)
     }
 
     pub fn cool_down(&self, wait: Duration) -> Instant {
@@ -545,7 +549,7 @@ impl DeploymentLimits {
     fn register_cooldown(&self, until: Instant, credential: bool) -> Instant {
         let offset_ns = self.offset_ns(until);
         let counter = if credential {
-            &self.route.credential_cooldown_until_ns
+            &self.credential_cooldown_until_ns
         } else {
             &self.route.deployment_cooldown_until_ns
         };
@@ -566,12 +570,12 @@ impl DeploymentLimits {
     }
 
     pub fn mark_not_provisioned(&self) {
-        self.route.not_provisioned.store(true, Ordering::Relaxed);
+        self.not_provisioned.store(true, Ordering::Relaxed);
     }
 
     /// A not-provisioned deployment can never serve until a config reload.
     pub fn not_provisioned(&self) -> bool {
-        self.route.not_provisioned.load(Ordering::Relaxed)
+        self.not_provisioned.load(Ordering::Relaxed)
     }
 
     /// `free` is whether the binding this read is for is a free leg: its

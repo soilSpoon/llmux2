@@ -3490,6 +3490,75 @@ fn static_auth_variants_share_the_route_limits() {
     );
 }
 
+/// A quota cooldown (402, quota) is the account's fact, not the route's:
+/// one account's legs stop, the other account's legs on the same route keep
+/// serving.
+#[test]
+fn quota_cooldown_on_one_account_leaves_the_other_account_leg_serving() {
+    let deps = [
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 10),
+    ];
+    let limits = limits_of(&deps);
+    limits[0].cool_down_credential(Duration::from_secs(30));
+    assert!(
+        limits[0]
+            .quota_cooldown_until(Instant::now())
+            .is_some_and(|until| until > Instant::now() + Duration::from_secs(20)),
+        "the account that hit the quota is cooled down"
+    );
+    assert!(
+        limits[1].quota_cooldown_until(Instant::now()).is_none(),
+        "another account's leg on the same route must not be cooled by a quota cooldown"
+    );
+    assert!(
+        limits[1].cooldown_until(Instant::now()).is_none(),
+        "another account's leg on the same route must keep serving"
+    );
+}
+
+/// Not provisioned is the account's fact too: one key the provider does not
+/// provision must not park the other key's legs on the same route.
+#[test]
+fn not_provisioned_on_one_account_leaves_the_other_account_leg_serving() {
+    let deps = [
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 10),
+    ];
+    let limits = limits_of(&deps);
+    limits[0].mark_not_provisioned();
+    assert!(limits[0].not_provisioned());
+    assert!(
+        !limits[1].not_provisioned(),
+        "another account's leg on the same route must stay provisioned"
+    );
+}
+
+/// The deployment's own cooldown (5xx, connection failure) is the route's:
+/// every leg of the route stops, whatever account it authenticates as.
+#[test]
+fn deployment_cooldown_stops_every_leg_of_the_route() {
+    let deps = [
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 10),
+    ];
+    let limits = limits_of(&deps);
+    limits[0].cool_down(Duration::from_secs(30));
+    let soon = Instant::now() + Duration::from_secs(20);
+    assert!(
+        limits[0]
+            .cooldown_until(Instant::now())
+            .is_some_and(|until| until > soon),
+        "the leg that hit the failure is cooled down"
+    );
+    assert!(
+        limits[1]
+            .cooldown_until(Instant::now())
+            .is_some_and(|until| until > soon),
+        "every leg of the route stops on a deployment cooldown"
+    );
+}
+
 /// The binding's admission paths — first sends and repaired resends — both
 /// draw on the route's observed budget.
 #[tokio::test]
