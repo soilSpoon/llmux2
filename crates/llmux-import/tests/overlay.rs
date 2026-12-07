@@ -891,3 +891,73 @@ fn a_free_row_does_not_lift_an_operator_park() {
         );
     }
 }
+
+/// An id that left the catalog is `gone` for a leg the scan parked. A leg
+/// the operator parked (`manual`, `subscription_only`, `allowance`) keeps
+/// its reason and its end: the scan neither lifts those parks (D7) nor
+/// writes over them.
+#[test]
+fn a_gone_id_does_not_write_over_an_operator_park() {
+    for reason in [
+        ParkReason::Manual,
+        ParkReason::SubscriptionOnly,
+        ParkReason::Allowance,
+    ] {
+        let mut before = parked("leg", reason);
+        before.leg[0].parked_until = Some(at(86_400));
+        let (file, diff) = reconcile_with_diff(&[kilo_leg("leg", "x")], &[], &before, observed());
+        assert_eq!(
+            file.leg("leg"),
+            before.leg("leg"),
+            "{reason:?}: the operator's park is the row, as it was"
+        );
+        assert!(
+            diff.is_empty(),
+            "{reason:?}: nothing is reported for a row that did not change"
+        );
+    }
+}
+
+/// A scan row that states no free end says nothing about it: the free
+/// end already recorded for the leg stays, on every park the scan writes.
+#[test]
+fn a_park_from_a_row_without_a_free_end_keeps_the_legs_free_end() {
+    let mut before = LegStateFile::default();
+    let mut row = LegRow::active("leg", observed());
+    row.free_until = Some(at(3_600));
+    row.free_until_source = Some("expiration_date".into());
+    before.upsert_leg(row);
+    let cases: Vec<(&str, Vec<ScanRow>, ParkReason)> = vec![
+        ("gone", Vec::new(), ParkReason::Gone),
+        ("paid_now", vec![billed("x")], ParkReason::PaidNow),
+        (
+            "balance_402",
+            {
+                let mut r = billed("x");
+                r.park_reason = Some(ScanParkReason::Balance402);
+                vec![r]
+            },
+            ParkReason::Balance402,
+        ),
+        (
+            "unavailable",
+            vec![scan_row("x", ProbeVerdict::Unavailable("404".into()))],
+            ParkReason::Gone,
+        ),
+    ];
+    for (name, scan, reason) in cases {
+        let (file, _) = reconcile_with_diff(&[kilo_leg("leg", "x")], &scan, &before, observed());
+        let leg = file.leg("leg").expect("row");
+        assert_eq!(leg.reason, Some(reason), "{name}: the park is written");
+        assert_eq!(
+            leg.free_until,
+            Some(at(3_600)),
+            "{name}: the free end already known is kept"
+        );
+        assert_eq!(
+            leg.free_until_source.as_deref(),
+            Some("expiration_date"),
+            "{name}"
+        );
+    }
+}
