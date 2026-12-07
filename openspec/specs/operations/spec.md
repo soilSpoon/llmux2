@@ -45,12 +45,11 @@ environment key references from the candidate process, not the deploy shell.
 The default probe
 SHALL only send free-only requests and SHALL try up to three canonical free
 models in catalog order, excluding Claude, models with upgrade substitutions,
-models whose configured `allowed_keys` exclude the probe key, and models with
-any free leg at the official Workers AI API.
+and models whose configured `allowed_keys` exclude the probe key.
 Selected models SHALL have disjoint sets of configured free
 upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
-restrict eligibility and set preference order, without bypassing the
-free-only, Workers AI exclusion, or upstream checks. The tool SHALL log each attempted model,
+restrict eligibility and set preference within ordinary and Workers AI selections, without bypassing the
+free-only, Workers AI, or upstream checks. The tool SHALL log each attempted model,
 its possible free upstream hosts and outcome, without credentials or
 response bodies. An unsuccessful attempt SHALL advance to the next
 selected model unless the candidate indicates it is draining. An explicit
@@ -59,6 +58,22 @@ request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
 substitution. In either mode, the tool SHALL require HTTP 200 with nonempty
 chat message content.
+If no ordinary chat passes, the tool MAY use one of its three free-only
+attempts on a model with exactly one free-only leg at the official Workers
+AI API and a credential-level token cap that resets at 00:00 UTC. The tool
+SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
+window. It SHALL sum today's reported input usage from the configured
+request logs across outgoing and candidate sibling routes, including removed
+routes, and skip the Workers AI attempt if that estimate leaves less than 10%
+of the shared cap or cannot be established. The tool SHALL stream each
+entire log in bounded memory because streams may be logged out of order.
+It SHALL fail closed for logs over 256 MiB, rows over 16 MiB, truncated or
+unreadable rows, and missing or ambiguous sibling usage. Operators SHALL
+plan rotation before logs reach 256 MiB, retaining a complete UTC day in
+the active log. Readiness SHALL NOT rotate or read rotated logs.
+The estimate is against llmux2's token cap, not an exact reconstruction of
+admitted tokens or Cloudflare's account-wide neuron balance. A skipped chat
+SHALL NOT count as a readiness pass. The free-only allowance rule is unchanged.
 For an optional `--canary SECONDS` window, both slots SHALL keep running
 on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.

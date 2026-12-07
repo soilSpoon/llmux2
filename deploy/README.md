@@ -69,21 +69,37 @@ short, non-streaming chat. If that file is absent, it uses the first readable
 references use the candidate process environment, not the deploy shell. By default,
 both requests are free-only. Chat tries up to three canonical free models in
 catalog order, skipping Claude, models with upgrade substitutions, and
-models whose configured `allowed_keys` exclude the probe key. A model with
-any free leg at the official Workers AI API is ineligible, even if it also
-has a safe free leg or was explicitly selected with `--probe-free-model`. The
+models whose configured `allowed_keys` exclude the probe key. The
 selected models must have nonoverlapping sets of configured free upstream
 hostnames (ports and paths do not distinguish upstreams). A failed chat
 tries the next selected model; the first HTTP 200 with nonempty assistant
 content passes. Each attempt has its own 30-second deadline and logs its
 model, possible hosts and outcome, not credentials or response bodies.
+If no ordinary chat passes, one of the three attempts may use an official
+Workers AI model with exactly one free-only leg and a shared credential token
+cap that resets at 00:00 UTC. It sends `Hi` with `max_tokens: 1` and does not
+try another Workers AI leg on failure. Mixed models that could route to
+Workers AI are not eligible. The helper adds today's reported input token
+usage for sibling routes in both slot configurations, including removed
+routes, from their configured server request logs (relative paths are under
+the deploy root). It streams each entire log one row at a time because late
+stream records may be written out of timestamp order. It skips Workers AI
+if the estimate leaves less than 10% of the cap or cannot be established
+(including a log over 256 MiB, a truncated or unreadable row, a row over
+16 MiB, or a sibling send with missing or ambiguous usage). Plan log rotation
+before the file reaches 256 MiB, retaining a complete UTC day in the active
+log; readiness does not rotate logs or read rotated files. This is an estimate against
+the llmux2 token cap, not Cloudflare's account-wide neuron balance or an exact
+reconstruction of llmux2's admission counter. The log may miss in-flight,
+dropped, rotated, or external traffic. A skipped probe does not pass readiness.
 If the slot signals drain, the handoff aborts immediately. First install and
 recovery use health only.
 
 Repeat `--probe-free-model MODEL` up to three times to restrict the probe to
-those canonical free models in the specified order and avoid reserved
-capacity. Choose models whose free legs all avoid the reserved routes;
-the restriction does not change the live routing configuration.
+those canonical free models and set their preference order within the
+ordinary and Workers AI selections. A pin cannot bypass the Workers AI
+headroom or single-leg checks; the restriction does not change the live
+routing configuration.
 
 For a billed-only configuration, pass `--probe-billed-model MODEL` to
 authorize one potentially billed chat request to that exact canonical model
