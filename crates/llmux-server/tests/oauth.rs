@@ -220,6 +220,99 @@ async fn oauth_shared_file_rotation_keeps_running_gateway_routable() {
 }
 
 #[tokio::test]
+async fn oauth_adopted_peer_token_retry_timeout_does_not_disable_credential() {
+    use std::time::Duration;
+
+    let secrets = tempfile::tempdir().unwrap();
+    let refresh = secrets.path().join("refresh");
+    fs::write(&refresh, "refresh-secret").unwrap();
+    let peer_grants = Arc::new(AtomicUsize::new(0));
+    let upstream = TestServer::start(
+        Router::new()
+            .route(
+                "/token",
+                post({
+                    let refresh = refresh.clone();
+                    let peer_grants = peer_grants.clone();
+                    move |body: String| {
+                        let refresh = refresh.clone();
+                        let peer_grants = peer_grants.clone();
+                        async move {
+                            let token = body
+                                .split('&')
+                                .find_map(|field| field.strip_prefix("refresh_token="));
+                            let (access, rotated) = match token {
+                                Some("refresh-secret") => ("old-access", "old-refresh"),
+                                Some("old-refresh") => {
+                                    fs::write(refresh, "peer-refresh").unwrap();
+                                    return (
+                                        StatusCode::BAD_REQUEST,
+                                        Json(json!({"error":"invalid_grant"})),
+                                    );
+                                }
+                                Some("peer-refresh") => {
+                                    if peer_grants.fetch_add(1, Ordering::Relaxed) == 0 {
+                                        std::future::pending::<()>().await;
+                                    }
+                                    ("recovered-access", "next-refresh")
+                                }
+                                _ => unreachable!("unexpected synthetic token"),
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": access, "token_type": "Bearer",
+                                    "expires_in": 3600, "refresh_token": rotated
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap| async move {
+                    if headers[header::AUTHORIZATION] == "Bearer recovered-access" {
+                        (StatusCode::OK, Json(json!({"id":"oauth-response"})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({})))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let mut cfg = config(&upstream.url());
+    let oauth = cfg.oauth.get_mut("oauth").unwrap();
+    oauth.refresh_token_path = Some(refresh);
+    oauth.request_timeout = Duration::from_secs(1);
+    let gateway = TestServer::start(llmux_server::app(cfg).await.unwrap())
+        .await
+        .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let send = || {
+        client.request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"model":"model","messages":[{"role":"user","content":"Hello"}]}"#,
+                )))
+                .unwrap(),
+        )
+    };
+    let first = send().await.unwrap().status();
+    assert_eq!(peer_grants.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        send().await.unwrap().status(),
+        StatusCode::OK,
+        "credential stayed disabled after the adopted-token grant timed out"
+    );
+    assert_eq!(first, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(peer_grants.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn oauth_shared_file_lock_timeout_does_not_disable_credential() {
     let secrets = tempfile::tempdir().unwrap();
     let refresh = secrets.path().join("refresh");

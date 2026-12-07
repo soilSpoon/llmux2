@@ -23,7 +23,8 @@ THEN the next refresh SHALL use the changed token from disk. Gateways sharing
 the file SHALL serialize the read, refresh and atomic write with an advisory
 lock when available. If the issuer rejects the refresh grant while the file
 changes again, the gateway SHALL retry once with the changed token within the
-same refresh timeout. A file that has not changed SHALL NOT supersede an
+same refresh timeout. A grant timeout after adopting a changed token SHALL
+NOT disable the credential. A file that has not changed SHALL NOT supersede an
 in-memory rotation that could not be persisted.
 
 #### Scenario: A shared OAuth token lock remains held at the refresh deadline

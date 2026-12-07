@@ -89,6 +89,7 @@ struct RefreshState {
 
 enum RefreshError {
     Rejected,
+    TimedOut,
     Failed,
 }
 
@@ -204,18 +205,24 @@ impl Inner {
                 .map_err(|_| AuthError::RefreshTimedOut)?,
             None => None,
         };
-        self.reload_refresh_token(state, preflight).await?;
+        let mut adopted_token = self.reload_refresh_token(state, preflight).await?;
         let deadline = Instant::now() + timeout;
         let mut result = self.refresh_once(state, timeout).await;
         if matches!(result, Err(RefreshError::Rejected))
             && self.reload_refresh_token(state, deadline).await?
         {
+            adopted_token = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                result = self.refresh_once(state, remaining).await;
-            }
+            result = if remaining.is_zero() {
+                Err(RefreshError::TimedOut)
+            } else {
+                self.refresh_once(state, remaining).await
+            };
         }
-        result.map_err(|_| AuthError::RefreshFailed)
+        result.map_err(|err| match err {
+            RefreshError::TimedOut if adopted_token => AuthError::RefreshTimedOut,
+            _ => AuthError::RefreshFailed,
+        })
     }
 
     async fn reload_refresh_token(
@@ -264,7 +271,7 @@ impl Inner {
         let (mut response, started, success) =
             tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
                 .await
-                .map_err(|_| RefreshError::Failed)??;
+                .map_err(|_| RefreshError::TimedOut)??;
         if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
             state.refresh_token = rotated;
             if let Some(path) = self.config.refresh_token_path.clone() {
