@@ -10,7 +10,8 @@ use llmux_types::{
 };
 use serde::Deserialize;
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -23,6 +24,8 @@ use tokio::{
     task::JoinHandle,
     time::Instant,
 };
+
+const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 
 /// Secrets are intentionally not Debug. No endpoint response is included in errors.
 pub struct OAuthConfig {
@@ -194,17 +197,20 @@ impl Inner {
 
     async fn refresh_shared(&self, state: &mut RefreshState) -> Result<(), AuthError> {
         let timeout = self.config.request_timeout;
+        let preflight = Instant::now() + timeout;
         let _file_lock = match self.config.refresh_token_path.clone() {
-            Some(path) => tokio::time::timeout(timeout, lock_token_file(path))
+            Some(path) => tokio::time::timeout_at(preflight, lock_token_file(path))
                 .await
                 .map_err(|_| AuthError::RefreshTimedOut)?,
             None => None,
         };
-        self.reload_refresh_token(state).await;
-        let started = Instant::now();
+        self.reload_refresh_token(state, preflight).await?;
+        let deadline = Instant::now() + timeout;
         let mut result = self.refresh_once(state, timeout).await;
-        if matches!(result, Err(RefreshError::Rejected)) && self.reload_refresh_token(state).await {
-            let remaining = timeout.saturating_sub(started.elapsed());
+        if matches!(result, Err(RefreshError::Rejected))
+            && self.reload_refresh_token(state, deadline).await?
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
                 result = self.refresh_once(state, remaining).await;
             }
@@ -212,28 +218,42 @@ impl Inner {
         result.map_err(|_| AuthError::RefreshFailed)
     }
 
-    async fn reload_refresh_token(&self, state: &mut RefreshState) -> bool {
+    async fn reload_refresh_token(
+        &self,
+        state: &mut RefreshState,
+        deadline: Instant,
+    ) -> Result<bool, AuthError> {
         let Some(path) = self.config.refresh_token_path.clone() else {
-            return false;
+            return Ok(false);
         };
-        let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || fs::read_to_string(path)).await
+        let read = tokio::task::spawn_blocking(move || -> io::Result<String> {
+            let mut raw = String::new();
+            fs::File::open(path)?
+                .take(MAX_TOKEN_FILE_BYTES + 1)
+                .read_to_string(&mut raw)?;
+            Ok(raw)
+        });
+        let Ok(Ok(raw)) = tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| AuthError::RefreshTimedOut)?
         else {
-            return false;
+            return Ok(false);
         };
         let token = raw.trim_end_matches(['\r', '\n']);
         // An unchanged file can be behind memory after a failed write.
-        if token.is_empty()
+        if raw.len() as u64 > MAX_TOKEN_FILE_BYTES
+            || token.is_empty()
             || !token.bytes().all(|byte| byte.is_ascii_graphic())
             || state.last_disk_token.as_deref() == Some(token)
         {
-            return false;
+            return Ok(false);
         }
         state.last_disk_token = Some(token.to_owned());
         if state.refresh_token == token {
-            return false;
+            return Ok(false);
         }
         state.refresh_token = token.to_owned();
-        true
+        Ok(true)
     }
 
     async fn refresh_once(
@@ -630,6 +650,52 @@ mod tests {
             panic!("expected bearer header");
         };
         assert_eq!(value, "Bearer new-access");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_token_file_read_releases_refresh_locks() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        config.refresh_token_path = Some(path.clone());
+        config.request_timeout = Duration::from_secs(1);
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+
+        fs::remove_file(&path).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let pipe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), source.refresh()).await;
+        let sidecar = open_token_lock(&path).unwrap();
+        let file_unlocked = sidecar.try_lock().is_ok();
+        let mutex_unlocked = source.inner.state.try_lock().is_ok();
+        drop(pipe);
+
+        assert!(
+            matches!(result, Ok(Err(AuthError::RefreshTimedOut))),
+            "stalled token read must return RefreshTimedOut before the pipe closes: {result:?}"
+        );
+        assert!(file_unlocked && mutex_unlocked);
+        assert_eq!(endpoint.bodies.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_token_file_does_not_replace_in_memory_token() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        fs::write(&path, "x".repeat(64 * 1024 + 1)).unwrap();
+        config.refresh_token_path = Some(path);
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        assert!(endpoint.bodies.lock().await[0].contains("refresh_token=refresh%2Fsecret"));
     }
 
     #[tokio::test]
