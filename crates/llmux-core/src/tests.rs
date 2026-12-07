@@ -5017,6 +5017,44 @@ async fn fixture_with_leg_state_full(
     (executor, adapter, server)
 }
 
+/// A park set by another cause outlives the file's park. The budget guard
+/// parks dep0 until an hour from now; the state file then parks it for a
+/// day and the row is dropped an hour later. The guard's park — still
+/// live — must keep the leg parked, not be erased with the file's.
+#[tokio::test]
+async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
+    let mut file = leg_state_cfg();
+    file.leg[0] = llmux_types::LegRow::parked(
+        "dep0",
+        ParkReason::Gone,
+        Some(SystemTime::now() + Duration::from_secs(86_400)),
+        SystemTime::now(),
+    );
+    let (executor, _adapter, _server) = fixture_with_leg_state(file.clone(), &[]).await;
+    let now = SystemTime::now();
+    // The budget guard parks the route for an hour, under the file's day.
+    executor.park_budget_guard(&budget_guard("first", &[]), now + Duration::from_secs(3600));
+    // The operator drops the file's park.
+    file.leg[0] = llmux_types::LegRow {
+        id: "dep0".into(),
+        state: LegState::Active,
+        reason: None,
+        parked_until: None,
+        free_until: None,
+        free_until_source: None,
+        upstream_model: None,
+        observed_at: now,
+    };
+    assert_eq!(executor.sync_leg_state(&file), 1);
+    assert!(
+        executor
+            .budget_parked_until("dep0", now)
+            .is_some_and(|until| until > now + Duration::from_secs(1800)),
+        "the budget guard's park must outlive the file's park"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 #[tokio::test]
 async fn leg_state_file_parks_a_leg_until_recovery_and_revives_it() {
     let (executor, _adapter, _server) = fixture_with_leg_state(leg_state_cfg(), &[]).await;

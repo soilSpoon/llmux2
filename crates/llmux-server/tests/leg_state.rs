@@ -162,6 +162,56 @@ async fn writer_has_had_its_chance(state_path: &std::path::Path) {
     llmux_core::park_writes_idle(state_path).await;
 }
 
+/// A reload that turns polling on must reach the leg state poll. The
+/// poll has no timer while polling is off, so it depends on the reload
+/// wake-up; one the budget guard or the ledger clock took first would
+/// leave it asleep, and a park written after that reload would never
+/// apply.
+#[tokio::test]
+async fn one_reload_that_enables_polling_wakes_the_leg_state_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    let text =
+        config(&a.url(), &b.url(), &state_path).replace("leg_state_poll_interval_secs = 1\n", "");
+    assert!(!text.contains("leg_state_poll_interval_secs"));
+    std::fs::write(&path, text).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // Polling off at start; one reload turns it on (one second).
+    std::fs::write(
+        &path,
+        config(&a.url(), &b.url(), &state_path).replace(
+            "leg_state_poll_interval_secs = 1",
+            "leg_state_poll_interval_secs = 1",
+        ),
+    )
+    .unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Written after the reload, so only the poll applies it.
+    std::fs::write(&state_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-b" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-b", "the reload did not wake the leg state poll");
+}
+
 #[tokio::test]
 async fn park_and_recover_in_the_leg_state_file_apply_on_reload() {
     env();

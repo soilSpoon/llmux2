@@ -87,8 +87,15 @@ struct AppState {
     /// Credit reservations that outlive executor rebuilds, so a reload with
     /// unchanged credit input cannot hand back a spent budget.
     credit_ledgers: Arc<llmux_core::CreditLedgers>,
-    /// Wakes the budget-guard poller after a reload so changed guards apply now.
+    /// Wakes the budget-guard poller and the ledger clock after a reload so
+    /// changed guards apply now.
     budget_wake: Arc<tokio::sync::Notify>,
+    /// Wakes the leg state poll after a reload, apart from `budget_wake`:
+    /// one reload's `notify_one` stores one permit, and with three workers
+    /// on one `Notify` the leg poll could lose it and stay asleep — for
+    /// good, when the poll interval is unset and the reload is its only
+    /// wake-up.
+    leg_state_wake: Arc<tokio::sync::Notify>,
 }
 
 /// The free-limit ledger's clock: every minute, and right after a reload,
@@ -261,7 +268,7 @@ mod leg_state_poll {
     pub(crate) fn spawn(state: std::sync::Weak<AppState>) {
         tokio::spawn(async move {
             let Some(app) = state.upgrade() else { return };
-            let wake = Arc::clone(&app.budget_wake);
+            let wake = Arc::clone(&app.leg_state_wake);
             let config_path = app.config_path.clone();
             drop(app);
             loop {
@@ -274,7 +281,6 @@ mod leg_state_poll {
                 // path; an embedded use has no path and reads the configured
                 // file, as startup does.
                 let path = super::leg_state_path(&active.config, config_path.as_deref());
-                let executor = Arc::clone(&active.executor);
                 drop(active);
                 drop(app);
                 match period {
@@ -286,6 +292,13 @@ mod leg_state_poll {
                     }
                     None => wake.notified().await,
                 }
+                // The executor is taken after the wait, at poll time: a
+                // reload during the wait replaced it, and a poll of the
+                // generation before the wait changes no routing.
+                let executor = match state.upgrade() {
+                    Some(app) => Arc::clone(&app.active.load().executor),
+                    None => return,
+                };
                 match poll(&executor, &path) {
                     Ok(0) => {}
                     Ok(changed) => {
@@ -351,6 +364,7 @@ async fn app_with_state(
         catalog,
         credit_ledgers,
         budget_wake: Arc::default(),
+        leg_state_wake: Arc::default(),
     });
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the

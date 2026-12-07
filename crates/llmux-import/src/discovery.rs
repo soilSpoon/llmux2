@@ -1269,6 +1269,7 @@ pub async fn scan_catalog(
         .await
         .map_err(|_| format!("GET {url}: timed out after {PAGE_TIMEOUT:?}"))??;
     if !status.is_success() {
+        // Keep the form `is_rate_limited` reads: the status ends the line.
         return Err(format!("GET {url}: {}", status.as_u16()));
     }
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
@@ -1423,6 +1424,13 @@ pub fn scan_skipped_for_interval(
 /// Write `provider`'s read time under its key, keeping every other
 /// provider's time. Written whole, through a sibling temporary file, so a
 /// run that dies mid-write never leaves a truncated file.
+/// Whether a catalog read's error is the provider refusing the read with
+/// 429 Too Many Requests. Such a read happened: the caller records it so
+/// the scheduled scan keeps to its minimum interval.
+pub fn is_rate_limited(error: &str) -> bool {
+    error.contains(": 429")
+}
+
 pub fn record_scan_read(
     path: &std::path::Path,
     provider: &str,

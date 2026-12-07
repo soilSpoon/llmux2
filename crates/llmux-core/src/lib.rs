@@ -218,7 +218,14 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        // Two slots, two owners: the budget guard, a spent balance and the
+        // free ledger write `budget_parked_until`; the runtime leg state
+        // file writes `file_parked_until`. A leg is parked until the later
+        // of the two, so dropping one park never ends the other's.
+        let until = self
+            .budget_parked_until
+            .load(Ordering::Relaxed)
+            .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
@@ -1352,19 +1359,21 @@ impl Executor {
         }
     }
 
-    /// Clear the park on a deployment: its recovery signal arrived, or an
-    /// operator revived it by hand. Config `disabled = true` is not a park
-    /// and is never touched, so the state file can never enable what the
-    /// config disables: on a config-disabled (or tripped, or expired) leg
-    /// the park slot is cleared but the call returns false, because nothing
-    /// revived. Returns false when the deployment is unknown or was not
-    /// parked.
+    /// Clear every park on a deployment, the file's and the budget
+    /// guard's, the ledger's and a spent balance's alike: its recovery
+    /// signal arrived, or an operator revived it by hand. Config
+    /// `disabled = true` is not a park and is never touched, so the state
+    /// file can never enable what the config disables: on a
+    /// config-disabled (or tripped, or expired) leg the park slots are
+    /// cleared but the call returns false, because nothing revived. Returns
+    /// false when the deployment is unknown or was not parked.
     pub fn recover_deployment(&self, id: &str) -> bool {
         match self.binding_index(id) {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
-                was > 0 && !binding.closed()
+                let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
+                (was > 0 || file > 0) && !binding.closed()
             }
             None => false,
         }
@@ -1392,22 +1401,12 @@ impl Executor {
     }
 
     fn set_file_park(binding: &Binding, until: u64) {
-        let was = binding.file_parked_until.swap(until, Ordering::Relaxed);
-        if until > was {
-            binding
-                .budget_parked_until
-                .fetch_max(until, Ordering::Relaxed);
-        } else if until < was {
-            // Lower the shared slot only as far as the file's park: a longer
-            // park from another cause, or a later one, is not the file's to
-            // end.
-            let _ = binding.budget_parked_until.compare_exchange(
-                was,
-                until,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
+        // Only the file's own slot: the budget guard, a spent balance and
+        // the free ledger write `budget_parked_until`, and a park of
+        // theirs that outlives the file's must survive the file's park
+        // being lowered or dropped. The effective park is the later of
+        // the two (`Binding::budget_parked_until`).
+        binding.file_parked_until.store(until, Ordering::Relaxed);
     }
 
     /// Apply a changed runtime leg state file to the running routes: a park

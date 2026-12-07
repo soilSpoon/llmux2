@@ -325,7 +325,23 @@ fn scan_free_candidates(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let rows = runtime.block_on(scan.run(&client, key.as_deref(), &known))?;
+    let rows = match runtime.block_on(scan.run(&client, key.as_deref(), &known)) {
+        Ok(rows) => rows,
+        Err(err) => {
+            // A 429 is a read the provider refused, not a read that never
+            // happened: record it, so the five-minute timer keeps to the
+            // fifteen-minute minimum instead of retrying every tick.
+            if let Some(ScanInterval {
+                last_read: path, ..
+            }) = interval
+            {
+                if discovery::is_rate_limited(&err) {
+                    discovery::record_scan_read(&path, provider, SystemTime::now())?;
+                }
+            }
+            return Err(err);
+        }
+    };
     // A park row keyed by a deployment id changes no verdict; say so, once
     // per row, so the operator can map it to the model id.
     if let Some(file) = &leg_state {
@@ -450,5 +466,22 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("llmux-import: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A refused read (429) counts as a read; any other failure does not.
+    #[test]
+    fn only_a_429_counts_as_a_read() {
+        assert!(llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: 429"
+        ));
+        assert!(!llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: 500"
+        ));
+        assert!(!llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: timed out after 20s"
+        ));
     }
 }

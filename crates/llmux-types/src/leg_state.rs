@@ -303,6 +303,19 @@ impl LegStateFile {
         // strings). The untyped read only lists the keys this version does
         // not know.
         let file: Self = toml::from_str(text)?;
+        // One row per leg: with two, the build would apply the last one
+        // and a later poll the first, so an unchanged file could reverse
+        // the routing after startup.
+        let mut seen = std::collections::HashSet::new();
+        for (index, row) in file.leg.iter().enumerate() {
+            if !seen.insert(row.id.as_str()) {
+                return Err(<toml::de::Error as serde::de::Error>::custom(format!(
+                    "leg row {} repeats the deployment id `{}`",
+                    index + 1,
+                    row.id
+                )));
+            }
+        }
         let warnings = match toml::from_str::<toml::Value>(text)? {
             toml::Value::Table(table) => unknown_keys(&table),
             _ => Vec::new(),
@@ -963,6 +976,29 @@ mod tests {
         assert_eq!(file.leg("morph-kimi").unwrap().parked_until, Some(until));
         assert_eq!(file.leg("kilo-beam").unwrap().parked_until, None);
         assert!(file.leg("unknown").is_none());
+    }
+
+    #[test]
+    fn a_leg_id_that_appears_twice_is_refused() {
+        let text = r#"
+[[leg]]
+id = "dep0"
+state = "parked"
+reason = "gone"
+observed_at = 2026-12-04T00:00:00Z
+
+[[leg]]
+id = "dep0"
+state = "active"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = LegStateFile::parse(text)
+            .err()
+            .expect("a repeated leg id is an error");
+        assert!(
+            err.to_string().contains("repeats the deployment id `dep0`"),
+            "{err}"
+        );
     }
 
     #[test]
