@@ -12,7 +12,8 @@
 
 use super::{ProbeVerdict, ScanRow};
 use llmux_types::{
-    judge_substitution, Billing, LegRow, LegState, LegStateFile, ParkReason, SubstitutionVerdict,
+    judge_substitution, Billing, LegRow, LegState, LegStateFile, ParkReason, RecoverySignal,
+    SubstitutionVerdict,
 };
 use std::time::{Duration, SystemTime};
 
@@ -200,6 +201,14 @@ fn decide(
     //    row is a row without evidence and changes nothing.
     let Some(row) = row else {
         if parked_reason == Some(ParkReason::Gone) {
+            return next;
+        }
+        // A park only the operator lifts is also one only the operator
+        // replaces. That the id is gone is worth nothing to it: the leg
+        // stays parked, with its reason and its end, until the operator
+        // acts. (The scan does not lift these parks either, see 4.)
+        if parked_reason.is_some_and(|reason| reason.recovery_signal() == RecoverySignal::Operator)
+        {
             return next;
         }
         diff.push(OverlayDiff::Parked {
