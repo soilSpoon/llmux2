@@ -656,7 +656,7 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir(&root).unwrap();
-    home.systemctl("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2\" in\nis-active) if [ \"$3\" = llmux2@a.service ]; then echo active; exit 0; else echo inactive; exit 3; fi;;\nshow) printf 'ActiveState=failed\\nNRestarts=0\\nMainPID=4321\\n';;\nesac\n");
+    home.systemctl("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2\" in\nis-active) if [ \"$3\" = llmux2@a.service ]; then echo active; exit 0; else echo inactive; exit 3; fi;;\nshow) command -p cp \"$HOME/llmux2/bin/llmux-server-b\" \"$HOME/staged-bin\"; printf 'ActiveState=failed\\nNRestarts=0\\nMainPID=4321\\n';;\nesac\n");
     let binary = home.0.join("source-bin");
     executable(
         &binary,
@@ -689,9 +689,11 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
         .lines()
         .any(|line| line == "--user stop llmux2@a.service"));
     assert_eq!(
-        fs::read(home.0.join("llmux2/bin/llmux-server-b")).unwrap(),
+        fs::read(home.0.join("staged-bin")).unwrap(),
         fs::read(binary).unwrap()
     );
+    assert!(!root.join("bin/llmux-server-b").exists());
+    assert!(!root.join("llmux-b.toml").exists());
 }
 
 #[test]
@@ -699,7 +701,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) : > \"$HOME/started\"; exit 4;;\nesac\n");
+    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) command -p cp \"$HOME/llmux2/llmux-b.toml\" \"$HOME/started\"; exit 4;;\nesac\n");
     executable(
         &root.join("bin/llmux-server"),
         "#!/bin/sh\necho 127.0.0.1:8080\n",
@@ -749,9 +751,10 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
     assert!(error.contains("systemctl start b failed"), "{error}");
     assert!(home.0.join("started").exists());
     assert_eq!(
-        fs::read_to_string(root.join("llmux-b.toml")).unwrap(),
+        fs::read_to_string(home.0.join("started")).unwrap(),
         config("billed", "free")
     );
+    assert!(!root.join("llmux-b.toml").exists());
 }
 
 #[test]

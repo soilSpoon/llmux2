@@ -56,14 +56,8 @@ pub fn atomic_write(
 ) -> io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temporary, mut output) = loop {
-        let name = parent.join(format!(
-            ".{}.{}-{}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let name = temporary_path(path);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -82,10 +76,83 @@ pub fn atomic_write(
     drop(output);
     fs::rename(&temporary.0, path)
 }
+fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_file_name(format!(
+        ".{}.{}-{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
 struct Temporary(PathBuf);
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+struct SlotFile {
+    path: PathBuf,
+    backup: Option<PathBuf>,
+    replaced: bool,
+}
+impl SlotFile {
+    fn preserve(path: PathBuf) -> Result<Self> {
+        let backup = loop {
+            let name = temporary_path(&path);
+            match fs::hard_link(&path, &name) {
+                Ok(()) => break Some(name),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break None,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot preserve inactive slot file {}: {error}",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        };
+        Ok(Self {
+            path,
+            backup,
+            replaced: false,
+        })
+    }
+    fn install(
+        &mut self,
+        writer: impl FnOnce(&mut File) -> io::Result<()>,
+        mode: u32,
+    ) -> io::Result<()> {
+        atomic_write(&self.path, writer, mode)?;
+        self.replaced = true;
+        Ok(())
+    }
+    fn restore(&mut self) -> Result<()> {
+        if !self.replaced {
+            return Ok(());
+        }
+        if let Some(backup) = self.backup.take() {
+            fs::rename(&backup, &self.path).map_err(|error| {
+                format!(
+                    "{}: {error}; previous file retained at {}",
+                    self.path.display(),
+                    backup.display()
+                )
+            })?;
+        } else if let Err(error) = fs::remove_file(&self.path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(format!("{}: {error}", self.path.display()).into());
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for SlotFile {
+    fn drop(&mut self) {
+        if let Some(backup) = &self.backup {
+            let _ = fs::remove_file(backup);
+        }
     }
 }
 pub fn address_parts(listen: &str) -> Result<(IpAddr, i64)> {
@@ -244,20 +311,27 @@ impl<R: Runtime> Deployment<R> {
                 _ => "a",
             },
         };
-        let target_binary = self.root.join(format!("bin/llmux-server-{idle}"));
-        let target_config = self.root.join(format!("llmux-{idle}.toml"));
         let mut source_binary = File::open(binary)?;
-        atomic_write(
-            &target_binary,
-            |output| io::copy(&mut source_binary, output).map(|_| ()),
-            0o700,
-        )?;
-        atomic_write(&target_config, |output| output.write_all(&candidate), 0o600)?;
-        if self.runtime.check(&target_binary, &target_config)? != listen {
-            return Err("installed configuration changed its listen address".into());
-        }
+        let mut target_binary =
+            SlotFile::preserve(self.root.join(format!("bin/llmux-server-{idle}")))?;
+        let mut target_config = SlotFile::preserve(self.root.join(format!("llmux-{idle}.toml")))?;
+        let mut starting_idle = false;
         let mut stopping_old = false;
+        let mut recorded_new = false;
         let result = (|| -> Result<()> {
+            target_binary.install(
+                |output| io::copy(&mut source_binary, output).map(|_| ()),
+                0o700,
+            )?;
+            target_config.install(|output| output.write_all(&candidate), 0o600)?;
+            if self
+                .runtime
+                .check(&target_binary.path, &target_config.path)?
+                != listen
+            {
+                return Err("installed configuration changed its listen address".into());
+            }
+            starting_idle = true;
             self.runtime.systemctl("start", idle)?;
             let mut last_pid = None;
             for sample in 0..7 {
@@ -316,25 +390,48 @@ impl<R: Runtime> Deployment<R> {
                 |output| output.write_all(record.as_bytes()),
                 0o600,
             )?;
+            recorded_new = true;
             self.runtime.systemctl("enable", idle)?;
             self.runtime
                 .systemctl("disable", if idle == "a" { "b" } else { "a" })?;
             Ok(())
         })();
         if let Err(error) = result {
-            if !stopping_old {
-                if let Err(cleanup) = self.runtime.systemctl("stop", idle) {
-                    return Err(format!(
-                        "deployment failed: {error}; new slot cleanup also failed: {cleanup}"
-                    )
-                    .into());
-                }
-                return Err(format!("deployment failed; old slot unchanged: {error}").into());
+            if stopping_old {
+                return Err(format!(
+                    "handoff reached old-slot stop; new slot remains running; inspect status: {error}"
+                )
+                .into());
             }
-            return Err(format!(
-                "handoff reached old-slot stop; new slot remains running; inspect status: {error}"
-            )
-            .into());
+            let mut error = if starting_idle {
+                if let Err(cleanup) = self.runtime.systemctl("stop", idle) {
+                    let mut message = format!(
+                        "deployment failed: {error}; new slot cleanup also failed: {cleanup}"
+                    );
+                    for file in [&mut target_binary, &mut target_config] {
+                        if let Some(backup) = file.backup.take() {
+                            message.push_str(&format!(
+                                "; previous {} retained at {}",
+                                file.path.display(),
+                                backup.display()
+                            ));
+                        }
+                    }
+                    return Err(message.into());
+                }
+                format!("deployment failed; old slot unchanged: {error}").into()
+            } else {
+                error
+            };
+            if !recorded_new {
+                for file in [&mut target_binary, &mut target_config] {
+                    if let Err(restore) = file.restore() {
+                        error =
+                            format!("{error}; inactive slot restoration failed: {restore}").into();
+                    }
+                }
+            }
+            return Err(error);
         }
         Ok(idle.into())
     }

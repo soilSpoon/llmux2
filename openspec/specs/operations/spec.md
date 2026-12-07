@@ -84,8 +84,14 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 
 WHEN the new slot fails to start, remain stable, return healthy, or serve
 the authenticated chat probe
-THEN deployment SHALL stop the new slot and leave the old slot unchanged,
-reporting cleanup failures separately.
+THEN deployment SHALL attempt to stop the new slot and leave the old slot
+unchanged. If staging or any pre-handoff check fails, deployment SHALL restore
+each replaced inactive-slot file to its previous contents and permissions, or
+remove it if it did not exist before staging, only if no start was attempted or
+the candidate stops successfully. If stopping fails, deployment SHALL leave the
+candidate's launch files in place, retain any backups, and report their paths.
+Deployment SHALL report stop and restoration failures alongside the original
+error.
 
 #### Scenario: A free upstream fails the readiness chat
 
@@ -112,8 +118,9 @@ HTTP/1 keep-alive connections after each response.
 
 WHEN deployment runs with `--canary SECONDS` and the new slot restarts, stops,
 or changes PID during that window
-THEN the old slot SHALL remain active and recorded, and the new slot SHALL be
-stopped.
+THEN the old slot SHALL remain active and recorded, and deployment SHALL stop
+the new slot and restore its previous binary and config subject to the
+failed-handoff cleanup rules above.
 
 #### Scenario: Recovery and late handoff errors
 
