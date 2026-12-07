@@ -16,6 +16,16 @@ configured deployment with its own credential source.
 WHEN two deployments use OAuth (refreshable) and static API keys respectively
 THEN both are usable through the same gateway configuration.
 
+#### Scenario: A running OAuth credential shares a rotating refresh token file
+
+WHEN another gateway replaces a file-backed OAuth refresh token
+THEN the next refresh SHALL use the changed token from disk. Gateways sharing
+the file SHALL serialize the read, refresh and atomic write with an advisory
+lock when available. If the issuer rejects the refresh grant while the file
+changes again, the gateway SHALL retry once with the changed token within the
+same refresh timeout. A file that has not changed SHALL NOT supersede an
+in-memory rotation that could not be persisted.
+
 ### Requirement: Dahl account-key rotation
 
 A `dahl` credential SHALL authenticate inference with the current account API

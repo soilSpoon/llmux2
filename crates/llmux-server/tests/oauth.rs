@@ -135,6 +135,85 @@ async fn oauth_deployment_uses_initial_access_token() {
 }
 
 #[tokio::test]
+async fn oauth_shared_file_rotation_keeps_running_gateway_routable() {
+    let secrets = tempfile::tempdir().unwrap();
+    let refresh = secrets.path().join("refresh");
+    fs::write(&refresh, "refresh-secret").unwrap();
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream = TestServer::start(
+        Router::new()
+            .route(
+                "/token",
+                post(move |body: String| {
+                    let attempts = attempts.clone();
+                    async move {
+                        let (expected, access, refresh) =
+                            match attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                                0 => ("refresh-secret", "initial-access", "first-rotation"),
+                                1 => ("first-rotation", "other-access", "other-rotation"),
+                                _ => ("other-rotation", "recovered-access", "last-rotation"),
+                            };
+                        if !body
+                            .split('&')
+                            .any(|field| field.strip_prefix("refresh_token=") == Some(expected))
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error":"invalid_grant"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "access_token": access, "token_type": "Bearer",
+                                "expires_in": 3600, "refresh_token": refresh
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap| async move {
+                    if headers[header::AUTHORIZATION] == "Bearer recovered-access" {
+                        (StatusCode::OK, Json(json!({"id":"oauth-response"})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({})))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let start = || async {
+        let mut cfg = config(&upstream.url());
+        let oauth = cfg.oauth.get_mut("oauth").unwrap();
+        oauth.refresh_token = fs::read_to_string(&refresh).unwrap().into();
+        oauth.refresh_token_path = Some(refresh.clone());
+        llmux_server::app(cfg).await.unwrap()
+    };
+    let first = start().await;
+    let _other = start().await;
+    let gateway = TestServer::start(first).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    for _ in 0..2 {
+        let response = client
+            .request(
+                Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                    .header(header::AUTHORIZATION, "Bearer gateway-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"model":"model","messages":[{"role":"user","content":"Hello"}]}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn oauth_startup_rejects_failed_or_empty_token_responses_without_leaking_secrets() {
     for (status, body) in [
         (

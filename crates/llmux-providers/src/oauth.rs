@@ -3,13 +3,14 @@
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{header, HeaderValue, Request, Uri};
+use http::{header, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
     http_client, is_https_or_loopback_http, AuthError, AuthMaterial, CredentialSource, HttpClient,
 };
 use serde::Deserialize;
 use std::{
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -35,8 +36,7 @@ pub struct OAuthConfig {
     /// Token response field used as the bearer credential. Defaults to `access_token`;
     /// OIDC issuers may require `id_token` instead.
     pub token_field: String,
-    /// Best-effort atomic storage for rotated refresh tokens. Failures retain the
-    /// in-memory token, but the application may need to reauthorize after restart.
+    /// Shared source and best-effort atomic storage for rotated refresh tokens.
     pub refresh_token_path: Option<PathBuf>,
     pub refresh_skew: Duration,
     pub request_timeout: Duration,
@@ -80,7 +80,13 @@ struct TokenResponse {
 
 struct RefreshState {
     refresh_token: String,
+    last_disk_token: Option<String>,
     succeeded: bool,
+}
+
+enum RefreshError {
+    Rejected,
+    Failed,
 }
 
 struct Inner {
@@ -120,6 +126,10 @@ impl OAuthCredentialSource {
             return Err(AuthError::RefreshFailed);
         }
         let refresh_token = std::mem::take(&mut config.refresh_token);
+        let last_disk_token = config
+            .refresh_token_path
+            .as_ref()
+            .map(|_| refresh_token.clone());
         let inner = Arc::new(Inner {
             config,
             uri,
@@ -129,6 +139,7 @@ impl OAuthCredentialSource {
             changed: Notify::new(),
             state: Mutex::new(RefreshState {
                 refresh_token,
+                last_disk_token,
                 succeeded: false,
             }),
         });
@@ -179,38 +190,91 @@ impl Inner {
                 Err(AuthError::RefreshFailed)
             };
         }
-        let result = tokio::time::timeout(
-            self.config.request_timeout,
-            self.fetch(&state.refresh_token),
-        )
-        .await;
-        state.succeeded = false;
-        if let Ok(Ok((mut response, started, success))) = result {
-            if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
-                state.refresh_token = rotated;
-                if let Some(path) = self.config.refresh_token_path.clone() {
-                    let token = state.refresh_token.clone();
-                    let _ = tokio::task::spawn_blocking(move || persist_token(&path, &token)).await;
+        let _file_lock = match self.config.refresh_token_path.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || lock_token_file(&path))
+                .await
+                .ok()
+                .and_then(Result::ok),
+            None => None,
+        };
+        self.reload_refresh_token(&mut state).await;
+        let started = Instant::now();
+        let mut result = self
+            .refresh_once(&mut state, self.config.request_timeout)
+            .await;
+        if matches!(result, Err(RefreshError::Rejected))
+            && self.reload_refresh_token(&mut state).await
+        {
+            let remaining = self
+                .config
+                .request_timeout
+                .saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                result = self.refresh_once(&mut state, remaining).await;
+            }
+        }
+        state.succeeded = result.is_ok();
+        self.generation.fetch_add(1, Ordering::Release);
+        result.map_err(|_| AuthError::RefreshFailed)
+    }
+
+    async fn reload_refresh_token(&self, state: &mut RefreshState) -> bool {
+        let Some(path) = self.config.refresh_token_path.clone() else {
+            return false;
+        };
+        let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || fs::read_to_string(path)).await
+        else {
+            return false;
+        };
+        let token = raw.trim_end_matches(['\r', '\n']);
+        // An unchanged file can be behind memory after a failed write.
+        if token.is_empty()
+            || !token.bytes().all(|byte| byte.is_ascii_graphic())
+            || state.last_disk_token.as_deref() == Some(token)
+        {
+            return false;
+        }
+        state.last_disk_token = Some(token.to_owned());
+        if state.refresh_token == token {
+            return false;
+        }
+        state.refresh_token = token.to_owned();
+        true
+    }
+
+    async fn refresh_once(
+        &self,
+        state: &mut RefreshState,
+        timeout: Duration,
+    ) -> Result<(), RefreshError> {
+        let (mut response, started, success) =
+            tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
+                .await
+                .map_err(|_| RefreshError::Failed)??;
+        if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
+            state.refresh_token = rotated;
+            if let Some(path) = self.config.refresh_token_path.clone() {
+                let token = state.refresh_token.clone();
+                if matches!(
+                    tokio::task::spawn_blocking(move || persist_token(&path, &token)).await,
+                    Ok(Ok(()))
+                ) {
+                    state.last_disk_token = Some(state.refresh_token.clone());
                 }
             }
-            if let Ok(token) = self.validate_response(response, started, success) {
-                self.token.store(Some(Arc::new(token)));
-                self.changed.notify_one();
-                state.succeeded = true;
-            }
         }
-        self.generation.fetch_add(1, Ordering::Release);
-        if state.succeeded {
-            Ok(())
-        } else {
-            Err(AuthError::RefreshFailed)
-        }
+        let token = self
+            .validate_response(response, started, success)
+            .map_err(|_| RefreshError::Failed)?;
+        self.token.store(Some(Arc::new(token)));
+        self.changed.notify_one();
+        Ok(())
     }
 
     async fn fetch(
         &self,
         refresh_token: &str,
-    ) -> Result<(TokenResponse, Instant, bool), AuthError> {
+    ) -> Result<(TokenResponse, Instant, bool), RefreshError> {
         let mut fields = vec![
             ("grant_type", "refresh_token"),
             ("client_id", &self.config.client_id),
@@ -236,21 +300,27 @@ impl Inner {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::USER_AGENT, llmux_types::USER_AGENT)
             .body(Full::new(Bytes::from(body)))
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| RefreshError::Failed)?;
         let started = Instant::now();
         let response = self
             .http
             .request(request)
             .await
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| RefreshError::Failed)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(RefreshError::Rejected);
+        }
         let success = response.status().is_success();
         let bytes = Limited::new(response.into_body(), 64 * 1024)
             .collect()
             .await
-            .map_err(|_| AuthError::RefreshFailed)?
+            .map_err(|_| RefreshError::Failed)?
             .to_bytes();
         let response: TokenResponse =
-            serde_json::from_slice(&bytes).map_err(|_| AuthError::RefreshFailed)?;
+            serde_json::from_slice(&bytes).map_err(|_| RefreshError::Failed)?;
+        if response.error.as_deref() == Some("invalid_grant") {
+            return Err(RefreshError::Rejected);
+        }
         Ok((response, started, success))
     }
 
@@ -302,6 +372,22 @@ impl Inner {
 
 fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
+}
+
+fn lock_token_file(path: &Path) -> io::Result<fs::File> {
+    // The token file's inode changes on every atomic replacement.
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(lock_path)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 async fn background(weak: Weak<Inner>) {
@@ -479,7 +565,63 @@ mod tests {
         endpoint.mode.store(3, Ordering::Relaxed);
         source.refresh().await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "rejected-rotated");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(dir.path().join("refresh.lock").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn oauth_shared_file_rotation_during_rejected_grant_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "initial").unwrap();
+        let server = TestServer::start(Router::new().route(
+            "/token",
+            post({
+                let path = path.clone();
+                move |body: String| {
+                    let path = path.clone();
+                    async move {
+                        let token = body
+                            .split('&')
+                            .find_map(|field| field.strip_prefix("refresh_token="));
+                        let access = match token {
+                            Some("initial") => "initial-access",
+                            Some("unlocked-rotation") => "new-access",
+                            _ => {
+                                return (
+                                    http::StatusCode::BAD_REQUEST,
+                                    serde_json::json!({"error":"invalid_grant"}).to_string(),
+                                )
+                            }
+                        };
+                        if token == Some("initial") && path.with_extension("reject").exists() {
+                            persist_token(&path, "unlocked-rotation").unwrap();
+                            return (http::StatusCode::UNAUTHORIZED, String::new());
+                        }
+                        (
+                            http::StatusCode::OK,
+                            serde_json::json!({"access_token":access,"token_type":"Bearer"})
+                                .to_string(),
+                        )
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+        let mut config = OAuthConfig::new(
+            format!("{}/token", server.url()),
+            "client".into(),
+            "initial".into(),
+        );
+        config.refresh_token_path = Some(path.clone());
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        std::fs::write(path.with_extension("reject"), "").unwrap();
+        source.refresh().await.unwrap();
+        let AuthMaterial::Header { value, .. } = source.current().unwrap() else {
+            panic!("expected bearer header");
+        };
+        assert_eq!(value, "Bearer new-access");
     }
 
     #[tokio::test]
