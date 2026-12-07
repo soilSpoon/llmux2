@@ -14,7 +14,7 @@ mod tests;
 
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -94,6 +94,10 @@ pub struct RoutedResponse {
     pub deployment: Arc<str>,
     pub attempts: usize,
     pub response: GatewayResponse,
+    /// For a stream, settles the serving leg's spend ledger once the
+    /// stream's usage is known. A complete response is settled before it
+    /// leaves the route.
+    pub settle: Option<limits::SettleHook>,
 }
 
 #[derive(Debug)]
@@ -136,6 +140,45 @@ impl RouteTrace {
 }
 
 type HttpClient = llmux_types::HttpClient;
+
+/// What a built attempt sends: the upstream request, the credential it
+/// carries, and the sensitive header values on the wire. Both travel with
+/// the request so the request log masks an error body with the secrets that
+/// were actually sent: the credential's own material, and the sensitive
+/// headers a deployment authenticates with when it has no credential
+/// (`auth = "none"` with an `Authorization` header in `headers`).
+struct BuiltRequest {
+    upstream: Request<Bytes>,
+    auth: AuthMaterial,
+    sent_secrets: Vec<HeaderValue>,
+}
+
+/// The secrets an attempt put on the wire: its credential's material and
+/// the sensitive header values of the built request. Kept with the attempt
+/// so the request log redacts with what was sent, never a fresh read.
+struct SentSecrets {
+    auth: AuthMaterial,
+    headers: Vec<HeaderValue>,
+}
+
+impl Default for SentSecrets {
+    fn default() -> Self {
+        Self {
+            auth: AuthMaterial::None,
+            headers: Vec::new(),
+        }
+    }
+}
+
+impl SentSecrets {
+    /// The redaction list for text bound for the request log: each value
+    /// whole and, for `<scheme> <token>`, as the bare token.
+    fn secrets(&self) -> Vec<&str> {
+        let mut secrets = request_log::auth_secrets(&self.auth);
+        secrets.extend(request_log::header_secrets(&self.headers));
+        secrets
+    }
+}
 
 struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
@@ -661,9 +704,13 @@ type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
 /// The named shared constraint tables deployments can bind with `shared_quota`.
 #[derive(Clone, Copy)]
+/// Config-wide lookups every binding's limits are built against: the
+/// shared quota groups, and the routes that have a free binding (whose
+/// route-local windows are hard ceilings for all their bindings).
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
+    free_routes: &'a [RouteKey],
 }
 
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
@@ -679,6 +726,30 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
         || dep
             .nonstream_max_output_tokens
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
+}
+
+/// The identity of a route-local window set: the bindings that differ
+/// only in billing (or in fields the route does not budget on) share one
+/// set of windows. Mirrors `shared_limits`'s `same_local_route`.
+#[derive(Clone, PartialEq, Eq)]
+struct RouteKey {
+    provider: Arc<str>,
+    credential: Arc<str>,
+    base_url: http::Uri,
+    upstream_model: Arc<str>,
+    quota: llmux_types::QuotaSpec,
+}
+
+impl RouteKey {
+    fn of(dep: &Deployment) -> Self {
+        Self {
+            provider: dep.provider.0.clone(),
+            credential: dep.credential.clone(),
+            base_url: dep.base_url.clone(),
+            upstream_model: dep.upstream_model.clone(),
+            quota: dep.quota.clone(),
+        }
+    }
 }
 
 impl Executor {
@@ -738,7 +809,17 @@ impl Executor {
         {
             Some((_, windows)) => windows.clone(),
             None => {
-                let windows = Window::for_quota(dep.quota.clone());
+                // A free leg's fixed token windows are ceilings; see
+                // `Window::for_leg`. The windows are shared by every binding
+                // of the route whatever its billing, so the ceiling applies
+                // when any binding on the route is free: a billed binding
+                // built first must not hand a free binding a soft window that
+                // admits an oversized request on an empty allowance. Splitting
+                // the windows by billing would instead double the route's
+                // allowance, so the route reads one way.
+                let free =
+                    dep.billing == Billing::Free || groups.free_routes.contains(&RouteKey::of(dep));
+                let windows = Window::for_leg(dep.quota.clone(), free);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -786,6 +867,7 @@ impl Executor {
                                 tpd: Some(0),
                                 concurrent: None,
                                 fixed: vec![],
+                                ..QuotaSpec::default()
                             })
                         }
                     };
@@ -994,6 +1076,14 @@ impl Executor {
                     .get(id)
                     .is_some_and(|guard| guard.tripped())
         };
+        // A route whose bindings disagree on billing reads its route-local
+        // windows as the free binding's ceiling; see `shared_limits`.
+        let free_routes: Box<[RouteKey]> = cfg
+            .deployments
+            .iter()
+            .filter(|dep| dep.billing == Billing::Free)
+            .map(RouteKey::of)
+            .collect();
         let mut bindings = cfg
             .deployments
             .iter()
@@ -1033,6 +1123,7 @@ impl Executor {
                         SharedQuotaGroups {
                             quotas: &cfg.shared_quotas,
                             credits: &cfg.credit_pools,
+                            free_routes: &free_routes,
                         },
                         &key_windows,
                         &guards,
@@ -1247,6 +1338,22 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
+    /// Whether a free leg's allowance is stated well enough to advertise it
+    /// to free-only traffic: a token or priced spend cap counted on the leg,
+    /// its credential, or its shared group, or a credit pool with a budget
+    /// the leg draws on, and no expiry already passed.
+    pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
+        let idx = index(idx);
+        let dep = &self.cfg.deployments[idx];
+        dep.billing == Billing::Free
+            && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+            && self.free_allowance_stated_for(dep)
+    }
+
+    fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
+        free_allowance_stated_for(&self.cfg, dep)
+    }
+
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
     /// format gates routing applies before `Send`. The probe is read-only: it
     /// charges no quota, reserves no credit, and takes no concurrency permit.
@@ -1792,6 +1899,7 @@ impl Executor {
                     });
             if let Ok(RoutedResponse {
                 response: GatewayResponse::Stream(events),
+                settle,
                 ..
             }) = &mut result
             {
@@ -1816,6 +1924,7 @@ impl Executor {
                     latency_ms,
                     candidate_selection,
                     quota_remaining,
+                    settle: settle.take(),
                 };
                 let inner = std::mem::replace(events, Box::pin(stream::empty()));
                 *events = Box::pin(request_log::UsageCaptureStream::new(inner, pending));
@@ -1858,6 +1967,19 @@ impl Executor {
                 });
             }
         }
+        // With logging off the stream still settles its admission estimate
+        // against the usage it reports; nothing else consumes the hook.
+        if let Ok(RoutedResponse {
+            response: GatewayResponse::Stream(events),
+            settle,
+            ..
+        }) = &mut result
+        {
+            if let Some(settle) = settle.take() {
+                let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                *events = Box::pin(request_log::SettleStream::new(inner, Some(settle)));
+            }
+        }
         result.map_err(|error| RoutedError {
             deployment: trace
                 .last_attempted
@@ -1867,17 +1989,34 @@ impl Executor {
         })
     }
 
+    /// Builds the upstream request together with the credential it was
+    /// built with. The caller keeps that material for the request log's
+    /// redaction: an error body is masked with the secrets that were sent,
+    /// not with whatever the credential source answers later.
     async fn build_request(
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-    ) -> Result<Request<Bytes>, BuildError> {
+    ) -> Result<BuiltRequest, BuildError> {
         let auth = binding
             .auth
             .as_ref()
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
-        binding.adapter.build_request(req, dep, &auth).await
+        let upstream = binding.adapter.build_request(req, dep, &auth).await?;
+        // Capture what went on the wire, not what the config says: an
+        // adapter may add or overwrite headers on its own.
+        let sent_secrets = upstream
+            .headers()
+            .values()
+            .filter(|value| value.is_sensitive())
+            .cloned()
+            .collect();
+        Ok(BuiltRequest {
+            upstream,
+            auth,
+            sent_secrets,
+        })
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1905,10 +2044,19 @@ impl Executor {
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-        upstream: Request<Bytes>,
+        built: BuiltRequest,
         needed: u64,
         trace: &mut RouteTrace,
     ) -> Result<GatewayResponse, GatewayError> {
+        let BuiltRequest {
+            upstream,
+            auth,
+            sent_secrets,
+        } = built;
+        let sent = SentSecrets {
+            auth,
+            headers: sent_secrets,
+        };
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -1970,6 +2118,10 @@ impl Executor {
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
+                                error_summary: request_log::UpstreamErrorSummary::from_error(
+                                    &error,
+                                    &sent.secrets(),
+                                ),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;
@@ -2116,7 +2268,7 @@ impl Executor {
                                     );
                                 }
                             }
-                            UpstreamError::NotProvisioned => {
+                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}
@@ -2236,6 +2388,27 @@ fn rate_limited(
     } else {
         limits.limited(retry_after, default, max);
     }
+}
+
+/// Whether a free leg's allowance is stated: a token or priced spend cap
+/// counted on the leg, its credential or its shared group, or a credit
+/// pool with a budget the leg draws on. A pool without one blocks the
+/// request before the upstream and states no allowance. Expiry is the
+/// caller's: [`Executor::free_allowance_known`] compares it first.
+pub fn free_allowance_stated_for(config: &RuntimeConfig, dep: &Deployment) -> bool {
+    llmux_types::leg_states_an_allowance(llmux_types::AllowanceSources {
+        leg: &dep.quota,
+        credential: config.credential_quotas.get(dep.credential.as_ref()),
+        shared: dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.shared_quotas.get(group)),
+        pool_budget: dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.credit_pools.get(group))
+            .map(|pool| pool.budget_micros.is_some()),
+    })
 }
 
 /// Park every leg on an owned subscription's account for a day.

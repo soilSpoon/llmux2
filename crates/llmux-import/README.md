@@ -51,7 +51,7 @@ stderr. Model names may contain spaces or punctuation in llmux; generated IDs
 are sanitized and deduplicated. If there are no client keys, set
 `LLMUX_CLIENT_KEY` before starting the server.
 
-Built-ins: openai, anthropic, openrouter, groq, deepseek (`ds` step alias),
+Built-ins: openai, anthropic, groq, deepseek (`ds` step alias),
 mistral, xai, together, fireworks, cerebras, gemini, morph, aihorde, kilo, kilocode.
 Two reviewed Antigravity routes are imported through existing Gemini API-key
 connections: `antigravity/gemini-3-flash` uses `gemini-3-flash-preview`, verified
@@ -438,6 +438,13 @@ writing secrets. Anonymous Kilo behavior and authentication are unchanged.
 `--kilo-key-file` adds keyed, official-endpoint free-only fallback connections,
 after existing connections, without replacing anonymous authentication.
 
+Direct OpenRouter connections are always skipped, including custom connections
+targeting `openrouter.ai`; the importer writes neither their deployments nor
+their credentials. Mixed combos retain eligible non-OpenRouter legs. Regenerate
+old configs and remove retired OpenRouter credentials or routes from hand-managed
+configs. A site overlay or OmniRoute fallback URL targeting OpenRouter is rejected,
+and trusted configs cannot restore those deployments.
+
 `--openrouter-replacements` explicitly enables the reviewed source-linked table
 in `src/replacements.rs`; it never selects OpenRouter or xAI. It emits the listed
 `openrouter/...` names only when the matching official endpoint is already
@@ -448,8 +455,7 @@ legs. Unavailable winning mappings still fail closed; all other namespaces keep
 their existing precedence. Aliases targeting those OpenRouter IDs use the same
 replacement path. Unknown IDs, new-key/paid-only
 providers, unverified transports (including Gemma 31B via Gemini Interactions),
-and unavailable targets remain unrouted with warnings. Source OpenRouter
-connections are skipped in this mode; there is no OpenRouter fallback. Pinned
+and unavailable targets remain unrouted with warnings. Pinned
 OpenRouter connection restrictions are not redirected to unrelated connections.
 Even with `--omniroute-fallback`, OpenRouter names and source aliases, mappings,
 and nested routes are excluded from both fallback deployments and the catch-all.
@@ -458,8 +464,8 @@ cannot erase owner-only fallback restrictions.
 Reviewed `:batch` IDs are synchronous same-model alternatives, with a warning:
 batch scheduling and discounts are not preserved. Existing connected Anthropic,
 Gemini, and Mistral keys may still be billable; this flag is not a promise of
-free access on those providers. Without it, existing OpenRouter behavior remains
-unchanged.
+free access on those providers. Omitting the flag disables these substitutions
+without restoring the original OpenRouter connections.
 
 The same flag also enables `src/bridge.rs`'s explicit reviewed DuckDuckGo and
 DeepAI Code replacements. It does not call either web bridge or import their

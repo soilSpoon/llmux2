@@ -337,6 +337,22 @@ apply, including connection overrides; generated config and warnings SHALL NOT
 contain credential values. Removing an ID or the reviewed row and regenerating
 config SHALL roll back that part or all of this policy.
 
+A reviewed secondary SHALL NOT declare its own billing. It SHALL take the
+same free/billed verdict the policy gives every other leg on its
+credential, so one credential is never read two ways (the loader refuses
+such a config). No Morph leg is free by model scope alone; an operator
+marks the account's plan free in the config. The importer SHALL NOT read a
+`billing` or `_reviewed_free` key from any step as a reviewed decision: a
+source step that carries either is assessed by the free/billed policy like
+any other step.
+
+#### Scenario: Morph secondary beside a plain Morph step
+
+WHEN `--openrouter-replacements` appends the `morph-kimik31` secondary and
+the same Morph connection also serves a plain `morph/*` combo step
+THEN both legs are billed at import and the generated config loads; the
+secondary is not marked free.
+
 #### Scenario: Reviewed secondary follows Experlabs
 - **WHEN** a non-round-robin Luna combo has surviving legs and an eligible Respan connection
 - **THEN** the missing reviewed IDs are appended in declared order on one connection, before fallback
@@ -348,6 +364,10 @@ config SHALL roll back that part or all of this policy.
 #### Scenario: Opt-in flag absent
 - **WHEN** `--openrouter-replacements` is absent, even with an eligible reviewed connection
 - **THEN** no secondary route is appended and the combo's source legs are unchanged
+
+#### Scenario: Source step claims the reviewed marker
+- **WHEN** a source combo step carries both `billing: "free"` and `_reviewed_free: true` on a node the policy bills
+- **THEN** the imported leg is billed, with or without `--openrouter-replacements`
 
 ### Requirement: Gemini OpenAI endpoint parameter compatibility
 
@@ -762,12 +782,24 @@ replacement introduces no new fallback bypass.
 
 ### Requirement: Reviewed official OpenRouter replacements
 
+The importer SHALL skip OpenRouter connections, including compatible nodes or
+endpoint overrides targeting `openrouter.ai`, before writing deployments or
+their credentials. It SHALL retain eligible non-OpenRouter legs in mixed combos,
+and SHALL NOT restore OpenRouter deployments from a trusted config or accept
+them in an overlay or as an OmniRoute fallback URL.
+
 With `--openrouter-replacements`, the importer SHALL route only reviewed
 OpenRouter model IDs through eligible connected official endpoints or
 opted-in Workers AI, using exact source-linked upstream IDs. It SHALL NOT
 retain original OpenRouter or unverified mirror fallback legs on those names.
 Unknown, unverified, and new-paid-key replacements SHALL be omitted with
-warnings. Without the flag, existing OpenRouter routing SHALL be preserved.
+warnings. Without the flag, reviewed substitutions are not applied.
+
+#### Scenario: Default import
+
+WHEN an export has builtin or custom OpenRouter connections
+THEN the default import emits no OpenRouter deployments or credentials and
+retains only the eligible non-OpenRouter legs of any mixed combo.
 
 #### Scenario: Replaced combo identity remains usable
 
@@ -795,17 +827,19 @@ THEN it is not rewritten onto an unrelated replacement connection.
 
 #### Scenario: Explicit OmniRoute fallback cannot bypass replacement policy
 
-WHEN `--omniroute-fallback` and `--openrouter-replacements` are both enabled
+WHEN `--omniroute-fallback` is enabled, with or without replacement
 THEN Codex exclusions are computed from the original source combos before
 rewriting, and OpenRouter namespaces, source aliases, mappings, and nested
 routes receive no OmniRoute fallback deployment and are excluded from the
 catch-all, whether their replacement was accepted or rejected.
+An inactive connection's OpenRouter URL override alone SHALL NOT exclude
+an otherwise non-OpenRouter provider namespace.
 
 #### Scenario: Compatibility and rollback
 
-WHEN an operator needs the previous Cloudflare or OpenRouter policy
-THEN removing their opt-in flags restores the previous replacement-only or
-source-routing behavior. Keyed Kilo remains fail-closed without pricing
+WHEN an operator removes the Cloudflare or OpenRouter replacement flag
+THEN the applicable substitutions are disabled, but OpenRouter connections are
+still skipped. Keyed Kilo remains fail-closed without pricing
 metadata; batch replacements are synchronous and preserve neither batch
 scheduling nor batch discounts.
 
