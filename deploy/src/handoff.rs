@@ -282,6 +282,7 @@ fn workers_account(url: &url::Url) -> Option<&str> {
         return None;
     }
     url.path()
+        .trim_end_matches('/')
         .strip_prefix("/client/v4/accounts/")?
         .strip_suffix("/ai/v1")
         .filter(|account| !account.is_empty() && !account.contains('/'))
@@ -656,6 +657,13 @@ mod tests {
         net::TcpListener,
         process::{Command, Stdio},
     };
+
+    #[test]
+    fn recognizes_workers_account_with_trailing_slash() {
+        let endpoint =
+            url::Url::parse("https://api.cloudflare.com/client/v4/accounts/example/ai/v1/").unwrap();
+        assert_eq!(workers_account(&endpoint), Some("example"));
+    }
 
     #[test]
     fn free_probe_matches_the_candidates_environment_not_the_deploy_shells() {
