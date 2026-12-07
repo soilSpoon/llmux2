@@ -5,7 +5,13 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_config::RuntimeConfig;
 use llmux_testkit::TestServer;
 use serde_json::json;
-use std::fs;
+use std::{
+    fs,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 fn config(url: &str) -> RuntimeConfig {
     let secrets = tempfile::tempdir().unwrap();
@@ -218,20 +224,27 @@ async fn oauth_shared_file_lock_timeout_does_not_disable_credential() {
     let secrets = tempfile::tempdir().unwrap();
     let refresh = secrets.path().join("refresh");
     fs::write(&refresh, "refresh-secret").unwrap();
+    let grants = Arc::new(AtomicUsize::new(0));
+    let endpoint_grants = grants.clone();
     let upstream = TestServer::start(
         Router::new()
             .route(
                 "/token",
-                post(|body: String| async move {
-                    let access = if body.split('&').any(|f| f == "refresh_token=refresh-secret") {
-                        "initial-access"
-                    } else {
-                        "recovered-access"
-                    };
-                    Json(json!({
-                        "access_token": access, "token_type": "Bearer",
-                        "expires_in": 3600, "refresh_token": "updated-refresh"
-                    }))
+                post(move |body: String| {
+                    let grants = endpoint_grants.clone();
+                    async move {
+                        grants.fetch_add(1, Ordering::Relaxed);
+                        let access = if body.split('&').any(|f| f == "refresh_token=refresh-secret")
+                        {
+                            "initial-access"
+                        } else {
+                            "recovered-access"
+                        };
+                        Json(json!({
+                            "access_token": access, "token_type": "Bearer",
+                            "expires_in": 3600, "refresh_token": "updated-refresh"
+                        }))
+                    }
                 }),
             )
             .route(
@@ -272,6 +285,11 @@ async fn oauth_shared_file_lock_timeout_does_not_disable_credential() {
         )
     };
     let blocked = tokio::time::timeout(std::time::Duration::from_secs(2), send()).await;
+    assert_eq!(
+        grants.load(Ordering::Relaxed),
+        1,
+        "only startup may contact the token endpoint while the peer holds the lock"
+    );
     drop(lock);
     assert_eq!(
         blocked

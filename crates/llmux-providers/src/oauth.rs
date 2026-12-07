@@ -644,6 +644,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_file_does_not_replace_an_unpersisted_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        let backup = dir.path().join("old");
+        fs::write(&path, "initial").unwrap();
+        let server = TestServer::start(Router::new().route(
+            "/token",
+            post({
+                let path = path.clone();
+                let backup = backup.clone();
+                move |body: String| {
+                    let path = path.clone();
+                    let backup = backup.clone();
+                    async move {
+                        if body.split('&').any(|field| field == "refresh_token=initial") {
+                            if backup.exists() {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    r#"{"error":"invalid_grant"}"#,
+                                );
+                            }
+                            fs::rename(&path, backup).unwrap();
+                            fs::create_dir(path).unwrap();
+                            return (StatusCode::OK, r#"{"access_token":"first","token_type":"Bearer","refresh_token":"rotated"}"#);
+                        }
+                        assert!(body.split('&').any(|field| field == "refresh_token=rotated"));
+                        (StatusCode::OK, r#"{"access_token":"next","token_type":"Bearer"}"#)
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+        let mut config = OAuthConfig::new(
+            format!("{}/token", server.url()),
+            "client".into(),
+            "initial".into(),
+        );
+        config.refresh_token_path = Some(path.clone());
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::hard_link(backup, &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "initial");
+        source.refresh().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn initial_form_rotation_and_single_flight() {
         let (_server, endpoint, config) = fixture(3600).await;
         let source = Arc::new(OAuthCredentialSource::start(config).await.unwrap());
