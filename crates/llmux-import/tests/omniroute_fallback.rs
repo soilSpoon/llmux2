@@ -127,6 +127,44 @@ fn custom_chat_path_does_not_hide_openrouter_override_from_fallback() {
 }
 
 #[test]
+fn inactive_openrouter_override_does_not_exclude_active_provider_from_fallback() {
+    let mut root = fixture();
+    root["providerNodes"].as_array_mut().unwrap().push(json!({
+        "id":"relay","prefix":"proxy","type":"openai-compatible","baseUrl":"https://example.com/v1"
+    }));
+    root["providerConnections"].as_array_mut().unwrap().extend([
+        json!({"id":"direct","provider":"relay","authType":"apikey","apiKey":"synthetic-active","isActive":true}),
+        json!({
+            "id":"router","provider":"relay","authType":"apikey","apiKey":"synthetic-inactive","isActive":false,
+            "providerSpecificData":{"baseUrl":"https://openrouter.ai/api/v1"}
+        }),
+    ]);
+    let (dir, result) = run(
+        &root,
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+    assert!(config.catch_all.is_some());
+    assert!(
+        !config
+            .catch_all_exclude
+            .iter()
+            .any(|name| name == "proxy/*"),
+        "inactive OpenRouter override blocked the active provider prefix"
+    );
+}
+
+#[test]
 fn fallback_is_last_and_codex_routes_are_excluded() {
     let (dir, result) = run(
         &fixture(),

@@ -812,6 +812,8 @@ THEN Codex exclusions are computed from the original source combos before
 rewriting, and OpenRouter namespaces, source aliases, mappings, and nested
 routes receive no OmniRoute fallback deployment and are excluded from the
 catch-all, whether their replacement was accepted or rejected.
+An inactive connection's OpenRouter URL override alone SHALL NOT exclude
+an otherwise non-OpenRouter provider namespace.
 
 #### Scenario: Compatibility and rollback
 

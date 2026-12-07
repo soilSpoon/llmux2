@@ -152,6 +152,7 @@ pub(super) fn exclusions(
                 .chain(
                     array(root, "providerConnections")
                         .iter()
+                        .filter(|connection| connection["isActive"] != false)
                         .filter(|connection| upstream::openrouter_connection(connection, nodes))
                         .map(|connection| string(connection, "provider")),
                 )
