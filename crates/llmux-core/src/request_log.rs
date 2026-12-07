@@ -638,15 +638,24 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
 /// in which case `auth_secrets` has nothing to mask with; the log must
 /// still not keep the key an upstream echoes in an error body.
 pub fn static_header_secrets(headers: &http::HeaderMap) -> Vec<&str> {
-    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
     let mut secrets = Vec::new();
-    for (name, value) in headers {
-        if !CREDENTIAL_HEADERS.contains(&name.as_str()) {
-            continue;
-        }
+    for value in credential_headers(headers) {
         header_secrets(&mut secrets, value);
     }
     secrets
+}
+
+/// The values of the headers that carry a credential, in header-map order.
+/// Two deployments whose values differ here authenticate as different
+/// upstream accounts even when both have no named credential, so their
+/// spend windows must not be merged.
+pub fn credential_headers(headers: &http::HeaderMap) -> Vec<&http::HeaderValue> {
+    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
+    headers
+        .iter()
+        .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
+        .map(|(_, value)| value)
+        .collect()
 }
 
 /// Every secret the request carried on the wire, for redaction from

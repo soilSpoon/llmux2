@@ -3296,8 +3296,8 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
         .map(|dep| Executor::observed_slot(&mut slots, dep))
         .collect();
     assert!(
-        Arc::ptr_eq(&limits[0], &limits[1]) && Arc::ptr_eq(&limits[3], &limits[4]),
-        "header-only variants keep sharing cooldowns, strikes and concurrency"
+        Arc::ptr_eq(&limits[3], &limits[4]),
+        "an organization header under one named credential keeps shared cooldowns, strikes and concurrency"
     );
     let spent = LimitObservation {
         remaining_requests: Some(0),
@@ -3322,6 +3322,53 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
     assert!(
         observed[5].window(now).is_some(),
         "a named credential's quota variants with the same headers share one budget"
+    );
+}
+
+/// Two accounts that authenticate only through different static
+/// `Authorization` headers are different accounts: each keeps its own spend
+/// windows, so spending one does not block the other. The same account's
+/// quota variants still share, and a non-credential header (an organization)
+/// under one named credential never splits the windows.
+#[test]
+fn spend_windows_are_not_shared_across_static_auth_accounts() {
+    let deps = [
+        route_leg(0, "", "Bearer account-one", 10),
+        route_leg(1, "", "Bearer account-two", 10),
+        route_leg(2, "", "Bearer account-one", 10),
+        route_leg(3, "named", "org-one", 10),
+        route_leg(4, "named", "org-two", 10),
+    ];
+    let (mut shared, mut caps, mut local) = (Vec::new(), Vec::new(), Vec::new());
+    let quota_groups = super::SharedQuotaGroups {
+        quotas: &HashMap::new(),
+        credits: &HashMap::new(),
+    };
+    let limits: Vec<_> = deps
+        .iter()
+        .map(|dep| {
+            Executor::shared_limits(
+                &mut shared,
+                &mut caps,
+                &mut local,
+                quota_groups,
+                &HashMap::new(),
+                &HashMap::new(),
+                dep,
+            )
+        })
+        .collect();
+    assert!(
+        !Arc::ptr_eq(&limits[0], &limits[1]),
+        "another static-auth account must not spend this account's windows"
+    );
+    assert!(
+        Arc::ptr_eq(&limits[0], &limits[2]),
+        "the same static-auth account with the same quota shares one window set"
+    );
+    assert!(
+        Arc::ptr_eq(&limits[3], &limits[4]),
+        "an organization header under one named credential keeps shared windows"
     );
 }
 

@@ -711,6 +711,14 @@ impl Executor {
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
+        // Legs that authenticate only through different static credential
+        // headers are different upstream accounts: their spend windows are
+        // theirs alone. Cooldowns, strikes and concurrency stay per route,
+        // as before. A non-credential header (an organization) is no account.
+        let same_account = |other: &&Deployment| {
+            request_log::credential_headers(&other.headers)
+                == request_log::credential_headers(&dep.headers)
+        };
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
@@ -718,6 +726,7 @@ impl Executor {
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
+                && same_account(other)
         };
         if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
             return limits.clone();
@@ -737,6 +746,7 @@ impl Executor {
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
+                && same_account(other)
         };
         let local = match local_windows
             .iter()
