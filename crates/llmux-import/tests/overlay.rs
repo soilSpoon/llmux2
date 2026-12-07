@@ -719,8 +719,9 @@ fn a_free_marker_on_one_side_only_is_the_same_model_not_a_gone_leg() {
 }
 
 /// The catalog answers with JSON of an unknown shape (a maintenance page
-/// that is not a catalog). The scan has no evidence, so the state file is
-/// left as it was: no leg of the provider is parked `gone`.
+/// that is not a catalog). The scan has no evidence, so a run that would
+/// write the leg state fails and leaves the file as it was: no leg of the
+/// provider is parked `gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_catalog_of_unknown_shape_changes_no_leg() {
     use llmux_testkit::TestServer;
@@ -747,12 +748,13 @@ async fn a_catalog_of_unknown_shape_changes_no_leg() {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "{}",
+        !out.status.success(),
+        "a failed read must not end as a successful scan: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     // Read the file back, as the server does on its next reload.
     let after = std::fs::read_to_string(&leg_state).unwrap();
+    assert_eq!(after, before, "the state file is not rewritten");
     let after = llmux_types::LegStateFile::parse(&after).unwrap().0;
     let before = llmux_types::LegStateFile::parse(&before).unwrap().0;
     assert_eq!(
