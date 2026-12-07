@@ -2826,6 +2826,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
             drain_grace: Duration::from_secs(2),
             expose_routing_headers: true,
             dashboard_key: None,
+            leg_state_poll_interval: None,
             request_log: None,
             end_user_header: None,
             end_user_salt: None,
