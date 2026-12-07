@@ -171,6 +171,7 @@ fn handoff_probe_fixture(
         options,
         routes,
         None,
+        "",
     )
 }
 
@@ -184,6 +185,7 @@ fn handoff_probe_fixture_with_log(
     options: &[&str],
     routes: &[(&str, &str, Option<&str>)],
     request_log: Option<&str>,
+    live_extra: &str,
 ) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
@@ -223,9 +225,8 @@ fn handoff_probe_fixture_with_log(
         ));
     }
     toml.push_str(config_extra);
-    for name in ["llmux.toml", "llmux-a.toml"] {
-        fs::write(root.join(name), &toml).unwrap();
-    }
+    fs::write(root.join("llmux.toml"), &toml).unwrap();
+    fs::write(root.join("llmux-a.toml"), toml + live_extra).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -433,6 +434,14 @@ fn handoff_workers_probe(
     first: (u16, &'static str),
     log: Option<&str>,
 ) -> (Output, String, Vec<String>) {
+    handoff_workers_probe_with_live_extra(first, log, "")
+}
+
+fn handoff_workers_probe_with_live_extra(
+    first: (u16, &'static str),
+    log: Option<&str>,
+    live_extra: &str,
+) -> (Output, String, Vec<String>) {
     const MODELS: [&str; 4] = [
         "workers-probe-one",
         "workers-probe-two",
@@ -452,6 +461,7 @@ fn handoff_workers_probe(
         &[],
         &MODELS.map(|model| (model, URL, None)),
         log,
+        live_extra,
     )
 }
 
@@ -493,6 +503,27 @@ fn handoff_probe_skips_workers_when_siblings_share_nearly_spent_cap() {
     let log = workers_usage(0, "workers-probe-two-leg", Some(3000))
         + &workers_usage(0, "workers-probe-three-leg", Some(2851));
     let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert!(!output.status.success());
+    assert!(chats.is_empty());
+    assert!(!calls.contains("stop llmux2@a.service"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+}
+
+#[test]
+fn handoff_probe_counts_workers_usage_from_removed_siblings() {
+    let old_only = "
+[[models]]
+name = 'removed'
+[[models.deployments]]
+id = 'removed-workers-leg'
+credential = 'workers'
+base_url = 'https://api.cloudflare.com/client/v4/accounts/synthetic/ai/v1'
+upstream_model = 'removed'
+billing = 'free'
+";
+    let log = workers_usage(0, "removed-workers-leg", Some(5851));
+    let (output, calls, chats) =
+        handoff_workers_probe_with_live_extra(CHAT_OK, Some(&log), old_only);
     assert!(!output.status.success());
     assert!(chats.is_empty());
     assert!(!calls.contains("stop llmux2@a.service"));

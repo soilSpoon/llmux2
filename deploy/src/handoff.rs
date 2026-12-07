@@ -270,6 +270,7 @@ enum FreeRoute {
 
 struct WorkersProbe {
     log: Option<PathBuf>,
+    outgoing_log: Option<Option<PathBuf>>,
     siblings: BTreeSet<Arc<str>>,
     daily_cap: u64,
 }
@@ -289,7 +290,12 @@ fn workers_account(url: &url::Url) -> Option<&str> {
 }
 
 impl WorkersProbe {
-    fn new(inventory: &ConfigInventory, leg: &DeploymentInventory, account: &str) -> Option<Self> {
+    fn new(
+        inventory: &ConfigInventory,
+        live: &ConfigInventory,
+        leg: &DeploymentInventory,
+        account: &str,
+    ) -> Option<Self> {
         let credential = leg.credential.as_ref()?;
         let quota = &inventory.credentials.get(credential)?.quota;
         let daily_cap = quota
@@ -309,20 +315,27 @@ impl WorkersProbe {
             .map(|window| quota.park_at(window.max))
             .min()
             .filter(|&cap| cap > 0)?;
-        let siblings = inventory
-            .models
-            .iter()
-            .flat_map(|model| &model.deployments)
-            .filter(|dep| {
-                dep.credential.as_ref() == Some(credential)
-                    || url::Url::parse(&dep.base_url)
-                        .ok()
-                        .is_some_and(|url| workers_account(&url) == Some(account))
-            })
-            .map(|dep| Arc::clone(&dep.id))
-            .collect();
+        let siblings_in = |inventory: &ConfigInventory| {
+            inventory
+                .models
+                .iter()
+                .flat_map(|model| &model.deployments)
+                .filter(|dep| {
+                    dep.credential.as_ref() == Some(credential)
+                        || url::Url::parse(&dep.base_url)
+                            .ok()
+                            .is_some_and(|url| workers_account(&url) == Some(account))
+                })
+                .map(|dep| Arc::clone(&dep.id))
+                .collect::<BTreeSet<_>>()
+        };
+        let outgoing_siblings = siblings_in(live);
+        let outgoing_log = (!outgoing_siblings.is_empty()).then(|| live.request_log.clone());
+        let mut siblings = siblings_in(inventory);
+        siblings.extend(outgoing_siblings);
         Some(Self {
             log: inventory.request_log.clone(),
+            outgoing_log,
             siblings,
             daily_cap,
         })
@@ -338,7 +351,19 @@ impl WorkersProbe {
         )
         .ok()?;
         let start = now_ms / day_ms * day_ms;
-        let mut file = File::open(root.join(self.log.as_ref()?)).ok()?;
+        let log = fs::canonicalize(root.join(self.log.as_ref()?)).ok()?;
+        let mut usage = self.usage_since(&log, start)?;
+        if let Some(outgoing) = &self.outgoing_log {
+            let outgoing = fs::canonicalize(root.join(outgoing.as_ref()?)).ok()?;
+            if outgoing != log {
+                usage = usage.saturating_add(self.usage_since(&outgoing, start)?);
+            }
+        }
+        Some(usage)
+    }
+
+    fn usage_since(&self, log: &Path, start: u64) -> Option<u64> {
+        let mut file = File::open(log).ok()?;
         let offset = file
             .metadata()
             .ok()?
@@ -397,6 +422,7 @@ impl WorkersProbe {
 fn free_probe_upstreams(
     keys: &KeyReferences<'_>,
     config: &[u8],
+    live_config: &[u8],
     key: &str,
 ) -> Result<HashMap<String, FreeRoute>> {
     let toml = candidate_toml(config)?;
@@ -427,6 +453,9 @@ fn free_probe_upstreams(
         .ok()
         .and_then(|text| ConfigInventory::parse(text).ok())
         .ok_or("cannot read candidate upstream inventory for the deploy probe")?;
+    let live_inventory = std::str::from_utf8(live_config)
+        .ok()
+        .and_then(|text| ConfigInventory::parse(text).ok());
     let mut routes = HashMap::new();
     for model in &inventory.models {
         if upgrades.contains(model.name.as_ref())
@@ -446,7 +475,12 @@ fn free_probe_upstreams(
             })
             .and_then(|leg| {
                 let url = url::Url::parse(&leg.base_url).ok()?;
-                WorkersProbe::new(&inventory, leg, workers_account(&url)?)
+                WorkersProbe::new(
+                    &inventory,
+                    live_inventory.as_ref()?,
+                    leg,
+                    workers_account(&url)?,
+                )
             });
         if let Some(workers) = workers {
             routes.insert(model.name.to_string(), FreeRoute::Workers(workers));
@@ -496,6 +530,7 @@ pub(super) fn inference(
     listen: &str,
     pid: &str,
     config: &[u8],
+    live_config: &[u8],
     probes: ProbeModels<'_>,
 ) -> Result<()> {
     let free_only = matches!(probes, ProbeModels::Free(_));
@@ -554,7 +589,7 @@ pub(super) fn inference(
             }
         }
         ProbeModels::Free(pinned) => {
-            let mut routes = free_probe_upstreams(&keys, config, &key)?;
+            let mut routes = free_probe_upstreams(&keys, config, live_config, &key)?;
             let ordered = if pinned.is_empty() {
                 models
             } else {
@@ -661,7 +696,8 @@ mod tests {
     #[test]
     fn recognizes_workers_account_with_trailing_slash() {
         let endpoint =
-            url::Url::parse("https://api.cloudflare.com/client/v4/accounts/example/ai/v1/").unwrap();
+            url::Url::parse("https://api.cloudflare.com/client/v4/accounts/example/ai/v1/")
+                .unwrap();
         assert_eq!(workers_account(&endpoint), Some("example"));
     }
 
@@ -690,8 +726,10 @@ mod tests {
         );
         let proc = PathBuf::from(format!("/proc/{}", child.id()));
         let keys = KeyReferences::new(Path::new("."), &proc);
-        let routes = free_probe_upstreams(&keys, config.as_bytes(), KEY).unwrap();
-        let wrong_key_routes = free_probe_upstreams(&keys, config.as_bytes(), "other-key").unwrap();
+        let routes =
+            free_probe_upstreams(&keys, config.as_bytes(), config.as_bytes(), KEY).unwrap();
+        let wrong_key_routes =
+            free_probe_upstreams(&keys, config.as_bytes(), config.as_bytes(), "other-key").unwrap();
         drop(child.stdin.take());
         child.wait().unwrap();
         assert!(routes.contains_key("probe"));

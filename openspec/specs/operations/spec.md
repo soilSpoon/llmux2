@@ -62,8 +62,9 @@ If no ordinary chat passes, the tool MAY use one of its three free-only
 attempts on a model with exactly one free-only leg at the official Workers
 AI API and a credential-level token cap that resets at 00:00 UTC. The tool
 SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
-window. It SHALL use the configured request log to sum today's reported
-input usage across sibling routes and skip the Workers AI attempt if that
+window. It SHALL sum today's reported input usage from the configured
+request logs across outgoing and candidate sibling routes, including removed
+routes, and skip the Workers AI attempt if that
 estimate leaves less than 10% of the shared cap or cannot be established.
 The estimate is against llmux2's token cap, not an exact reconstruction of
 admitted tokens or Cloudflare's account-wide neuron balance. A skipped chat

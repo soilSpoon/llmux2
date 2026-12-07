@@ -35,6 +35,7 @@ pub trait Runtime {
         listen: &str,
         pid: &str,
         config: &[u8],
+        live_config: &[u8],
         probes: ProbeModels<'_>,
     ) -> Result<()>;
     fn sleep(&mut self, seconds: f64);
@@ -224,14 +225,18 @@ impl<R: Runtime> Deployment<R> {
         }
         let old = active.first().map(String::as_str);
         let candidate = fs::read(config)?;
-        if let Some(slot) = old {
-            billing::check(&self.root, slot, &candidate, billing_acks)?;
+        let live_config = if let Some(slot) = old {
+            let live_config = billing::check(&self.root, slot, &candidate, billing_acks)?;
             if let ProbeModels::Billed(model) = probes {
                 handoff::check_billed_model(&candidate, model)?;
             }
-        } else if !billing_acks.is_empty() {
-            return Err("cannot acknowledge billing changes without an active slot".into());
-        }
+            Some(live_config)
+        } else {
+            if !billing_acks.is_empty() {
+                return Err("cannot acknowledge billing changes without an active slot".into());
+            }
+            None
+        };
         let idle = match old {
             Some("a") => "b",
             Some(_) => "a",
@@ -279,9 +284,9 @@ impl<R: Runtime> Deployment<R> {
             }
             let pid = last_pid.unwrap_or_default();
             self.wait_for_slot_health(&listen, &pid)?;
-            if old.is_some() {
+            if let Some(live_config) = &live_config {
                 self.runtime
-                    .slot_inference(&listen, &pid, &candidate, probes)?;
+                    .slot_inference(&listen, &pid, &candidate, live_config, probes)?;
             }
             let mut canary_left = canary;
             while canary_left > 0.0 {
@@ -293,11 +298,11 @@ impl<R: Runtime> Deployment<R> {
                     return Err("new slot did not remain stable during the canary window".into());
                 }
             }
-            if let Some(old) = old {
+            if let (Some(old), Some(live_config)) = (old, &live_config) {
                 if canary > 0.0 {
                     self.wait_for_slot_health(&listen, &pid)?;
                     self.runtime
-                        .slot_inference(&listen, &pid, &candidate, probes)?;
+                        .slot_inference(&listen, &pid, &candidate, live_config, probes)?;
                 }
                 let state = self.runtime.systemctl("show", idle)?;
                 if stable_pid(&state) != Some(pid.as_str()) {
