@@ -1226,7 +1226,8 @@ impl ScanPlan {
 /// from the provider's own free signal. A public endpoint is read without
 /// the key; a key-only endpoint refuses to run keyless rather than sending
 /// an anonymous request that would 401. A response of an unknown shape
-/// yields no rows and a log line that names the host and top-level keys.
+/// is an error whose message names the host and the top-level keys, never
+/// the key or the body: it is a failed read, not an empty catalog.
 pub async fn scan_catalog(
     client: &HttpClient,
     provider: &'static str,
@@ -1282,9 +1283,11 @@ pub async fn scan_catalog(
         )
     })?;
     if !is_catalog_shape(&body) {
-        // Nothing recognisable: say what came back without echoing it.
-        eprintln!("{}", unknown_shape_note(provider, url, &body));
-        return Ok(Vec::new());
+        // Nothing recognisable. This is a failed read, not an empty
+        // catalog: said as an error, so no caller mistakes it for evidence
+        // that the provider lists nothing. The note names the provider,
+        // the host and the top-level keys, never the key or the body.
+        return Err(unknown_shape_note(provider, url, &body));
     }
     let rows = with_adoption_state(classify_catalog(&body, adapter), known);
     // The rows the 402 answers demote, by id: the balance marker and the

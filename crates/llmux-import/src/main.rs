@@ -285,7 +285,18 @@ fn scan_free_candidates(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let rows = runtime.block_on(scan.run(&client, key.as_deref(), &known))?;
+    // A catalog the scan could not read is a failed read, not evidence
+    // that the provider lists nothing. A run that only lists candidates
+    // says so and ends; a run that would write the leg state file fails
+    // instead of parking every leg of the provider as gone.
+    let rows = match runtime.block_on(scan.run(&client, key.as_deref(), &known)) {
+        Ok(rows) => rows,
+        Err(note) if leg_state_file.is_some() => return Err(note),
+        Err(note) => {
+            eprintln!("llmux-import: {note}");
+            return Ok(());
+        }
+    };
     // A park row keyed by a deployment id changes no verdict; say so, once
     // per row, so the operator can map it to the model id.
     if let Some(file) = &leg_state {
@@ -329,13 +340,6 @@ fn scan_free_candidates(
     if let (Some(state_path), Some(config_path)) =
         (leg_state_file.as_deref(), config_file.as_deref())
     {
-        // An empty scan is no evidence: a catalog the scan could not
-        // read (an unknown shape) has no rows, and writing them would
-        // park every leg of the provider as gone.
-        if rows.is_empty() {
-            eprintln!("leg state: the scan returned no rows; the state file is left as it was");
-            return Ok(());
-        }
         // Only the scanned provider's legs: the scan says nothing about
         // any other provider, so their rows stay as they are.
         let configured = configured_legs(config_path, provider)?;
