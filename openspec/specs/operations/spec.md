@@ -56,13 +56,16 @@ selected model unless the candidate indicates it is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
 request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
-substitution. In either mode, the tool SHALL require HTTP 200 with nonempty
-chat message content.
+substitution. The tool SHALL require HTTP 200 with nonempty chat message
+content except for the Workers AI probe described below.
 If no ordinary chat passes, the tool MAY use one of its three free-only
 attempts on a model with exactly one free-only leg at the official Workers
 AI API and a credential-level token cap that resets at 00:00 UTC. The tool
 SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
-window. It SHALL sum today's reported input usage from the configured
+window. This probe MAY also pass on HTTP 200 with no chat error and an
+empty or whitespace-only chat choice whose finish reason is `length` or
+`stop`, provided `usage.completion_tokens` reports at least one token.
+It SHALL sum today's reported input usage from the configured
 request logs across outgoing and candidate sibling routes, including removed
 routes, and skip the Workers AI attempt if that estimate leaves less than 10%
 of the shared cap or cannot be established. The tool SHALL stream each
