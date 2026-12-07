@@ -754,11 +754,18 @@ async fn a_catalog_of_unknown_shape_changes_no_leg() {
     // Read the file back, as the server does on its next reload.
     let after = std::fs::read_to_string(&leg_state).unwrap();
     let after = llmux_types::LegStateFile::parse(&after).unwrap().0;
-    for id in ["or-gemma", "numes-kimi", "numes-deepseek"] {
+    let before = llmux_types::LegStateFile::parse(&before).unwrap().0;
+    assert_eq!(
+        after.leg("or-gemma").unwrap().state,
+        LegState::Active,
+        "an unknown catalog shape is not evidence that the scanned provider's model is gone"
+    );
+    for row in &before.leg {
         assert_eq!(
-            after.leg(id).unwrap().state,
-            LegState::Active,
-            "{id}: an unknown catalog shape is not evidence that the model is gone"
+            after.leg(&row.id),
+            Some(row),
+            "{}: the scan had no evidence, so the row is as it was",
+            row.id
         );
     }
     assert!(
