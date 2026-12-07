@@ -404,13 +404,22 @@ impl<R: Runtime> Deployment<R> {
                 .into());
             }
             let mut error = if starting_idle {
-                match self.runtime.systemctl("stop", idle) {
-                    Ok(_) => format!("deployment failed; old slot unchanged: {error}"),
-                    Err(cleanup) => format!(
+                if let Err(cleanup) = self.runtime.systemctl("stop", idle) {
+                    let mut message = format!(
                         "deployment failed: {error}; new slot cleanup also failed: {cleanup}"
-                    ),
+                    );
+                    for file in [&mut target_binary, &mut target_config] {
+                        if let Some(backup) = file.backup.take() {
+                            message.push_str(&format!(
+                                "; previous {} retained at {}",
+                                file.path.display(),
+                                backup.display()
+                            ));
+                        }
+                    }
+                    return Err(message.into());
                 }
-                .into()
+                format!("deployment failed; old slot unchanged: {error}").into()
             } else {
                 error
             };

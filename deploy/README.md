@@ -117,9 +117,12 @@ immediately before stopping the old slot. `0` disables the window (the default).
 Use the same listen address across deployments. A failed start, stability,
 health or readiness check stops the new slot without stopping the old one.
 If staging or the canary fails before handoff, the tool restores the inactive
-slot's previous binary and config, removing any file that was absent before
-staging. It reports any failed restore with the original error and the path to
-the retained backup, when one exists. Both slots active is an
+slot's previous binary and config after stopping the candidate, or immediately
+if it never attempted to start it. Any file absent before staging is removed.
+If stopping the candidate fails, the tool leaves its launch files in place
+and reports the stop error and any retained backup paths. It also reports any
+failed restore with the original error and the retained backup path, when one
+exists. Both slots active is an
 ambiguous interrupted handoff: inspect logs and stop the unwanted slot before
 retrying. Failures at/after old-slot stop leave the new slot running and require
 checking boot enablement and `active.json`. Deployment and guard share a lock.

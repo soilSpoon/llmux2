@@ -597,6 +597,62 @@ fn inactive_slot_restore_failure_reports_both_errors_and_restores_other_file() {
     assert_eq!(fs::read(&backup).unwrap(), b"rollback binary");
     assert!(error.contains(&*backup.to_string_lossy()), "{error}");
 }
+
+fn reject_candidate_with_failed_stop(f: &mut Fixture) -> String {
+    f.ops.runtime.inference_errors = [Some("new slot exposes no eligible free model")].into();
+    f.ops
+        .runtime
+        .failures
+        .insert(("stop".into(), "b".into()), "cleanup failed".into());
+    let error = f.deploy_canary(2.0).unwrap_err().to_string();
+    assert!(error.contains("no eligible free model"), "{error}");
+    assert!(
+        error.contains("new slot cleanup also failed: cleanup failed"),
+        "{error}"
+    );
+    assert_eq!(
+        f.ops.runtime.active,
+        BTreeSet::from(["a".into(), "b".into()])
+    );
+    assert_eq!(
+        fs::read_to_string(f.temp.0.join("bin/llmux-server-b")).unwrap(),
+        "binary"
+    );
+    assert_eq!(
+        fs::read_to_string(f.temp.0.join("llmux-b.toml")).unwrap(),
+        FREE_CONFIG
+    );
+    error
+}
+
+#[test]
+fn failed_candidate_stop_keeps_launch_files_and_reports_retained_backups() {
+    let mut f = Fixture::new();
+    let bin_dir = f.temp.0.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    fs::write(bin_dir.join("llmux-server-b"), b"rollback binary").unwrap();
+    fs::write(f.temp.0.join("llmux-b.toml"), b"# rollback config").unwrap();
+
+    let error = reject_candidate_with_failed_stop(&mut f);
+    for (dir, expected) in [
+        (&bin_dir, b"rollback binary".as_slice()),
+        (&f.temp.0, b"# rollback config".as_slice()),
+    ] {
+        let backup = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == expected))
+            .unwrap();
+        assert!(error.contains(&*backup.to_string_lossy()), "{error}");
+    }
+}
+
+#[test]
+fn failed_candidate_stop_keeps_launch_files_without_backups() {
+    let mut f = Fixture::new();
+    reject_candidate_with_failed_stop(&mut f);
+}
+
 #[test]
 fn canary_window_also_runs_on_first_install() {
     let mut f = Fixture::new();
