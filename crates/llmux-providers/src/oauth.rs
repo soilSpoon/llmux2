@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify, Semaphore},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::Instant,
 };
@@ -101,6 +101,7 @@ struct Inner {
     token: ArcSwapOption<Token>,
     generation: AtomicU64,
     state: Mutex<RefreshState>,
+    sidecar_open: Arc<Semaphore>,
     token_read: Arc<Semaphore>,
     changed: Notify,
 }
@@ -149,6 +150,7 @@ impl OAuthCredentialSource {
                 peer_token_pending: false,
                 result: Err(AuthError::RefreshFailed),
             }),
+            sidecar_open: Arc::new(Semaphore::new(1)),
             token_read: Arc::new(Semaphore::new(1)),
         });
         inner.refresh().await?;
@@ -204,9 +206,16 @@ impl Inner {
         let timeout = self.config.request_timeout;
         let preflight = Instant::now() + timeout;
         let _file_lock = match self.config.refresh_token_path.clone() {
-            Some(path) => tokio::time::timeout_at(preflight, lock_token_file(path))
-                .await
-                .map_err(|_| AuthError::RefreshTimedOut)?,
+            Some(path) => {
+                let permit = self
+                    .sidecar_open
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| AuthError::RefreshTimedOut)?;
+                tokio::time::timeout_at(preflight, lock_token_file(path, permit))
+                    .await
+                    .map_err(|_| AuthError::RefreshTimedOut)?
+            }
             None => None,
         };
         self.reload_refresh_token(state, preflight).await?;
@@ -414,11 +423,14 @@ fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
 }
 
-async fn lock_token_file(path: PathBuf) -> Option<fs::File> {
-    let lock = tokio::task::spawn_blocking(move || open_token_lock(&path))
-        .await
-        .ok()?
-        .ok()?;
+async fn lock_token_file(path: PathBuf, permit: OwnedSemaphorePermit) -> Option<fs::File> {
+    let lock = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        open_token_lock(&path)
+    })
+    .await
+    .ok()?
+    .ok()?;
     loop {
         match lock.try_lock() {
             Ok(()) => return Some(lock),
@@ -676,6 +688,59 @@ mod tests {
             panic!("expected bearer header");
         };
         assert_eq!(value, "Bearer new-access");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_sidecar_open_does_not_start_another_open() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        let sidecar = path.with_extension("lock");
+        let blocked_sidecar = dir.path().join("blocked.lock");
+        config.refresh_token_path = Some(path);
+        config.request_timeout = Duration::from_secs(1);
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+
+        fs::remove_file(&sidecar).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&sidecar)
+            .status()
+            .unwrap()
+            .success());
+        let first = source.refresh().await;
+
+        // A second open could succeed at the replacement path while the first
+        // worker is still blocked on the FIFO's inode.
+        fs::rename(&sidecar, &blocked_sidecar).unwrap();
+        let second = source.refresh().await;
+        let third = source.refresh().await;
+        let grants_while_blocked = endpoint.bodies.lock().await.len();
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&blocked_sidecar)
+            .unwrap();
+
+        assert!(matches!(first, Err(AuthError::RefreshTimedOut)));
+        assert!(
+            matches!(second, Err(AuthError::RefreshTimedOut))
+                && matches!(third, Err(AuthError::RefreshTimedOut)),
+            "another sidecar open ran while the first was blocked: {second:?}, {third:?}"
+        );
+        assert_eq!(grants_while_blocked, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match source.refresh().await {
+                    Err(AuthError::RefreshTimedOut) => tokio::task::yield_now().await,
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(endpoint.bodies.lock().await.len(), 2);
     }
 
     #[cfg(target_os = "linux")]
