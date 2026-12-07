@@ -738,22 +738,6 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
     secrets
 }
 
-/// The secret values among a deployment's static headers: the ones a
-/// provider may echo back. A leg can authenticate with a static
-/// `Authorization` (or `api-key`, `x-api-key`) header and no credential,
-/// in which case `auth_secrets` has nothing to mask with; the log must
-/// still not keep the key an upstream echoes in an error body.
-pub fn static_header_secrets(headers: &http::HeaderMap) -> Vec<&str> {
-    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
-    let mut secrets = Vec::new();
-    for (name, value) in headers {
-        if CREDENTIAL_HEADERS.contains(&name.as_str()) {
-            header_secret(&mut secrets, value);
-        }
-    }
-    secrets
-}
-
 /// The credential headers as an account key: `(name, value)` pairs in a
 /// fixed order by name, then value. Two deployments whose keys are equal
 /// authenticate as the same upstream account even when both have no named
@@ -771,15 +755,6 @@ pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
         .collect();
     key.sort_unstable();
     key
-}
-
-/// Every secret the request carried on the wire, for redaction from
-/// log-bound text: the credential it was built with plus any credential
-/// carried in the deployment's static headers.
-pub fn sent_secrets<'a>(material: &'a AuthMaterial, headers: &'a http::HeaderMap) -> Vec<&'a str> {
-    let mut secrets = auth_secrets(material);
-    secrets.extend(static_header_secrets(headers));
-    secrets
 }
 
 #[derive(Default, Serialize)]

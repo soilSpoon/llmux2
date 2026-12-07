@@ -164,6 +164,10 @@ struct Attempt<'a> {
     /// actually on the wire, even if the credential expires or rotates
     /// before the answer is summarised.
     sent_auth: AuthMaterial,
+    /// The sensitive header values the built request carried on the wire,
+    /// as the adapter built them (it may add or overwrite a header the
+    /// deployment's config does not list).
+    sent_headers: Vec<String>,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
 }
@@ -487,6 +491,7 @@ impl Executor {
             built: None,
             attempt_request: None,
             sent_auth: AuthMaterial::None,
+            sent_headers: Vec::new(),
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
         };
@@ -679,6 +684,7 @@ impl Executor {
         // keep it for the log's redaction.
         if let Ok(Ok(built)) = &built {
             attempt.sent_auth = built.auth.clone();
+            attempt.sent_headers.clone_from(&built.sent_secrets);
         }
         attempt.built = Some(built);
         Ok(Event::Built(match &attempt.built {
@@ -783,11 +789,9 @@ impl Executor {
         };
         record_sent_attempt(attempt, trace, sent, &attempt_model);
         if sent {
-            state.sent_secrets.extend(
-                request_log::sent_secrets(attempt_secrets(attempt), &attempt.dep.headers)
-                    .into_iter()
-                    .map(str::to_owned),
-            );
+            state
+                .sent_secrets
+                .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
         }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
@@ -1081,10 +1085,9 @@ fn record_sent_attempt(
                 _ => None,
             }),
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
-                    error,
-                    &request_log::sent_secrets(attempt_secrets(attempt), &attempt.dep.headers),
-                ),
+                GatewayError::Client(error) => {
+                    request_log::UpstreamErrorSummary::from_error(error, &attempt_secrets(attempt))
+                }
                 _ => None,
             }),
             upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
@@ -1142,8 +1145,10 @@ fn contains(body: &Bytes, secret: &str) -> bool {
 /// redaction from the request log. It is the material the request was
 /// built with, never a fresh read: a credential that expired or rotated
 /// since the send must not let the sent token through unmasked.
-fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> &'a AuthMaterial {
-    &attempt.sent_auth
+fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> Vec<&'a str> {
+    let mut secrets = request_log::auth_secrets(&attempt.sent_auth);
+    secrets.extend(attempt.sent_headers.iter().map(String::as_str));
+    secrets
 }
 
 impl Executor {

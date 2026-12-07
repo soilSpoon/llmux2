@@ -72,6 +72,9 @@ struct Adapter {
     /// A test seam run when the upstream's answer is parsed, i.e. after the
     /// request was sent and before its leg is summarised.
     on_parse: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// A sensitive header the adapter adds to every request it builds, as
+    /// a real adapter adds one the deployment's `headers` do not list.
+    extra_sensitive_header: Mutex<Option<(http::HeaderName, &'static str)>>,
 }
 
 #[async_trait]
@@ -130,6 +133,11 @@ impl ProviderAdapter for Adapter {
         // request with `dep.headers`).
         let mut request = Request::post(dep.base_url.clone()).body(Bytes::new())?;
         request.headers_mut().extend(dep.headers.clone());
+        if let Some((name, value)) = self.extra_sensitive_header.lock().unwrap().as_ref() {
+            let mut value = http::HeaderValue::from_static(value);
+            value.set_sensitive(true);
+            request.headers_mut().insert(name.clone(), value);
+        }
         self.calls.lock().unwrap().push((
             dep.id.clone(),
             request
@@ -341,6 +349,7 @@ async fn fixture_full_billing(
         tracker: Mutex::new(None),
         echo_auth_error: AtomicBool::new(false),
         on_parse: Mutex::new(None),
+        extra_sensitive_header: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -353,10 +362,12 @@ async fn fixture_full_billing(
         .map(|i| Deployment {
             headers: static_auth[i as usize].map_or_else(HeaderMap::new, |value| {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    http::header::AUTHORIZATION,
-                    http::HeaderValue::from_str(value).unwrap(),
-                );
+                // Marked sensitive as the config loader marks every
+                // deployment header value, so the built request's secret
+                // capture sees it the way a real one does.
+                let mut value = http::HeaderValue::from_str(value).unwrap();
+                value.set_sensitive(true);
+                headers.insert(http::header::AUTHORIZATION, value);
                 headers
             }),
             fallback: false,
@@ -2247,6 +2258,7 @@ async fn fixture_shared_group(
         tracker: Mutex::new(None),
         echo_auth_error: AtomicBool::new(false),
         on_parse: Mutex::new(None),
+        extra_sensitive_header: Mutex::new(None),
     });
     let credential = Arc::new(Credential {
         refreshes: AtomicUsize::new(0),
@@ -5131,6 +5143,57 @@ async fn an_error_summary_masks_the_token_the_request_was_sent_with() {
 /// an `auth = "none"` credential. That header is what was sent, so an error
 /// body echoing its key must be masked like a bearer token would be, at both
 /// places a leg's summary is built: the recorded leg and the repair path.
+/// A secret that reaches the wire only because the adapter added it (a
+/// header the deployment's config does not list) is masked like a
+/// configured one: the per-request secrets and the leg's summary are taken
+/// from what the built request carried, not from `dep.headers`.
+#[tokio::test]
+async fn a_secret_header_added_by_the_adapter_is_masked_from_the_refusal_and_the_log() {
+    let key = "live-ADAPTER-ADDED-KEY-51";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::ProviderRejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: Bytes::from(format!(r#"{{"error":{{"message":"bad key {key}"}}}}"#)),
+        }],
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Billed, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    adapter
+        .extra_sensitive_header
+        .lock()
+        .unwrap()
+        .replace((http::header::HeaderName::from_static("x-api-key"), key));
+    let error = executor
+        .execute(request())
+        .await
+        .err()
+        .expect("the refusal ends the request");
+    let GatewayError::Client(UpstreamError::ProviderRejected { body, .. }) = &error else {
+        panic!("the refusal ends the request: {error:?}")
+    };
+    assert!(
+        !String::from_utf8_lossy(body).contains(key),
+        "the refusal carries the adapter-added key: {body:?}"
+    );
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !log.contains(key),
+        "the request log carries the adapter-added key"
+    );
+}
+
 #[tokio::test]
 async fn an_error_summary_masks_the_key_sent_in_a_deployment_header() {
     let key = "live-HEADER-KEY-77";
