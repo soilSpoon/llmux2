@@ -2832,7 +2832,6 @@ billing = "billed"
             ("NVIDIA_API_KEY", "example-nvidia-key"),
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
-            ("OPENROUTER_API_KEY", "example-openrouter-key"),
             ("MORPH_API_KEY", "example-morph-key"),
         ] {
             std::env::set_var(name, value);
@@ -2856,8 +2855,6 @@ billing = "billed"
             "opencode-mimo-v2.6-flash-free",
             "opencode-nemotron-3.5-lightning-free",
             "opencode-nemotron-3.5-super-vl-free",
-            "opencode-subq-savant-1.4-free",
-            "opencode-tinsel-alpha-free",
             "nvidia-kimi-k3.1-pro",
             "nvidia-mistral-large-4",
             "nvidia-nemotron-3.5-bolt-e4b",
@@ -2874,18 +2871,6 @@ billing = "billed"
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
             "freemodel-deepseek-v4.1-flash-1017",
-            "openrouter-ernie-5.5-flash-preview",
-            "openrouter-lfm-3-1.7b",
-            "openrouter-flint-latest",
-            "openrouter-flint-v1.1",
-            "openrouter-particle-1",
-            "openrouter-nemotron-3.5-super-vl",
-            "openrouter-nemotron-3.5-lightning",
-            "openrouter-nemotron-3-ultra",
-            "openrouter-nemotron-3-nano-omni",
-            "openrouter-gemma-4-26b-a4b-it",
-            "openrouter-gemma-4-31b-it",
-            "openrouter-free-router",
             "morph-kimik31",
             "morph-dsv41flash",
             "morph-dsv41flash-1017",
@@ -2956,8 +2941,6 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
         for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
             assert!(
                 parsed.model_names.contains_key(name),
