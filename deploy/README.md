@@ -118,6 +118,23 @@ per probe window. The probe key must have access. The tool refuses a selected
 model with an upgrade substitution before starting the candidate. With a
 canary there are two probe windows. No eligible model, or failure of all
 selected chats, aborts the handoff.
+When a slot is already serving and the probe is free-only, the tool first
+reads the active slot's `/v1/models` with the same probe key and free-only
+header and counts its canonical free models (an entry whose `root` is absent
+or equals its id; a boolean `root` is read as `true` canonical, `false`
+alias, so a build that spells the field either way is counted alike). If the
+new slot lists fewer than half that count, the handoff is refused with `new
+slot exposes far fewer free models than the active slot: N -> M`; the old
+slot keeps serving. Half rather than a tenth: the 2026-12-08 regression cut
+the free catalog from 167 models to 2, which either threshold refuses, but a
+tenth would still pass a build keeping only 15 of 167, while a deliberate
+config change removes a handful. The comparison is skipped on a first
+install, for a billed probe, when the probe key is only an `env:` reference
+(the candidate's environment it reads does not exist before the candidate
+starts), and when the active slot cannot be read (an HTTP or transport
+error, or a body without a model list), since those say nothing about the
+new slot. To ship an intentionally smaller catalog, pass
+`--allow-free-model-drop` once, by hand; the autodeploy timer never passes it.
 The deploy user must be able to inspect the candidate's sockets in procfs.
 
 Before staging either file, the tool compares the candidate with the running

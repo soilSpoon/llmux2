@@ -30,6 +30,13 @@ pub trait Runtime {
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
     fn health(&mut self, listen: &str) -> Result<bool>;
     fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
+    /// The canonical free models the active slot (alone on `listen` before
+    /// any candidate starts) lists for the probe key under the free-only
+    /// header. `None` when the slot cannot be read or no file-backed probe
+    /// key is available: that is no evidence about a candidate.
+    fn active_free_models(&mut self, listen: &str, config: &[u8]) -> Result<Option<usize>>;
+    /// The same count for the candidate, through the socket its PID owns.
+    fn candidate_free_models(&mut self, listen: &str, pid: &str, config: &[u8]) -> Result<usize>;
     fn slot_inference(
         &mut self,
         listen: &str,
@@ -272,6 +279,7 @@ impl<R: Runtime> Deployment<R> {
         canary: f64,
         billing_acks: &[String],
         probes: ProbeModels<'_>,
+        allow_free_model_drop: bool,
     ) -> Result<String> {
         let resolve = |path: &Path| -> io::Result<PathBuf> {
             Ok(fs::canonicalize(path).unwrap_or(if path.is_absolute() {
@@ -292,6 +300,17 @@ impl<R: Runtime> Deployment<R> {
         }
         let old = active.first().map(String::as_str);
         let candidate = fs::read(config)?;
+        // Read the active slot's free catalog before the candidate starts:
+        // afterwards both slots share `listen` and a read could reach either.
+        // Only a file-backed probe key resolves here: `env:` references read
+        // the candidate's process, which does not exist yet, so they skip
+        // the comparison rather than guess a key.
+        let active_free = match (old, &probes, allow_free_model_drop) {
+            (Some(_), ProbeModels::Free(_), false) => {
+                self.runtime.active_free_models(&listen, &candidate)?
+            }
+            _ => None,
+        };
         let live_config = if let Some(slot) = old {
             let live_config = billing::check(&self.root, slot, &candidate, billing_acks)?;
             if let ProbeModels::Billed(model) = probes {
@@ -358,6 +377,19 @@ impl<R: Runtime> Deployment<R> {
             }
             let pid = last_pid.unwrap_or_default();
             self.wait_for_slot_health(&listen, &pid)?;
+            if let (Some(active_free), ProbeModels::Free(_)) = (active_free, &probes) {
+                let candidate_free = self
+                    .runtime
+                    .candidate_free_models(&listen, &pid, &candidate)?;
+                // Twice compared, never divided: integer division rounded half
+                // down, so 1 -> 0 and 3 -> 1 passed as "at least half".
+                if candidate_free * 2 < active_free {
+                    return Err(format!(
+                        "new slot exposes far fewer free models than the active slot: {active_free} -> {candidate_free}"
+                    )
+                    .into());
+                }
+            }
             if let Some(live_config) = &live_config {
                 self.runtime
                     .slot_inference(&listen, &pid, &candidate, live_config, probes)?;

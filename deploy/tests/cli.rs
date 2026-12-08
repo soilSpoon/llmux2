@@ -915,6 +915,18 @@ fn cli_help_and_argument_errors_do_not_touch_the_host() {
             "expected one argument",
         ),
         (false, vec!["deploy", "--other"], "unrecognized arguments"),
+        // The operator-only bypass takes no value and is consumed on its own;
+        // a value attached to it is not a recognized spelling.
+        (
+            false,
+            vec!["deploy", "--allow-free-model-drop", "--other"],
+            "unrecognized arguments: --other",
+        ),
+        (
+            false,
+            vec!["deploy", "--allow-free-model-drop=true"],
+            "unrecognized arguments: --allow-free-model-drop=true",
+        ),
         (false, vec!["status", "extra"], "unrecognized arguments"),
         (true, vec!["status"], "unrecognized arguments"),
     ] {
