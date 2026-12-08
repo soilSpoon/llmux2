@@ -424,13 +424,16 @@ impl DeploymentLimits {
     /// an owned subscription's does: every deployment on the credential
     /// parks for the same wait. The wait backs off like `limited` does; a
     /// transient limit is a fault of the route, not the account's state.
+    /// A provider's `Retry-After` is its own statement about the credential
+    /// and is honored up to `quota_max` rather than the estimate cap `max`.
     pub fn limited_credential(
         &self,
         hint: Option<Duration>,
         default: Duration,
         max: Duration,
+        quota_max: Duration,
     ) -> Instant {
-        self.cool_down_after_limit(hint, default, max, max, true, false)
+        self.cool_down_after_limit(hint, default, max, quota_max, true, false)
     }
 
     /// Cools down after a credential-quota exhaustion. An explicit reset is
@@ -1394,7 +1397,9 @@ mod tests {
 
     /// A provider's explicit quota reset is authoritative: it can outlast the
     /// backoff cap and is only bounded by `quota_max`. Estimated backoffs and
-    /// rate-limit hints still stop at `max`.
+    /// a deployment-local rate-limit hint still stop at `max`; an owned
+    /// subscription's credential-scope Retry-After is covered by
+    /// `a_credential_scope_transient_limit_keeps_its_backoff`.
     #[tokio::test(start_paused = true)]
     async fn quota_resets_use_the_quota_cap_and_mark_the_scope() {
         let (default, max, quota_max) = (
@@ -1579,16 +1584,29 @@ mod tests {
     #[test]
     fn a_credential_scope_transient_limit_keeps_its_backoff() {
         let limits = DeploymentLimits::new(QuotaSpec::default());
-        let (default, max) = (Duration::from_secs(1), Duration::from_secs(5));
+        let (default, max, quota_max) = (
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(3_600),
+        );
         let wait = |hint| {
             let start = Instant::now();
             limits
-                .limited_credential(hint, default, max)
+                .limited_credential(hint, default, max, quota_max)
                 .duration_since(start)
         };
         near_dur(wait(None), default);
         limits.clear_cooldowns();
         near_dur(wait(None), 2 * default);
+        // A provider's Retry-After is the account's own statement, not an
+        // estimate: it is honored past the backoff cap, up to quota_max.
+        limits.clear_cooldowns();
+        near_dur(
+            wait(Some(Duration::from_secs(600))),
+            Duration::from_secs(600),
+        );
+        limits.clear_cooldowns();
+        near_dur(wait(Some(quota_max + Duration::from_secs(1))), quota_max);
     }
 
     #[test]

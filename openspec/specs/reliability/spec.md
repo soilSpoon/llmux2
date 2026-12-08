@@ -106,7 +106,9 @@ way, the client receives the classified error, not an empty 200 stream.
 The gateway SHALL cool down a deployment after rate-limit or quota errors —
 including ones that arrive after a stream has started — and skip it while it
 cools down. Rate-limit hints and local backoffs stay capped by
-`cooldown.max_ms`. A provider-reported quota reset is authoritative instead:
+`cooldown.max_ms`, except that an owned subscription's credential-wide
+`Retry-After` is honored up to `cooldown.quota_max_ms` like a quota reset.
+A provider-reported quota reset is authoritative instead:
 it SHALL be honored up to `cooldown.quota_max_ms` (default 32 days, always at
 least `max_ms`), so a real reset horizon is not silently shortened to the
 backoff cap. An unhinted quota exhaustion keeps the estimate cap, and a reset
