@@ -315,9 +315,6 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
-# removed, so the evidence row stays readable.
-expires_at = 2026-12-01T00:00:00Z
 
 [[models]]
 name = "nvidia-mistral-large-4"
@@ -402,9 +399,6 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
-# removed, so the evidence row stays readable.
-expires_at = 2026-12-01T00:00:00Z
 
 [[models]]
 name = "nvidia-nemotron-3.5-lightning"
@@ -463,6 +457,20 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "nvidia-inkling-2-small"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-inkling-2-small"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "thinkingmachines/inkling-2-small"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "freemodel-gpt-6.2-astra"
 capabilities = { stream = true }
 
@@ -477,14 +485,14 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "freemodel-gpt-6-luna"
-capabilities = { stream = true, max_context = 1000000 }
+name = "freemodel-grok-4.7"
+capabilities = { stream = true }
 
 [[models.deployments]]
-id = "freemodel-gpt-6-luna"
+id = "freemodel-grok-4.7"
 credential = "freemodel-key"
 base_url = "https://freemodel.in/v1"
-upstream_model = "gpt-6-luna"
+upstream_model = "grok-4.7"
 billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
