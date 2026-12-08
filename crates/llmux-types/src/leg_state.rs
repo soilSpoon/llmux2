@@ -219,6 +219,23 @@ pub enum ParkReason {
     OutOfSubstitutionRange,
 }
 
+impl ParkReason {
+    /// The reasons a build without them refuses the whole state file for:
+    /// main d056690's `ParkReason` has every other value this build
+    /// writes. A park row must not name one of these in `reason`; the
+    /// writer moves it to `park_cause` (see [`LegStateFile::to_toml`]).
+    pub const REFUSED_BY_OLDER_BUILD: &'static [ParkReason] = &[
+        ParkReason::HourlyCap,
+        ParkReason::Auth,
+        ParkReason::CheckinRequired,
+    ];
+
+    /// Whether an older build would refuse the file for this `reason`.
+    pub fn refused_by_older_build(self) -> bool {
+        Self::REFUSED_BY_OLDER_BUILD.contains(&self)
+    }
+}
+
 /// The event that makes a parked leg eligible again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoverySignal {
@@ -276,6 +293,15 @@ pub struct LegRow {
     /// Why the leg is in `state`; omitted for an active leg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ParkReason>,
+    /// The park this build added to the closed list, in a key an older
+    /// build ignores with a warning instead of refusing the file for a
+    /// `reason` value it cannot parse. Written in place of `reason` by
+    /// [`LegStateFile::to_toml`] for the reasons named in
+    /// [`ParkReason::REFUSED_BY_OLDER_BUILD`]; a row read back keeps the
+    /// value here and `reason` empty, and [`LegRow::park_reason`] names
+    /// the park for either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park_cause: Option<ParkReason>,
     /// When the park ends by itself; omitted means "until the recovery
     /// signal" (see [`crate::leg_state`]'s runtime counterpart, which
     /// stores that as a far-future instant).
@@ -300,6 +326,14 @@ pub struct LegRow {
 }
 
 impl LegRow {
+    /// The reason of this row's park as this build names it. A row this
+    /// build wrote for a reason an older build refuses carries that
+    /// reason in `park_cause` and leaves `reason` empty, so the two are
+    /// never both set.
+    pub fn park_reason(&self) -> Option<ParkReason> {
+        self.reason.or(self.park_cause)
+    }
+
     /// A parked leg is not selected; `parked_until = None` parks it until
     /// its recovery signal arrives.
     pub fn parked(
@@ -312,6 +346,7 @@ impl LegRow {
             id: id.into(),
             state: LegState::Parked,
             reason: Some(reason),
+            park_cause: None,
             parked_until: until,
             free_until: None,
             free_until_source: None,
@@ -326,6 +361,7 @@ impl LegRow {
             id: id.into(),
             state: LegState::Candidate,
             reason: Some(reason),
+            park_cause: None,
             parked_until: None,
             free_until: None,
             free_until_source: None,
@@ -448,7 +484,22 @@ impl LegStateFile {
     }
 
     pub fn to_toml(&self) -> String {
-        toml::to_string(self).expect("leg state serialises")
+        let mut copy = self.clone();
+        for row in &mut copy.leg {
+            let Some(reason) = row.reason else {
+                continue;
+            };
+            if reason.refused_by_older_build() {
+                // An older build refuses the whole file for a `reason`
+                // value it cannot parse and does not start after a
+                // rollback. The row parks the leg by its `state` and
+                // `parked_until` alone in that build, and this build
+                // reads the cause back from `park_cause`.
+                row.reason = None;
+                row.park_cause = Some(reason);
+            }
+        }
+        toml::to_string(&copy).expect("leg state serialises")
     }
 
     /// The row for `id`, if the file has one.
@@ -529,10 +580,18 @@ impl LegStateFile {
     /// | --- | --- | --- | --- |
     /// | parked, any reason, end E | parked, any reason, end N | `later_end(E, N)` | the reason of the row whose end was kept; the new one when the ends are equal |
     /// | not parked (`active`, `candidate`) | parked | the new row's | the new row's |
+    ///
+    /// "The reason" is [`LegRow::park_reason`]: a row read from the file
+    /// may carry it in `park_cause` (see [`LegStateFile::to_toml`]), and it
+    /// is kept whole, in whichever field it is in.
     /// | any, with a free window | the same, without one | unchanged | unchanged |
     fn merge_park(file: &mut LegStateFile, mut row: LegRow) {
         if let Some(existing) = file.leg(&row.id) {
-            let same_park = existing.state == row.state && existing.reason == row.reason;
+            // Compared as this build names the park: a row read back
+            // carries an auth park in `park_cause`, the new row in
+            // `reason`, and the two are the same park.
+            let same_park =
+                existing.state == row.state && existing.park_reason() == row.park_reason();
             let existing_is_parked = existing.state == LegState::Parked;
             // The end of the park is a property of the leg, so a park of
             // another reason keeps the longer end and the reason that
@@ -543,6 +602,7 @@ impl LegStateFile {
                 && later_end(existing.parked_until, row.parked_until) == existing.parked_until;
             if keep_existing_reason {
                 row.reason = existing.reason;
+                row.park_cause = existing.park_cause;
             }
             if existing_is_parked {
                 row.parked_until = later_end(existing.parked_until, row.parked_until);
@@ -841,6 +901,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "id",
     "state",
     "reason",
+    "park_cause",
     "parked_until",
     "free_until",
     "free_until_source",
@@ -1315,7 +1376,10 @@ observed_at = 2026-12-04T00:00:00Z
     /// WO-SUPPLY-REPAIR (1): a credential whose key answered a fatal auth
     /// error is parked in the state file with reason `auth`, so a redeploy
     /// does not reopen it. The row says why and when it was seen, which a
-    /// config `disabled = true` never could.
+    /// config `disabled = true` never could. The reason is written in
+    /// `park_cause`, not `reason`: main's build refuses the file for
+    /// `reason = "auth"` (see [`LegStateFile::to_toml`] and the rollback
+    /// test below).
     #[test]
     fn an_auth_park_is_recorded_with_its_reason_and_survives_a_reload() {
         let dir = tempfile::tempdir().unwrap();
@@ -1327,15 +1391,21 @@ observed_at = 2026-12-04T00:00:00Z
         LegStateFile::extend_park(&path, row).unwrap();
         // A redeploy is a new process reading the same file.
         let (loaded, warnings) = LegStateFile::load_with_warnings(&path).unwrap();
+        // This build reads the file back: it knows `park_cause`, so for
+        // it the file has no unknown key and no warning.
         assert!(warnings.is_empty(), "{warnings:?}");
         let row = loaded.leg("openrouter-gemma-26b").unwrap();
         assert_eq!(row.state, LegState::Parked);
-        assert_eq!(row.reason, Some(ParkReason::Auth));
+        assert_eq!(row.park_reason(), Some(ParkReason::Auth));
+        assert_eq!(
+            row.reason, None,
+            "main's build must be able to read this file"
+        );
         assert_eq!(row.parked_until, Some(until));
         assert_eq!(row.observed_at, seen);
         // The reason names its recovery signal: one auth success.
         assert_eq!(
-            row.reason.unwrap().recovery_signal(),
+            row.park_reason().unwrap().recovery_signal(),
             RecoverySignal::AuthSucceeded
         );
     }
@@ -1742,6 +1812,132 @@ observed_at = 2026-12-04T00:00:00Z
             (LegState::Parked, Some(until))
         );
         assert_eq!(row.upstream_model.as_deref(), Some("kilo/model"));
+    }
+
+    /// An auth park as this build writes it (`state`, `parked_until`, no
+    /// `reason`, the cause in `park_cause`) loads in main's build, whose
+    /// `ParkReason` has `server_5xx` and none of `hourly_cap`, `auth` or
+    /// `checkin_required`: a rollback after such a park starts and parks
+    /// the leg until the same instant. Same form as the 5xx park's test
+    /// above. The reverse direction rides along: a 5xx park row main wrote
+    /// loads in this build.
+    #[test]
+    fn an_auth_park_row_loads_in_a_build_without_the_auth_reason() {
+        // The copy is the `ParkReason` of main d056690, whose reader a
+        // rollback runs: every value it has parses as the copy.
+        #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+        #[serde(rename_all = "snake_case")]
+        enum ReasonBeforeTheNewParks {
+            Gone,
+            PaidNow,
+            #[serde(rename = "quota_90")]
+            Quota90,
+            Expired,
+            #[serde(rename = "balance_402")]
+            Balance402,
+            SubscriptionOnly,
+            #[serde(rename = "server_5xx")]
+            Server5xx,
+            Allowance,
+            Manual,
+            CorrectionToFree,
+            OutOfSubstitutionRange,
+        }
+        for wire in [
+            "gone",
+            "paid_now",
+            "quota_90",
+            "expired",
+            "balance_402",
+            "subscription_only",
+            "server_5xx",
+            "allowance",
+            "manual",
+            "correction_to_free",
+            "out_of_substitution_range",
+        ] {
+            let parsed: ReasonBeforeTheNewParks = serde_json::from_str(&format!("\"{wire}\""))
+                .unwrap_or_else(|err| panic!("main d056690 names {wire}: {err}"));
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                format!("\"{wire}\"")
+            );
+        }
+        // The three values the older build lacks: these a park row may
+        // not name in `reason`.
+        for absent in ["hourly_cap", "auth", "checkin_required"] {
+            assert!(
+                serde_json::from_str::<ReasonBeforeTheNewParks>(&format!("\"{absent}\"")).is_err()
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let until = t0 + Duration::from_secs(7_200);
+        // The gateway writer's shape for an auth park (`BalanceSpentWriter`):
+        // the cause is not in `reason`.
+        let mut auth = LegRow::parked("auth-dep", ParkReason::Auth, Some(until), t0);
+        auth.upstream_model = Some("kilo/model".into());
+        // As the gateway writes it: `to_toml` is what moves the cause.
+        LegStateFile::extend_park(&path, auth).unwrap();
+        // An operator park and a 5xx park main wrote ride along and keep
+        // their meaning.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked(
+                "other-dep",
+                ParkReason::Manual,
+                Some(t0 + Duration::from_secs(86_400)),
+                t0,
+            ),
+        )
+        .unwrap();
+        let mut five_xx = LegRow::parked("five-dep", ParkReason::Server5xx, Some(until), t0);
+        five_xx.reason = None;
+        LegStateFile::extend_park(&path, five_xx).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\nreason = \"auth\""), "{text}");
+
+        // The older build's read of the same file.
+        #[derive(Deserialize)]
+        struct OlderRow {
+            id: String,
+            state: LegState,
+            #[serde(default)]
+            reason: Option<ReasonBeforeTheNewParks>,
+            #[serde(default, with = "rfc3339_opt")]
+            parked_until: Option<SystemTime>,
+        }
+        #[derive(Deserialize)]
+        struct OlderFile {
+            #[serde(default)]
+            leg: Vec<OlderRow>,
+        }
+        let older: OlderFile =
+            toml::from_str(&text).expect("a build without the auth park must start on this file");
+        let auth = older.leg.iter().find(|row| row.id == "auth-dep").unwrap();
+        assert_eq!(auth.state, LegState::Parked);
+        assert_eq!(auth.reason, None, "no value the older build refuses");
+        assert_eq!(
+            auth.parked_until,
+            Some(until),
+            "the same park, until the same instant"
+        );
+        let manual = older.leg.iter().find(|row| row.id == "other-dep").unwrap();
+        assert_eq!(manual.reason, Some(ReasonBeforeTheNewParks::Manual));
+
+        // The reverse direction and this build's read: a row main wrote
+        // loads, and the auth park keeps its cause.
+        let file = LegStateFile::load(&path).unwrap();
+        let five = file.leg("five-dep").unwrap();
+        assert_eq!(
+            (five.state, five.parked_until),
+            (LegState::Parked, Some(until))
+        );
+        let row = file.leg("auth-dep").unwrap();
+        assert_eq!(row.park_reason(), Some(ParkReason::Auth), "{row:?}");
+        assert_eq!(row.parked_until, Some(until));
     }
 
     #[test]

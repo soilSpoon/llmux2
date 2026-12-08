@@ -730,7 +730,9 @@ impl BalanceSpentWriter {
                 // `ParkReason` has no `server_5xx`, would refuse the whole
                 // file on a value it cannot parse and fail to start after
                 // a rollback. An absent reason is a park that ends by
-                // itself; nothing else revives it.
+                // itself; nothing else revives it. (The reasons this
+                // stack adds are moved to `park_cause`, a key an older
+                // build ignores, by `LegStateFile::to_toml`.)
                 if *reason == ParkReason::Server5xx {
                     row.reason = None;
                 }
@@ -1651,7 +1653,7 @@ impl Executor {
             // for: a park of the budget guard's or a spent balance's does
             // not turn it on, and dropping the file's park turns it off.
             binding.auth_parked.store(
-                until > 0 && row.reason == Some(ParkReason::Auth),
+                until > 0 && row.park_reason() == Some(ParkReason::Auth),
                 Ordering::Relaxed,
             );
             Self::set_file_park(binding, until);
@@ -3258,15 +3260,19 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
 
 /// How long before a free leg's offer lapses routing drains it first: an
 /// allowance that expires unused is wasted, so inside this window the leg
-/// outranks the others whatever its `priority`. A leg that spends money is
-/// never drained: there is no allowance to use up before a deadline.
+/// outranks the others whatever its `priority`. A leg that spends money, or
+/// draws on a balance, is never drained: there is no allowance to use up
+/// before a deadline.
 pub const DRAIN_BEFORE_EXPIRY: Duration = Duration::from_secs(24 * 3600);
 
 /// Whether the leg's free offer lapses within [`DRAIN_BEFORE_EXPIRY`].
 /// Reads `effective_expiry`, so a provider-announced `free_until` drains
 /// the leg exactly as a configured `expires_at` does.
 fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
-    if dep.billing.spends_money() {
+    // A leg that draws on a balance spends money however it is billed:
+    // the drain exists to use up an allowance before it lapses, and a
+    // balance is not an allowance. The leg keeps its ordinary order.
+    if dep.billing.spends_money() || dep.balance_consuming {
         return false;
     }
     match effective_expiry(dep) {

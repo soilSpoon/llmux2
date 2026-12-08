@@ -7147,6 +7147,7 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 id: "dep2".into(),
                 state: LegState::Active,
                 reason: None,
+                park_cause: None,
                 parked_until: None,
                 free_until: None,
                 free_until_source: None,
@@ -7270,6 +7271,7 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         id: "dep0".into(),
         state: LegState::Active,
         reason: None,
+        park_cause: None,
         parked_until: None,
         free_until: None,
         free_until_source: None,
@@ -7728,6 +7730,7 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             id: "dep0".into(),
             state: LegState::Active,
             reason: None,
+            park_cause: None,
             parked_until: None,
             free_until: None,
             free_until_source: None,
@@ -8478,7 +8481,7 @@ async fn a_fatal_auth_answer_parks_the_credential_in_the_state_file() {
     assert_eq!(ids, ["dep0", "dep1"], "{file:?}");
     for row in &file.leg {
         assert_eq!(row.state, LegState::Parked);
-        assert_eq!(row.reason, Some(ParkReason::Auth), "{row:?}");
+        assert_eq!(row.park_reason(), Some(ParkReason::Auth), "{row:?}");
         assert!(
             row.parked_until.is_some(),
             "an auth park ends at a re-check, not by a signal alone: {row:?}"
@@ -8569,7 +8572,7 @@ async fn a_config_disabled_credential_is_never_revived_by_the_runtime() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
     // The row names the runtime reason, never the config disable.
     let row = wait_for_park_row(&state_file(&dir), "dep0").await;
-    assert_eq!(row.reason, Some(ParkReason::Auth));
+    assert_eq!(row.park_reason(), Some(ParkReason::Auth));
     // Disabling again closes it, and the config is still what it was.
     executor.set_credential_disabled("first", true);
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
@@ -8596,7 +8599,7 @@ async fn a_config_disabled_credential_is_never_revived_by_the_runtime() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
     // The row names the runtime reason, never the config disable.
     let row = wait_for_park_row(&state_file(&dir), "dep0").await;
-    assert_eq!(row.reason, Some(ParkReason::Auth));
+    assert_eq!(row.park_reason(), Some(ParkReason::Auth));
     // Disabling again closes it, and the config is still what it was.
     executor.set_credential_disabled("first", true);
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
@@ -9003,18 +9006,22 @@ async fn a_leg_expiring_in_more_than_a_day_keeps_its_order() {
     );
 }
 
-/// Two legs both inside the window are drained nearer expiry first,
-/// whatever their `priority`: the drain outranks priority.
+/// Two legs both inside the drain window keep their `priority` order:
+/// the window promotes both ahead of every leg outside it, and inside it
+/// the ordinary order stands. (The test was first called
+/// `nearer_expiry_is_drained_before_a_farther_one`. That name promised an
+/// order by expiry that the sort key never had: inside the window a leg
+/// with a nearer expiry lost to one with a higher `priority`. The name is
+/// corrected here; the order itself is not changed by this test.)
 #[tokio::test]
-async fn nearer_expiry_is_drained_before_a_farther_one() {
+async fn legs_inside_the_drain_window_keep_their_priority_order() {
     let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
     {
         let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[1].billing = Billing::Free;
         cfg.deployments[2].billing = Billing::Free;
-        // The nearer leg is the lower-priority one, so a pass can only
-        // come from the drain and not from the priority order it would
-        // otherwise have had.
+        // The nearer leg is the lower-priority one: an order by expiry
+        // would send the nearer one first.
         cfg.deployments[1].priority = 5;
         cfg.deployments[2].priority = 0;
         cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(2 * 3600));
@@ -9023,12 +9030,12 @@ async fn nearer_expiry_is_drained_before_a_farther_one() {
     let response = executor.execute(request()).await.unwrap();
     assert_eq!(
         response.deployment.as_ref(),
-        "dep1",
-        "the leg with the nearer expiry goes first, whatever its priority"
+        "dep2",
+        "inside the window the ordinary priority order stands: the higher-priority leg goes first"
     );
     assert_eq!(
         *adapter.calls.lock().unwrap(),
-        vec![("dep1".into(), "0".into())]
+        vec![("dep2".into(), "0".into())]
     );
 }
 
@@ -9102,15 +9109,28 @@ async fn park_rows_load_in_a_build_without_the_new_reasons() {
         2,
         "both legs of the credential are parked: {text}"
     );
-    for reason in ["hourly_cap", "auth", "checkin_required"] {
-        assert!(
-            !text.contains(reason),
-            "the file names no reason an older build refuses: {text}"
-        );
+    // Main's reader refuses the whole file for a `reason` value its
+    // `ParkReason` lacks, so no row names one. (It ignores a key it does
+    // not know, so the cause travels in `park_cause`, which only this
+    // build reads.) The hourly cap and the check-in park never reach the
+    // file at all.
+    assert!(
+        !text.contains("\nreason = "),
+        "no row names a reason: {text}"
+    );
+    assert_eq!(
+        text.matches("park_cause = \"auth\"").count(),
+        2,
+        "the cause of the park rides in the key an older build ignores: {text}"
+    );
+    for absent in ["hourly_cap", "checkin_required"] {
+        assert!(!text.contains(absent), "{absent} is not written: {text}");
     }
-    // This build reads the file back and sees the park on both legs.
+    // This build reads the file back and sees an auth park on both legs.
     let file = LegStateFile::load(&path).unwrap();
     for id in ["dep0", "dep1"] {
-        assert_eq!(file.leg(id).unwrap().state, LegState::Parked);
+        let row = file.leg(id).unwrap();
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.park_reason(), Some(ParkReason::Auth), "{row:?}");
     }
 }
