@@ -4134,7 +4134,7 @@ mod tests {
         use http_body_util::Full;
         use hyper_util::{client::legacy::Client, rt::TokioExecutor};
         use llmux_testkit::TestServer;
-        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        use llmux_types::{Billing, DeploymentIdx, ErrorKind, QuotaSpec, RequestId};
 
         // The upstream is up and answers 200 with ordinary chat JSON to a
         // streaming request.
@@ -4158,6 +4158,8 @@ mod tests {
             strip_request_fields: Box::default(),
             shared_quota: None,
             priority: 0,
+            priority_boost: None,
+            priority_boost_until: None,
             quota: QuotaSpec::default(),
             timeout: Duration::from_secs(5),
             max_context: None,
@@ -4198,10 +4200,10 @@ mod tests {
             StatusCode::OK,
             "the upstream itself is healthy"
         );
-        let err = adapter
-            .parse_response(&req, &dep, response)
-            .await
-            .expect_err("a non-SSE body is not a stream");
+        let err = match adapter.parse_response(&req, &dep, response).await {
+            Err(err) => err,
+            Ok(_) => panic!("a non-SSE body is not a stream"),
+        };
         // The refusal is the gateway's own, named as such: it is not a
         // `Server` 5xx the free leg's 5xx park would count.
         assert!(matches!(err, UpstreamError::NonSseStream), "got {err:?}");
