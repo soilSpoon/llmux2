@@ -8495,7 +8495,9 @@ async fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
 
     // This build reads the file back and parks the leg for the same time.
     assert_eq!(row.state, LegState::Parked);
-    assert!(row.parked_until.is_some_and(|until| until > SystemTime::now()));
+    assert!(row
+        .parked_until
+        .is_some_and(|until| until > SystemTime::now()));
 }
 
 /// A streaming request the upstream answers with HTTP 200 but not as an

@@ -1528,12 +1528,16 @@ observed_at = 2026-12-04T00:00:00Z
             #[serde(default)]
             ledger: Vec<toml::Value>,
         }
-        let older: OlderFile = toml::from_str(&text)
-            .expect("a build without `server_5xx` must start on this file");
+        let older: OlderFile =
+            toml::from_str(&text).expect("a build without `server_5xx` must start on this file");
         let park = older.leg.iter().find(|row| row.id == "kilo-dep").unwrap();
         assert_eq!(park.state, LegState::Parked);
         assert_eq!(park.reason, None);
-        assert_eq!(park.parked_until, Some(until), "the same park, until the same instant");
+        assert_eq!(
+            park.parked_until,
+            Some(until),
+            "the same park, until the same instant"
+        );
         let manual = older.leg.iter().find(|row| row.id == "other-dep").unwrap();
         assert_eq!(manual.reason, Some(ReasonBeforeThe5xxPark::Manual));
         assert_eq!(older.ledger.len(), 1, "the ledger row survives a rollback");
@@ -1541,7 +1545,10 @@ observed_at = 2026-12-04T00:00:00Z
         // This build reads the same park.
         let file = LegStateFile::load(&path).unwrap();
         let row = file.leg("kilo-dep").unwrap();
-        assert_eq!((row.state, row.parked_until), (LegState::Parked, Some(until)));
+        assert_eq!(
+            (row.state, row.parked_until),
+            (LegState::Parked, Some(until))
+        );
         assert_eq!(row.upstream_model.as_deref(), Some("kilo/model"));
     }
 

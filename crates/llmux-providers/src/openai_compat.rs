@@ -4193,7 +4193,11 @@ mod tests {
             .request(request.map(Full::new))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "the upstream itself is healthy");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the upstream itself is healthy"
+        );
         let err = adapter
             .parse_response(&req, &dep, response)
             .await
