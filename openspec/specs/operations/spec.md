@@ -45,20 +45,47 @@ environment key references from the candidate process, not the deploy shell.
 The default probe
 SHALL only send free-only requests and SHALL try up to three canonical free
 models in catalog order, excluding Claude, models with upgrade substitutions,
-models whose configured `allowed_keys` exclude the probe key, and models with
-any free leg at the official Workers AI API.
+and models whose configured `allowed_keys` exclude the probe key.
 Selected models SHALL have disjoint sets of configured free
 upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
-restrict eligibility and set preference order, without bypassing the
-free-only, Workers AI exclusion, or upstream checks. The tool SHALL log each attempted model,
+restrict eligibility and set preference within ordinary and Workers AI selections, without bypassing the
+free-only, Workers AI, or upstream checks. The tool SHALL log each attempted model,
 its possible free upstream hosts and outcome, without credentials or
-response bodies. An unsuccessful attempt SHALL advance to the next
-selected model unless the candidate indicates it is draining. An explicit
+response bodies. A refused chat reply SHALL also log the HTTP status,
+recognized usage keys and counts, a safe finish-reason label, and content
+type, byte length, and content, reasoning and refusal field presence for up
+to three choices, including refusal byte length when available, without
+logging arbitrary keys or text. An unsuccessful attempt
+SHALL advance to the next selected model unless the candidate indicates it
+is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
 request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
-substitution. In either mode, the tool SHALL require HTTP 200 with nonempty
-chat message content.
+substitution. The tool SHALL require HTTP 200 with nonempty chat message
+content except for the Workers AI probe described below.
+If no ordinary chat passes, the tool MAY use one of its three free-only
+attempts on a model with exactly one free-only leg at the official Workers
+AI API and a credential-level token cap that resets at 00:00 UTC. The tool
+SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
+window. This probe MAY also pass on HTTP 200 with no chat error and a
+choice with a message whose content is absent, null, empty, or
+whitespace-only, provided `usage.completion_tokens` or
+`usage.output_tokens` reports at least one token and the finish reason is
+absent, null, or a string other than `content_filter`, `error`, or `failed`.
+A Workers choice with any of those explicit failure reasons or a nonempty
+message refusal SHALL NOT pass.
+It SHALL sum today's reported input usage from the configured
+request logs across outgoing and candidate sibling routes, including removed
+routes, and skip the Workers AI attempt if that estimate leaves less than 10%
+of the shared cap or cannot be established. The tool SHALL stream each
+entire log in bounded memory because streams may be logged out of order.
+It SHALL fail closed for logs over 256 MiB, rows over 16 MiB, truncated or
+unreadable rows, and missing or ambiguous sibling usage. Operators SHALL
+plan rotation before logs reach 256 MiB, retaining a complete UTC day in
+the active log. Readiness SHALL NOT rotate or read rotated logs.
+The estimate is against llmux2's token cap, not an exact reconstruction of
+admitted tokens or Cloudflare's account-wide neuron balance. A skipped chat
+SHALL NOT count as a readiness pass. The free-only allowance rule is unchanged.
 For an optional `--canary SECONDS` window, both slots SHALL keep running
 on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.
@@ -84,8 +111,14 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 
 WHEN the new slot fails to start, remain stable, return healthy, or serve
 the authenticated chat probe
-THEN deployment SHALL stop the new slot and leave the old slot unchanged,
-reporting cleanup failures separately.
+THEN deployment SHALL attempt to stop the new slot and leave the old slot
+unchanged. If staging or any pre-handoff check fails, deployment SHALL restore
+each replaced inactive-slot file to its previous contents and permissions, or
+remove it if it did not exist before staging, only if no start was attempted or
+the candidate stops successfully. If stopping fails, deployment SHALL leave the
+candidate's launch files in place, retain any backups, and report their paths.
+Deployment SHALL report stop and restoration failures alongside the original
+error.
 
 #### Scenario: A free upstream fails the readiness chat
 
@@ -112,8 +145,9 @@ HTTP/1 keep-alive connections after each response.
 
 WHEN deployment runs with `--canary SECONDS` and the new slot restarts, stops,
 or changes PID during that window
-THEN the old slot SHALL remain active and recorded, and the new slot SHALL be
-stopped.
+THEN the old slot SHALL remain active and recorded, and deployment SHALL stop
+the new slot and restore its previous binary and config subject to the
+failed-handoff cleanup rules above.
 
 #### Scenario: Recovery and late handoff errors
 
@@ -500,6 +534,34 @@ request path SHALL stay overhead-free: one atomic read per request, no locks.
 
 WHEN the new config fails validation
 THEN the reload reports the error and the old config keeps serving.
+
+### Requirement: The runtime leg state file is re-read while running
+
+The server SHALL re-read the runtime leg state file (`server.leg_state_path`)
+on a timer when `server.leg_state_poll_interval_secs` is set, and SHALL NOT
+rebuild the executor on that re-read. A `[[leg]]` row that is `parked`, a row
+dropped or turned `active`, SHALL change routing within one poll. The poll
+SHALL apply only what the file may set without a rebuild: a park and its
+recovery. A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
+only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
+be reported on stderr; a missing file SHALL be an empty state. With the key
+unset the server SHALL read the file at start and on reload only.
+
+#### Scenario: A park applies without a reload
+
+WHEN the state file gains a `parked` row for a leg and one poll interval passes
+THEN requests no longer route to that leg, and no `/admin/reload` was called.
+
+#### Scenario: A dropped row is a recovery
+
+WHEN a leg is parked by the state file and the row is removed from the file
+THEN the next poll releases that leg from the file's park, and a park the
+budget guard or a spent balance installed on the same leg stays.
+
+#### Scenario: A half-written file changes nothing
+
+WHEN a poll reads a state file that is not valid TOML or not a valid leg state file
+THEN routing is unchanged and the error is written to stderr.
 
 ### Requirement: Fast feedback loops
 

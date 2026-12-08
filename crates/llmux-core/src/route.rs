@@ -21,8 +21,8 @@ use crate::stats::SkipReason;
 use crate::BuiltRequest;
 use crate::GatewayError;
 use llmux_types::{
-    AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
-    GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
+    AuthError, AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx,
+    ErrorKind, GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -830,13 +830,13 @@ impl Executor {
         } else {
             match attempt.binding.auth.as_ref() {
                 Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
-                    Ok(result) => result.is_ok(),
                     // The request ran out of time, not the credential: a refresh
                     // cut off here may still finish (Dahl rotation runs detached),
                     // so do not latch the credential disabled.
-                    Err(_) => {
+                    Ok(Err(AuthError::RefreshTimedOut)) | Err(_) => {
                         return Err(GatewayError::Client(UpstreamError::Timeout));
                     }
+                    Ok(result) => result.is_ok(),
                 },
                 None => false,
             }

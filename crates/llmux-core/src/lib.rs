@@ -172,6 +172,11 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// The park the runtime leg state file installed, as nanoseconds since
+    /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
+    /// which the budget guard, a spent balance and the file all write: a
+    /// poll that no longer sees the file's park clears only its own.
+    file_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -244,7 +249,14 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        // Two slots, two owners: the budget guard, a spent balance and the
+        // free ledger write `budget_parked_until`; the runtime leg state
+        // file writes `file_parked_until`. A leg is parked until the later
+        // of the two, so dropping one park never ends the other's.
+        let until = self
+            .budget_parked_until
+            .load(Ordering::Relaxed)
+            .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
@@ -1075,6 +1087,7 @@ impl Executor {
                     auth,
                     disabled,
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
+                    file_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -1117,17 +1130,11 @@ impl Executor {
                     .cloned()
                     .collect();
             }
-            // One park representation: the state file's parked rows land in
-            // the same slot `park_budget_guard` and `budget_parked_until`
-            // use, so routing and `deployment_available` agree.
-            if let Some(row) = leg_state_file.leg(&dep.id) {
-                if row.state == LegState::Parked {
-                    binding
-                        .budget_parked_until
-                        .store(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
-                }
-            }
         }
+        // One park representation: the state file's parked rows land in
+        // the same slot `park_budget_guard` and `budget_parked_until`
+        // use, so routing and `deployment_available` agree.
+        Self::install_file_parks(&bindings, &cfg.deployments, &leg_state_file);
         // Free-limit ledgers (G6): one per `[[ledger]]` row. A deployment
         // draws on the row naming it, else its `shared_quota` family (the
         // existing grouping key: no second one), else its credential.
@@ -1431,22 +1438,81 @@ impl Executor {
         }
     }
 
-    /// Clear the park on a deployment: its recovery signal arrived, or an
-    /// operator revived it by hand. Config `disabled = true` is not a park
-    /// and is never touched, so the state file can never enable what the
-    /// config disables: on a config-disabled (or tripped, or expired) leg
-    /// the park slot is cleared but the call returns false, because nothing
-    /// revived. Returns false when the deployment is unknown or was not
-    /// parked.
+    /// Clear every park on a deployment, the file's and the budget
+    /// guard's, the ledger's and a spent balance's alike: its recovery
+    /// signal arrived, or an operator revived it by hand. Config
+    /// `disabled = true` is not a park and is never touched, so the state
+    /// file can never enable what the config disables: on a
+    /// config-disabled (or tripped, or expired) leg the park slots are
+    /// cleared but the call returns false, because nothing revived. Returns
+    /// false when the deployment is unknown or was not parked.
     pub fn recover_deployment(&self, id: &str) -> bool {
         match self.binding_index(id) {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
-                was > 0 && !binding.closed()
+                let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
+                (was > 0 || file > 0) && !binding.closed()
             }
             None => false,
         }
+    }
+
+    /// Park every leg the file marks `parked`, and clear the file's park on
+    /// every other leg the file names. Only the park this file installed is
+    /// cleared: a budget-guard or spent-balance park on the same leg stays.
+    fn install_file_parks(bindings: &[Binding], deployments: &[Deployment], file: &LegStateFile) {
+        for row in &file.leg {
+            let Some(binding) = deployments
+                .iter()
+                .position(|dep| dep.id.as_ref() == row.id)
+                .map(|idx| &bindings[idx])
+            else {
+                continue;
+            };
+            let until = if row.state == LegState::Parked {
+                epoch_nanos(park_until(row.parked_until))
+            } else {
+                0
+            };
+            Self::set_file_park(binding, until);
+        }
+    }
+
+    fn set_file_park(binding: &Binding, until: u64) {
+        // Only the file's own slot: the budget guard, a spent balance and
+        // the free ledger write `budget_parked_until`, and a park of
+        // theirs that outlives the file's must survive the file's park
+        // being lowered or dropped. The effective park is the later of
+        // the two (`Binding::budget_parked_until`).
+        binding.file_parked_until.store(until, Ordering::Relaxed);
+    }
+
+    /// Apply a changed runtime leg state file to the running routes: a park
+    /// or a recovery written since the last read changes routing now, with
+    /// no rebuild. Ledger rows and candidate markers are not applied here
+    /// (a ledger is read at build; a candidate is not a park). Returns how
+    /// many legs changed.
+    pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
+        let mut changed = 0;
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            let id = self.cfg.deployments[idx].id.as_ref();
+            let row = file.leg.iter().find(|row| row.id == id);
+            let parked = row.is_some_and(|row| row.state == LegState::Parked);
+            // A leg the file no longer names, or names without a park, is
+            // released from the file's park: dropping the row is the
+            // recovery.
+            let until = if parked {
+                epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
+            } else {
+                0
+            };
+            if binding.file_parked_until.load(Ordering::Relaxed) != until {
+                Self::set_file_park(binding, until);
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// The leg's routing state: config-disabled and tripped legs are never

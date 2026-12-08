@@ -450,10 +450,13 @@ must be `env:` or `file:` references, never inline values. Token endpoints requi
 HTTPS (HTTP is allowed only on loopback), with no userinfo, query or fragment.
 Timeouts are 1–86400000 ms; refresh skew is 0–86400000 ms. OAuth startup fetches
 the initial access token and fails if that request fails. Access tokens are cached
-and refreshed in the background. For `refresh_token = "file:/path/to/token"`, rotations
-atomically replace that file (mode 0600 on Unix), so restarts use the latest token.
-The directory must be writable; a failed write retains the token in memory but may
-require reauthorization after restart. `env:` references are memory-only. Optional
+and refreshed in the background. For `refresh_token = "file:/path/to/token"`, the
+gateway checks the file for changes before refreshing and atomically writes
+rotations back (mode 0600 on Unix). Gateways that share the file coordinate
+through its adjacent `.lock` file. Keep the directory writable by both slots;
+if the gateway cannot lock or write there, cross-slot coordination is not
+guaranteed. A failed write retains the token in memory but may require
+reauthorization after restart. `env:` references are memory-only. Optional
 `resource` must be an absolute HTTPS URL without credentials or fragment. For Sign in
 with ChatGPT, use `https://auth.openai.com/api/accounts/oauth/token` as `token_url`,
 the issued client ID, `resource = "https://api.openai.com/v1"`, and omit `scopes`.

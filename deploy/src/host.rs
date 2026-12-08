@@ -290,9 +290,10 @@ impl Runtime for Host {
         listen: &str,
         pid: &str,
         config: &[u8],
+        live_config: &[u8],
         probes: crate::ProbeModels<'_>,
     ) -> Result<()> {
-        crate::handoff::inference(&self.root, listen, pid, config, probes)
+        crate::handoff::inference(&self.root, listen, pid, config, live_config, probes)
     }
     fn sleep(&mut self, seconds: f64) {
         thread::sleep(Duration::from_secs_f64(seconds));

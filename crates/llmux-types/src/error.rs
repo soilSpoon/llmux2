@@ -120,10 +120,12 @@ pub enum BuildError {
     InvalidAuth,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Copy, Debug, Error)]
 pub enum AuthError {
     #[error("credential is unavailable")]
     Unavailable,
     #[error("credential refresh failed")]
     RefreshFailed,
+    #[error("credential refresh timed out")]
+    RefreshTimedOut,
 }

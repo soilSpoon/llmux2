@@ -87,12 +87,19 @@ struct AppState {
     /// Credit reservations that outlive executor rebuilds, so a reload with
     /// unchanged credit input cannot hand back a spent budget.
     credit_ledgers: Arc<llmux_core::CreditLedgers>,
-    /// Wakes the budget-guard poller after a reload so changed guards apply now.
+    /// Wakes the budget-guard poller and the ledger clock after a reload so
+    /// changed guards apply now.
     budget_wake: Arc<tokio::sync::Notify>,
     /// The one DeepAI Code version tracker: shared by the daily poller and
     /// by the adapter every build (startup or reload) installs, so an
     /// observed value reaches request headers without a second refresh.
     tracker: DeepAiCodeTracker,
+    /// Wakes the leg state poll after a reload, apart from `budget_wake`:
+    /// one reload's `notify_one` stores one permit, and with three workers
+    /// on one `Notify` the leg poll could lose it and stay asleep — for
+    /// good, when the poll interval is unset and the reload is its only
+    /// wake-up.
+    leg_state_wake: Arc<tokio::sync::Notify>,
 }
 
 /// The free-limit ledger's clock: every minute, and right after a reload,
@@ -290,6 +297,7 @@ async fn app_with(
         Arc::new(budget_guard::HttpUsageSource::new()),
     );
     ledger::spawn(Arc::downgrade(&state));
+    leg_state_poll::spawn(Arc::downgrade(&state));
     version_tracker::spawn(tracker);
     Ok(router)
 }
@@ -416,6 +424,84 @@ mod version_tracker {
     }
 }
 
+/// The runtime leg state file, re-read while running (work order
+/// 4898150f item 3a). The file is the server's own state, apart from the
+/// TOML config: a park, a recovery or a billing correction written by
+/// discovery reaches routing within one poll, with no reload and no
+/// redeploy. Only what the file may set without a rebuild is applied (see
+/// [`llmux_core::Executor::sync_leg_state`]); a ledger row still needs a
+/// reload. A malformed file changes nothing and is reported once, so a
+/// half-written file never un-parks a leg.
+mod leg_state_poll {
+    use super::AppState;
+    use llmux_types::LegStateFile;
+    use std::{path::Path, sync::Arc};
+
+    /// Read the file and apply it to the running routes. The file is a few
+    /// hundred bytes, so it is parsed on every poll rather than fingerprinted
+    /// by size and mtime, which miss a same-length write within one clock
+    /// tick. `Err` is a malformed or unreadable file: nothing is applied.
+    /// A missing file is an empty state and does recover legs.
+    pub(crate) fn poll(executor: &llmux_core::Executor, path: &Path) -> Result<usize, String> {
+        let (file, unknown) = LegStateFile::read_strict(path)?;
+        for warning in super::leg_state_warnings(path, &unknown) {
+            eprintln!("llmux-server: {warning}");
+        }
+        Ok(executor.sync_leg_state(&file))
+    }
+
+    /// Runs until the app state is dropped. The period is
+    /// `server.leg_state_poll_interval`; with it unset the loop only waits
+    /// for the reload wake-up, so the file is still read at start and on
+    /// `/admin/reload`.
+    pub(crate) fn spawn(state: std::sync::Weak<AppState>) {
+        tokio::spawn(async move {
+            let Some(app) = state.upgrade() else { return };
+            let wake = Arc::clone(&app.leg_state_wake);
+            drop(app);
+            loop {
+                let Some(app) = state.upgrade() else { return };
+                let period = app.active.load().config.server.leg_state_poll_interval;
+                drop(app);
+                match period {
+                    Some(period) => {
+                        tokio::select! {
+                            () = tokio::time::sleep(period) => {}
+                            () = wake.notified() => {}
+                        }
+                    }
+                    None => wake.notified().await,
+                }
+                // The executor and the file are taken together after the
+                // wait, at poll time, from the one active generation: a
+                // reload during the wait replaced the executor and may have
+                // repointed `server.leg_state_path`, and a poll of the
+                // generation before the wait changes no routing. Taking the
+                // path from the config the executor came from keeps a poll
+                // from applying an old file to new routes. The binary always
+                // records its config path; an embedded use has no path and
+                // reads the configured file, as startup does.
+                let (executor, path) = match state.upgrade() {
+                    Some(app) => {
+                        let active = app.active.load();
+                        let path =
+                            super::leg_state_path(&active.config, app.config_path.as_deref());
+                        (Arc::clone(&active.executor), path)
+                    }
+                    None => return,
+                };
+                match poll(&executor, &path) {
+                    Ok(0) => {}
+                    Ok(changed) => {
+                        eprintln!("llmux-server: leg state file applied legs_changed={changed}");
+                    }
+                    Err(err) => eprintln!("llmux-server: leg state file not applied: {err}"),
+                }
+            }
+        });
+    }
+}
+
 async fn app_with_state(
     config: RuntimeConfig,
     config_path: Option<std::path::PathBuf>,
@@ -473,6 +559,7 @@ async fn app_with_state(
         credit_ledgers,
         budget_wake: Arc::default(),
         tracker,
+        leg_state_wake: Arc::default(),
     });
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the
