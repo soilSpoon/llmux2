@@ -315,10 +315,49 @@ async fn fixture_full_billing(
     expiry: [Option<SystemTime>; 3],
     boost: [Option<(i32, SystemTime)>; 3],
     billing: [Billing; 3],
-    // `static_auth[i]` is dep i's static `Authorization` header value;
-    // `None` leaves the deployment without one. A leg with one authenticates
-    // by that header alone: it names no credential.
     static_auth: [Option<&'static str>; 3],
+) -> Fixture {
+    fixture_full_billing_cooldown(
+        errors,
+        refresh_fails,
+        max_context,
+        models,
+        shared_quota,
+        second_quota,
+        split_routes,
+        request_log,
+        expiry,
+        boost,
+        billing,
+        static_auth,
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+    )
+    .await
+}
+
+/// `cooldown` is the config's cooldown policy, so a test can widen the gap
+/// between `max` and `quota_max`. `static_auth[i]` is dep i's static
+/// `Authorization` header value; `None` leaves the deployment without one.
+/// A leg with one authenticates by that header alone: it names no credential.
+#[allow(clippy::too_many_arguments)]
+async fn fixture_full_billing_cooldown(
+    errors: Vec<UpstreamError>,
+    refresh_fails: bool,
+    max_context: [Option<u32>; 3],
+    models: &[(&str, &[u32])],
+    shared_quota: llmux_types::QuotaSpec,
+    second_quota: llmux_types::QuotaSpec,
+    split_routes: bool,
+    request_log: Option<std::path::PathBuf>,
+    expiry: [Option<SystemTime>; 3],
+    boost: [Option<(i32, SystemTime)>; 3],
+    billing: [Billing; 3],
+    static_auth: [Option<&'static str>; 3],
+    cooldown: llmux_config::CooldownConfig,
 ) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
@@ -438,11 +477,7 @@ async fn fixture_full_billing(
             max_attempts: 4,
             fallback_on: Box::new([ErrorKind::RateLimited, ErrorKind::QuotaExhausted]),
         },
-        cooldown: llmux_config::CooldownConfig {
-            default: Duration::from_secs(1),
-            max: Duration::from_secs(5),
-            quota_max: Duration::from_secs(10 * 86_400),
-        },
+        cooldown,
         api_keys: HashMap::new(),
         shared_quotas: HashMap::new(),
         credit_pools: HashMap::new(),
@@ -4600,6 +4635,77 @@ async fn a_rate_limit_never_cools_credential_peers() {
         .map(|(dep, _)| dep.to_string())
         .collect();
     assert_eq!(served, ["dep0", "dep1", "dep1"]);
+}
+
+/// An owned subscription's 429 parks the whole account for the provider's
+/// `Retry-After`, honored up to `quota_max` as the provider-quota spec
+/// promises, not cut short at the backoff cap `max`. The check counts the
+/// upstream calls themselves: with `max` = 60s and `Retry-After` = 120s, a
+/// sibling model on the same credential must not reach the provider at 90s
+/// and must at 130s. A test that only read the cooldown timer would pass
+/// while the retry still went out early.
+#[tokio::test(start_paused = true)]
+async fn an_owned_subscription_retry_after_outlasts_the_backoff_cap() {
+    let (executor, adapter, _, _server) = fixture_full_billing_cooldown(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        }],
+        false,
+        [None; 3],
+        // dep0 and dep1 share credential "first" under separate upstream
+        // models; dep2 draws on credential "second".
+        &[("a", &[0, 2]), ("b", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+        [
+            Billing::OwnedSubscription,
+            Billing::OwnedSubscription,
+            Billing::Billed,
+        ],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+    )
+    .await;
+    let calls = |adapter: &Adapter| -> Vec<String> {
+        adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dep, _)| dep.to_string())
+            .collect()
+    };
+    let model = |name: &str| GatewayRequest {
+        model: name.into(),
+        ..request()
+    };
+
+    executor.execute(model("a")).await.unwrap();
+    assert_eq!(calls(&adapter), ["dep0", "dep2"], "the 429 fails over");
+
+    tokio::time::advance(Duration::from_secs(90)).await;
+    executor.execute(model("b")).await.unwrap();
+    assert_eq!(
+        calls(&adapter),
+        ["dep0", "dep2", "dep2"],
+        "at 90s the account is still parked for its 120s Retry-After: the sibling model must not reach the provider"
+    );
+
+    tokio::time::advance(Duration::from_secs(40)).await;
+    executor.execute(model("b")).await.unwrap();
+    assert_eq!(
+        calls(&adapter),
+        ["dep0", "dep2", "dep2", "dep1"],
+        "at 130s the Retry-After has passed and the sibling model reaches the provider"
+    );
 }
 
 #[tokio::test]
