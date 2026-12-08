@@ -3123,7 +3123,10 @@ billing = "billed"
         }
         let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
         assert_eq!(deepseek.deployments.len(), 2);
+        assert!(!seen.contains("freemodel-gpt-6-luna"));
         for (id, upstream) in [
+            ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
+            ("freemodel-grok-4.7", "grok-4.7"),
             ("explabs-gpt-6-luna", "gpt-6-luna:free"),
             ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
         ] {
