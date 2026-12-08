@@ -1453,7 +1453,7 @@ observed_at = 2026-12-04T00:00:00Z
     /// `ParkReason` of main `cc51ef8`, copied verbatim. The gateway
     /// refuses to start on a value it cannot parse, so a file the 5xx
     /// park writes must load with this type too.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
     enum ReasonBeforeThe5xxPark {
         Gone,
@@ -1476,6 +1476,38 @@ observed_at = 2026-12-04T00:00:00Z
     /// same instant. The other rows and the ledger keep their values.
     #[test]
     fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
+        // The copy is the real definition of main cc51ef8: every value
+        // today's `ParkReason` writes except `server_5xx` parses as the
+        // copy, so a variant added without a row here fails, not a
+        // rollback.
+        for reason in [
+            ParkReason::Gone,
+            ParkReason::PaidNow,
+            ParkReason::Quota90,
+            ParkReason::Expired,
+            ParkReason::Balance402,
+            ParkReason::SubscriptionOnly,
+            ParkReason::Allowance,
+            ParkReason::Manual,
+            ParkReason::CorrectionToFree,
+            ParkReason::OutOfSubstitutionRange,
+        ] {
+            let wire = serde_json::to_string(&reason).unwrap();
+            let parsed: ReasonBeforeThe5xxPark = serde_json::from_str(&wire)
+                .unwrap_or_else(|err| panic!("{reason:?} is on the wire as {wire}: {err}"));
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                wire,
+                "{reason:?} keeps its wire name"
+            );
+        }
+        // The one value the older build lacks: this is the reason a 5xx
+        // park row may not name.
+        assert!(serde_json::from_str::<ReasonBeforeThe5xxPark>(
+            &serde_json::to_string(&ParkReason::Server5xx).unwrap()
+        )
+        .is_err());
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("llmux-leg-state.toml");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
