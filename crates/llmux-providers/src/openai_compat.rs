@@ -928,10 +928,7 @@ impl ProviderAdapter for OpenAiCompat {
         if req.stream {
             let is_sse = sse::is_event_stream(&parts.headers);
             if !is_sse {
-                // The upstream answered 200; this is the gateway's own
-                // refusal, not an upstream 5xx, so it is not a 502 the
-                // free leg's 5xx park would count.
-                return Err(UpstreamError::NonSseStream);
+                return Err(bad_gateway());
             }
             let stream = without_stream_errors(parts.headers.clone(), sse::decode(body));
             if req.format == InboundFormat::AnthropicMessages {

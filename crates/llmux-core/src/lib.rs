@@ -667,16 +667,6 @@ impl BalanceSpentWriter {
             .iter()
             .map(|(id, upstream_model, reason, until)| {
                 let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
-                // A 5xx park is written without a reason. The row's
-                // `state` and `parked_until` alone park the leg until the
-                // same instant in every build: an older binary, whose
-                // `ParkReason` has no `server_5xx`, would refuse the whole
-                // file on a value it cannot parse and fail to start after
-                // a rollback. An absent reason is a park that ends by
-                // itself; nothing else revives it.
-                if *reason == ParkReason::Server5xx {
-                    row.reason = None;
-                }
                 row.upstream_model = Some(upstream_model.clone());
                 row
             })
