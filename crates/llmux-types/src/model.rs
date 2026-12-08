@@ -324,7 +324,11 @@ impl Billing {
     pub fn spends_money(self) -> bool {
         match self {
             Self::Billed => true,
-            Self::Free | Self::OwnedSubscription => false,
+            // Already paid for as a flat rate: one more request adds no
+            // cost, so an Included leg orders, advertises and passes the
+            // free-only gate like a free leg. (The plan's own limits and
+            // expiry still apply to it through its ledger and expiry.)
+            Self::Free | Self::Included | Self::OwnedSubscription => false,
         }
     }
 
