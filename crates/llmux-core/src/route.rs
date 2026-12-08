@@ -7,20 +7,24 @@
 //! machine any other way. Mutable state lives in two structs: `RouteState`
 //! for what one request accumulates across candidates, `Attempt` for one.
 
+use bytes::Bytes;
+
 use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
     effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    FREE_5XX_PARK_AFTER,
 };
 use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
+use crate::BuiltRequest;
 use crate::GatewayError;
-use crate::{BuiltRequest, SentSecrets};
+use crate::SentSecrets;
 use llmux_types::{
-    Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
-    GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
+    AuthError, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    GatewayRequest, GatewayResponse, ParkReason, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -46,6 +50,9 @@ struct RouteState {
     /// and fallback legs stay blocked behind it.
     terminal_quota_until: Option<Instant>,
     last_transient: Option<UpstreamError>,
+    /// Secret values this request's legs were sent with: credential and
+    /// static sensitive headers alike.
+    sent_secrets: Vec<String>,
     incompatible: Vec<usize>,
     unavailable: bool,
 }
@@ -59,6 +66,7 @@ impl RouteState {
             credit_limited: Vec::new(),
             terminal_quota_until: None,
             last_transient: None,
+            sent_secrets: Vec::new(),
             incompatible: Vec::new(),
             unavailable: false,
         }
@@ -153,9 +161,10 @@ struct Attempt<'a> {
     /// apart from a request the gateway could not build at all.
     built: Option<Result<Result<BuiltRequest, BuildError>, tokio::time::error::Elapsed>>,
     attempt_request: Option<GatewayRequest>,
-    /// The credential the request was built with, i.e. the one sent. Kept
-    /// so the request log masks an error body with the secrets that were
-    /// actually on the wire, even if the credential expires or rotates
+    /// The secrets the request was sent with: the credential it was built
+    /// with and the sensitive header values the adapter put on the wire.
+    /// Kept so the request log masks an error body with the secrets that
+    /// were actually on the wire, even if the credential expires or rotates
     /// before the answer is summarised.
     sent: SentSecrets,
     attempt_deadline: Instant,
@@ -210,7 +219,9 @@ impl Executor {
             let binding = &self.bindings[index(idx)];
             // Legs routing can never use for this request do not define
             // its context limit: a parked leg, or a billed leg under
-            // free-only (truncating would not make either usable).
+            // free-only (truncating would not make either usable), or a
+            // free leg under free-only whose allowance is not stated,
+            // which the prefilter skips for the same request.
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || !plan.billing_eligible(dep.billing)
@@ -504,6 +515,10 @@ impl Executor {
                 Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
                 Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
                 Effect::Respond => {
+                    // A success ends the leg's run of 5xx. It never reaches
+                    // `apply_step`, where every other outcome is counted or
+                    // reset, so it is reset here.
+                    attempt.binding.consecutive_5xx.store(0, Ordering::Relaxed);
                     // A catch-all response counts for the requested name.
                     if self.cfg.catch_all == Some(plan.model_idx) {
                         if let Some(stats) = &self.catch_all_stats {
@@ -595,7 +610,17 @@ impl Executor {
         {
             state.unavailable = true;
         }
-        if cooling {
+        // A cooling candidate says nothing about the request: it was not
+        // asked. A transient that was never answered (a timeout, a 429 on
+        // another leg) is dropped, since the cooling is the fresher fact;
+        // a provider refusal is an answer the request did receive, and the
+        // reliability spec promises the last refusal's status and body.
+        if cooling
+            && !matches!(
+                state.last_transient,
+                Some(UpstreamError::ProviderRejected { .. })
+            )
+        {
             state.last_transient = None;
         }
     }
@@ -767,6 +792,11 @@ impl Executor {
             Err(_) => timed_out,
         };
         record_sent_attempt(attempt, trace, sent, &attempt_model);
+        if sent {
+            state
+                .sent_secrets
+                .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
+        }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
         state.last_transient = None;
@@ -804,13 +834,13 @@ impl Executor {
         } else {
             match attempt.binding.auth.as_ref() {
                 Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
-                    Ok(result) => result.is_ok(),
                     // The request ran out of time, not the credential: a refresh
                     // cut off here may still finish (Dahl rotation runs detached),
                     // so do not latch the credential disabled.
-                    Err(_) => {
+                    Ok(Err(AuthError::RefreshTimedOut)) | Err(_) => {
                         return Err(GatewayError::Client(UpstreamError::Timeout));
                     }
+                    Ok(result) => result.is_ok(),
                 },
                 None => false,
             }
@@ -848,6 +878,7 @@ impl Executor {
         );
         // The outcome owns the result from here: nothing reads it again.
         let result = std::mem::replace(&mut attempt.result, Err(GatewayError::Internal));
+        self.count_5xx(attempt.dep, attempt.binding, &result);
         match (outcome, result) {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
@@ -930,6 +961,39 @@ impl Executor {
             (_, Err(GatewayError::Client(err))) => state.last_transient = Some(err),
             _ => {}
         }
+    }
+
+    /// Count one upstream answer towards the automatic 5xx park of a free
+    /// leg. Only a leg billed `free` or `included` is counted: the paid
+    /// path keeps its fall back and cooldowns untouched. A success or any
+    /// other outcome resets the count. When the count reaches
+    /// [`FREE_5XX_PARK_AFTER`] the leg is parked for `free_5xx_park` and
+    /// the park is queued for the leg state file, through the writer and
+    /// the merge rule the spent-balance row uses, so a shorter automatic
+    /// park never replaces a longer one already in the file.
+    fn count_5xx(
+        &self,
+        dep: &Deployment,
+        binding: &Binding,
+        result: &Result<GatewayResponse, GatewayError>,
+    ) {
+        let is_5xx = matches!(
+            result,
+            Err(GatewayError::Client(UpstreamError::Server { status, .. }))
+                if status.is_server_error()
+        );
+        if !matches!(dep.billing, Billing::Free | Billing::Included) || !is_5xx {
+            binding.consecutive_5xx.store(0, Ordering::Relaxed);
+            return;
+        }
+        let count = binding.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
+        if count < FREE_5XX_PARK_AFTER {
+            return;
+        }
+        binding.consecutive_5xx.store(0, Ordering::Relaxed);
+        let until = SystemTime::now() + self.free_5xx_park;
+        self.park_deployment(&dep.id, ParkReason::Server5xx, Some(until));
+        self.record_5xx_park(dep.id.as_ref(), dep.upstream_model.as_ref(), until);
     }
 
     /// `Effect::Respond`: a complete response settles the leg's limits; a
@@ -1016,11 +1080,17 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
         }
         Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
+        // The deployment refused the request as sent to it. The request
+        // is fine, so the leg is left for this request and the next
+        // candidate is tried; nothing is parked, since the refusal may be
+        // specific to this request's shape.
+        Err(GatewayError::Client(UpstreamError::ProviderRejected { .. })) => Outcome::Transient,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }
             | UpstreamError::Timeout
             | UpstreamError::Connect
-            | UpstreamError::StreamBroken { .. },
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream,
         )) => Outcome::Transient,
         Err(_) => Outcome::Fatal,
     }
@@ -1059,8 +1129,55 @@ fn record_sent_attempt(
                 }
                 _ => None,
             }),
+            upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
+            provider_error_code: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => attempt
+                    .binding
+                    .adapter
+                    .provider_error_code(attempt.dep, error),
+                _ => None,
+            }),
         });
     }
+}
+
+/// The refusal that ends the request, with every secret the request was
+/// sent with masked from its body. The body otherwise reaches the gateway's
+/// client as the provider wrote it, and a provider that echoes the key it
+/// was given would hand that client the credential.
+fn mask_refusal(error: UpstreamError, secrets: &[String]) -> UpstreamError {
+    let mut body = match &error {
+        UpstreamError::ProviderRejected { body, .. }
+        | UpstreamError::BadRequest { body, .. }
+        | UpstreamError::ModelNotFound { body, .. }
+        | UpstreamError::Server { body, .. } => body.clone(),
+        _ => return error,
+    };
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    if secrets
+        .iter()
+        .any(|secret| body.as_ref() == secret.as_bytes() || contains(&body, secret))
+    {
+        // Only the secrets themselves go: the provider's JSON around them
+        // stays readable by the gateway's client.
+        body = request_log::mask_exact_secrets(&String::from_utf8_lossy(&body), &secrets).into();
+    }
+    match error {
+        UpstreamError::ProviderRejected { status, .. } => {
+            UpstreamError::ProviderRejected { status, body }
+        }
+        UpstreamError::BadRequest { status, .. } => UpstreamError::BadRequest { status, body },
+        UpstreamError::ModelNotFound { status, .. } => {
+            UpstreamError::ModelNotFound { status, body }
+        }
+        UpstreamError::Server { status, .. } => UpstreamError::Server { status, body },
+        _ => unreachable!("the body was read from a refusal above"),
+    }
+}
+
+/// Whether the UTF-8 text of `body` contains `secret`.
+fn contains(body: &Bytes, secret: &str) -> bool {
+    String::from_utf8_lossy(body).contains(secret)
 }
 
 /// The secret values of the credential the attempt was sent with, for
@@ -1082,7 +1199,7 @@ impl Executor {
         trace: &mut RouteTrace,
     ) -> Result<RoutedResponse, GatewayError> {
         if let Some(err) = state.last_transient.take() {
-            return Err(GatewayError::Client(err));
+            return Err(GatewayError::Client(mask_refusal(err, &state.sent_secrets)));
         }
         if state.machine.attempts == 0 && !state.unavailable && !state.incompatible.is_empty() {
             return Err(GatewayError::InvalidRequest);

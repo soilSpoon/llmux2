@@ -46,6 +46,9 @@ enum Reply {
     NotFound(&'static str),
     EmbeddedModelNotFound,
     StructuredBadRequest(Value),
+    /// A structured error with the status the fixture names, for the
+    /// provider-side 4xx kinds that are not a 400.
+    Status(u16, Value),
     ContextLength,
     HtmlPayloadTooLarge,
     /// Raw `text/event-stream` body, after the usual request assertions.
@@ -179,6 +182,11 @@ async fn mock_chat(State(mock): State<Arc<Mock>>, headers: HeaderMap, body: Byte
         ).into_response(),
         Reply::EmbeddedModelNotFound => Json(json!({"error":{"code":"model_not_found"}})).into_response(),
         Reply::StructuredBadRequest(payload) => (StatusCode::BAD_REQUEST, Json(payload)).into_response(),
+        Reply::Status(status, payload) => (
+            StatusCode::from_u16(status).unwrap(),
+            Json(payload),
+        )
+            .into_response(),
         Reply::HtmlPayloadTooLarge => (
             StatusCode::PAYLOAD_TOO_LARGE, axum::response::Html("<h1>Proxy error</h1>"),
         ).into_response(),
@@ -1576,12 +1584,14 @@ async fn never_retries_after_stream_event() {
     assert_eq!(fixture.counts(), [1, 0]);
 }
 
+/// A 404 is the deployment refusing this request's model, whatever code it
+/// carries: the next candidate is tried (G). Only a 400 ends the request.
 #[tokio::test]
-async fn only_explicit_upstream_model_not_found_fails_over() {
+async fn only_a_400_ends_the_request_and_a_404_fails_over() {
     for stream in [false, true] {
         for (reply, status) in [
             (Reply::BadRequest, StatusCode::BAD_REQUEST),
-            (Reply::NotFound("not_found"), StatusCode::NOT_FOUND),
+            (Reply::NotFound("not_found"), StatusCode::OK),
             (Reply::NotFound("model_not_found"), StatusCode::OK),
         ] {
             let fixture = Fixture::start(
@@ -1659,6 +1669,42 @@ async fn chat_reports_omniroute_errors_for_invalid_temperature_and_unknown_model
         }
     }
     assert_eq!(fixture.counts(), [0, 0]);
+}
+
+/// G: Alibaba answers a spent account as HTTP 400 `Arrearage`. That
+/// refuses the leg, not the buyer's request: the next candidate serves it.
+#[tokio::test]
+async fn arrearage_400_moves_the_same_request_to_the_next_leg() {
+    let fixture = Fixture::start(
+        [
+            Reply::StructuredBadRequest(json!({"error":{"code":"Arrearage","message":"Arrearage: the account is in arrears"}})),
+            Reply::Complete,
+        ],
+        [Reply::Complete, Reply::Complete],
+        "",
+    )
+    .await;
+    let response = fixture.request("test-client", "shared", false).await;
+    check_route(&response, "d2", "2");
+    assert_eq!(fixture.counts(), [1, 1]);
+}
+
+/// G: an unprocessable entity is the provider refusing this leg's request
+/// shape, not the buyer's. The next candidate is tried.
+#[tokio::test]
+async fn upstream_422_moves_the_same_request_to_the_next_leg() {
+    let fixture = Fixture::start(
+        [
+            Reply::Status(422, json!({"error":{"code":"invalid_input","message":"input is not valid for this endpoint"}})),
+            Reply::Complete,
+        ],
+        [Reply::Complete, Reply::Complete],
+        "",
+    )
+    .await;
+    let response = fixture.request("test-client", "shared", false).await;
+    check_route(&response, "d2", "2");
+    assert_eq!(fixture.counts(), [1, 1]);
 }
 
 #[tokio::test]

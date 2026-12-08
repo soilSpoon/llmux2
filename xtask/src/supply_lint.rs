@@ -48,6 +48,7 @@ pub fn lint(config: &str, inventory: &ConfigInventory) -> Vec<Finding> {
                 match row.billing {
                     Billing::Free => "free",
                     Billing::Billed => "billed",
+                    Billing::Included => "included",
                     Billing::OwnedSubscription => "owned_subscription",
                 },
                 row.verdict

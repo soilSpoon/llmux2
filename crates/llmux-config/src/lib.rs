@@ -88,6 +88,11 @@ pub struct ServerConfig {
     /// free-limit ledger: the park lasts this long and then releases the
     /// legs for one attempt.
     pub ledger_recheck: Duration,
+    /// How often the runtime leg state file is re-read while running, so a
+    /// park, a recovery or a billing correction written by discovery applies
+    /// without a reload or a redeploy. `None` turns the re-read off: the
+    /// file is then read at start and on `/admin/reload` only.
+    pub leg_state_poll_interval: Option<Duration>,
 }
 
 /// Whether chat requests may carry an http(s) image URL.
@@ -803,6 +808,7 @@ struct RawServer {
     leg_state_path: Option<PathBuf>,
     client_version_state_dir: Option<PathBuf>,
     ledger_recheck_secs: Option<u64>,
+    leg_state_poll_interval_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
 }
@@ -838,6 +844,7 @@ impl Default for RawServer {
             leg_state_path: None,
             client_version_state_dir: None,
             ledger_recheck_secs: None,
+            leg_state_poll_interval_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
         }
@@ -1984,7 +1991,9 @@ impl RawConfig {
                     .base_url
                     .as_deref()
                     .is_some_and(|base_url| free_marked(base_url, &dep.upstream_model));
-                if dep.billing == Billing::Billed && free_marked {
+                // A free-marked upstream model is free for everyone, so a
+                // plan marker on it would hide the cheaper classification.
+                if matches!(dep.billing, Billing::Billed | Billing::Included) && free_marked {
                     return Err(invalid(&format!(
                         "deployment {id} upstream_model '{}' is a free-marked upstream model; register it with billing = \"free\" or drop the marker",
                         dep.upstream_model
@@ -2230,6 +2239,12 @@ impl RawConfig {
                         .ledger_recheck_secs
                         .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
                 ),
+                leg_state_poll_interval: match server.leg_state_poll_interval_secs {
+                    Some(0) => {
+                        return Err(invalid("leg_state_poll_interval_secs must be positive"))
+                    }
+                    secs => secs.map(Duration::from_secs),
+                },
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),
@@ -2721,12 +2736,8 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
 /// of the account's seat, not of the model, so the loader cannot tell a free
 /// Ultra leg from a list-price leg on its own; it only enforces that one
 /// credential is not split between the two readings of the same supply.
-const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] = &[
-    "morph-kimik31",
-    "morph-kimik3",
-    "morph-dsv41flash",
-    "morph-dsv41flash-1017",
-];
+const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] =
+    &["morph-kimik31", "morph-dsv41flash", "morph-dsv41flash-1017"];
 
 fn ultra_included_model(base_url: &http::Uri, upstream_model: &str) -> bool {
     let host = base_url.host().unwrap_or_default();
@@ -3202,7 +3213,6 @@ billing = "billed"
             ("NVIDIA_API_KEY", "example-nvidia-key"),
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
-            ("OPENROUTER_API_KEY", "example-openrouter-key"),
             ("MORPH_API_KEY", "example-morph-key"),
         ] {
             std::env::set_var(name, value);
@@ -3210,6 +3220,13 @@ billing = "billed"
         let example = include_str!("../../../examples/llmux.free-providers.example.toml");
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
+            "the shipped free-provider example must not route through OpenRouter"
+        );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let expected = [
             "explabs-gpt-6-luna",
@@ -3239,21 +3256,9 @@ billing = "billed"
             "nvidia-nemotron-3-nano-omni",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
-            "freemodel-grok-4.6",
-            "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
             "freemodel-deepseek-v4.1-flash-1017",
-            "openrouter-ernie-5.5-flash-preview",
-            "openrouter-lfm-3-1.7b",
-            "openrouter-flint-v1.0",
-            "openrouter-nemotron-3.5-super-vl",
-            "openrouter-nemotron-3.5-lightning",
-            "openrouter-nemotron-3-ultra",
-            "openrouter-nemotron-3-nano-omni",
-            "openrouter-gemma-4-26b-a4b-it",
-            "openrouter-gemma-4-31b-it",
-            "openrouter-free-router",
             "morph-kimik31",
             "morph-dsv41flash",
             "morph-dsv41flash-1017",
@@ -3324,8 +3329,6 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
         for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
             assert!(
                 parsed.model_names.contains_key(name),
@@ -3499,7 +3502,23 @@ billing = "billed"
         )
         .unwrap();
         assert_eq!(free.deployments[0].billing, Billing::Free);
-        for invalid in ["billing = \"paid\"", "billing = \"none\""] {
+        let included = RuntimeConfig::parse(&base.replace(
+            "upstream_model =",
+            "billing = \"included\"\nupstream_model =",
+        ))
+        .unwrap();
+        assert_eq!(included.deployments[0].billing, Billing::Included);
+        // Included capacity is still the operator's account: it keeps the
+        // credential and expiry rules a billed leg follows.
+        assert_eq!(
+            included.deployments[0].credential,
+            parsed.deployments[0].credential
+        );
+        for invalid in [
+            "billing = \"paid\"",
+            "billing = \"none\"",
+            "billing = \"metered\"",
+        ] {
             assert!(RuntimeConfig::parse(
                 &base.replace("upstream_model =", &format!("{invalid}\nupstream_model ="))
             )
@@ -4291,6 +4310,18 @@ strip_request_fields = {fields}
             "{err}"
         );
         assert!(RuntimeConfig::parse(&with("max_request_bytes = -1")).is_err());
+        let err = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0"))
+            .err()
+            .expect("zero leg state poll interval");
+        assert!(
+            err.to_string()
+                .contains("leg_state_poll_interval_secs must be positive"),
+            "{err}"
+        );
+        assert!(
+            RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 1")).is_ok(),
+            "one second is a valid poll interval"
+        );
     }
 
     #[test]
@@ -4855,6 +4886,45 @@ billing = "billed"
         assert!(RuntimeConfig::parse(&legs("free", "free")).is_ok());
         // No Ultra seat: every included leg pays list price and stays billed.
         assert!(RuntimeConfig::parse(&legs("billed", "billed")).is_ok());
+    }
+
+    #[test]
+    fn a_billed_morph_kimik3_next_to_a_free_ultra_leg_loads() {
+        // `morph-kimik3` is a distinct model outside the Ultra-included
+        // scope (provider-quota spec): the same credential may serve the
+        // Ultra subset free and this model at list price.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-kimik31"
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "free"
+
+[[models]]
+name = "morph-kimik3"
+[[models.deployments]]
+id = "morph-kimik3"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik3"
+billing = "billed"
+"#;
+        RuntimeConfig::parse(text)
+            .expect("a billed out-of-scope model next to a free Ultra leg loads");
     }
 
     fn free_leg_config(quota: &str) -> String {

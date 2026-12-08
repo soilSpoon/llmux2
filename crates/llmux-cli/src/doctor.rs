@@ -368,6 +368,9 @@ fn billing_mode(billing: Billing) -> &'static str {
     match billing {
         Billing::Free => "free",
         Billing::Billed => "billed",
+        // A flat-rate included leg: one more request adds no cost, so the
+        // doctor reports it apart from free, billed and owned subscription.
+        Billing::Included => "included",
         Billing::OwnedSubscription => "owned_subscription",
     }
 }

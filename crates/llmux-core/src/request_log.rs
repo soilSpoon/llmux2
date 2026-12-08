@@ -381,6 +381,15 @@ pub struct AttemptLeg {
     /// the message are masked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_summary: Option<UpstreamErrorSummary>,
+    /// Provider-side request id observed on this exact attempt. The top-level
+    /// record keeps the last attempt's id, so failover cannot use it to attribute
+    /// an earlier leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_request_id: Option<Box<str>>,
+    /// A fixed provider error code admitted by the endpoint-specific allowlist,
+    /// or `unknown`. Never an arbitrary upstream string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<&'static str>,
 }
 
 /// Bounded, key-free summary of one upstream error body for the request log.
@@ -404,6 +413,7 @@ impl UpstreamErrorSummary {
         let (status, body) = match error {
             UpstreamError::BadRequest { status, body }
             | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::ProviderRejected { status, body }
             | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
             UpstreamError::RateLimited { .. }
             | UpstreamError::QuotaExhausted { .. }
@@ -415,7 +425,8 @@ impl UpstreamErrorSummary {
             | UpstreamError::ContextLength
             | UpstreamError::Timeout
             | UpstreamError::Connect
-            | UpstreamError::StreamBroken { .. } => return None,
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream => return None,
         };
         let body = body.filter(|body| !body.is_empty())?;
         let text = String::from_utf8_lossy(body);
@@ -438,7 +449,9 @@ impl UpstreamErrorSummary {
                 .filter(|value| !value.is_empty())
                 .map(|value| mask_secret_fragments(value, secrets).into_boxed_str())
         };
-        let head: String = mask_secret_fragments(&text, secrets)
+        // The head keeps the body's own text, so a secret the body carries
+        // JSON-escaped is masked in that spelling, not after decoding.
+        let head: String = mask_secrets_in_json(&text, secrets)
             .chars()
             .take(UPSTREAM_ERROR_BODY_HEAD_CHARS)
             .collect();
@@ -457,6 +470,55 @@ impl UpstreamErrorSummary {
 /// upstream echoed it back without a recognized prefix. Everything after a
 /// marker up to the first whitespace is replaced. A marker only counts at a
 /// word boundary, so `profile:` or `task-` are left alone.
+/// `text` with every occurrence of each secret replaced by `<masked>`,
+/// and nothing else touched. For a body that goes to a client as JSON:
+/// the marker heuristic of [`mask_secret_fragments`] eats the closing
+/// punctuation after a key, where here only the key itself goes.
+pub fn mask_exact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        if out.contains(secret) {
+            out = out.replace(secret, "<masked>");
+        }
+        // A JSON document carries a string with its quotes, backslashes and
+        // control characters escaped (`\"`, `\\`, `\u003c`). A copy of
+        // the key in that form decodes to the whole key, so it goes too.
+        for escaped in json_escapes(secret) {
+            if out.contains(&escaped) {
+                out = out.replace(&escaped, "<masked>");
+            }
+        }
+    }
+    out
+}
+
+/// The forms a JSON string encoder may write `text` in: the compact one
+/// every encoder produces (`\"`, `\\`, `\n`, ...), and the one that
+/// escapes every non-ASCII character as `\uXXXX`, which some providers'
+/// error serializers emit. Both without the enclosing quotes.
+fn json_escapes(text: &str) -> Vec<String> {
+    let compact = serde_json::to_string(text)
+        .ok()
+        .map(|json| json[1..json.len() - 1].to_owned());
+    // The all-ASCII form: every character outside printable ASCII leaves
+    // as `\uXXXX`, so a serializer that escapes `<` or `é` is covered.
+    let mut ascii = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => ascii.push_str("\\\""),
+            '\\' => ascii.push_str("\\\\"),
+            c if c.is_ascii_graphic() || c == ' ' => ascii.push(c),
+            c => {
+                use std::fmt::Write;
+                let _ = write!(ascii, "\\u{:04x}", c as u32);
+            }
+        }
+    }
+    let mut forms = vec![compact, Some(ascii)];
+    forms.retain(|form| form.as_ref().is_some_and(|form| form != text));
+    forms.into_iter().flatten().collect()
+}
+
 pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
     let mut out = mask_markers(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
@@ -466,6 +528,108 @@ pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
         out = out.replace(secret, "<masked>");
     }
     out
+}
+
+/// [`mask_secret_fragments`] for text that is JSON, such as an upstream
+/// error body: a secret in it may be written plain or with JSON string
+/// escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case, a surrogate
+/// pair), so the plain replace alone misses it. Each place where the text,
+/// read as a JSON string, spells a secret is replaced as a whole; the
+/// text is not decoded, so the rest of the body keeps its bytes.
+///
+/// The text may also not be JSON (an HTML block page), where a backslash
+/// is a literal character: after the escaped spellings are replaced, the
+/// plain secret is replaced too. A secret whose escaped spelling ends in
+/// `\\` would otherwise survive a plain replace that runs first, since
+/// the replace would cut the escape in half.
+pub fn mask_secrets_in_json(text: &str, secrets: &[&str]) -> String {
+    let mut out = mask_markers(text);
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        out = mask_one_secret_in_json(&out, secret);
+        // The text may not be JSON, where a backslash of the secret is a
+        // literal character that the JSON reading above does not match.
+        out = out.replace(secret, "<masked>");
+    }
+    out
+}
+
+fn mask_one_secret_in_json(text: &str, secret: &str) -> String {
+    let wanted: Vec<char> = secret.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut rest_start = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(end) = json_escaped_span_end(&text[at..], &wanted) else {
+            // Step over one whole character so `at` stays a char boundary.
+            at += text[at..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        out.push_str(&text[rest_start..at]);
+        out.push_str("<masked>");
+        at += end;
+        rest_start = at;
+    }
+    out.push_str(&text[rest_start..]);
+    out
+}
+
+/// When `text` starts with `wanted` written as JSON string content, plain
+/// or escaped, returns the byte length of that spelling.
+fn json_escaped_span_end(text: &str, wanted: &[char]) -> Option<usize> {
+    let mut rest = text;
+    for wanted in wanted {
+        let (ch, len) = json_char_at(rest)?;
+        if ch != *wanted {
+            return None;
+        }
+        rest = &rest[len..];
+    }
+    Some(text.len() - rest.len())
+}
+
+/// The character that JSON string content starting at `text[0]` denotes,
+/// and the byte length of its spelling: a plain character, a short escape
+/// such as `\n`, a `\uXXXX` escape in either hex case, or a surrogate pair.
+fn json_char_at(text: &str) -> Option<(char, usize)> {
+    let first = text.chars().next()?;
+    if first != '\\' {
+        return Some((first, first.len_utf8()));
+    }
+    let escaped = text.chars().nth(1)?;
+    let short = match escaped {
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        'b' => '\u{0008}',
+        'f' => '\u{000c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => return json_unicode_escape(text),
+        _ => return None,
+    };
+    Some((short, 2))
+}
+
+fn json_unicode_escape(text: &str) -> Option<(char, usize)> {
+    let unit = |at: usize| -> Option<u32> {
+        let hex = text.get(at..at + 4)?;
+        u32::from_str_radix(hex, 16).ok()
+    };
+    let first = unit(2)?;
+    let scalar = match char::from_u32(first) {
+        Some(ch) => ch,
+        None if (0xd800..0xdc00).contains(&first) => {
+            let low = unit(8)?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return None;
+            }
+            char::from_u32(0x10000 + ((first - 0xd800) << 10) + (low - 0xdc00))?
+        }
+        None => return None,
+    };
+    let len = if scalar.len_utf8() == 4 { 12 } else { 6 };
+    Some((scalar, len))
 }
 
 fn mask_markers(text: &str) -> String {
@@ -534,6 +698,26 @@ fn mask_markers(text: &str) -> String {
     out
 }
 
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
+fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+    let Ok(value) = value.to_str() else {
+        return;
+    };
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value);
+    // `<scheme> <token>`: the token runs to the end of the value.
+    if let Some((scheme, token)) = value.split_once(' ') {
+        if !scheme.is_empty() && !token.is_empty() {
+            secrets.push(token);
+        }
+    }
+}
+
 /// The secret values of a credential, for redaction from log-bound text.
 ///
 /// A header value of the form `<scheme> <token>` (for example
@@ -567,24 +751,23 @@ pub fn header_secrets(values: &[http::HeaderValue]) -> Vec<&str> {
     secrets
 }
 
-/// A header value of the form `<scheme> <token>` (for example
-/// `Authorization: Bearer <key>`) lists both the whole value and the bare
-/// token: an upstream that echoes the key without its scheme in an error
-/// body must not survive redaction. The scheme word itself is not a secret.
-fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
-    let Ok(value) = value.to_str() else {
-        return;
-    };
-    if value.is_empty() {
-        return;
-    }
-    secrets.push(value);
-    // `<scheme> <token>`: the token runs to the end of the value.
-    if let Some((scheme, token)) = value.split_once(' ') {
-        if !scheme.is_empty() && !token.is_empty() {
-            secrets.push(token);
-        }
-    }
+/// The credential headers as an account key: `(name, value)` pairs in a
+/// fixed order by name, then value. Two deployments whose keys are equal
+/// authenticate as the same upstream account even when both have no named
+/// credential. The order is fixed because the config parser fills a
+/// `HeaderMap` from a map, so the iteration order of two legs with the
+/// same headers is not guaranteed to match.
+pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
+    // Bytes, not `to_str`: a key may carry bytes outside visible ASCII,
+    // and `to_str` would drop the header and merge two accounts into one.
+    let mut key: Vec<(&str, &[u8])> = headers
+        .iter()
+        .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    key.sort_unstable();
+    key
 }
 
 #[derive(Default, Serialize)]
@@ -790,6 +973,7 @@ pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
         llmux_types::UpstreamError::ModelNotFound { .. } => Some("model_not_found"),
+        llmux_types::UpstreamError::ProviderRejected { .. } => Some("provider_rejected"),
         // The outcome kind is intentionally broad; the detail keeps the
         // client-version refusal distinguishable from a plan without API
         // access for nightly analysis.
@@ -916,6 +1100,8 @@ mod tests {
             status: Some(401),
             error_detail: None,
             error_summary: Some(summary),
+            upstream_request_id: None,
+            provider_error_code: None,
         };
         let json = serde_json::to_value(&leg).unwrap();
         assert_eq!(json["error_summary"]["status"], 401);
@@ -1013,6 +1199,8 @@ mod tests {
                         status: None,
                         error_detail: None,
                         error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                     AttemptLeg {
                         deployment: "dep".into(),
@@ -1022,6 +1210,8 @@ mod tests {
                         status: None,
                         error_detail: None,
                         error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                 ],
                 latency_ms: 42,

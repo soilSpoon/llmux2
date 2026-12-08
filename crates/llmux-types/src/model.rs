@@ -34,7 +34,9 @@ pub struct QuotaSpec {
     /// stops short: a leg written with `park_at_percent = 90` admits no
     /// request past 90 percent of the cap. The default is 100, which
     /// admits up to the cap as every fixed window did before the ledger;
-    /// a leg whose crossing bills the account states its own level.
+    /// a leg whose crossing bills the account states its own level. A
+    /// positive cap always parks at one unit at the least, whatever the
+    /// percentage, as the routing spec requires.
     pub park_at_percent: u8,
 }
 
@@ -292,6 +294,11 @@ pub enum Billing {
     #[default]
     Billed,
     Free,
+    /// Capacity already paid for as a flat rate (a plan, a subscription, or a
+    /// benefit allowance): one more request adds no cost, but the plan's own
+    /// limits and expiry still apply. Free-only requests may use it like a
+    /// free leg.
+    Included,
     /// Capacity of a subscription the operator owns (a flat-rate plan, not
     /// metered spend). It is not free: probes and plain free-only requests
     /// never reach it. Only a free-only key that opts in with
@@ -302,10 +309,11 @@ pub enum Billing {
 
 impl Billing {
     /// Whether a leg billed this way may serve a request. Free-only requests
-    /// see free legs, plus owned-subscription legs when their key opted in.
+    /// see free and included legs, plus owned-subscription legs when their
+    /// key opted in.
     pub fn eligible(self, free_only: bool, owned_subscription: bool) -> bool {
         match self {
-            Self::Free => true,
+            Self::Free | Self::Included => true,
             Self::Billed => !free_only,
             Self::OwnedSubscription => !free_only || owned_subscription,
         }
@@ -463,23 +471,20 @@ mod tests {
         assert_eq!(spec.park_at(1), 1, "90 percent of one cent rounds up");
         assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
         assert_eq!(QuotaSpec::default().park_at(1), 1);
+    }
+
+    #[test]
+    fn park_at_percent_zero_still_parks_at_one_while_the_cap_is_positive() {
         // The floor holds for every percentage, including one that scales
         // the cap to nothing: a positive cap always keeps room for the
         // last unit.
-        let none = QuotaSpec {
+        let spec = QuotaSpec {
             park_at_percent: 0,
             ..QuotaSpec::default()
         };
-        assert_eq!(
-            none.park_at(100),
-            1,
-            "zero percent of a positive cap is one unit, not none"
-        );
-        assert_eq!(
-            none.park_at(0),
-            0,
-            "a zero cap parks at zero at zero percent"
-        );
+        assert_eq!(spec.park_at(500), 1, "the park point is never zero");
+        assert_eq!(spec.park_at(100), 1, "zero percent of a positive cap is one unit, not none");
+        assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
     }
 
     /// A free leg is advertised to free-only traffic only when its

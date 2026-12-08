@@ -2,8 +2,7 @@
 //! source; the footnote ids match `docs/free-providers.md`.
 //! The table gives the emitted config the limits a provider documents so the
 //! gateway throttles a free leg client-side instead of learning the cap from
-//! a 429, marks the free-by-definition cases (OpenRouter `:free` variants,
-//! Kilo anonymous access) free without an operator flag, and stamps
+//! a 429, marks Kilo anonymous access free without an operator flag, and stamps
 //! `expires_at` on time-boxed free offers so parked legs do not keep taking
 //! requests after the promo ends.
 //!
@@ -19,9 +18,6 @@ pub(super) struct Conditions {
     /// Exact base URL host the row applies to — substring matches would let
     /// `notfreemodel.in` or `openrouter.ai.evil.com` take another host's caps.
     pub host: &'static str,
-    /// Only legs whose upstream model leaf ends with this suffix qualify
-    /// (OpenRouter `*:free` variants).
-    pub model_suffix: Option<&'static str>,
     /// Only legs whose upstream model leaf starts with this prefix qualify
     /// (Cohere's Command A family, per [C1]).
     pub model_prefix: Option<&'static str>,
@@ -46,26 +42,12 @@ pub(super) struct Conditions {
 }
 
 const TABLE: &[Conditions] = &[
-    // OpenRouter :free variants without qualifying credits: 20 RPM / 50 RPD
-    // [O1-O2]. The `:free` suffix is the provider's own free marker, so it
-    // asserts free on its own.
-    Conditions {
-        host: "openrouter.ai",
-        model_suffix: Some(":free"),
-        model_prefix: None,
-        anonymous_only: false,
-        asserts_free: true,
-        quota: &[("rpm", 20), ("rpd", 50)],
-        shared: Some("openrouter-free"),
-        expires_at: None,
-    },
     // Kilo anonymous access: 200 requests/hour/IP [K2]. QuotaSpec has no
     // hourly window; rpm=3 admits at most 180/hour — the closest bound that
     // never exceeds the real cap. Keyed requests do not share the anonymous
     // allowance, so this is anonymous-only.
     Conditions {
         host: "ai-gateway.kilo.ai",
-        model_suffix: None,
         model_prefix: None,
         anonymous_only: true,
         asserts_free: true,
@@ -80,7 +62,6 @@ const TABLE: &[Conditions] = &[
     // so the free tag still needs --free-providers evidence.
     Conditions {
         host: "freemodel.in",
-        model_suffix: None,
         model_prefix: None,
         anonymous_only: false,
         asserts_free: false,
@@ -94,7 +75,6 @@ const TABLE: &[Conditions] = &[
     // to `command-a*` leaves.
     Conditions {
         host: "api.cohere.ai",
-        model_suffix: None,
         model_prefix: Some("command-a"),
         anonymous_only: false,
         asserts_free: false,
@@ -105,7 +85,6 @@ const TABLE: &[Conditions] = &[
     // SambaNova free tier: 20 RPM / 20 RPD / 200K TPD [S1].
     Conditions {
         host: "api.sambanova.ai",
-        model_suffix: None,
         model_prefix: None,
         anonymous_only: false,
         asserts_free: false,
@@ -118,7 +97,6 @@ const TABLE: &[Conditions] = &[
     // expire at the start of the stated end date.
     Conditions {
         host: "api.packet.ai",
-        model_suffix: None,
         model_prefix: None,
         anonymous_only: false,
         asserts_free: false,
@@ -134,7 +112,6 @@ const TABLE: &[Conditions] = &[
     // a stated allowance.
     Conditions {
         host: "dashscope-intl.aliyuncs.com",
-        model_suffix: None,
         model_prefix: None,
         anonymous_only: false,
         asserts_free: false,
@@ -159,9 +136,6 @@ pub(super) fn lookup(base_url: &str, model: &str, anonymous: bool) -> Option<&'s
     TABLE.iter().find(|cond| {
         host == cond.host
             && (!cond.anonymous_only || anonymous)
-            && cond
-                .model_suffix
-                .is_none_or(|suffix| leaf.ends_with(suffix))
             && cond
                 .model_prefix
                 .is_none_or(|prefix| leaf.starts_with(prefix))

@@ -28,8 +28,24 @@ code `model_not_found`, an OpenAI-compatible non-streaming success status
 contains that explicit error instead of a completion, or the Anthropic adapter
 receives HTTP 408
 THEN the gateway SHALL try the next eligible deployment within the existing
-attempt and time budgets, before committing a response. An ordinary upstream
-400 or generic 404 SHALL remain terminal.
+attempt and time budgets, before committing a response. An upstream 400 or 404
+SHALL remain terminal only when it describes the request itself; the 404
+without the code `model_not_found` and the other provider-side 4xx that refuse
+only the leg move to the next eligible deployment, as the next scenario
+describes.
+
+#### Scenario: A provider-side 4xx refuses the leg, not the request
+
+WHEN an OpenAI-compatible deployment answers HTTP 422, or HTTP 404 without the
+explicit error code `model_not_found`, or (on a host with a documented
+error-code table) HTTP 400 with no code that table lists
+THEN the gateway SHALL record the refusal as `provider_rejected`, try the
+next eligible deployment within the existing budgets, and park nothing. WHEN
+every eligible deployment refuses, the gateway SHALL return the last
+refusal's status and body. A documented request-level 400 code
+(`invalid_request_error`, `InvalidParameter`, ...) and every 400 from a host
+without a table SHALL remain terminal, because the buyer's request itself is
+what those describe.
 
 ### Requirement: Same-deployment repair of a deprecated parameter
 
@@ -90,7 +106,9 @@ way, the client receives the classified error, not an empty 200 stream.
 The gateway SHALL cool down a deployment after rate-limit or quota errors —
 including ones that arrive after a stream has started — and skip it while it
 cools down. Rate-limit hints and local backoffs stay capped by
-`cooldown.max_ms`. A provider-reported quota reset is authoritative instead:
+`cooldown.max_ms`, except that an owned subscription's credential-wide
+`Retry-After` is honored up to `cooldown.quota_max_ms` like a quota reset.
+A provider-reported quota reset is authoritative instead:
 it SHALL be honored up to `cooldown.quota_max_ms` (default 32 days, always at
 least `max_ms`), so a real reset horizon is not silently shortened to the
 backoff cap. An unhinted quota exhaustion keeps the estimate cap, and a reset
@@ -398,7 +416,11 @@ value of the credential the request was sent with. A header credential sent
 as `<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
 both the whole header value and the bare token treated as secrets, so an
 upstream that echoes the key without its scheme in a 400 or 500 body does
-not place it in the log in plain text. A body carrying no secret SHALL be
+not place it in the log in plain text, also when the body carries the key
+with JSON string escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case),
+whether the body is JSON or not, so a backslash the credential holds is
+masked as a literal character too.
+A body carrying no secret SHALL be
 summarised unchanged.
 
 The redaction SHALL use the credential material the gateway built the sent
@@ -414,6 +436,8 @@ marks every deployment header value sensitive. The gateway SHALL read these
 values from the built request rather than from the config, so an adapter
 that adds or overwrites a header is still covered, and the leg recorded
 when a rejected send is repaired and resent SHALL be masked the same way.
+It SHALL mask the values of the deployment's static credential headers
+(`Authorization`, `api-key`, `x-api-key`).
 
 #### Scenario: Key sent as a deployment header
 

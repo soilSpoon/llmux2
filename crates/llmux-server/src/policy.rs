@@ -362,6 +362,7 @@ mod tests {
             leg_state_path: None,
             client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
+            leg_state_poll_interval: None,
         }
     }
 

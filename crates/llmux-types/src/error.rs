@@ -40,6 +40,14 @@ pub enum UpstreamError {
     BadRequest { status: StatusCode, body: Bytes },
     #[error("model not found at deployment")]
     ModelNotFound { status: StatusCode, body: Bytes },
+    /// The provider refused this leg's request as it stands (HTTP 422, or
+    /// a 404 that is not a model lookup): the credential is valid and the
+    /// buyer's request is well-formed, so the leg is skipped for this
+    /// request and the next candidate is tried. Unlike `ModelNotFound`
+    /// the leg is not recorded as incompatible with the model, and unlike
+    /// `BadRequest` the request does not end here.
+    #[error("request refused by the deployment")]
+    ProviderRejected { status: StatusCode, body: Bytes },
     #[error("context too long")]
     ContextLength,
     #[error("server error ({status})")]
@@ -50,6 +58,12 @@ pub enum UpstreamError {
     Connect,
     #[error("stream broken after {bytes_sent} bytes")]
     StreamBroken { bytes_sent: u64 },
+    /// The upstream answered a streaming request with HTTP 200 but not as
+    /// an event stream. The gateway refuses that body itself; the upstream
+    /// sent no 5xx, so this never counts as one (the automatic 5xx park
+    /// of a free leg reads only `Server`). Classified like a broken stream.
+    #[error("upstream answered a stream request without an event stream")]
+    NonSseStream,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -80,12 +94,14 @@ impl UpstreamError {
             Self::NotProvisioned => ErrorKind::NotProvisioned,
             Self::ClientVersion => ErrorKind::ClientVersion,
             Self::Auth { .. } => ErrorKind::Auth,
-            Self::BadRequest { .. } | Self::ModelNotFound { .. } => ErrorKind::BadRequest,
+            Self::BadRequest { .. }
+            | Self::ModelNotFound { .. }
+            | Self::ProviderRejected { .. } => ErrorKind::BadRequest,
             Self::ContextLength => ErrorKind::ContextLength,
             Self::Server { .. } => ErrorKind::ServerError,
             Self::Timeout => ErrorKind::Timeout,
             Self::Connect => ErrorKind::ConnectError,
-            Self::StreamBroken { .. } => ErrorKind::StreamBroken,
+            Self::StreamBroken { .. } | Self::NonSseStream => ErrorKind::StreamBroken,
         }
     }
 }
@@ -110,10 +126,12 @@ pub enum BuildError {
     InvalidAuth,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Copy, Debug, Error)]
 pub enum AuthError {
     #[error("credential is unavailable")]
     Unavailable,
     #[error("credential refresh failed")]
     RefreshFailed,
+    #[error("credential refresh timed out")]
+    RefreshTimedOut,
 }

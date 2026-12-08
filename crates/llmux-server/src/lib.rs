@@ -87,12 +87,19 @@ struct AppState {
     /// Credit reservations that outlive executor rebuilds, so a reload with
     /// unchanged credit input cannot hand back a spent budget.
     credit_ledgers: Arc<llmux_core::CreditLedgers>,
-    /// Wakes the budget-guard poller after a reload so changed guards apply now.
+    /// Wakes the budget-guard poller and the ledger clock after a reload so
+    /// changed guards apply now.
     budget_wake: Arc<tokio::sync::Notify>,
     /// The one DeepAI Code version tracker: shared by the daily poller and
     /// by the adapter every build (startup or reload) installs, so an
     /// observed value reaches request headers without a second refresh.
     tracker: DeepAiCodeTracker,
+    /// Wakes the leg state poll after a reload, apart from `budget_wake`:
+    /// one reload's `notify_one` stores one permit, and with three workers
+    /// on one `Notify` the leg poll could lose it and stay asleep — for
+    /// good, when the poll interval is unset and the reload is its only
+    /// wake-up.
+    leg_state_wake: Arc<tokio::sync::Notify>,
 }
 
 /// The free-limit ledger's clock: every minute, and right after a reload,
@@ -135,6 +142,31 @@ mod ledger {
     }
 }
 
+/// Feed the DeepAI Code client-version tracker reads. Both values are
+/// unset until an operator names a public source; the tracker then reads
+/// the public release feed instead (see [`deepai_code_tracker`]). Never a
+/// model endpoint.
+pub struct DeepAiCodeFeed {
+    pub url: Option<String>,
+    pub field_path: Option<String>,
+}
+
+impl DeepAiCodeFeed {
+    fn non_empty(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn from_env() -> Self {
+        Self {
+            url: Self::non_empty("LLMUX_DEEPAI_CODE_FEED_URL"),
+            field_path: Self::non_empty("LLMUX_DEEPAI_CODE_FEED_FIELD"),
+        }
+    }
+}
+
 /// Where the tracker keeps its last observed value. Beside the request log
 /// when one is configured, so the two travel together.
 fn deepai_code_state_path() -> std::path::PathBuf {
@@ -148,16 +180,29 @@ type DeepAiCodeTracker = Arc<llmux_providers::version_tracker::FileClientVersion
 
 /// The DeepAI Code tracker reads the public release feed (electron-updater's
 /// `latest-mac.yml`): it names the app version, and a new version's bundle
-/// carries the lane. No credential, no model call, nothing hard-coded. Other
-/// providers have the same interface (`VersionSource`) with no source wired.
-fn deepai_code_tracker() -> DeepAiCodeTracker {
+/// carries the lane. No credential, no model call, nothing hard-coded. A
+/// JSON feed named in the environment (`DeepAiCodeFeed`) takes the place of
+/// the release feed. Other providers have the same interface
+/// (`VersionSource`) with no source wired.
+fn deepai_code_tracker(feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
+    let source = match feed {
+        // The environment names no complete feed: the release feed.
+        DeepAiCodeFeed {
+            url: Some(url),
+            field_path: Some(field_path),
+        } => llmux_providers::version_tracker::VersionSource::Feed {
+            url: Some(url),
+            field_path: Some(field_path),
+        },
+        _ => llmux_providers::version_tracker::VersionSource::Lane {
+            feed: provider::DEEPAI_CODE_RELEASE_FEED.into(),
+        },
+    };
     Arc::new(
         llmux_providers::version_tracker::FileClientVersionTracker::new(
             provider::DEEPAI_CODE_LANE_HEADER,
             deepai_code_state_path(),
-            llmux_providers::version_tracker::VersionSource::Lane {
-                feed: provider::DEEPAI_CODE_RELEASE_FEED.into(),
-            },
+            source,
         ),
     )
 }
@@ -215,7 +260,7 @@ pub fn validate_startup(mut config: RuntimeConfig) -> Result<(), Box<dyn Error +
     let registry = provider_registry(
         DevinAcpConfig::from_env(),
         &config.acp_agents,
-        deepai_code_tracker(),
+        deepai_code_tracker(DeepAiCodeFeed::from_env()),
     );
     let sources = static_sources(&mut config)?;
     let credentials = sources
@@ -259,7 +304,7 @@ async fn app_with(
     // One tracker instance serves both the daily poller and the adapter
     // that stamps the lane header: two instances over one state file leave
     // the adapter on a stale value until its own refresh.
-    let tracker = deepai_code_tracker();
+    let tracker = deepai_code_tracker(DeepAiCodeFeed::from_env());
     let (router, state) = app_with_state(config, config_path, devin, Some(tracker.clone())).await?;
     // Always running, so guards added later by `/admin/reload` are polled
     // too; with no guards configured it only waits for the reload wake-up.
@@ -268,6 +313,7 @@ async fn app_with(
         Arc::new(budget_guard::HttpUsageSource::new()),
     );
     ledger::spawn(Arc::downgrade(&state));
+    leg_state_poll::spawn(Arc::downgrade(&state));
     version_tracker::spawn(tracker);
     Ok(router)
 }
@@ -287,7 +333,9 @@ mod version_tracker {
         // The daily poll runs outside any request deadline, so a feed or
         // bundle that never answers must not hold the poller forever. The
         // release bundle is fetched only when the app version changed (see
-        // `refresh_lane`); otherwise the poll is one small GET.
+        // `refresh_lane`); otherwise the poll is one small GET. An
+        // unconfigured source answers `Unconfigured` at once, so the poll
+        // is quiet and nothing is read.
         const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
         let refreshed = match tokio::time::timeout(FEED_TIMEOUT, tracker.refresh()).await {
             Ok(result) => result,
@@ -322,10 +370,21 @@ mod version_tracker {
     #[cfg(test)]
     mod tests {
         use super::tick;
-        use llmux_providers::version_tracker::{FileClientVersionTracker, VersionSource};
+        use llmux_providers::version_tracker::{FeedSpec, FileClientVersionTracker, VersionSource};
         use llmux_types::ClientVersionTracker as _;
 
-        fn tracker(path: std::path::PathBuf, feed: impl Into<String>) -> super::DeepAiCodeTracker {
+        fn tracker(path: std::path::PathBuf, feed: FeedSpec) -> super::DeepAiCodeTracker {
+            std::sync::Arc::new(FileClientVersionTracker::new(
+                llmux_types::provider::DEEPAI_CODE_LANE_HEADER,
+                path,
+                VersionSource::from(feed),
+            ))
+        }
+
+        fn lane_tracker(
+            path: std::path::PathBuf,
+            feed: impl Into<String>,
+        ) -> super::DeepAiCodeTracker {
             std::sync::Arc::new(FileClientVersionTracker::new(
                 llmux_types::provider::DEEPAI_CODE_LANE_HEADER,
                 path,
@@ -334,10 +393,64 @@ mod version_tracker {
         }
 
         #[tokio::test]
-        async fn an_unreadable_source_is_reported_and_the_last_value_kept() {
+        async fn an_unconfigured_feed_polls_quietly() {
+            let dir = tempfile::tempdir().unwrap();
+            let tracker = tracker(dir.path().join("v.json"), FeedSpec::default());
+            assert_eq!(tick(&tracker).await, None);
+            assert_eq!(tracker.current(), None);
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_feed_is_reported_and_the_last_value_kept() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("v.json");
-            let tracker = tracker(path.clone(), "http://127.0.0.1:9/latest-mac.yml");
+            let tracker = tracker(
+                path.clone(),
+                FeedSpec {
+                    url: Some("http://127.0.0.1:9/feed".into()),
+                    field_path: Some("lane".into()),
+                },
+            );
+            // A value an earlier run left behind is still what is sent.
+            FileClientVersionTracker::persist_for_test(&path, "8");
+            tracker.reload();
+            assert_eq!(
+                tick(&tracker).await.as_deref(),
+                Some(
+                    "llmux-server: deepai_code lane version source unreadable; keeping the last known value"
+                )
+            );
+            assert_eq!(tracker.current().as_deref(), Some("8"));
+        }
+
+        #[tokio::test]
+        async fn a_feed_value_is_observed_and_reported() {
+            let server = llmux_testkit::TestServer::start(axum::Router::new().route(
+                "/feed",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"lane": "9"})) }),
+            ))
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tracker = tracker(
+                dir.path().join("v.json"),
+                FeedSpec {
+                    url: Some(format!("{}/feed", server.url())),
+                    field_path: Some("lane".into()),
+                },
+            );
+            assert_eq!(
+                tick(&tracker).await.as_deref(),
+                Some("llmux-server: deepai_code lane version 9 observed")
+            );
+            assert_eq!(tracker.current().as_deref(), Some("9"));
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_release_feed_is_reported_and_the_last_value_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("v.json");
+            let tracker = lane_tracker(path.clone(), "http://127.0.0.1:9/latest-mac.yml");
             // A value an earlier run left behind is still what is sent.
             FileClientVersionTracker::persist_for_test(&path, "8");
             tracker.reload();
@@ -375,7 +488,7 @@ mod version_tracker {
             .await
             .unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let tracker = tracker(
+            let tracker = lane_tracker(
                 dir.path().join("v.json"),
                 format!("{}/latest-mac.yml", server.url()),
             );
@@ -388,13 +501,91 @@ mod version_tracker {
     }
 }
 
+/// The runtime leg state file, re-read while running (work order
+/// 4898150f item 3a). The file is the server's own state, apart from the
+/// TOML config: a park, a recovery or a billing correction written by
+/// discovery reaches routing within one poll, with no reload and no
+/// redeploy. Only what the file may set without a rebuild is applied (see
+/// [`llmux_core::Executor::sync_leg_state`]); a ledger row still needs a
+/// reload. A malformed file changes nothing and is reported once, so a
+/// half-written file never un-parks a leg.
+mod leg_state_poll {
+    use super::AppState;
+    use llmux_types::LegStateFile;
+    use std::{path::Path, sync::Arc};
+
+    /// Read the file and apply it to the running routes. The file is a few
+    /// hundred bytes, so it is parsed on every poll rather than fingerprinted
+    /// by size and mtime, which miss a same-length write within one clock
+    /// tick. `Err` is a malformed or unreadable file: nothing is applied.
+    /// A missing file is an empty state and does recover legs.
+    pub(crate) fn poll(executor: &llmux_core::Executor, path: &Path) -> Result<usize, String> {
+        let (file, unknown) = LegStateFile::read_strict(path)?;
+        for warning in super::leg_state_warnings(path, &unknown) {
+            eprintln!("llmux-server: {warning}");
+        }
+        Ok(executor.sync_leg_state(&file))
+    }
+
+    /// Runs until the app state is dropped. The period is
+    /// `server.leg_state_poll_interval`; with it unset the loop only waits
+    /// for the reload wake-up, so the file is still read at start and on
+    /// `/admin/reload`.
+    pub(crate) fn spawn(state: std::sync::Weak<AppState>) {
+        tokio::spawn(async move {
+            let Some(app) = state.upgrade() else { return };
+            let wake = Arc::clone(&app.leg_state_wake);
+            drop(app);
+            loop {
+                let Some(app) = state.upgrade() else { return };
+                let period = app.active.load().config.server.leg_state_poll_interval;
+                drop(app);
+                match period {
+                    Some(period) => {
+                        tokio::select! {
+                            () = tokio::time::sleep(period) => {}
+                            () = wake.notified() => {}
+                        }
+                    }
+                    None => wake.notified().await,
+                }
+                // The executor and the file are taken together after the
+                // wait, at poll time, from the one active generation: a
+                // reload during the wait replaced the executor and may have
+                // repointed `server.leg_state_path`, and a poll of the
+                // generation before the wait changes no routing. Taking the
+                // path from the config the executor came from keeps a poll
+                // from applying an old file to new routes. The binary always
+                // records its config path; an embedded use has no path and
+                // reads the configured file, as startup does.
+                let (executor, path) = match state.upgrade() {
+                    Some(app) => {
+                        let active = app.active.load();
+                        let path =
+                            super::leg_state_path(&active.config, app.config_path.as_deref());
+                        (Arc::clone(&active.executor), path)
+                    }
+                    None => return,
+                };
+                match poll(&executor, &path) {
+                    Ok(0) => {}
+                    Ok(changed) => {
+                        eprintln!("llmux-server: leg state file applied legs_changed={changed}");
+                    }
+                    Err(err) => eprintln!("llmux-server: leg state file not applied: {err}"),
+                }
+            }
+        });
+    }
+}
+
 async fn app_with_state(
     config: RuntimeConfig,
     config_path: Option<std::path::PathBuf>,
     devin: DevinAcpConfig,
     tracker: Option<DeepAiCodeTracker>,
 ) -> Result<(Router, Arc<AppState>), Box<dyn Error + Send + Sync>> {
-    let tracker = tracker.unwrap_or_else(deepai_code_tracker);
+    let tracker = tracker.unwrap_or_else(|| deepai_code_tracker(DeepAiCodeFeed::from_env()));
     let catalog = Arc::new(catalog::Catalog::new(devin.clone()));
     let spool = SpoolStore::open(
         &config.server.request_body_spool_dir,
@@ -445,6 +636,7 @@ async fn app_with_state(
         credit_ledgers,
         budget_wake: Arc::default(),
         tracker,
+        leg_state_wake: Arc::default(),
     });
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the
@@ -740,10 +932,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         })
         .map(|id| {
             // `free` only when the model has at least one non-fallback leg and
-            // every non-fallback leg is marked free; a missing marker is billed.
-            // Billed fallback legs never fire under the probe's
-            // x-llmux-free-only requests, so they do not gate sweeping, but a
-            // fallback-only model has no usable free leg and must not be swept.
+            // every non-fallback leg is marked free or included; a missing
+            // marker is billed. Billed fallback legs never fire under the
+            // probe's x-llmux-free-only requests, so they do not gate
+            // sweeping, but a fallback-only model has no usable free leg and
+            // must not be swept.
             let billing = match active.config.model_names.get(id) {
                 Some(&index) => {
                     let mut saw_usable_free = false;
@@ -753,7 +946,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         if dep.fallback {
                             continue;
                         }
-                        if dep.billing == Billing::Free {
+                        if dep.billing.eligible(true, false) {
                             saw_usable_free = true;
                         } else {
                             all_free = false;
@@ -1434,7 +1627,8 @@ fn gateway_error(err: GatewayError) -> Response {
         }
         GatewayError::Client(
             UpstreamError::BadRequest { status, body }
-            | UpstreamError::ModelNotFound { status, body },
+            | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::ProviderRejected { status, body },
         ) => upstream_client_error(status, body),
         GatewayError::Client(UpstreamError::ContextLength) => error(
             StatusCode::BAD_REQUEST,

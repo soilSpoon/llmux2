@@ -467,11 +467,12 @@ fn kimi_secondary_appends_reviewed_morph_behind_declared_numes() {
 
 /// A reviewed secondary's billing must agree with the other legs the same
 /// credential imports. With the Morph connection also serving a plain
-/// `morph/*` step, that step is billed at import (no Morph leg is free by
-/// model scope alone), and a secondary hard-marked `free` would make the
-/// loader's `consistent_free_billing` check refuse the whole import. The
-/// secondary follows its siblings: it takes the importer policy's verdict
-/// for the credential, and an operator marks the plan free in the config.
+/// `morph/*` step, that step takes the importer policy's verdict (billed
+/// without `--morph-ultra`; the plan's included models under it, #313), and
+/// a secondary hard-marked `free` would make the loader's
+/// `consistent_free_billing` check refuse the whole import. The secondary
+/// follows its siblings: it takes the same verdict for the credential, and
+/// an operator marks the plan free in the config.
 #[test]
 fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     let mut root = cfpd_fixture();
@@ -510,16 +511,16 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     assert_eq!(
         sibling,
         Some(Billing::Billed),
-        "a plain Morph step is billed at import"
+        "without --morph-ultra a plain Morph step is billed at import"
     );
     assert_eq!(
         secondary, sibling,
         "the secondary reads its credential's supply the same way as its sibling"
     );
 
-    // `--morph-ultra` narrows the credential to the plan's models; it does
-    // not mark a leg free (that is the operator's call in the config), so
-    // the secondary still reads the same way as its sibling.
+    // `--morph-ultra` narrows the credential to the plan's models; the
+    // plan's three models are included capacity (#313), the others stay
+    // billed. The secondary still reads the same way as its sibling.
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.toml");
     llmux_import::import_with_options(
@@ -545,11 +546,11 @@ fn a_secondary_takes_the_billing_of_its_credentials_other_legs() {
     };
     assert_eq!(
         billing("morph-flash", "morph-dsv41flash"),
-        Some(Billing::Billed)
+        Some(Billing::Included)
     );
     assert_eq!(
         billing("kimi-k3.1-pro", "morph-kimik31"),
-        Some(Billing::Billed)
+        Some(Billing::Included)
     );
 }
 
