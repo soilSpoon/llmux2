@@ -865,7 +865,7 @@ fn billed_allowed(
         && config.model_names.get(model).is_some_and(|&index| {
             config
                 .deployment_candidates(index)
-                .any(|idx| config.deployments[idx.0 as usize].billing == Billing::Billed)
+                .any(|idx| config.deployments[idx.0 as usize].billing.spends_money())
         })
 }
 

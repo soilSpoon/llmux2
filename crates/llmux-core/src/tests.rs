@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
 use llmux_types::ErrorKind;
@@ -444,6 +445,7 @@ async fn fixture_full_billing_cooldown(
             free_until: None,
             free_until_source: None,
             billing: billing[i as usize],
+            balance_consuming: false,
         })
         .collect();
     let cfg = RuntimeConfig {
@@ -1849,8 +1851,14 @@ async fn exhaustion_after_transient_then_quota_returns_limits() {
     let (executor, _, _, _server) = fixture(
         vec![
             UpstreamError::Timeout,
-            UpstreamError::QuotaExhausted { reset_at: None },
-            UpstreamError::QuotaExhausted { reset_at: None },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
         ],
         false,
     )
@@ -2156,6 +2164,7 @@ async fn response_outcome_recovery_table() {
         server(529), // 1
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(reset_in(4)),
+            body: Bytes::new(),
         }], // 2
         limited(),   // 3
         server(503), // 4
@@ -2435,6 +2444,7 @@ async fn fixture_shared_group(
                 free_until: None,
                 free_until_source: None,
                 billing: Billing::Billed,
+                balance_consuming: false,
             }
         })
         .collect();
@@ -2608,7 +2618,10 @@ async fn a_quota_refusal_parks_the_credential_not_the_shared_quota_family() {
         .errors
         .lock()
         .unwrap()
-        .push_back(UpstreamError::QuotaExhausted { reset_at: None });
+        .push_back(UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        });
     let first = executor
         .execute(GatewayRequest {
             model: "a".into(),
@@ -3325,6 +3338,7 @@ fn route_leg(idx: u32, credential: &str, header: &'static str, rpm: u32) -> Depl
         free_until: None,
         free_until_source: None,
         billing: Billing::Billed,
+        balance_consuming: false,
     }
 }
 
@@ -3843,6 +3857,7 @@ async fn limit_error_after_stream_start_cools_down_the_deployment() {
         },
         UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(3)),
+            body: Bytes::new(),
         },
     ] {
         let (executor, adapter, _, _server) = fixture(Vec::new(), false).await;
@@ -3871,10 +3886,17 @@ async fn limit_error_after_stream_start_cools_down_the_deployment() {
 #[tokio::test]
 async fn committed_stream_quota_cools_shared_credential_without_replay() {
     for (error, expected) in [
-        (UpstreamError::QuotaExhausted { reset_at: None }, "dep2"),
+        (
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
+            "dep2",
+        ),
         (
             UpstreamError::QuotaExhausted {
                 reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+                body: Bytes::new(),
             },
             "dep2",
         ),
@@ -4100,6 +4122,7 @@ async fn a_cancelled_stream_still_records_the_spent_balance_park() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         });
     let routed = executor
         .execute(GatewayRequest {
@@ -4163,6 +4186,7 @@ async fn a_spent_balance_park_row_records_the_model_sent_upstream() {
                 .unwrap()
                 .push_back(UpstreamError::BalanceSpent {
                     subscription_only: false,
+                    body: Bytes::new(),
                 });
         } else {
             adapter
@@ -4171,6 +4195,7 @@ async fn a_spent_balance_park_row_records_the_model_sent_upstream() {
                 .unwrap()
                 .push_back(UpstreamError::BalanceSpent {
                     subscription_only: false,
+                    body: Bytes::new(),
                 });
         }
         let routed = executor
@@ -4411,7 +4436,10 @@ async fn credential_quota_limits_the_credentials_deployments() {
 #[tokio::test]
 async fn exhausted_quota_cools_every_deployment_on_the_credential() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::QuotaExhausted { reset_at: None }],
+        vec![UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        }],
         false,
         [None; 3],
         &[("a", &[0]), ("b", &[1, 2])],
@@ -4489,6 +4517,7 @@ async fn credential_peers_cool_only_until_the_quota_resets() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_millis(50)),
+            body: Bytes::new(),
         }],
         false,
         [None; 3],
@@ -4536,6 +4565,7 @@ async fn an_explicit_quota_reset_outlasts_the_backoff_cap() {
     let (executor, adapter, _, _server) = fixture_full(
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(3 * 86_400)),
+            body: Bytes::new(),
         }],
         false,
         [None; 3],
@@ -4576,6 +4606,7 @@ async fn a_quota_reset_beyond_the_quota_cap_is_clamped_there() {
     let (executor, _, _, _server) = fixture_full(
         vec![UpstreamError::QuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(40 * 86_400)),
+            body: Bytes::new(),
         }],
         false,
         [None; 3],
@@ -7128,11 +7159,38 @@ async fn fixture_with_leg_state(
     fixture_with_leg_state_full(leg_state, credential_disabled, [None; 3]).await
 }
 
+/// The fixture with the ledger re-check interval the server would run
+/// with: the ledgers take it at construction, so a test that waits for a
+/// re-check park to lapse sets it here and not on the executor afterwards.
+async fn fixture_with_leg_state_recheck(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    ledger_recheck: Duration,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full_recheck(leg_state, credential_disabled, [None; 3], ledger_recheck)
+        .await
+}
+
 /// The same fixture with the three legs' config `expires_at` set to `expiry`.
 async fn fixture_with_leg_state_full(
     leg_state: llmux_types::LegStateFile,
     credential_disabled: &[&str],
     expiry: [Option<SystemTime>; 3],
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full_recheck(
+        leg_state,
+        credential_disabled,
+        expiry,
+        Duration::from_secs(6 * 3600),
+    )
+    .await
+}
+
+async fn fixture_with_leg_state_full_recheck(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    expiry: [Option<SystemTime>; 3],
+    ledger_recheck: Duration,
 ) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
     let (mut executor, adapter, _credential, server) = fixture_full(
         Vec::new(),
@@ -7152,6 +7210,7 @@ async fn fixture_with_leg_state_full(
         .iter()
         .map(|id| Arc::from(*id))
         .collect();
+    cfg.server.ledger_recheck = ledger_recheck;
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
@@ -7504,6 +7563,7 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used,
             window_start: None,
@@ -7528,6 +7588,72 @@ fn usage_body(input: u64) -> Bytes {
     Bytes::from(format!(
         r#"{{"usage":{{"prompt_tokens":{input},"completion_tokens":0}}}}"#
     ))
+}
+
+/// Alibaba Cloud Model Studio: each model has its own free allowance
+/// (1M tokens) and its own expiry. The ledger row is per leg, so a model
+/// that spent its allowance parks alone; the key's other models keep
+/// serving. A spent allowance is a park, not a removal: the park lasts one
+/// re-check interval, and when the console shows the allowance again the
+/// leg is a free candidate again with no code change.
+#[tokio::test]
+async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_recheck() {
+    let allowance = llmux_types::FreeQuotaLedger {
+        cap: 1_000_000,
+        unit: llmux_types::LedgerUnit::Tokens,
+        reset: llmux_types::LedgerReset::None,
+        free_until: None,
+        account_requirement: None,
+        account_eligible: Some(true),
+        daily_checkin_required: false,
+        hourly_cap: None,
+    };
+    let file = llmux_types::LegStateFile {
+        leg: Vec::new(),
+        ledger: vec![
+            // dep0 (kimi-k2.7-code-shaped): 1M of 1M used.
+            llmux_types::LedgerRow {
+                id: "dep0".into(),
+                ledger: allowance.clone(),
+                used: 1_000_000,
+                window_start: None,
+                checked_in_window: None,
+            },
+            // dep1: 800K of 1M used, below the 90% park line.
+            llmux_types::LedgerRow {
+                id: "dep1".into(),
+                ledger: allowance,
+                used: 800_000,
+                window_start: None,
+                checked_in_window: None,
+            },
+        ],
+    };
+    let (executor, adapter, _server) =
+        fixture_with_leg_state_recheck(file, &[], Duration::from_millis(600)).await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    // The spent model is parked, with the 90% reason; the key's other
+    // model (same credential) is active and serves the request.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Quota90)
+    );
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    // The re-check lets the spent leg out for one attempt: a park, not a
+    // removal. The server's ledger loop ticks; the test ticks by hand.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.ledger_tick(SystemTime::now()), 0);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // The console shows a fresh allowance for dep0: the operator's update
+    // zeroes the row's usage and the leg stays a free candidate.
+    executor.ledger_of("dep0").unwrap().reset_used();
+    // One token on a fresh allowance parks nothing.
+    assert!(!executor.charge_ledger("dep0", 1));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(executor.ledger_park_reason("dep0"), None);
 }
 
 #[tokio::test]
@@ -7861,6 +7987,7 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         });
     executor.ledger_recheck = Duration::from_millis(600);
     let routed = executor.execute(request()).await.unwrap();
@@ -7891,10 +8018,49 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: false,
+            body: Bytes::new(),
         });
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_free_tier_402_parks_only_the_leg_that_answered() {
+    // Google Free Tier: a 402 whose body carries the free-tier quota
+    // metric says this model is not served on the free tier of this key
+    // (or its free allowance is used up). That is the provider refusing
+    // the model, not the buyer: the leg parks for a re-check, the next
+    // candidate is tried, and the credential's other legs keep serving.
+    let (mut executor, adapter, _server) =
+        fixture_with_leg_state(ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 0), &[]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        });
+    executor.ledger_recheck = Duration::from_millis(600);
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor.execute(request()).await.unwrap();
+    // The request is served, by the next candidate: no buyer refusal.
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    // Only the leg that answered parks, with the 402 reason.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        executor.ledger_park_reason("dep0"),
+        Some(ParkReason::Balance402)
+    );
+    // The same credential's other leg is untouched.
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(executor.ledger_park_reason("dep1"), None);
+    // The re-check releases the leg for one attempt.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
 }
 
 #[tokio::test]
@@ -7907,6 +8073,7 @@ async fn subscription_only_402_is_never_revived_by_the_recheck() {
         .unwrap()
         .push_back(UpstreamError::BalanceSpent {
             subscription_only: true,
+            body: Bytes::new(),
         });
     executor.ledger_recheck = Duration::from_millis(100);
     executor.execute(request()).await.unwrap();
@@ -8783,4 +8950,93 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
         .push_back(service_unavailable());
     let routed = executor.execute(other).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
+}
+
+/// A free leg whose offer expires within a day is tried first, with no
+/// `priority_boost` configured: the last day drains the allowance before
+/// it lapses. The window is 24h.
+#[tokio::test]
+async fn a_leg_expiring_within_a_day_is_drained_first() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(23 * 3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "the expiring leg is drained before its allowance lapses"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// Outside the 24h window the promotion does not apply: the ordinary
+/// priority order stands.
+#[tokio::test]
+async fn a_leg_expiring_in_more_than_a_day_keeps_its_order() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(25 * 3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep0",
+        "an expiry more than a day away does not reorder"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
+    );
+}
+
+/// Two legs both inside the window are drained nearer expiry first.
+#[tokio::test]
+async fn nearer_expiry_is_drained_before_a_farther_one() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[2].billing = Billing::Free;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(2 * 3600));
+        cfg.deployments[2].expires_at = Some(SystemTime::now() + Duration::from_secs(20 * 3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "the leg with the nearer expiry goes first"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+/// A leg that spends money is never drained, however near its expiry: the
+/// drain exists to use up an allowance before it lapses.
+#[tokio::test]
+async fn a_billed_leg_is_never_drained_before_expiry() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep0",
+        "priority order stands"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
+    );
 }

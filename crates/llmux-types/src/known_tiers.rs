@@ -78,6 +78,62 @@ pub const KNOWN_MODEL_TIERS: &[KnownModelTier] = &[
         id: "free/hy4",
         verdict: CatalogVerdict::SubscriptionOnly,
     },
+    // OpenDesign `/model-credits/` §6: the Black Friday unlimited-usage
+    // benefit names DeepSeek V4.1 Flash, Flash Eco, HunYuan 4 Flash and four
+    // image models only.
+    //
+    // What was read, and when (OpenDesign console, read-only):
+    //
+    // - Settlement ledger, 2026-12-03: the exact rows of `glm-5.4`
+    //   (11:33:38Z) and `hy4-flash` (11:34:01Z) show `settlementWaived=true`
+    //   and `chargeCredits=0`. The waived `deepseek-v4.1-flash` row is under
+    //   that spelling; whether it is this table's `deepseek-v4-1-flash` id
+    //   was not checked. The wallet balance was read at 09:21Z, before
+    //   those rows, so it does not show what they cost.
+    // - Usage meter, 2026-12-04: every row of the three models carries a
+    //   price ("Not counted toward Coding Plan quota"), including the
+    //   documented-unlimited `deepseek-v4.1-flash`. The row amounts and the
+    //   balance do not reconcile: the pay-as-you-go credit balance fell
+    //   $0.44 between 17:34 and 18:55 KST, while the glm-5.4 row amounts for
+    //   the hours covering that window were $60.86 (17:00) and $28.84
+    //   (18:00, read to 18:33). Which of the two is the real deduction was
+    //   not determined.
+    //
+    // Neither reading settles the class after 2026-12-03. The ledger is the
+    // older reading and says waived; the meter prices every row, including
+    // the documented-unlimited one, so a row price is not evidence of a
+    // deduction. Both models below are unverified after 2026-12-03: hold
+    // any production config change on them until a newer exact ledger row
+    // or a balance drop is read.
+    //
+    // The rows keep the verdicts the lint acts on today. `glm-5.4` is not
+    // in the document's list and is `Billed`: a `free` billing on it is
+    // named. `hy4-flash` is not in the list under its own id ("HunYuan 4
+    // Flash" is only the assumed counterpart), and its `Free` is a
+    // candidate awaiting confirmation: a `free` billing on it is not named.
+    // A prepaid balance seen to drop settles either row without a table
+    // change: the operator sets `balance_consuming`, and the lint names
+    // the leg whatever this table says. The marker is read by the lint and
+    // the doctor only; routing does not read it, so a marked leg still
+    // drains before expiry like any other free leg.
+    KnownModelTier {
+        provider: "opendesign",
+        id: "deepseek-v4-1-flash",
+        verdict: CatalogVerdict::Free,
+    },
+    KnownModelTier {
+        provider: "opendesign",
+        id: "glm-5.4",
+        verdict: CatalogVerdict::Billed,
+    },
+    // Candidate only: not in the official unlimited list under this id,
+    // and assumed to be the counterpart of "HunYuan 4 Flash". Not
+    // confirmed free after 2026-12-03; see above.
+    KnownModelTier {
+        provider: "opendesign",
+        id: "hy4-flash",
+        verdict: CatalogVerdict::Free,
+    },
     KnownModelTier {
         provider: "apinex",
         id: "free/claude-sonnet-4.6",
@@ -136,8 +192,11 @@ pub fn known_model_tier(provider: &str, id: &str) -> Option<CatalogVerdict> {
 /// catalog URL does not stand in for the leg host. A key with no row here
 /// is never looked up: a leg on a host this table does not name has an
 /// unknown class, which is never a contradiction.
-pub const PROVIDER_LEG_HOSTS: &[(&str, &str)] =
-    &[("apinex", "apinex.bond"), ("kenari", "api.kenari.dev")];
+pub const PROVIDER_LEG_HOSTS: &[(&str, &str)] = &[
+    ("apinex", "apinex.bond"),
+    ("kenari", "api.kenari.dev"),
+    ("opendesign", "amr-link.open-design.ai"),
+];
 
 /// The table key for a `base_url`: the provider whose leg host is the
 /// URL's host. `None` for a host no row names.
@@ -163,10 +222,8 @@ pub fn billing_disagreement(
     let provider = provider_for_base_url(base_url)?;
     let verdict = known_model_tier(provider, upstream_model)?;
     let agrees = match verdict {
-        CatalogVerdict::Free => billing == crate::model::Billing::Free,
-        CatalogVerdict::Billed | CatalogVerdict::SubscriptionOnly => {
-            billing == crate::model::Billing::Billed
-        }
+        CatalogVerdict::Free => !billing.spends_money(),
+        CatalogVerdict::Billed | CatalogVerdict::SubscriptionOnly => billing.spends_money(),
         CatalogVerdict::Unknown => true,
     };
     (!agrees).then_some(verdict)

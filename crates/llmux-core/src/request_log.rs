@@ -409,16 +409,26 @@ pub struct UpstreamErrorSummary {
 pub const UPSTREAM_ERROR_BODY_HEAD_CHARS: usize = 200;
 
 impl UpstreamErrorSummary {
-    pub fn from_error(error: &UpstreamError, secrets: &[&str]) -> Option<Self> {
+    /// `status` is the upstream HTTP status the attempt saw; the body-less
+    /// quota variants carry theirs, and the body-bearing variants carry it
+    /// themselves.
+    pub fn from_error(
+        error: &UpstreamError,
+        secrets: &[&str],
+        status: Option<u16>,
+    ) -> Option<Self> {
         let (status, body) = match error {
             UpstreamError::BadRequest { status, body }
             | UpstreamError::ModelNotFound { status, body }
             | UpstreamError::ProviderRejected { status, body }
             | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
+            // A 402 or a quota 429 keeps its body so the log says which
+            // limit the provider meant (R3): the body is the evidence the
+            // tier verdict reads, without the key.
+            UpstreamError::QuotaExhausted { body, .. }
+            | UpstreamError::BalanceSpent { body, .. } => (status?, Some(body)),
             UpstreamError::RateLimited { .. }
-            | UpstreamError::QuotaExhausted { .. }
             | UpstreamError::DeploymentQuotaExhausted { .. }
-            | UpstreamError::BalanceSpent { .. }
             | UpstreamError::NotProvisioned
             | UpstreamError::ClientVersion
             | UpstreamError::Auth { .. }
@@ -1079,7 +1089,7 @@ mod tests {
             status: http::StatusCode::UNAUTHORIZED,
             body: bytes::Bytes::from_static(body.as_bytes()),
         };
-        let summary = UpstreamErrorSummary::from_error(&error, &[])
+        let summary = UpstreamErrorSummary::from_error(&error, &[], Some(401))
             .expect("a body-bearing error yields a summary");
         assert_eq!(summary.status, 401);
         assert_eq!(summary.code.as_deref(), Some("invalid_api_key"));
@@ -1146,7 +1156,7 @@ mod tests {
             name: http::header::AUTHORIZATION,
             value: http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
         };
-        let summary = UpstreamErrorSummary::from_error(&error, &auth_secrets(&material))
+        let summary = UpstreamErrorSummary::from_error(&error, &auth_secrets(&material), Some(401))
             .expect("a body-bearing error yields a summary");
         let head = summary.body_head.as_deref().unwrap_or_default();
         assert!(
@@ -1157,6 +1167,28 @@ mod tests {
             head.contains("<masked>"),
             "the key is replaced by the mask marker: {head}"
         );
+        // A 402's body reaches the log (R3): the free-tier metric in it is
+        // the tier verdict's evidence, and the key never does.
+        let spent = UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: bytes::Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        };
+        let summary = UpstreamErrorSummary::from_error(&spent, &auth_secrets(&material), Some(402))
+            .expect("a 402 keeps its body");
+        assert_eq!(summary.status, 402);
+        assert!(
+            summary
+                .body_head
+                .as_deref()
+                .unwrap_or("")
+                .contains("free_tier_input_token_count"),
+            "{}",
+            summary.body_head.as_deref().unwrap_or("")
+        );
+        // No upstream status seen: no summary, rather than a made-up one.
+        assert!(UpstreamErrorSummary::from_error(&spent, &[], None).is_none());
         // Control: a body that carries no secret is kept verbatim.
         let plain = UpstreamError::BadRequest {
             status: http::StatusCode::BAD_REQUEST,
@@ -1164,7 +1196,8 @@ mod tests {
                 br#"{"error":{"message":"max_tokens must be positive","type":"invalid_request_error"}}"#,
             ),
         };
-        let summary = UpstreamErrorSummary::from_error(&plain, &auth_secrets(&material)).unwrap();
+        let summary =
+            UpstreamErrorSummary::from_error(&plain, &auth_secrets(&material), Some(400)).unwrap();
         assert_eq!(
             summary.body_head.as_deref(),
             Some(
