@@ -1,0 +1,16 @@
+[Unit]
+# Runtime leg state overlay (work order 4898150f item 3a): re-reads each
+# connected provider's model catalog and writes parks, recoveries, billing
+# corrections and adoption candidates into the leg state file the running
+# server re-reads on its own timer (server.leg_state_poll_interval_secs).
+# It never deploys: a change that needs the config itself (a new credential
+# or model) goes through llmux2-deploy or POST /admin/reload.
+#
+# Provider read times live in scan-read.toml: the timer may fire every few
+# minutes, but a provider is read at most once per --scan-min-interval.
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/llmux2
+ExecStart=%h/llmux2/bin/llmux-import --scan-free kenari --leg-state %h/llmux2/llmux-leg-state.toml --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml
+UMask=0077

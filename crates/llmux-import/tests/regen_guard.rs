@@ -485,13 +485,18 @@ fn trusted_with_base_url(base_url: &str) -> String {
 }
 
 #[test]
-fn direct_anthropic_host_case_spellings_are_not_resurrected() {
+fn forbidden_host_case_spellings_are_not_resurrected() {
     for (name, base_url) in [
         ("lowercase", "https://api.anthropic.com/v1"),
         ("uppercase", "https://API.ANTHROPIC.COM/v1"),
         ("mixed-case", "https://Api.Anthropic.Com/v1"),
         ("trailing-dot", "https://api.anthropic.com./v1"),
         ("uppercase-trailing-dot", "https://API.ANTHROPIC.COM./v1"),
+        ("openrouter", "https://openrouter.ai/api/v1"),
+        (
+            "openrouter-uppercased-trailing-dot",
+            "https://OPENROUTER.AI./api/v1",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let trusted = write(dir.path(), "trusted.toml", &trusted_with_base_url(base_url));
@@ -501,7 +506,7 @@ fn direct_anthropic_host_case_spellings_are_not_resurrected() {
         let inventory = ConfigInventory::load(&output_path).unwrap();
         assert!(
             model(&inventory, "claude-haiku-5.5").is_none(),
-            "{name}: direct Anthropic host spelling reactivated"
+            "{name}: forbidden host spelling reactivated"
         );
     }
 }
