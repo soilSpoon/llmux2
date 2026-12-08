@@ -990,7 +990,8 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             UpstreamError::Server { .. }
             | UpstreamError::Timeout
             | UpstreamError::Connect
-            | UpstreamError::StreamBroken { .. },
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream,
         )) => Outcome::Transient,
         Err(_) => Outcome::Fatal,
     }
