@@ -5236,13 +5236,29 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
         assert_eq!(row.upstream_model.as_ref(), "free/gemini-3.1-pro");
     }
 
-    /// OpenDesign, measured 2026-12-04: the documented unlimited-usage list
-    /// (`/model-credits/` §6) names DeepSeek V4.1 Flash and not `glm-5.4`
-    /// or `hy4-flash`, whose meter rows carry a price. A `free` billing on
-    /// the two is a contradiction the lint names; on the listed model it
-    /// agrees. Red before the rows: all three agreed as unknown.
+    /// OpenDesign. The lint names a `free` billing on `glm-5.4` and not on
+    /// `hy4-flash`; `deepseek-v4-1-flash` agrees. That is the table as it
+    /// stands (`KNOWN_MODEL_TIERS`), and it is what this test pins. Red
+    /// before the rows: all three agreed as unknown.
+    ///
+    /// Evidence behind each row:
+    /// - `glm-5.4` is `Billed`: it is not on the documented unlimited list
+    ///   (`/model-credits/` §6), and its usage-meter rows carry a price
+    ///   (dashboard read 2026-12-04). Its exact ledger row was waived on
+    ///   2026-12-03 (`settlementWaived=true`, `chargeCredits=0`).
+    /// - `hy4-flash` is a `Free` candidate: not on that list under its own
+    ///   id, and only assumed to be the "HunYuan 4 Flash" the list names.
+    ///   Its exact ledger row was waived on 2026-12-03 in the same way. Its
+    ///   usage-meter rows carry a price too (same 2026-12-04 read); on that
+    ///   dashboard the row amounts and the balance drop did not reconcile,
+    ///   and which of the two is the actual deduction was not determined.
+    ///
+    /// Both models are unverified after 2026-12-03. This test asserts the
+    /// lint's current behaviour, not that `hy4-flash` is free: when a newer
+    /// exact ledger row or a balance drop settles the row, the table row and
+    /// this assertion change together.
     #[test]
-    fn an_opendesign_model_outside_the_unlimited_list_is_not_free() {
+    fn the_lint_names_a_free_glm_5_4_and_not_a_free_hy4_flash_at_opendesign() {
         let config = r#"
 [server]
 listen = "127.0.0.1:8080"
