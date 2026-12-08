@@ -941,6 +941,30 @@ fn candidate_with_far_fewer_free_models_is_refused_before_readiness_and_old_slot
 }
 
 #[test]
+fn candidate_below_half_the_active_free_models_is_refused_at_odd_counts() {
+    // Integer division rounded half down: 1 -> 0 and 3 -> 1 passed as "at
+    // least half" although the candidate exposes less than half. The
+    // spec's threshold is "below half", at every count.
+    for (active, candidate) in [(1, 0), (3, 1), (5, 2), (167, 83)] {
+        let mut f = Fixture::new();
+        f.ops.runtime.active_free = [Some(active)].into();
+        f.ops.runtime.candidate_free = [candidate].into();
+        let error = f.deploy().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "new slot exposes far fewer free models than the active slot: {active} -> {candidate}"
+            )),
+            "{active} -> {candidate}: {error}"
+        );
+        assert!(!f.called("stop", "a"), "{active} -> {candidate}");
+        assert!(
+            f.ops.runtime.inference_pids.is_empty(),
+            "{active} -> {candidate}"
+        );
+    }
+}
+
+#[test]
 fn candidate_with_at_least_half_the_active_free_models_continues_to_readiness() {
     for (active, candidate) in [(167, 160), (167, 84), (20, 10), (20, 19), (1, 1), (0, 0)] {
         let mut f = Fixture::new();

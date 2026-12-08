@@ -381,7 +381,9 @@ impl<R: Runtime> Deployment<R> {
                 let candidate_free = self
                     .runtime
                     .candidate_free_models(&listen, &pid, &candidate)?;
-                if candidate_free < active_free / 2 {
+                // Twice compared, never divided: integer division rounded half
+                // down, so 1 -> 0 and 3 -> 1 passed as "at least half".
+                if candidate_free * 2 < active_free {
                     return Err(format!(
                         "new slot exposes far fewer free models than the active slot: {active_free} -> {candidate_free}"
                     )
