@@ -8293,6 +8293,19 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServe
     let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
     for idx in [0, 1] {
         cfg.deployments[idx].billing = Billing::Free;
+        // A free-only request is served by a free leg with a stated
+        // allowance (main #303); the park under test is independent of
+        // it, so both free legs state a token window.
+        cfg.deployments[idx].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
     }
     // The billing of a leg is read from the config at route time; the
     // executor built above already carries that config, so no rebuild is
