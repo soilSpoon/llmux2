@@ -1677,6 +1677,108 @@ async fn a_provider_rejection_survives_a_cooling_next_candidate() {
     );
 }
 
+/// G5: a free-only request whose first free leg is refused by the
+/// provider (a 422, a 404 that is not a model lookup, a 426, a 401, a 403,
+/// or a spent free quota on 429) continues on the next free leg of the same
+/// model. The billed leg between them is never called, and the buyer sees
+/// the one response the free leg gave.
+#[tokio::test]
+async fn free_only_request_refused_by_a_provider_moves_to_the_next_free_leg_and_never_calls_the_billed_leg(
+) {
+    let body = || Bytes::from_static(br#"{"error":{"code":"x"}}"#);
+    // The cases are the provider's refusals of a free leg. An Arrearage
+    // 400 reaches the route as `QuotaExhausted` (the adapter classifies
+    // it, see `classify_error`), the last case here; a 400 from a host
+    // without a documented error table stays terminal by spec and is
+    // covered by `buyer_side_400_ends_the_request_without_failover`.
+    let cases: Vec<(&str, UpstreamError)> = vec![
+        (
+            "422",
+            UpstreamError::ProviderRejected {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: body(),
+            },
+        ),
+        (
+            "404 not a model lookup",
+            UpstreamError::ProviderRejected {
+                status: StatusCode::NOT_FOUND,
+                body: body(),
+            },
+        ),
+        ("426 client version", UpstreamError::ClientVersion),
+        ("401 auth", UpstreamError::Auth { refreshable: false }),
+        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "429 free quota spent (Arrearage 400 classifies the same)",
+            UpstreamError::QuotaExhausted { reset_at: None },
+        ),
+    ];
+    // A stated token allowance: a free leg without one is hidden from
+    // free-only traffic (`free_allowance_unknown`).
+    let allowance = || llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    };
+    for (name, error) in cases {
+        // dep0 (refuses) is a free leg on credential "first"; dep1 is the
+        // billed leg on the same credential; dep2 (answers) is a free leg
+        // on credential "second". The free-only request must skip dep1 and
+        // reach dep2 whether the refusal parks only dep0 (a 422, a 404, a
+        // 426, a 401, a 403) or cools credential "first" (a spent quota).
+        let (executor, adapter, _, _server) = fixture_full_billing(
+            vec![error],
+            false,
+            [None; 3],
+            &[("model", &[0, 1, 2])],
+            allowance(),
+            allowance(),
+            false,
+            None,
+            [None; 3],
+            [None; 3],
+            [Billing::Free, Billing::Billed, Billing::Free],
+            [None; 3],
+        )
+        .await;
+        let result = executor
+            .execute(GatewayRequest {
+                free_only: true,
+                owned_subscription: false,
+                ..request()
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "{name}: the request did not reach the next free leg: {:?}",
+            result.as_ref().err()
+        );
+        let calls: Vec<String> = adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dep, _)| dep.to_string())
+            .collect();
+        assert_eq!(
+            calls.first().map(String::as_str),
+            Some("dep0"),
+            "{name}: the first free leg is tried first"
+        );
+        assert_eq!(
+            calls,
+            ["dep0", "dep2"],
+            "{name}: the refusal is not retried, the billed leg is skipped, and the next free leg answers"
+        );
+    }
+}
+
 /// G: a buyer's malformed 400 ends the request at once; the other
 /// candidates are not tried.
 #[tokio::test]
