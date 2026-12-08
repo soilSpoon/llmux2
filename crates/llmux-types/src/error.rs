@@ -58,6 +58,12 @@ pub enum UpstreamError {
     Connect,
     #[error("stream broken after {bytes_sent} bytes")]
     StreamBroken { bytes_sent: u64 },
+    /// The upstream answered a streaming request with HTTP 200 but not as
+    /// an event stream. The gateway refuses that body itself; the upstream
+    /// sent no 5xx, so this never counts as one (the automatic 5xx park
+    /// of a free leg reads only `Server`). Classified like a broken stream.
+    #[error("upstream answered a stream request without an event stream")]
+    NonSseStream,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -95,7 +101,7 @@ impl UpstreamError {
             Self::Server { .. } => ErrorKind::ServerError,
             Self::Timeout => ErrorKind::Timeout,
             Self::Connect => ErrorKind::ConnectError,
-            Self::StreamBroken { .. } => ErrorKind::StreamBroken,
+            Self::StreamBroken { .. } | Self::NonSseStream => ErrorKind::StreamBroken,
         }
     }
 }

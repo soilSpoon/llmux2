@@ -13,6 +13,7 @@ use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
     effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    FREE_5XX_PARK_AFTER,
 };
 use crate::limits::{CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -22,7 +23,8 @@ use crate::BuiltRequest;
 use crate::GatewayError;
 use llmux_types::{
     AuthError, AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx,
-    ErrorKind, GatewayRequest, GatewayResponse, SpooledBody, Support, TrackerError, UpstreamError,
+    ErrorKind, GatewayRequest, GatewayResponse, ParkReason, SpooledBody, Support, TrackerError,
+    UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -517,6 +519,10 @@ impl Executor {
                 Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
                 Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
                 Effect::Respond => {
+                    // A success ends the leg's run of 5xx. It never reaches
+                    // `apply_step`, where every other outcome is counted or
+                    // reset, so it is reset here.
+                    attempt.binding.consecutive_5xx.store(0, Ordering::Relaxed);
                     // A catch-all response counts for the requested name.
                     if self.cfg.catch_all == Some(plan.model_idx) {
                         if let Some(stats) = &self.catch_all_stats {
@@ -874,6 +880,7 @@ impl Executor {
         );
         // The outcome owns the result from here: nothing reads it again.
         let result = std::mem::replace(&mut attempt.result, Err(GatewayError::Internal));
+        self.count_5xx(attempt.dep, attempt.binding, &result);
         match (outcome, result) {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
@@ -956,6 +963,39 @@ impl Executor {
             (_, Err(GatewayError::Client(err))) => state.last_transient = Some(err),
             _ => {}
         }
+    }
+
+    /// Count one upstream answer towards the automatic 5xx park of a free
+    /// leg. Only a leg billed `free` or `included` is counted: the paid
+    /// path keeps its fall back and cooldowns untouched. A success or any
+    /// other outcome resets the count. When the count reaches
+    /// [`FREE_5XX_PARK_AFTER`] the leg is parked for `free_5xx_park` and
+    /// the park is queued for the leg state file, through the writer and
+    /// the merge rule the spent-balance row uses, so a shorter automatic
+    /// park never replaces a longer one already in the file.
+    fn count_5xx(
+        &self,
+        dep: &Deployment,
+        binding: &Binding,
+        result: &Result<GatewayResponse, GatewayError>,
+    ) {
+        let is_5xx = matches!(
+            result,
+            Err(GatewayError::Client(UpstreamError::Server { status, .. }))
+                if status.is_server_error()
+        );
+        if !matches!(dep.billing, Billing::Free | Billing::Included) || !is_5xx {
+            binding.consecutive_5xx.store(0, Ordering::Relaxed);
+            return;
+        }
+        let count = binding.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
+        if count < FREE_5XX_PARK_AFTER {
+            return;
+        }
+        binding.consecutive_5xx.store(0, Ordering::Relaxed);
+        let until = SystemTime::now() + self.free_5xx_park;
+        self.park_deployment(&dep.id, ParkReason::Server5xx, Some(until));
+        self.record_5xx_park(dep.id.as_ref(), dep.upstream_model.as_ref(), until);
     }
 
     /// `Effect::Respond`: a complete response settles the leg's limits; a
@@ -1051,7 +1091,8 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             UpstreamError::Server { .. }
             | UpstreamError::Timeout
             | UpstreamError::Connect
-            | UpstreamError::StreamBroken { .. },
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream,
         )) => Outcome::Transient,
         Err(_) => Outcome::Fatal,
     }

@@ -928,7 +928,10 @@ impl ProviderAdapter for OpenAiCompat {
         if req.stream {
             let is_sse = sse::is_event_stream(&parts.headers);
             if !is_sse {
-                return Err(bad_gateway());
+                // The upstream answered 200; this is the gateway's own
+                // refusal, not an upstream 5xx, so it is not a 502 the
+                // free leg's 5xx park would count.
+                return Err(UpstreamError::NonSseStream);
             }
             let stream = without_stream_errors(parts.headers.clone(), sse::decode(body));
             if req.format == InboundFormat::AnthropicMessages {
@@ -4123,6 +4126,88 @@ mod tests {
             ),
             "a malformed error.free_tier.resets_at is not exact quota evidence"
         );
+    }
+
+    #[tokio::test]
+    async fn a_200_answer_to_a_stream_request_that_is_not_sse_is_not_an_upstream_5xx() {
+        use axum::{routing::post, Json, Router};
+        use http_body_util::Full;
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+        use llmux_testkit::TestServer;
+        use llmux_types::{Billing, DeploymentIdx, ErrorKind, QuotaSpec, RequestId};
+
+        // The upstream is up and answers 200 with ordinary chat JSON to a
+        // streaming request.
+        let server = TestServer::start(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                Json(serde_json::json!({"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}))
+            }),
+        ))
+        .await
+        .unwrap();
+        let adapter = OpenAiCompat::new(provider::OPENAI_COMPAT);
+        let dep = Deployment {
+            headers: Default::default(),
+            idx: DeploymentIdx(0),
+            id: "cf".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: format!("{}/v1", server.url()).parse().unwrap(),
+            upstream_model: "@cf/meta/llama-3.3-70b".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            priority_boost: None,
+            priority_boost_until: None,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Free,
+            fallback: false,
+        };
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "cf".into(),
+            stream: true,
+            body: Bytes::from_static(br#"{"model":"cf","messages":[],"stream":true}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let request = adapter
+            .build_request(&req, &dep, &AuthMaterial::None)
+            .await
+            .unwrap();
+        let response = Client::builder(TokioExecutor::new())
+            .build_http()
+            .request(request.map(Full::new))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the upstream itself is healthy"
+        );
+        let err = match adapter.parse_response(&req, &dep, response).await {
+            Err(err) => err,
+            Ok(_) => panic!("a non-SSE body is not a stream"),
+        };
+        // The refusal is the gateway's own, named as such: it is not a
+        // `Server` 5xx the free leg's 5xx park would count.
+        assert!(matches!(err, UpstreamError::NonSseStream), "got {err:?}");
+        assert_eq!(err.kind(), ErrorKind::StreamBroken);
     }
 
     #[tokio::test]
