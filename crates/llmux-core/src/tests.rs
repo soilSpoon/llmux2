@@ -1389,7 +1389,10 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
     let cases: Vec<(&str, UpstreamError)> = vec![
         (
             "arrearage 400",
-            UpstreamError::QuotaExhausted { reset_at: None },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: body(),
+            },
         ),
         (
             "422",
@@ -1749,7 +1752,10 @@ async fn free_only_request_refused_by_a_provider_moves_to_the_next_free_leg_and_
         ("403 not provisioned", UpstreamError::NotProvisioned),
         (
             "429 free quota spent (Arrearage 400 classifies the same)",
-            UpstreamError::QuotaExhausted { reset_at: None },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: body(),
+            },
         ),
     ];
     // A stated token allowance: a free leg without one is hidden from
@@ -9075,9 +9081,11 @@ async fn a_balance_consuming_leg_is_never_drained_before_expiry() {
 
 /// Item 다: a state file this build wrote is read by an older build whose
 /// `ParkReason` has `server_5xx` (main, #336) but none of `hourly_cap`,
-/// `auth` or `checkin_required`. Same form as #336's rollback test: the
-/// older build's type is a copy of main's `ParkReason` list, and the file
-/// is the one this build's own writer wrote.
+/// `auth` or `checkin_required`. Main's reader refuses the whole file for
+/// a reason value it cannot parse, so this build must not write one. The
+/// only new reason that reaches the file is `auth` (the hourly cap and the
+/// check-in park live in memory, in the ledger's own slot), so the file
+/// must not carry the word, and this build must still read the park back.
 #[tokio::test]
 async fn park_rows_load_in_a_build_without_the_new_reasons() {
     let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
@@ -9089,51 +9097,20 @@ async fn park_rows_load_in_a_build_without_the_new_reasons() {
     assert_eq!(executor.park_credential_auth("first"), 2);
     super::park_writes_idle(&path).await;
     let text = std::fs::read_to_string(&path).unwrap();
-
-    // The older build's `ParkReason`: main's list, which has `server_5xx`
-    // and none of the three this stack adds.
-    #[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
-    #[serde(rename_all = "snake_case")]
-    enum OlderReason {
-        Gone,
-        PaidNow,
-        #[serde(rename = "quota_90")]
-        Quota90,
-        Expired,
-        #[serde(rename = "balance_402")]
-        Balance402,
-        SubscriptionOnly,
-        #[serde(rename = "server_5xx")]
-        Server5xx,
-        Allowance,
-        Manual,
-        CorrectionToFree,
-        OutOfSubstitutionRange,
-    }
-    #[derive(serde::Deserialize)]
-    struct OlderRow {
-        id: String,
-        state: String,
-        #[serde(default)]
-        reason: Option<OlderReason>,
-    }
-    #[derive(serde::Deserialize)]
-    struct OlderFile {
-        #[serde(default, rename = "leg")]
-        leg: Vec<OlderRow>,
-    }
-    let older: OlderFile = toml::from_str(&text).unwrap_or_else(|err| {
-        panic!("an older build reads the file this build wrote ({err}): {text}")
-    });
-    let ids: Vec<&str> = older.leg.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(
-        ids,
-        ["dep0", "dep1"],
-        "both legs of the credential are parked"
+        text.matches("[[leg]]").count(),
+        2,
+        "both legs of the credential are parked: {text}"
     );
-    // This build reads the file back and sees the auth park.
+    for reason in ["hourly_cap", "auth", "checkin_required"] {
+        assert!(
+            !text.contains(reason),
+            "the file names no reason an older build refuses: {text}"
+        );
+    }
+    // This build reads the file back and sees the park on both legs.
     let file = LegStateFile::load(&path).unwrap();
     for id in ["dep0", "dep1"] {
-        assert_eq!(file.leg(id).unwrap().reason, Some(ParkReason::Auth));
+        assert_eq!(file.leg(id).unwrap().state, LegState::Parked);
     }
 }
