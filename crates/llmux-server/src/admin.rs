@@ -270,6 +270,7 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 guard_auth,
             }));
             state.budget_wake.notify_one();
+            state.leg_state_wake.notify_one();
             no_store(
                 Json(json!({"reloaded": true, "models": models, "warnings": warnings}))
                     .into_response(),

@@ -81,6 +81,11 @@ pub struct ServerConfig {
     /// free-limit ledger: the park lasts this long and then releases the
     /// legs for one attempt.
     pub ledger_recheck: Duration,
+    /// How often the runtime leg state file is re-read while running, so a
+    /// park, a recovery or a billing correction written by discovery applies
+    /// without a reload or a redeploy. `None` turns the re-read off: the
+    /// file is then read at start and on `/admin/reload` only.
+    pub leg_state_poll_interval: Option<Duration>,
 }
 
 /// Whether chat requests may carry an http(s) image URL.
@@ -615,6 +620,7 @@ struct RawServer {
     max_image_bytes: Option<u64>,
     leg_state_path: Option<PathBuf>,
     ledger_recheck_secs: Option<u64>,
+    leg_state_poll_interval_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
 }
@@ -649,6 +655,7 @@ impl Default for RawServer {
             max_image_bytes: None,
             leg_state_path: None,
             ledger_recheck_secs: None,
+            leg_state_poll_interval_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
         }
@@ -2032,6 +2039,12 @@ impl RawConfig {
                         .ledger_recheck_secs
                         .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
                 ),
+                leg_state_poll_interval: match server.leg_state_poll_interval_secs {
+                    Some(0) => {
+                        return Err(invalid("leg_state_poll_interval_secs must be positive"))
+                    }
+                    secs => secs.map(Duration::from_secs),
+                },
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),
@@ -4101,6 +4114,18 @@ strip_request_fields = {fields}
             "{err}"
         );
         assert!(RuntimeConfig::parse(&with("max_request_bytes = -1")).is_err());
+        let err = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0"))
+            .err()
+            .expect("zero leg state poll interval");
+        assert!(
+            err.to_string()
+                .contains("leg_state_poll_interval_secs must be positive"),
+            "{err}"
+        );
+        assert!(
+            RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 1")).is_ok(),
+            "one second is a valid poll interval"
+        );
     }
 
     #[test]

@@ -393,6 +393,74 @@ Refresh the OmniRoute export before each run via an `ExecStartPre` drop-in
 on `llmux2-prune.service` (the export contains credentials). Deploy follows
 the normal slot-swap rules; rollback is a redeploy of the known-good config.
 
+## Runtime leg state and how each change reaches the running server
+
+The running server holds two things apart from its binary: the TOML config
+it was built from, and the **runtime leg state file** (`server.leg_state_path`,
+default `llmux-leg-state.toml` next to the config). The state file is the
+server's own state, is not part of any TOML, and survives a redeploy: a
+`[[leg]]` row parks or releases a leg, and a `[[ledger]]` row meters a free
+quota. When a leg is both in the config and in the state file, the state file
+wins for park and recovery; the config wins for `disabled = true`, a closed
+credential and `expires_at`, which the file can never reopen.
+
+| Change | Where it is written | How it reaches the running server |
+|---|---|---|
+| Park a leg (quota spent, gone, 402) | `[[leg]] state = "parked"` in the state file | **State-file poll**: `server.leg_state_poll_interval_secs` (default off; set it to 60–300). No reload, no redeploy. |
+| Recover a leg (reset, row dropped or `state = "active"`) | the state file | the same poll |
+| Billing correction (`CorrectionToFree`), free_until, adoption candidate | a `[[leg]]` row in the state file | the same poll (a candidate is not a park; it only records the observation) |
+| Free-quota ledger: cap, reset, 90% park | `[[ledger]]` in the state file | read at start and on `/admin/reload`; the poll does not rebuild ledgers, so a ledger row added later needs a reload |
+| New credential, new model, `[server]`/`[routing]` setting, `site.toml` overlay | the slot TOML (`llmux-next.toml` + `--overlay`) | `llmux2-deploy` slot swap, or `POST /admin/reload` when the file on disk changed |
+| `disabled = true` for one credential | the config, or `POST /admin/credentials/{id}` | `/admin/reload`, or the admin call |
+
+`server.leg_state_poll_interval_secs` turns the poll on. Unset, the file is
+read at start and on `/admin/reload` only. A malformed file changes nothing
+on a poll (the previous parks stay and the error is logged), and the poll
+clears only the park the file installed, so a budget-guard or spent-balance
+park on the same leg stays.
+
+`/admin/reload` needs `dashboard_key`; how operations calls it is left to
+the operations wiring (this change does not call it).
+
+### `llmux2-discovery.timer`
+
+`deploy/systemd/llmux2-discovery.{service,timer}` is the discovery loop that
+writes the state file: every 5 minutes it runs `llmux-import --scan-free
+PROVIDER --leg-state llmux-leg-state.toml`. The timer is short so a park is
+reflected in minutes, but each provider's `/models` is read at most once per
+`--scan-min-interval` seconds (900 in the unit): the read time per provider
+is kept in `--scan-last-read scan-read.toml`, and a run inside the interval
+ends without contacting the provider. A missing or malformed read-time file
+reads rather than starves a provider. The unit is a draft until the
+`--leg-state` writer (PR #320) is on main; install it with the other `llmux2-*`
+user units (`UMask=0077`, `%h/llmux2`).
+
+### `site.toml` changes that have not reached the running config
+
+`site.toml` is merged only when `llmux2-prune.sh` regenerates the config with
+`--overlay`, so a `site.toml` edit after the last prune is not in the running
+config until the next prune or a manual regenerate. Two ways to make such a
+change apply without a redeploy, and the one chosen:
+
+- **(i) Move it into the runtime leg state file** — chosen for everything
+  the state file can carry: a park, a recovery, a billing correction,
+  `free_until`, an adoption candidate. Write the `[[leg]]` row and the poll
+  applies it in minutes; nothing else has to change.
+- **(ii) Have the server re-read `site.toml` on a timer** — not chosen. A
+  `site.toml` edit that adds a credential or a model is a config change: it
+  needs validation, OAuth and key sources started, bindings built. The
+  server already has exactly one path that does that safely, `/admin/reload`
+  (re-read, validate, then swap; a bad file is rejected and the running
+  config stays). A timer that re-read the overlay would re-run that path
+  unattended on every tick, so a half-saved `site.toml` or a bad credential
+  would be applied the moment it was saved. The config stays read on start
+  and on an explicit reload; `site.toml` is read by the prune or a manual
+  regenerate, and what it carries that is runtime state moves to (i).
+
+Which applies to a given `site.toml` edit is for the operator who made it:
+a park or a free-end date becomes a `[[leg]]` row; a new credential or model
+waits for the next prune or a manual regenerate plus `/admin/reload`.
+
 ```sh
 install -m 700 deploy/prune.sh "$HOME/llmux2/bin/llmux2-prune.sh"
 install -m 700 target/release/llmux-import "$HOME/llmux2/bin/"
