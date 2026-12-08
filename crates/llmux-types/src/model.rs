@@ -503,7 +503,11 @@ mod tests {
             ..QuotaSpec::default()
         };
         assert_eq!(spec.park_at(500), 1, "the park point is never zero");
-        assert_eq!(spec.park_at(100), 1, "zero percent of a positive cap is one unit, not none");
+        assert_eq!(
+            spec.park_at(100),
+            1,
+            "zero percent of a positive cap is one unit, not none"
+        );
         assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
     }
 
@@ -592,7 +596,7 @@ mod tests {
 
 #[cfg(test)]
 mod free_until_tests {
-    use super::{effective_expiry, Deployment, DeploymentIdx, ProviderKind};
+    use super::{effective_expiry, Billing, Deployment, DeploymentIdx, ProviderKind};
     use std::time::SystemTime;
 
     fn at(secs: u64) -> SystemTime {
@@ -656,6 +660,19 @@ mod free_until_tests {
         assert_eq!(
             effective_expiry(&deployment(Some(at(20)), Some(at(20)))),
             Some(at(20))
+        );
+    }
+
+    #[test]
+    fn an_included_leg_costs_nothing_for_one_more_request() {
+        // Included capacity is already paid for as a flat rate (a plan, a
+        // subscription, a benefit allowance): one more request adds no
+        // cost. If `spends_money` said otherwise, an Included leg would
+        // sort below every free leg, never be drained before its expiry,
+        // and be refused to free-only keys.
+        assert!(
+            !Billing::Included.spends_money(),
+            "an Included leg costs nothing for one more request"
         );
     }
 }

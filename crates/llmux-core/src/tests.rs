@@ -8997,7 +8997,8 @@ async fn a_leg_expiring_in_more_than_a_day_keeps_its_order() {
     );
 }
 
-/// Two legs both inside the window are drained nearer expiry first.
+/// Two legs both inside the window are drained nearer expiry first,
+/// whatever their `priority`: the drain outranks priority.
 #[tokio::test]
 async fn nearer_expiry_is_drained_before_a_farther_one() {
     let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
@@ -9005,6 +9006,11 @@ async fn nearer_expiry_is_drained_before_a_farther_one() {
         let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[1].billing = Billing::Free;
         cfg.deployments[2].billing = Billing::Free;
+        // The nearer leg is the lower-priority one, so a pass can only
+        // come from the drain and not from the priority order it would
+        // otherwise have had.
+        cfg.deployments[1].priority = 5;
+        cfg.deployments[2].priority = 0;
         cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(2 * 3600));
         cfg.deployments[2].expires_at = Some(SystemTime::now() + Duration::from_secs(20 * 3600));
     }
@@ -9012,7 +9018,7 @@ async fn nearer_expiry_is_drained_before_a_farther_one() {
     assert_eq!(
         response.deployment.as_ref(),
         "dep1",
-        "the leg with the nearer expiry goes first"
+        "the leg with the nearer expiry goes first, whatever its priority"
     );
     assert_eq!(
         *adapter.calls.lock().unwrap(),
@@ -9039,4 +9045,95 @@ async fn a_billed_leg_is_never_drained_before_expiry() {
         *adapter.calls.lock().unwrap(),
         vec![("dep0".into(), "0".into())]
     );
+}
+
+/// Item 마: a leg marked `balance_consuming` draws on a prepaid balance:
+/// money, not an allowance, so it is never drained before its expiry
+/// whatever its `priority`.
+#[tokio::test]
+async fn a_balance_consuming_leg_is_never_drained_before_expiry() {
+    let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].billing = Billing::Free;
+        cfg.deployments[1].balance_consuming = true;
+        cfg.deployments[1].priority = 0;
+        cfg.deployments[0].priority = 5;
+        cfg.deployments[1].expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+    }
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep0",
+        "a balance-consuming leg is not drained: priority order stands"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into())]
+    );
+}
+
+/// Item 다: a state file this build wrote is read by an older build whose
+/// `ParkReason` has `server_5xx` (main, #336) but none of `hourly_cap`,
+/// `auth` or `checkin_required`. Same form as #336's rollback test: the
+/// older build's type is a copy of main's `ParkReason` list, and the file
+/// is the one this build's own writer wrote.
+#[tokio::test]
+async fn park_rows_load_in_a_build_without_the_new_reasons() {
+    let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // dep0 and dep1 share credential "first": its auth park writes a row
+    // for each of its legs.
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    super::park_writes_idle(&path).await;
+    let text = std::fs::read_to_string(&path).unwrap();
+
+    // The older build's `ParkReason`: main's list, which has `server_5xx`
+    // and none of the three this stack adds.
+    #[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum OlderReason {
+        Gone,
+        PaidNow,
+        #[serde(rename = "quota_90")]
+        Quota90,
+        Expired,
+        #[serde(rename = "balance_402")]
+        Balance402,
+        SubscriptionOnly,
+        #[serde(rename = "server_5xx")]
+        Server5xx,
+        Allowance,
+        Manual,
+        CorrectionToFree,
+        OutOfSubstitutionRange,
+    }
+    #[derive(serde::Deserialize)]
+    struct OlderRow {
+        id: String,
+        state: String,
+        #[serde(default)]
+        reason: Option<OlderReason>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OlderFile {
+        #[serde(default, rename = "leg")]
+        leg: Vec<OlderRow>,
+    }
+    let older: OlderFile = toml::from_str(&text).unwrap_or_else(|err| {
+        panic!("an older build reads the file this build wrote ({err}): {text}")
+    });
+    let ids: Vec<&str> = older.leg.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["dep0", "dep1"],
+        "both legs of the credential are parked"
+    );
+    // This build reads the file back and sees the auth park.
+    let file = LegStateFile::load(&path).unwrap();
+    for id in ["dep0", "dep1"] {
+        assert_eq!(file.leg(id).unwrap().reason, Some(ParkReason::Auth));
+    }
 }

@@ -1694,6 +1694,7 @@ observed_at = 2026-12-04T00:00:00Z
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             used: 10,
             window_start: Some(t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()),
