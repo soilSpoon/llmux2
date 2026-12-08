@@ -638,6 +638,109 @@ fn refusal_metadata(response: &probe::Response) -> Value {
     })
 }
 
+/// The canonical free models the active slot (alone on `listen`) lists for
+/// the probe key under the free-only header. Read before any candidate
+/// starts, so the shared listener reaches the active slot alone. Only a
+/// file-backed probe key resolves here: `env:` references read the
+/// candidate's process, which does not exist yet, so they skip the
+/// comparison (`None`) rather than guess a key.
+pub(super) fn active_free_models(
+    root: &Path,
+    listen: &str,
+    config: &[u8],
+) -> Result<Option<usize>> {
+    let keys = KeyReferences::new(root, Path::new("/nonexistent"));
+    let Ok(key) = probe_key(&keys, config) else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + INFERENCE_TIMEOUT;
+    let stream = TcpStream::connect_timeout(&socket_address_of(listen)?, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let response = probe::request_on(
+        stream,
+        listen,
+        "GET",
+        "/v1/models",
+        Some(&key),
+        None,
+        true,
+        false,
+        deadline,
+    )?;
+    Ok(free_model_count(&response))
+}
+
+/// The same count for the candidate, through the socket its PID owns.
+pub(super) fn candidate_free_models(
+    root: &Path,
+    listen: &str,
+    pid: &str,
+    config: &[u8],
+) -> Result<usize> {
+    let candidate = Candidate::new(listen, pid)?;
+    let keys = KeyReferences::new(root, &candidate.proc);
+    let key = probe_key(&keys, config)?;
+    let deadline = Instant::now() + INFERENCE_TIMEOUT;
+    let stream = candidate
+        .connect(deadline)?
+        .ok_or("cannot connect model discovery to new slot")?;
+    let response = probe::request_on(
+        stream,
+        &candidate.addr.to_string(),
+        "GET",
+        "/v1/models",
+        Some(&key),
+        None,
+        true,
+        false,
+        deadline,
+    )?;
+    free_model_count(&response)
+        .ok_or_else(|| "new slot lists no model catalog for the deploy probe key".into())
+}
+
+/// Canonical `billing = "free"` entries of a `/v1/models` reply, or `None`
+/// when the reply is not a catalog: that is no evidence about a candidate.
+fn free_model_count(response: &probe::Response) -> Option<usize> {
+    free_models_in(response.status, &response.body)
+}
+
+/// The canonical free models in a `/v1/models` body. An entry is canonical
+/// when it is not an alias: `root` is absent, or names the entry itself. The
+/// 2026-12-08 builds wrote `root` as the base model id; an operator script
+/// that day read it as a boolean, so a boolean `root` (`true` = canonical,
+/// `false` = alias) is counted with the same meaning.
+fn free_models_in(status: u16, body: &[u8]) -> Option<usize> {
+    if status != 200 {
+        return None;
+    }
+    let catalog: Value = serde_json::from_slice(body).ok()?;
+    Some(
+        catalog["data"]
+            .as_array()?
+            .iter()
+            .filter(|entry| {
+                let Some(model) = entry["id"].as_str() else {
+                    return false;
+                };
+                let canonical = match &entry["root"] {
+                    Value::Bool(root) => *root,
+                    Value::String(root) => root == model,
+                    _ => true,
+                };
+                canonical && entry["billing"] == "free"
+            })
+            .count(),
+    )
+}
+
+fn socket_address_of(listen: &str) -> Result<SocketAddr> {
+    let (host, scope, port) = scoped_address_parts(listen)?;
+    let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
+    Ok(socket_address(host, port, scope)?)
+}
+
 pub(super) fn inference(
     root: &Path,
     listen: &str,
@@ -818,6 +921,43 @@ mod tests {
             url::Url::parse("https://api.cloudflare.com/client/v4/accounts/example/ai/v1/")
                 .unwrap();
         assert_eq!(workers_account(&endpoint), Some("example"));
+    }
+
+    #[test]
+    fn free_model_count_reads_string_and_boolean_roots_alike() {
+        // The 2026-12-08 builds name the base model in `root`; an operator
+        // script read the field as a boolean that day. Both spellings count
+        // the same two canonical free models and skip the alias and the
+        // billed entry.
+        let string_roots = serde_json::json!({"data": [
+            {"id": "free-one", "root": "free-one", "billing": "free"},
+            {"id": "free-two", "root": "free-two", "billing": "free"},
+            {"id": "free-alias", "root": "free-one", "billing": "free"},
+            {"id": "paid", "root": "paid", "billing": "billed"},
+            {"id": "no-root", "billing": "free"}
+        ]})
+        .to_string();
+        let boolean_roots = serde_json::json!({"data": [
+            {"id": "free-one", "root": true, "billing": "free"},
+            {"id": "free-two", "root": true, "billing": "free"},
+            {"id": "free-alias", "root": false, "billing": "free"},
+            {"id": "paid", "root": true, "billing": "billed"},
+            {"id": "no-root", "billing": "free"}
+        ]})
+        .to_string();
+        assert_eq!(free_models_in(200, string_roots.as_bytes()), Some(3));
+        assert_eq!(free_models_in(200, boolean_roots.as_bytes()), Some(3));
+    }
+
+    #[test]
+    fn free_model_count_is_none_without_a_catalog() {
+        assert_eq!(free_models_in(401, br#"{"data": []}"#), None);
+        assert_eq!(free_models_in(200, br#"{"object": "list"}"#), None);
+        assert_eq!(free_models_in(200, b"not json"), None);
+        assert_eq!(
+            free_models_in(200, br#"{"data": [{"id": "a", "billing": "free"}]}"#),
+            Some(1)
+        );
     }
 
     #[test]

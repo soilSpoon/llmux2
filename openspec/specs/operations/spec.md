@@ -63,6 +63,28 @@ request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
 substitution. The tool SHALL require HTTP 200 with nonempty chat message
 content except for the Workers AI probe described below.
+When an active slot is being replaced and the probe is free-only, the tool
+SHALL read the active slot's `/v1/models` with the same probe key and
+free-only header before the candidate's readiness chat and count the
+canonical `billing = "free"` entries on both slots. An entry is canonical
+when its `root` is absent or equals its id, and an alias when `root` names
+another model; a boolean `root` SHALL be read as that same distinction
+(`true` canonical, `false` alias) so the two slots are counted alike
+whichever way they spell the field. The tool SHALL refuse the handoff when
+the candidate's count is below half the active slot's: `new slot exposes far
+fewer free models than the active slot: N -> M`. The old slot SHALL keep
+serving and the failed candidate SHALL be stopped like any other failed
+readiness check. The comparison SHALL be skipped on a first install (no
+active slot), for a billed probe, when the probe key is only an `env:`
+reference (the candidate environment it reads does not exist yet), and when
+the active slot cannot be read (HTTP error, transport error or a body
+without a `data` list), since none of those is evidence about the candidate. The threshold is half rather than a
+tenth: the regression it guards against (a readiness fix that let a build
+through after it cut the free-only catalog from 167 models to 2) fails
+either threshold, but a tenth would still pass a build that keeps only 15 of
+167 models, while a deliberate configuration change removes a handful. The
+operator-only `--allow-free-model-drop` flag SHALL skip this comparison; the
+autodeploy timer SHALL NOT pass it.
 If no ordinary chat passes, the tool MAY use one of its three free-only
 attempts on a model with exactly one free-only leg at the official Workers
 AI API and a credential-level token cap that resets at 00:00 UTC. The tool
@@ -126,6 +148,33 @@ WHEN a readiness chat fails and another selected model has disjoint configured
 free upstreams
 THEN the tool SHALL log the failure and try that model before refusing to
 promote the slot, without exceeding three attempts per probe window.
+
+#### Scenario: Candidate exposes far fewer free models than the active slot
+
+WHEN the active slot lists 167 canonical free models for the probe key and the
+candidate lists 2
+THEN the tool SHALL refuse the handoff with `new slot exposes far fewer free
+models than the active slot: 167 -> 2`, stop the candidate, and leave the old
+slot serving.
+
+#### Scenario: Candidate keeps most of the active slot's free models
+
+WHEN the candidate lists 160 of the active slot's 167 canonical free models,
+or the active slot lists none, or no slot is active
+THEN the tool SHALL continue to the readiness chat without refusing.
+
+#### Scenario: The two slots spell the base-model field differently
+
+WHEN one slot's `/v1/models` names the base model in each entry's `root` and
+the other's writes `root` as a boolean
+THEN the tool SHALL count the canonical free models of both with the same
+result, so a spelling difference alone cannot refuse or pass a handoff.
+
+#### Scenario: Operator allows a smaller free catalog
+
+WHEN the operator passes `--allow-free-model-drop`
+THEN the tool SHALL skip the free-model comparison and keep every other
+readiness check.
 
 #### Scenario: Roll back to an older build
 

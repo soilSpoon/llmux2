@@ -44,6 +44,11 @@ struct Fake {
     block_restore_on_stop: Option<PathBuf>,
     listens: VecDeque<String>,
     health_calls: usize,
+    /// Canonical free models the active slot lists, one entry per deploy.
+    /// `None` (and an empty queue) skips the free-model comparison.
+    active_free: VecDeque<Option<usize>>,
+    /// Canonical free models the candidate lists, one entry per deploy.
+    candidate_free: VecDeque<usize>,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -63,6 +68,8 @@ impl Default for Fake {
             block_restore_on_stop: None,
             listens: VecDeque::new(),
             health_calls: 0,
+            active_free: VecDeque::new(),
+            candidate_free: VecDeque::new(),
         }
     }
 }
@@ -130,6 +137,15 @@ impl Runtime for Fake {
             None => Ok(()),
         }
     }
+    fn active_free_models(&mut self, _: &str, _: &[u8]) -> Result<Option<usize>> {
+        Ok(self.active_free.pop_front().flatten())
+    }
+    fn candidate_free_models(&mut self, _: &str, _: &str, _: &[u8]) -> Result<usize> {
+        match self.candidate_free.pop_front() {
+            Some(count) => Ok(count),
+            None => Err("candidate model discovery is not scripted".into()),
+        }
+    }
     fn sleep(&mut self, seconds: f64) {
         self.waits.push(seconds);
     }
@@ -168,12 +184,16 @@ impl Fixture {
         self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
+        self.deploy_with_options(seconds, false)
+    }
+    fn deploy_with_options(&mut self, seconds: f64, allow_free_model_drop: bool) -> Result<String> {
         self.ops.deploy(
             &self.binary,
             &self.config,
             seconds,
             &[],
             ProbeModels::Free(&[]),
+            allow_free_model_drop,
         )
     }
     fn called(&self, action: &str, slot: &str) -> bool {
@@ -897,6 +917,74 @@ fn record_write_failure_after_handoff_leaves_new_slot_running() {
         .starts_with("handoff reached old-slot stop; new slot remains running; inspect status: "));
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["b".into()]));
     assert!(!f.called("stop", "b"));
+}
+
+#[test]
+fn candidate_with_far_fewer_free_models_is_refused_before_readiness_and_old_slot_keeps_serving() {
+    // The 2026-12-08 regression: a readiness fix let a build through that
+    // cut the free-only catalog from 167 models to 2.
+    let mut f = Fixture::new();
+    f.ops.runtime.active_free = [Some(167)].into();
+    f.ops.runtime.candidate_free = [2].into();
+    let error = f.deploy().unwrap_err().to_string();
+    assert!(
+        error.contains("new slot exposes far fewer free models than the active slot: 167 -> 2"),
+        "{error}"
+    );
+    assert!(f.called("stop", "b"));
+    assert!(!f.called("stop", "a"));
+    assert!(
+        f.ops.runtime.inference_pids.is_empty(),
+        "readiness chat must not run after the free-model refusal: {:?}",
+        f.ops.runtime.inference_pids
+    );
+}
+
+#[test]
+fn candidate_with_at_least_half_the_active_free_models_continues_to_readiness() {
+    for (active, candidate) in [(167, 160), (167, 84), (20, 10), (20, 19), (1, 1), (0, 0)] {
+        let mut f = Fixture::new();
+        f.ops.runtime.active_free = [Some(active)].into();
+        f.ops.runtime.candidate_free = [candidate].into();
+        assert_eq!(f.deploy().unwrap(), "b", "{active} -> {candidate}");
+        assert_eq!(
+            f.ops.runtime.inference_pids.len(),
+            1,
+            "{active} -> {candidate}"
+        );
+        assert!(f.called("stop", "a"), "{active} -> {candidate}");
+    }
+}
+
+#[test]
+fn free_model_comparison_is_skipped_without_an_active_slot_or_a_readable_active_catalog() {
+    // First install: no slot is active, so there is nothing to compare against.
+    let mut f = Fixture::new();
+    f.ops.runtime.active = BTreeSet::new();
+    f.ops.runtime.active_free = [Some(167)].into();
+    assert_eq!(f.deploy().unwrap(), "a");
+    // The active slot cannot be read (HTTP or transport error, no catalog):
+    // that says nothing about the candidate, so readiness proceeds.
+    let mut f = Fixture::new();
+    f.ops.runtime.active_free = [None].into();
+    assert_eq!(f.deploy().unwrap(), "b");
+    assert_eq!(f.ops.runtime.inference_pids.len(), 1);
+}
+
+#[test]
+fn allow_free_model_drop_skips_only_the_free_model_comparison() {
+    let mut f = Fixture::new();
+    f.ops.runtime.active_free = [Some(167)].into();
+    f.ops.runtime.candidate_free = [2].into();
+    f.ops.runtime.inference_errors = [Some("readiness chat failed")].into();
+    let error = f.deploy_with_options(0.0, true).unwrap_err().to_string();
+    assert!(error.contains("readiness chat failed"), "{error}");
+    assert!(f.called("stop", "b"));
+    assert!(!f.called("stop", "a"));
+    // The bypass skips the comparison only: neither slot's catalog was read.
+    assert_eq!(f.ops.runtime.active_free.len(), 1);
+    assert_eq!(f.ops.runtime.candidate_free.len(), 1);
+    assert_eq!(f.ops.runtime.inference_pids.len(), 1);
 }
 #[test]
 fn atomic_write_replaces_private_files_and_cleans_failed_temporaries() {
