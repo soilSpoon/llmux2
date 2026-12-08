@@ -425,7 +425,8 @@ impl UpstreamErrorSummary {
             | UpstreamError::ContextLength
             | UpstreamError::Timeout
             | UpstreamError::Connect
-            | UpstreamError::StreamBroken { .. } => return None,
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream => return None,
         };
         let body = body.filter(|body| !body.is_empty())?;
         let text = String::from_utf8_lossy(body);
