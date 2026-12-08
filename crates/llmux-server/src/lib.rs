@@ -1550,7 +1550,8 @@ fn gateway_error(err: GatewayError) -> Response {
         }
         GatewayError::Client(
             UpstreamError::BadRequest { status, body }
-            | UpstreamError::ModelNotFound { status, body },
+            | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::ProviderRejected { status, body },
         ) => upstream_client_error(status, body),
         GatewayError::Client(UpstreamError::ContextLength) => error(
             StatusCode::BAD_REQUEST,

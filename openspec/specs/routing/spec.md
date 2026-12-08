@@ -536,10 +536,12 @@ credential's fixed windows are hard in all units, as before.
 
 The bindings of one route (same provider, credential, endpoint, upstream
 model and quota) share one set of route-local windows, and SHALL read that
-set one way: when any binding of the route is free, the route's fixed token
-windows are hard ceilings for every binding, including a billed one built
-before the free one. The importer and the gateway SHALL NOT split a route's
-windows by billing, which would double the route's allowance.
+set one way: when any binding of the route is free, its fixed token windows
+carry the free-leg ceiling, and a free-only request is refused before any
+upstream call whichever binding was built first. A billed binding reads the
+same windows as soft, as the next paragraph says. The importer and the
+gateway SHALL NOT split a route's windows by billing, which would double the
+route's allowance.
 
 #### Scenario: Billed binding built before a free binding on the same route
 

@@ -14,7 +14,7 @@ mod tests;
 
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http::{HeaderMap, Request, StatusCode};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -141,43 +141,27 @@ impl RouteTrace {
 
 type HttpClient = llmux_types::HttpClient;
 
-/// What a built attempt sends: the upstream request, the credential it
-/// carries, and the sensitive header values on the wire. Both travel with
-/// the request so the request log masks an error body with the secrets that
-/// were actually sent: the credential's own material, and the sensitive
-/// headers a deployment authenticates with when it has no credential
-/// (`auth = "none"` with an `Authorization` header in `headers`).
+/// What a built attempt sends: the upstream request and the credential it
+/// carries. The credential travels with the request so the request log masks
+/// an error body with the secrets that were on the wire.
 struct BuiltRequest {
     upstream: Request<Bytes>,
     auth: AuthMaterial,
-    sent_secrets: Vec<HeaderValue>,
+    /// The sensitive header values the adapter actually put on the wire,
+    /// as strings: the deployment's static credential headers (an
+    /// `Authorization` or key header on an `auth = "none"` leg). Read from
+    /// the built request, not the config, so an adapter that adds or
+    /// overwrites a header is still covered.
+    sent_secrets: Vec<String>,
 }
 
-/// The secrets an attempt put on the wire: its credential's material and
-/// the sensitive header values of the built request. Kept with the attempt
-/// so the request log redacts with what was sent, never a fresh read.
-struct SentSecrets {
-    auth: AuthMaterial,
-    headers: Vec<HeaderValue>,
-}
-
-impl Default for SentSecrets {
-    fn default() -> Self {
-        Self {
-            auth: AuthMaterial::None,
-            headers: Vec::new(),
-        }
-    }
-}
-
-impl SentSecrets {
-    /// The redaction list for text bound for the request log: each value
-    /// whole and, for `<scheme> <token>`, as the bare token.
-    fn secrets(&self) -> Vec<&str> {
-        let mut secrets = request_log::auth_secrets(&self.auth);
-        secrets.extend(request_log::header_secrets(&self.headers));
-        secrets
-    }
+/// The secrets the sent request carried, for redaction from a rejected
+/// send's summary: the credential's own material and the sensitive header
+/// values that were on the wire.
+fn sent_secrets_for_log<'a>(auth: &'a AuthMaterial, sent_secrets: &'a [String]) -> Vec<&'a str> {
+    let mut secrets = request_log::auth_secrets(auth);
+    secrets.extend(sent_secrets.iter().map(String::as_str));
+    secrets
 }
 
 struct Binding {
@@ -204,6 +188,10 @@ struct Binding {
     /// Account-safety trips when the credential is an owned subscription.
     trip: Option<Arc<trip::AccountTrip>>,
     stats: Option<Arc<AttemptStats>>,
+    /// A free leg's fixed token windows are ceilings; a billed leg's are
+    /// soft. The windows themselves are shared across a route, so this is
+    /// read per binding at admission.
+    free: bool,
 }
 
 impl Binding {
@@ -212,7 +200,7 @@ impl Binding {
     /// three have to be carried into every wait, or the retry hint silently
     /// loses one of them.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
-        let ready = self.limits.available_at(now, tokens);
+        let ready = self.limits.available_at(now, tokens, self.free);
         let ready = self
             .observed
             .spent_until(now)
@@ -227,7 +215,7 @@ impl Binding {
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
         let admit = || {
             self.observed
-                .admit(|| self.limits.admit_with_reason(tokens))
+                .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
         match &self.credit {
             Some(credit) => credit.admit(admit),
@@ -710,7 +698,6 @@ type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
-    free_routes: &'a [RouteKey],
 }
 
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
@@ -726,30 +713,6 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
         || dep
             .nonstream_max_output_tokens
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
-}
-
-/// The identity of a route-local window set: the bindings that differ
-/// only in billing (or in fields the route does not budget on) share one
-/// set of windows. Mirrors `shared_limits`'s `same_local_route`.
-#[derive(Clone, PartialEq, Eq)]
-struct RouteKey {
-    provider: Arc<str>,
-    credential: Arc<str>,
-    base_url: http::Uri,
-    upstream_model: Arc<str>,
-    quota: llmux_types::QuotaSpec,
-}
-
-impl RouteKey {
-    fn of(dep: &Deployment) -> Self {
-        Self {
-            provider: dep.provider.0.clone(),
-            credential: dep.credential.clone(),
-            base_url: dep.base_url.clone(),
-            upstream_model: dep.upstream_model.clone(),
-            quota: dep.quota.clone(),
-        }
-    }
 }
 
 impl Executor {
@@ -778,6 +741,15 @@ impl Executor {
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
+        // Legs that authenticate only through different static credential
+        // headers are different upstream accounts, so each spends its own
+        // windows. They are still one route for everything that describes
+        // the upstream rather than the account — a cooldown, a strike or
+        // the in-flight count on one is the route's. A non-credential
+        // header (an organization) is no account.
+        let same_account = |other: &&Deployment| {
+            request_log::account_key(&other.headers) == request_log::account_key(&dep.headers)
+        };
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
@@ -786,7 +758,15 @@ impl Executor {
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
         };
-        if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
+        let route = shared
+            .iter()
+            .find(|(other, _)| same_route(other))
+            .map(|(_, limits)| limits);
+        // The same account on this route: one limit set outright.
+        if let Some((_, limits)) = shared
+            .iter()
+            .find(|(other, _)| same_route(other) && same_account(other))
+        {
             return limits.clone();
         }
         let key = key_windows
@@ -794,14 +774,17 @@ impl Executor {
             .map_or(&[][..], Vec::as_slice);
         // Route-local quota budgets the route, not each binding variant:
         // siblings differing only in `shared_quota` draw on one local window
-        // set — separate windows would double the route's allowance. The
-        // family windows below stay per-binding by contrast.
+        // set — separate windows would double the route's allowance. Billing
+        // is no part of the key either: the windows are shared, and the
+        // free-leg ceiling is read per binding (`Binding::free`). The family
+        // windows below stay per-binding by contrast.
         let same_local_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
+                && same_account(other)
         };
         let local = match local_windows
             .iter()
@@ -810,16 +793,8 @@ impl Executor {
             Some((_, windows)) => windows.clone(),
             None => {
                 // A free leg's fixed token windows are ceilings; see
-                // `Window::for_leg`. The windows are shared by every binding
-                // of the route whatever its billing, so the ceiling applies
-                // when any binding on the route is free: a billed binding
-                // built first must not hand a free binding a soft window that
-                // admits an oversized request on an empty allowance. Splitting
-                // the windows by billing would instead double the route's
-                // allowance, so the route reads one way.
-                let free =
-                    dep.billing == Billing::Free || groups.free_routes.contains(&RouteKey::of(dep));
-                let windows = Window::for_leg(dep.quota.clone(), free);
+                // `Window::for_leg` and `Binding::free`.
+                let windows = Window::for_leg(dep.quota.clone(), true);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -892,14 +867,19 @@ impl Executor {
         let gate = guard.map(|(_, gate)| gate.clone());
         // `with_gate` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
-        let limits = Arc::new(DeploymentLimits::with_gate(
-            QuotaSpec {
-                concurrent: dep.quota.concurrent,
-                ..Default::default()
-            },
-            &windows,
-            gate,
-        ));
+        let limits = Arc::new(match route {
+            // Another account's leg of a route already seen: the route's
+            // cooldowns, strikes and in-flight count, this account's windows.
+            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
+            None => DeploymentLimits::with_gate(
+                QuotaSpec {
+                    concurrent: dep.quota.concurrent,
+                    ..Default::default()
+                },
+                &windows,
+                gate,
+            ),
+        });
         shared.push((dep, limits.clone()));
         limits
     }
@@ -1076,14 +1056,6 @@ impl Executor {
                     .get(id)
                     .is_some_and(|guard| guard.tripped())
         };
-        // A route whose bindings disagree on billing reads its route-local
-        // windows as the free binding's ceiling; see `shared_limits`.
-        let free_routes: Box<[RouteKey]> = cfg
-            .deployments
-            .iter()
-            .filter(|dep| dep.billing == Billing::Free)
-            .map(RouteKey::of)
-            .collect();
         let mut bindings = cfg
             .deployments
             .iter()
@@ -1123,7 +1095,6 @@ impl Executor {
                         SharedQuotaGroups {
                             quotas: &cfg.shared_quotas,
                             credits: &cfg.credit_pools,
-                            free_routes: &free_routes,
                         },
                         &key_windows,
                         &guards,
@@ -1138,6 +1109,7 @@ impl Executor {
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
+                    free: dep.billing == Billing::Free,
                 })
             })
             .collect::<Result<Box<[_]>, _>>()?;
@@ -2010,7 +1982,18 @@ impl Executor {
             .headers()
             .values()
             .filter(|value| value.is_sensitive())
-            .cloned()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| {
+                // The whole value, and the token of a `<scheme> <token>`
+                // pair, as `header_secret` lists them.
+                let token = value
+                    .split_once(' ')
+                    .filter(|(scheme, token)| !scheme.is_empty() && !token.is_empty())
+                    .map(|(_, token)| token);
+                std::iter::once(value).chain(token)
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
             .collect();
         Ok(BuiltRequest {
             upstream,
@@ -2027,9 +2010,9 @@ impl Executor {
         trace: &mut RouteTrace,
     ) {
         let body = match error {
-            UpstreamError::BadRequest { body, .. } | UpstreamError::ModelNotFound { body, .. } => {
-                body
-            }
+            UpstreamError::BadRequest { body, .. }
+            | UpstreamError::ModelNotFound { body, .. }
+            | UpstreamError::ProviderRejected { body, .. } => body,
             _ => return,
         };
         // The response header id stays authoritative: a provider can place a
@@ -2050,13 +2033,9 @@ impl Executor {
     ) -> Result<GatewayResponse, GatewayError> {
         let BuiltRequest {
             upstream,
-            auth,
+            auth: sent_auth,
             sent_secrets,
         } = built;
-        let sent = SentSecrets {
-            auth,
-            headers: sent_secrets,
-        };
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -2120,8 +2099,15 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
-                                    &sent.secrets(),
+                                    &sent_secrets_for_log(&sent_auth, &sent_secrets),
                                 ),
+                                upstream_request_id: trace
+                                    .upstream_request_id
+                                    .as_deref()
+                                    .map(Into::into),
+                                provider_error_code: binding
+                                    .adapter
+                                    .provider_error_code(dep, &error),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;
@@ -2374,8 +2360,8 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
 /// A 429 from a leg, before or after its response committed. On an owned
 /// subscription it is an account signal: every leg on the account parks until
 /// the provider's `Retry-After` (capped by `quota_max`) or, without a hint,
-/// the strike backoff, so no sibling model bursts retries at it. Any other leg
-/// cools down alone.
+/// the strike backoff (capped by `max`), so no sibling model bursts retries
+/// at it. Any other leg cools down alone.
 fn rate_limited(
     billing: Billing,
     limits: &DeploymentLimits,
@@ -2384,7 +2370,12 @@ fn rate_limited(
     (default, max, quota_max): (Duration, Duration, Duration),
 ) {
     if billing == Billing::OwnedSubscription {
-        park_credential(limits, peers, retry_after, default, max, quota_max);
+        park_credential(
+            peers,
+            retry_after,
+            |hint| limits.limited_credential(hint, default, max, quota_max),
+            quota_max,
+        );
     } else {
         limits.limited(retry_after, default, max);
     }
@@ -2440,7 +2431,12 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    let until = park_credential(limits, peers, hint, default, max, quota_max);
+    let until = park_credential(
+        peers,
+        hint,
+        |hint| limits.quota_limited(hint, default, max, quota_max),
+        quota_max,
+    );
     if hint.is_some() {
         // An explicit reset is a known, empty window; an unhinted backoff is
         // only an estimate and records none.
@@ -2448,23 +2444,23 @@ fn cool_credential(
     }
 }
 
-/// Parks `limits` and cools every peer on the same credential; returns when
-/// `limits` reopens.
+/// Cools a limit and every peer on the same credential; returns when the
+/// limit reopens. `cool` is the limit's own cooldown (a quota reset or a
+/// transient 429, each with its own backoff rule); an explicit hint applies
+/// to the peers too, capped by `hint_max`.
 fn park_credential(
-    limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
     hint: Option<Duration>,
-    default: Duration,
-    max: Duration,
-    quota_max: Duration,
+    cool: impl FnOnce(Option<Duration>) -> Instant,
+    hint_max: Duration,
 ) -> Instant {
-    let until = limits.quota_limited(hint, default, max, quota_max);
+    let until = cool(hint);
     for peer in peers {
         match hint {
-            // An explicit reset is authoritative: the peers' cooldowns follow
-            // the same quota cap, not the backoff estimate cap.
+            // An explicit hint (a reset or a retry-after) is the provider's
+            // own statement about the credential, and applies to it whole.
             Some(wait) => {
-                peer.cool_down_credential(wait.min(quota_max));
+                peer.cool_down_credential(wait.min(hint_max));
             }
             None => {
                 peer.cool_down_credential(until.saturating_duration_since(Instant::now()));

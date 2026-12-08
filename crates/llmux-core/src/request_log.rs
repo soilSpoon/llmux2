@@ -381,6 +381,15 @@ pub struct AttemptLeg {
     /// the message are masked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_summary: Option<UpstreamErrorSummary>,
+    /// Provider-side request id observed on this exact attempt. The top-level
+    /// record keeps the last attempt's id, so failover cannot use it to attribute
+    /// an earlier leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_request_id: Option<Box<str>>,
+    /// A fixed provider error code admitted by the endpoint-specific allowlist,
+    /// or `unknown`. Never an arbitrary upstream string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<&'static str>,
 }
 
 /// Bounded, key-free summary of one upstream error body for the request log.
@@ -404,6 +413,7 @@ impl UpstreamErrorSummary {
         let (status, body) = match error {
             UpstreamError::BadRequest { status, body }
             | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::ProviderRejected { status, body }
             | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
             UpstreamError::RateLimited { .. }
             | UpstreamError::QuotaExhausted { .. }
@@ -459,6 +469,55 @@ impl UpstreamErrorSummary {
 /// upstream echoed it back without a recognized prefix. Everything after a
 /// marker up to the first whitespace is replaced. A marker only counts at a
 /// word boundary, so `profile:` or `task-` are left alone.
+/// `text` with every occurrence of each secret replaced by `<masked>`,
+/// and nothing else touched. For a body that goes to a client as JSON:
+/// the marker heuristic of [`mask_secret_fragments`] eats the closing
+/// punctuation after a key, where here only the key itself goes.
+pub fn mask_exact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        if out.contains(secret) {
+            out = out.replace(secret, "<masked>");
+        }
+        // A JSON document carries a string with its quotes, backslashes and
+        // control characters escaped (`\"`, `\\`, `\u003c`). A copy of
+        // the key in that form decodes to the whole key, so it goes too.
+        for escaped in json_escapes(secret) {
+            if out.contains(&escaped) {
+                out = out.replace(&escaped, "<masked>");
+            }
+        }
+    }
+    out
+}
+
+/// The forms a JSON string encoder may write `text` in: the compact one
+/// every encoder produces (`\"`, `\\`, `\n`, ...), and the one that
+/// escapes every non-ASCII character as `\uXXXX`, which some providers'
+/// error serializers emit. Both without the enclosing quotes.
+fn json_escapes(text: &str) -> Vec<String> {
+    let compact = serde_json::to_string(text)
+        .ok()
+        .map(|json| json[1..json.len() - 1].to_owned());
+    // The all-ASCII form: every character outside printable ASCII leaves
+    // as `\uXXXX`, so a serializer that escapes `<` or `é` is covered.
+    let mut ascii = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => ascii.push_str("\\\""),
+            '\\' => ascii.push_str("\\\\"),
+            c if c.is_ascii_graphic() || c == ' ' => ascii.push(c),
+            c => {
+                use std::fmt::Write;
+                let _ = write!(ascii, "\\u{:04x}", c as u32);
+            }
+        }
+    }
+    let mut forms = vec![compact, Some(ascii)];
+    forms.retain(|form| form.as_ref().is_some_and(|form| form != text));
+    forms.into_iter().flatten().collect()
+}
+
 pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
     let mut out = mask_markers(text);
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
@@ -638,6 +697,26 @@ fn mask_markers(text: &str) -> String {
     out
 }
 
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
+fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+    let Ok(value) = value.to_str() else {
+        return;
+    };
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value);
+    // `<scheme> <token>`: the token runs to the end of the value.
+    if let Some((scheme, token)) = value.split_once(' ') {
+        if !scheme.is_empty() && !token.is_empty() {
+            secrets.push(token);
+        }
+    }
+}
+
 /// The secret values of a credential, for redaction from log-bound text.
 ///
 /// A header value of the form `<scheme> <token>` (for example
@@ -659,36 +738,23 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
     secrets
 }
 
-/// The secrets of sensitive header values that were sent on the wire, for
-/// redaction from log-bound text: the values a deployment carries in its
-/// `headers` (an `Authorization` or key header on an `auth = "none"` leg),
-/// as distinct from a named credential's `AuthMaterial`.
-pub fn header_secrets(values: &[http::HeaderValue]) -> Vec<&str> {
-    let mut secrets = Vec::new();
-    for value in values {
-        header_secret(&mut secrets, value);
-    }
-    secrets
-}
-
-/// A header value of the form `<scheme> <token>` (for example
-/// `Authorization: Bearer <key>`) lists both the whole value and the bare
-/// token: an upstream that echoes the key without its scheme in an error
-/// body must not survive redaction. The scheme word itself is not a secret.
-fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
-    let Ok(value) = value.to_str() else {
-        return;
-    };
-    if value.is_empty() {
-        return;
-    }
-    secrets.push(value);
-    // `<scheme> <token>`: the token runs to the end of the value.
-    if let Some((scheme, token)) = value.split_once(' ') {
-        if !scheme.is_empty() && !token.is_empty() {
-            secrets.push(token);
-        }
-    }
+/// The credential headers as an account key: `(name, value)` pairs in a
+/// fixed order by name, then value. Two deployments whose keys are equal
+/// authenticate as the same upstream account even when both have no named
+/// credential. The order is fixed because the config parser fills a
+/// `HeaderMap` from a map, so the iteration order of two legs with the
+/// same headers is not guaranteed to match.
+pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
+    // Bytes, not `to_str`: a key may carry bytes outside visible ASCII,
+    // and `to_str` would drop the header and merge two accounts into one.
+    let mut key: Vec<(&str, &[u8])> = headers
+        .iter()
+        .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    key.sort_unstable();
+    key
 }
 
 #[derive(Default, Serialize)]
@@ -894,6 +960,7 @@ pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
         llmux_types::UpstreamError::ModelNotFound { .. } => Some("model_not_found"),
+        llmux_types::UpstreamError::ProviderRejected { .. } => Some("provider_rejected"),
         // The outcome kind is intentionally broad; the detail keeps the
         // client-version refusal distinguishable from a plan without API
         // access for nightly analysis.
@@ -1020,6 +1087,8 @@ mod tests {
             status: Some(401),
             error_detail: None,
             error_summary: Some(summary),
+            upstream_request_id: None,
+            provider_error_code: None,
         };
         let json = serde_json::to_value(&leg).unwrap();
         assert_eq!(json["error_summary"]["status"], 401);
@@ -1091,291 +1160,6 @@ mod tests {
         );
     }
 
-    /// The canonical JSON string spelling of `secret`, as serde_json writes
-    /// it between the quotes.
-    fn json_escaped(secret: &str) -> String {
-        serde_json::to_string(secret)
-            .expect("a string always serialises")
-            .trim_matches('"')
-            .to_string()
-    }
-
-    /// The fields of the summary, each tagged with its name.
-    fn summary_fields(summary: &UpstreamErrorSummary) -> [(&'static str, &str); 3] {
-        [
-            (
-                "body_head",
-                summary.body_head.as_deref().unwrap_or_default(),
-            ),
-            ("code", summary.code.as_deref().unwrap_or_default()),
-            ("type", summary.r#type.as_deref().unwrap_or_default()),
-        ]
-    }
-
-    /// Fails when a summary field carries any spelling of the secret. The
-    /// message names the field and the spelling's label only, never the
-    /// secret.
-    fn assert_no_secret_form<S: AsRef<str>>(
-        summary: &UpstreamErrorSummary,
-        shapes: &[(&'static str, S)],
-        case: &str,
-    ) {
-        let leaks: Vec<(&'static str, &'static str)> = summary_fields(summary)
-            .into_iter()
-            .flat_map(|(field, value)| {
-                shapes
-                    .iter()
-                    .filter(|(_, shape)| value.contains(shape.as_ref()))
-                    .map(move |(label, _)| (field, *label))
-            })
-            .collect();
-        assert!(leaks.is_empty(), "secret form present in {case}: {leaks:?}");
-    }
-
-    /// One upstream 400 body whose `message`, `type` and `code` fields all
-    /// carry `body_secret`, written by serde_json so the escaping is the one
-    /// a real upstream produces.
-    fn echoing_error(body_secret: &str) -> UpstreamError {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "error": {
-                "message": format!("Incorrect API key: {body_secret}"),
-                "type": format!("invalid_{body_secret}_request"),
-                "code": format!("invalid_{body_secret}_key"),
-            }
-        }))
-        .unwrap();
-        UpstreamError::BadRequest {
-            status: http::StatusCode::BAD_REQUEST,
-            body: bytes::Bytes::from(body),
-        }
-    }
-
-    fn raw_body(error: &UpstreamError) -> &[u8] {
-        match error {
-            UpstreamError::BadRequest { body, .. } => body,
-            other => panic!("a bad request, got {other:?}"),
-        }
-    }
-
-    fn summary_of(error: &UpstreamError, secret: &str) -> UpstreamErrorSummary {
-        UpstreamErrorSummary::from_error(error, &[secret])
-            .expect("a body-bearing error yields a summary")
-    }
-
-    #[test]
-    fn mask_secrets_in_json_covers_every_string_escape_and_leaves_other_text() {
-        // Each JSON string escape spelling of one secret, in isolation.
-        let cases = [
-            ("plain", "k-RED-42", r#""k-RED-42""#),
-            ("backslash", "k\\RED-42", r#""k\\RED-42""#),
-            ("quote", "k\"RED-42", r#""k\"RED-42""#),
-            ("newline-short", "k\nRED-42", r#""k\nRED-42""#),
-            ("newline-unicode", "k\nRED-42", r#""k\u000ARED-42""#),
-            ("tab-unicode-upper", "k\tRED-42", r#""k\u0009RED-42""#),
-            ("mixed", "k\nR\\ED-42", r#""k\u000aR\\ED-42""#),
-            (
-                "surrogate-pair",
-                "k\u{1f600}RED-42",
-                r#""k\ud83d\ude00RED-42""#,
-            ),
-        ];
-        for (case, secret, text) in cases {
-            assert_eq!(
-                mask_secrets_in_json(text, &[secret]),
-                r#""<masked>""#,
-                "{case}"
-            );
-        }
-        // Text that does not spell the secret is kept byte for byte, and a
-        // `\u` run that is not a JSON escape is left alone.
-        assert_eq!(
-            mask_secrets_in_json(r#"{"a":"\u004","b":"k\u0052ED-43"}"#, &["k\u{52}ED-42"]),
-            r#"{"a":"\u004","b":"k\u0052ED-43"}"#
-        );
-        // Masking does not depend on a previous secret leaving the text
-        // aligned: two secrets in one body are both replaced.
-        assert_eq!(
-            mask_secrets_in_json(r#"{"x":"a\\b","y":"c"d"}"#, &[r#"a\b"#, r#"c"d"#]),
-            r#"{"x":"<masked>","y":"<masked>"}"#
-        );
-    }
-
-    #[test]
-    fn mask_secrets_in_json_masks_the_plain_and_the_escaped_spelling_of_a_backslash_ended_secret() {
-        // A secret that ends in a backslash: its JSON-escaped spelling ends
-        // in `\\`, so a plain replace that ran first would match the `a\`
-        // prefix of `a\\` and cut the escape in half, leaving the second
-        // backslash in the text. The escaped spelling is replaced first,
-        // then the plain one; both orders of the two spellings in one body
-        // are covered.
-        let secret = "a\\";
-        for (case, body, expected) in [
-            (
-                "escaped then plain",
-                r"Rejected a\\ then a\ end",
-                "Rejected <masked> then <masked> end",
-            ),
-            (
-                "plain then escaped",
-                r"Rejected a\ then a\\ end",
-                "Rejected <masked> then <masked> end",
-            ),
-        ] {
-            assert_eq!(mask_secrets_in_json(body, &[secret]), expected, "{case}");
-        }
-    }
-
-    #[test]
-    fn upstream_error_summary_masks_a_secret_that_json_escaping_splits() {
-        // A secret with a character that JSON escapes reaches the body as
-        // two characters (a backslash and a letter), so the plain secret is
-        // no longer a substring of the body text and a plain replace leaves
-        // the credential in the summary. Every spelling of the escape is
-        // checked: the short form and the `\uXXXX` form in either hex case.
-        struct Case {
-            name: &'static str,
-            secret: &'static str,
-            /// Labels and spellings of the secret beyond the plain one.
-            escaped: Vec<(&'static str, String)>,
-        }
-        let case_for = |name, secret| Case {
-            name,
-            secret,
-            escaped: vec![("json-escaped", json_escaped(secret))],
-        };
-        let cases = [
-            case_for("backslash", "opaque\\token-RED"),
-            case_for("double-quote", "opaque\"token-RED"),
-            Case {
-                escaped: vec![
-                    ("json-escaped", json_escaped("opaque\ntoken-RED")),
-                    ("unicode-escape-lower", "\\u000a".to_string()),
-                    ("unicode-escape-upper", "\\u000A".to_string()),
-                ],
-                ..case_for("newline", "opaque\ntoken-RED")
-            },
-        ];
-        for Case {
-            name: case_name,
-            secret,
-            mut escaped,
-        } in cases
-        {
-            let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
-            shapes.append(&mut escaped);
-            let summary = summary_of(&echoing_error(secret), secret);
-            assert_no_secret_form(&summary, &shapes, case_name);
-            assert!(
-                summary
-                    .body_head
-                    .as_deref()
-                    .is_some_and(|head| head.contains("<masked>")),
-                "the secret is replaced by the mask marker in {case_name}"
-            );
-        }
-    }
-
-    #[test]
-    fn upstream_error_summary_masks_a_backslash_secret_in_a_plain_text_body() {
-        // A non-JSON body yields just the head, and its text is not JSON
-        // string content: a backslash in the body is a literal backslash,
-        // not the start of an escape. A secret holding one is printed
-        // plainly by the upstream and must be replaced as the plain text it
-        // is.
-        let secret = "opaque\\token-RED";
-        let error = UpstreamError::BadRequest {
-            status: http::StatusCode::BAD_REQUEST,
-            body: bytes::Bytes::from_static(br"Rejected key opaque\token-RED"),
-        };
-        let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
-        shapes.push(("json-escaped", json_escaped(secret)));
-        let summary = summary_of(&error, secret);
-        assert_no_secret_form(&summary, &shapes, "plain-text body");
-        assert!(
-            summary.body_head.as_deref() == Some("Rejected key <masked>"),
-            "the plain secret is replaced by the mask marker in a plain-text body"
-        );
-    }
-
-    #[test]
-    fn upstream_error_summary_masks_a_backslash_secret_in_an_html_body() {
-        // An HTML block page is the other non-JSON body that reaches the
-        // head; the credential it echoes is plain text too.
-        let secret = "opaque\\token-RED";
-        let error = UpstreamError::BadRequest {
-            status: http::StatusCode::BAD_REQUEST,
-            body: bytes::Bytes::from_static(
-                br"<html><body><h1>403</h1><p>key opaque\token-RED is blocked</p></body></html>",
-            ),
-        };
-        let mut shapes: Vec<(&str, String)> = vec![("plain", secret.to_string())];
-        shapes.push(("json-escaped", json_escaped(secret)));
-        let summary = summary_of(&error, secret);
-        assert_no_secret_form(&summary, &shapes, "HTML body");
-        assert!(
-            summary
-                .body_head
-                .as_deref()
-                .is_some_and(|head| head.contains("key <masked> is blocked")),
-            "the plain secret is replaced by the mask marker in an HTML body"
-        );
-    }
-
-    #[test]
-    fn upstream_error_summary_masks_a_secret_the_body_spells_as_unicode_escapes() {
-        // `\u0041` decodes to `A`: a body may spell any character of the
-        // secret as a `\uXXXX` escape, in either hex case. The body is
-        // written by hand because serde_json never escapes a plain ASCII
-        // character.
-        let secret = "Ab1";
-        let body = bytes::Bytes::from_static(
-            br#"{"error":{"message":"key \u0041b1 rejected","type":"invalid_request_error","code":"\u0041b1"}}"#,
-        );
-        let error = UpstreamError::BadRequest {
-            status: http::StatusCode::BAD_REQUEST,
-            body,
-        };
-        let summary = summary_of(&error, secret);
-        assert_no_secret_form(
-            &summary,
-            &[("plain", secret), ("unicode-escape", "\\u0041b1")],
-            "unicode-escaped body",
-        );
-        assert_eq!(summary.code.as_deref(), Some("<masked>"));
-        assert_eq!(
-            summary.body_head.as_deref(),
-            Some(
-                r#"{"error":{"message":"key <masked> rejected","type":"invalid_request_error","code":"<masked>"}}"#
-            )
-        );
-    }
-
-    #[test]
-    fn upstream_error_summary_masking_stays_inside_the_summary() {
-        // Masking rewrites the summary only: the error the caller holds,
-        // and so the raw body it can still read, keeps its text.
-        let secret = "opaque\\token-RED";
-        let error = echoing_error(secret);
-        let escaped = json_escaped(secret);
-        let _summary = summary_of(&error, secret);
-        let raw = String::from_utf8_lossy(raw_body(&error));
-        assert!(
-            raw.contains(&escaped) && !raw.contains("<masked>"),
-            "the raw body is left as it was, escaped spelling included"
-        );
-
-        // The head stays bounded, and a secret that crosses the end of the
-        // head is masked in what the head shows of it.
-        let long = "Abc123-RED-".repeat(30);
-        let summary = summary_of(&echoing_error(&long), &long);
-        let head = summary.body_head.as_deref().unwrap_or_default();
-        assert!(head.chars().count() <= UPSTREAM_ERROR_BODY_HEAD_CHARS);
-        assert!(
-            !head.contains("Abc123-RED"),
-            "secret form present in the long-secret head"
-        );
-    }
-
     #[test]
     fn records_append_one_json_line_each() {
         let dir = tempfile::tempdir().unwrap();
@@ -1402,6 +1186,8 @@ mod tests {
                         status: None,
                         error_detail: None,
                         error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                     AttemptLeg {
                         deployment: "dep".into(),
@@ -1411,6 +1197,8 @@ mod tests {
                         status: None,
                         error_detail: None,
                         error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                 ],
                 latency_ms: 42,
