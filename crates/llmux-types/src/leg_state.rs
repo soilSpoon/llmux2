@@ -1453,7 +1453,7 @@ observed_at = 2026-12-04T00:00:00Z
     /// `ParkReason` of main `cc51ef8`, copied verbatim. The gateway
     /// refuses to start on a value it cannot parse, so a file the 5xx
     /// park writes must load with this type too.
-    #[derive(Deserialize)]
+    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
     enum ReasonBeforeThe5xxPark {
         Gone,
