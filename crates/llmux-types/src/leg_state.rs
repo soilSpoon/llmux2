@@ -1415,6 +1415,102 @@ observed_at = 2026-12-04T00:00:00Z
         );
     }
 
+    /// What a build before the 5xx park had for `reason`: the
+    /// `ParkReason` of main `cc51ef8`, copied verbatim. The gateway
+    /// refuses to start on a value it cannot parse, so a file the 5xx
+    /// park writes must load with this type too.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReasonBeforeThe5xxPark {
+        Gone,
+        PaidNow,
+        #[serde(rename = "quota_90")]
+        Quota90,
+        Expired,
+        #[serde(rename = "balance_402")]
+        Balance402,
+        SubscriptionOnly,
+        Allowance,
+        Manual,
+        CorrectionToFree,
+        OutOfSubstitutionRange,
+    }
+
+    /// A 5xx park as the gateway writes it (`state`, `parked_until`, no
+    /// `reason`) loads in a build whose `ParkReason` has no `server_5xx`:
+    /// a rollback after such a park starts and parks the leg until the
+    /// same instant. The other rows and the ledger keep their values.
+    #[test]
+    fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let until = t0 + Duration::from_secs(7_200);
+        // The writer's shape: a 5xx park names no reason.
+        let mut park = LegRow::parked("kilo-dep", ParkReason::Server5xx, Some(until), t0);
+        park.reason = None;
+        park.upstream_model = Some("kilo/model".into());
+        LegStateFile::extend_park(&path, park).unwrap();
+        // An operator park and a ledger row ride along and must survive.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked(
+                "other-dep",
+                ParkReason::Manual,
+                Some(t0 + Duration::from_secs(86_400)),
+                t0,
+            ),
+        )
+        .unwrap();
+        let mut file = LegStateFile::load(&path).unwrap();
+        file.ledger.push(LedgerRow {
+            id: "kilo-dep".into(),
+            ledger: FreeQuotaLedger {
+                cap: 1,
+                unit: LedgerUnit::Tokens,
+                reset: LedgerReset::DailyUtc,
+                free_until: None,
+            },
+            used: 10,
+            window_start: Some(t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()),
+        });
+        std::fs::write(&path, file.to_toml()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        // The older build's read of the same file.
+        #[derive(Deserialize)]
+        struct OlderRow {
+            id: String,
+            state: LegState,
+            #[serde(default)]
+            reason: Option<ReasonBeforeThe5xxPark>,
+            #[serde(default, with = "rfc3339_opt")]
+            parked_until: Option<SystemTime>,
+        }
+        #[derive(Deserialize)]
+        struct OlderFile {
+            #[serde(default)]
+            leg: Vec<OlderRow>,
+            #[serde(default)]
+            ledger: Vec<toml::Value>,
+        }
+        let older: OlderFile = toml::from_str(&text)
+            .expect("a build without `server_5xx` must start on this file");
+        let park = older.leg.iter().find(|row| row.id == "kilo-dep").unwrap();
+        assert_eq!(park.state, LegState::Parked);
+        assert_eq!(park.reason, None);
+        assert_eq!(park.parked_until, Some(until), "the same park, until the same instant");
+        let manual = older.leg.iter().find(|row| row.id == "other-dep").unwrap();
+        assert_eq!(manual.reason, Some(ReasonBeforeThe5xxPark::Manual));
+        assert_eq!(older.ledger.len(), 1, "the ledger row survives a rollback");
+
+        // This build reads the same park.
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("kilo-dep").unwrap();
+        assert_eq!((row.state, row.parked_until), (LegState::Parked, Some(until)));
+        assert_eq!(row.upstream_model.as_deref(), Some("kilo/model"));
+    }
+
     #[test]
     fn extending_a_park_never_shortens_it_and_keeps_the_other_rows() {
         let dir = tempfile::tempdir().unwrap();

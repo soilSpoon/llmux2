@@ -6099,10 +6099,84 @@ async fn a_5xx_park_writes_a_parked_row_with_its_reason_and_end() {
     let file = llmux_types::LegStateFile::load(&path).unwrap();
     let row = file.leg("dep0").expect("a park row for the parked leg");
     assert_eq!(row.state, LegState::Parked);
-    assert_eq!(row.reason, Some(ParkReason::Server5xx));
     assert!(row
         .parked_until
         .is_some_and(|until| until > SystemTime::now()));
+    // The park is a reason the gateway keeps to itself: the file says
+    // only "parked, until then", so a build whose `ParkReason` has no
+    // `server_5xx` reads the same park (see
+    // `a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason`).
+    assert_eq!(row.reason, None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("server_5xx"),
+        "the file must not name a reason an older build cannot parse: {text}"
+    );
+}
+
+/// The rollback shape of a 5xx park: the leg is parked in memory with its
+/// own reason, and the file carries no reason at all. An older binary
+/// parks the leg until the same instant and releases it then, because a
+/// build reads `state` and `parked_until` and nothing else to park.
+#[tokio::test]
+async fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let text = std::fs::read_to_string(&path).unwrap();
+
+    // The row names no reason: a `reason` value is the one thing an older
+    // build refuses the whole file for. (A build before this PR had no
+    // `server_5xx` in `ParkReason`; the text must not carry it.)
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").unwrap();
+    assert!(
+        row.reason.is_none(),
+        "a 5xx park row names no reason an older build cannot parse: {text}"
+    );
+    assert!(
+        !text.contains("server_5xx"),
+        "the file must not name a reason an older build cannot parse: {text}"
+    );
+
+    // This build reads the file back and parks the leg for the same time.
+    assert_eq!(row.state, LegState::Parked);
+    assert!(row.parked_until.is_some_and(|until| until > SystemTime::now()));
+}
+
+/// A streaming request the upstream answers with HTTP 200 but not as an
+/// event stream is the gateway's own refusal (`NonSseStream`), not an
+/// upstream 5xx: however many in a row, a free leg is never parked for it,
+/// so the plain requests it can still serve keep reaching it.
+#[tokio::test]
+async fn a_non_sse_stream_answer_never_parks_a_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..2 * FREE_5XX_PARK_AFTER {
+        adapter
+            .errors
+            .lock()
+            .unwrap()
+            .push_back(UpstreamError::NonSseStream);
+        let _ = executor.execute(request()).await;
+        assert!(
+            adapter.errors.lock().unwrap().is_empty(),
+            "the queued non-SSE answer was taken by dep0"
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a non-SSE stream answer is not a 5xx"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // The leg still serves: the next request reaches it.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
 }
 
 #[tokio::test]
