@@ -705,13 +705,13 @@ client_keys = ["{key}"]
 [[credentials]]
 id = "or-key"
 kind = "api_key"
-provider = "openrouter"
+provider = "openai_compat"
 key = "{key}"
 
 [[credentials]]
 id = "numes-key"
 kind = "api_key"
-provider = "numes"
+provider = "openai_compat"
 key = "{key}"
 
 [[models]]
@@ -719,7 +719,7 @@ name = "gemma"
 [[models.deployments]]
 id = "or-gemma"
 credential = "or-key"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "https://openrouter.ai/api/v1"
 upstream_model = "google/gemma-4-31b-it:free"
 billing = "free"
 
@@ -728,7 +728,7 @@ name = "kimi"
 [[models.deployments]]
 id = "numes-kimi"
 credential = "numes-key"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "https://api.numes.ai/api/v1"
 upstream_model = "moonshotai/kimi-k2.5"
 
 [[models]]
@@ -736,7 +736,7 @@ name = "deepseek"
 [[models.deployments]]
 id = "numes-deepseek"
 credential = "numes-key"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "https://api.numes.ai/api/v1"
 upstream_model = "deepseek/deepseek-v4"
 "#
     )
@@ -819,8 +819,16 @@ async fn a_scan_of_one_provider_leaves_the_legs_of_another_provider_as_they_were
             "{id}: upstream_model"
         );
     }
-    // The scanned provider's own leg is untouched by a free catalog row.
-    assert_eq!(after.leg("or-gemma").unwrap().state, LegState::Active);
+    // The scanned provider's own leg is reconciled even though its
+    // credential uses the openai_compatible protocol: the scan observed it,
+    // and a free row leaves it active.
+    let or_gemma = after.leg("or-gemma").unwrap();
+    assert_eq!(or_gemma.state, LegState::Active);
+    assert_ne!(
+        or_gemma.observed_at,
+        before.leg("or-gemma").unwrap().observed_at,
+        "the scan must not skip an openai_compatible OpenRouter leg"
+    );
 }
 
 /// A leg parked by an operator until a later end, with its upstream model
