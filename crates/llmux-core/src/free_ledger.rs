@@ -519,6 +519,9 @@ impl Ledger {
                 *stored = None;
                 *set_in = None;
                 *self_until = None;
+                // The ledger's word on the leg ended with the hour all the
+                // same: the leg is no longer parked for the hour's reason.
+                released = true;
                 continue;
             }
             slot.store(0, Ordering::Relaxed);
@@ -936,9 +939,6 @@ mod tests {
         );
     }
 
-    /// A spec whose hour ceiling is off, for the tests about the day's
-    /// park alone: with the default eighth, a small cap parks on the hour
-    /// first and the day's reason never shows.
     /// The end of an hour releases the hour's own park, not a longer park
     /// another cause set on the same leg since: an operator park for two
     /// days must survive the next clock hour exactly as it survives a
@@ -971,6 +971,9 @@ mod tests {
         );
     }
 
+    /// A spec whose hour ceiling is off, for the tests about the day's
+    /// park alone: with the default eighth, a small cap parks on the hour
+    /// first and the day's reason never shows.
     fn spec_without_hourly(
         cap: u64,
         unit: LedgerUnit,
