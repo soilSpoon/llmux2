@@ -30,6 +30,34 @@ pub fn host_is_loopback_ip(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether a URI host is an IP literal on a network that is not the public
+/// internet: loopback, private (RFC 1918 and IPv6 unique-local and
+/// link-local), unspecified, multicast, or a carrier-grade NAT range. A name
+/// is not resolved here: only what the URI itself states.
+pub fn host_is_private_ip_literal(host: &str) -> bool {
+    host.trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.segments()[0] & 0xfe00 == 0xfc00
+                    || v6.segments()[0] & 0xffc0 == 0xfe80
+            }
+        })
+}
+
 /// Whether a URI host names the local machine: `localhost` or a loopback IP.
 pub fn host_is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -68,6 +96,28 @@ pub fn http_client() -> HttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_ip_literals_are_named_as_such() {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::",
+        ] {
+            assert!(host_is_private_ip_literal(host), "{host}");
+        }
+        for host in ["example.com", "8.8.8.8", "1.1.1.1", "2606:4700::1111", ""] {
+            assert!(!host_is_private_ip_literal(host), "{host}");
+        }
+    }
 
     #[test]
     fn loopback_hosts_and_https_rules() {

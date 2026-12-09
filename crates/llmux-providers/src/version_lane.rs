@@ -53,6 +53,13 @@ impl FileClientVersionTracker {
             return Ok(recorded.map(|tracked| Arc::from(tracked.value.as_str())));
         }
         let bundle_url = absolute_url(feed, &release.bundle);
+        // A feed may name any bundle URL; one that leaves the feed's own
+        // origin for a private or loopback address, or for plain HTTP, is
+        // refused before any request is made. Otherwise a hostile or
+        // tampered feed could make the gateway fetch from its own network.
+        if bundle_url_leaves_feed_for_private_address(feed, &bundle_url) {
+            return Err(TrackerError::Unavailable);
+        }
         let response = self.request(&bundle_url, http::Method::GET).await?;
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
@@ -263,6 +270,35 @@ fn absolute_url(base: &str, location: &str) -> String {
     }
 }
 
+/// Whether `bundle` leaves `feed`'s origin for an address that is not the
+/// public internet: a private or loopback IP literal, the `localhost`
+/// name, or a plain-HTTP URL to a non-loopback host. A bundle on the
+/// feed's own origin is not refused here, whatever that origin is: a feed
+/// served from a test server names a bundle on the same server.
+fn bundle_url_leaves_feed_for_private_address(feed: &str, bundle: &str) -> bool {
+    let (Ok(feed_uri), Ok(bundle_uri)) = (feed.parse::<http::Uri>(), bundle.parse::<http::Uri>())
+    else {
+        return true;
+    };
+    let origin = |uri: &http::Uri| {
+        (
+            uri.scheme_str().unwrap_or_default().to_owned(),
+            uri.host()
+                .unwrap_or_default()
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase(),
+            uri.port_u16(),
+        )
+    };
+    if origin(&feed_uri) == origin(&bundle_uri) {
+        return false;
+    }
+    let host = bundle_uri.host().unwrap_or_default();
+    llmux_types::host_is_private_ip_literal(host)
+        || llmux_types::host_is_loopback(host)
+        || bundle_uri.scheme_str() == Some("http")
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -273,6 +309,70 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::absolute_url;
+
+    use crate::version_tracker::{FileClientVersionTracker, VersionSource};
+    use axum::{routing::get, Router};
+    use llmux_testkit::TestServer;
+    use llmux_types::{ClientVersionTracker, TrackerError};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    /// The release feed names a bundle URL; one that points at a private
+    /// or loopback address on another origin than the feed's is refused
+    /// before any request is made, so a hostile feed cannot make the
+    /// gateway request its own network. The feed itself may be served from
+    /// a loopback test server.
+    #[tokio::test]
+    async fn a_bundle_url_pointing_at_a_private_address_is_refused() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_in_route = Arc::clone(&hits);
+        // A second loopback server stands for the private address a
+        // hostile feed names: another origin than the feed's, reachable.
+        let private = TestServer::start(Router::new().route(
+            "/x.dmg",
+            get(move || {
+                let hits = Arc::clone(&hits_in_route);
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    "x"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+        let feed_body = format!(
+            "version: 0.3.56\nfiles:\n  - url: {}/x.dmg\n",
+            private.url()
+        );
+        let server = TestServer::start(Router::new().route(
+            "/latest-mac.yml",
+            get(move || {
+                let body = feed_body.clone();
+                async move { body }
+            }),
+        ))
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            dir.path().join("deepai_code.json"),
+            VersionSource::Lane {
+                feed: format!("{}/latest-mac.yml", server.url()),
+            },
+        );
+        // The feed is read; the bundle address it names is a loopback
+        // address on another origin, and is refused without a request.
+        assert_eq!(tracker.refresh().await, Err(TrackerError::Unavailable));
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "no request may reach a private bundle address"
+        );
+        assert_eq!(tracker.current(), None);
+    }
 
     /// electron-updater writes `files[].url` relative to the feed; a
     /// redirect target may be absolute or root-relative. All three resolve
