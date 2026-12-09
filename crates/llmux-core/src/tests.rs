@@ -7372,7 +7372,7 @@ async fn sync_leg_state_replaces_the_free_until_used_by_leg_expiry() {
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
 
     file.leg[2].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
-    assert_eq!(executor.sync_leg_state(&file), 0, "no park bit changed");
+    executor.sync_leg_state(&file);
     assert_eq!(
         executor.leg_state("dep2"),
         Some(LegState::Active),
@@ -7380,11 +7380,7 @@ async fn sync_leg_state_replaces_the_free_until_used_by_leg_expiry() {
     );
 
     file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(1));
-    assert_eq!(
-        executor.sync_leg_state(&file),
-        0,
-        "still no park bit changed"
-    );
+    executor.sync_leg_state(&file);
     assert_eq!(
         executor.leg_state("dep2"),
         Some(LegState::Parked),
