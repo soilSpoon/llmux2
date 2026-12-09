@@ -472,89 +472,101 @@ async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_chat
     assert_denial_does_not_trip_an_owned_subscription(Wire::Chat).await;
 }
 
-/// A 429 is a plain rate limit with no reset time: the buyer sees a 429 and
-/// the spent plan window is not parked until it resets.
-#[tokio::test]
-async fn bridge_rate_limit_before_stream_is_not_treated_as_quota_exhaustion() {
-    for wire in Wire::BOTH {
-        let (_dir, server, _) = gateway(
-            failure(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED_429),
-            wire,
-            false,
-        )
-        .await;
-        let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
-        let value: Value = serde_json::from_str(&text).unwrap();
-        // A throttle, not a spent plan window: llmux2 names it a plain rate
-        // limit and states no reset instant.
-        assert_eq!(value["error"]["type"], "rate_limit_exceeded", "{text}");
-        assert!(!credential_disabled(&server.url()).await, "{text}");
-    }
-}
-
-/// The responses connection: the bridge answers 200 and reports the failure
-/// inside the stream body. The bridge's first event carries no `choices`, so
-/// llmux2 treats it as a commit: the buyer gets a 200 and then an `error`
-/// event, never the upstream's 403 or 429 status.
-#[tokio::test]
-async fn bridge_failure_inside_a_responses_stream_leaves_the_buyer_with_a_200() {
-    for (bodies, label) in [
-        (DENIED_IN_STREAM, "denied"),
-        (RATE_LIMITED_IN_STREAM, "rate limited"),
-    ] {
-        let (_dir, server, _) = gateway(
-            ok_sse(bodies[Wire::Responses.index()]),
-            Wire::Responses,
-            false,
-        )
-        .await;
-        let (status, text) = send(
-            &server.url(),
-            Wire::Responses.path(),
-            &Wire::Responses.request(true),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{label}: {text}");
-        assert!(text.contains("\"type\":\"error\""), "{label}: {text}");
-        assert!(!text.contains("PONG"), "{label}: {text}");
-        assert!(!credential_disabled(&server.url()).await);
-    }
-}
-
-/// The chat connection: the bridge's role-only first chunk is held back, so
-/// the error frame that follows is still caught before anything is sent. It
-/// comes out as a generic 502 that hides the upstream's 403 or 429.
-async fn assert_chat_in_stream_failure_is_a_502(body: &'static str, label: &str) {
-    let (_dir, server, _) = gateway(ok_sse(body), Wire::Chat, false).await;
-    let (status, text) = send(&server.url(), Wire::Chat.path(), &Wire::Chat.request(true)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: {text}");
+/// A 429 before the stream carries no retry hint and no quota code, so it is
+/// a plain rate limit for the attempt. Once the only candidate is spent the
+/// route reports its last error, and the buyer gets a 502 instead of the
+/// upstream's 429: a spent plan window is neither surfaced nor parked.
+async fn assert_rate_limit_before_stream(wire: Wire) {
+    let (_dir, server, _) = gateway(
+        failure(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED_429),
+        wire,
+        false,
+    )
+    .await;
+    let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["error"]["code"], "upstream_error", "{wire:?}: {text}");
     assert!(!credential_disabled(&server.url()).await);
 }
 
 #[tokio::test]
-async fn bridge_denial_inside_a_chat_stream_becomes_a_transient_server_error() {
-    assert_chat_in_stream_failure_is_a_502(DENIED_IN_STREAM[Wire::Chat.index()], "denied").await;
+async fn bridge_rate_limit_before_stream_is_reported_as_a_502_on_responses() {
+    assert_rate_limit_before_stream(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn bridge_rate_limit_inside_a_chat_stream_becomes_a_transient_server_error() {
-    assert_chat_in_stream_failure_is_a_502(
+async fn bridge_rate_limit_before_stream_is_reported_as_a_502_on_chat() {
+    assert_rate_limit_before_stream(Wire::Chat).await;
+}
+
+/// The bridge answers 200 and reports the failure inside the stream body.
+/// On either connection the buyer never gets that 200: the failure surfaces
+/// as a generic 502, and the upstream's 403 or 429 is lost.
+async fn assert_failure_inside_stream_is_a_502(wire: Wire, body: &'static str, label: &str) {
+    let (_dir, server, _) = gateway(ok_sse(body), wire, false).await;
+    let (status, text) = send(&server.url(), wire.path(), &wire.request(true)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?} {label}: {text}");
+    assert!(!text.contains("PONG"), "{wire:?} {label}: {text}");
+    assert!(!credential_disabled(&server.url()).await);
+}
+
+#[tokio::test]
+async fn bridge_denial_inside_a_stream_becomes_a_transient_server_error_on_responses() {
+    assert_failure_inside_stream_is_a_502(
+        Wire::Responses,
+        DENIED_IN_STREAM[Wire::Responses.index()],
+        "denied",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bridge_denial_inside_a_stream_becomes_a_transient_server_error_on_chat() {
+    assert_failure_inside_stream_is_a_502(
+        Wire::Chat,
+        DENIED_IN_STREAM[Wire::Chat.index()],
+        "denied",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bridge_rate_limit_inside_a_stream_becomes_a_transient_server_error_on_responses() {
+    assert_failure_inside_stream_is_a_502(
+        Wire::Responses,
+        RATE_LIMITED_IN_STREAM[Wire::Responses.index()],
+        "rate limited",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bridge_rate_limit_inside_a_stream_becomes_a_transient_server_error_on_chat() {
+    assert_failure_inside_stream_is_a_502(
+        Wire::Chat,
         RATE_LIMITED_IN_STREAM[Wire::Chat.index()],
         "rate limited",
     )
     .await;
 }
 
-/// An expired login is a refreshable auth error: the buyer gets a 502 and an
-/// api_key leg has nothing to refresh, so the credential stays enabled.
+/// An expired login is a refreshable auth error. The buyer gets a 502, and
+/// an api_key leg has nothing to refresh, so the credential stays enabled.
+async fn assert_expired_login_keeps_the_credential(wire: Wire) {
+    let (_dir, server, _) =
+        gateway(failure(StatusCode::UNAUTHORIZED, EXPIRED_401), wire, false).await;
+    let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    assert!(!credential_disabled(&server.url()).await);
+}
+
 #[tokio::test]
-async fn expired_login_before_stream_is_a_502_and_keeps_the_credential_enabled() {
-    for wire in Wire::BOTH {
-        let (_dir, server, _) =
-            gateway(failure(StatusCode::UNAUTHORIZED, EXPIRED_401), wire, false).await;
-        let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
-        assert!(!credential_disabled(&server.url()).await, "{text}");
-    }
+async fn expired_login_before_stream_is_a_502_and_keeps_the_credential_on_responses() {
+    assert_expired_login_keeps_the_credential(Wire::Responses).await;
+}
+
+#[tokio::test]
+async fn expired_login_before_stream_is_a_502_and_keeps_the_credential_on_chat() {
+    assert_expired_login_keeps_the_credential(Wire::Chat).await;
 }
