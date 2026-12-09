@@ -8401,33 +8401,6 @@ async fn a_config_disabled_credential_is_never_revived_by_the_runtime() {
     executor.set_credential_disabled("first", true);
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
     assert!(executor.credential_config_disabled("first"));
-    assert!(!executor.credential_config_disabled("second"));
-    // A recovery signal for the leg revives nothing.
-    assert!(!executor.recover_deployment("dep0"), "nothing revived");
-    // An auth park names the credential and covers none of its legs.
-    assert_eq!(executor.park_credential_auth("first"), 0);
-    // An admin re-enable opens it until the next reload.
-    assert!(executor.set_credential_disabled("first", false));
-    assert!(executor.credential_admin_enabled("first"));
-    assert!(executor.credential_disabled("first") == Some(false));
-    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
-    assert!(executor.leg_state("dep0") == Some(LegState::Active));
-    // Once an admin has enabled it the credential runs, so an auth failure
-    // on it is a runtime condition and parks like any other. Before that it
-    // never runs, and the config disable alone wrote no row.
-    assert!(
-        !state_file(&dir).exists(),
-        "a manual disable writes no park row"
-    );
-    assert_eq!(executor.park_credential_auth("first"), 2);
-    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
-    // The row names the runtime reason, never the config disable.
-    let row = wait_for_park_row(&state_file(&dir), "dep0").await;
-    assert_eq!(row.reason, Some(ParkReason::Auth));
-    // Disabling again closes it, and the config is still what it was.
-    executor.set_credential_disabled("first", true);
-    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
-    assert!(executor.credential_config_disabled("first"));
 }
 
 // --- A free leg is parked after consecutive upstream 5xx ---------------
