@@ -477,11 +477,11 @@ async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_on_chat() {
 }
 
 /// A leg billed as an owned subscription: the 403 is reported as a rate
-/// limit like on a plain leg, and it does not trip the account. llmux2
-/// trips an owned subscription only on an auth failure it cannot attribute
-/// to one request, and a 403 the bridge labels `server_error` does not
-/// qualify.
-async fn assert_denial_does_not_trip_an_owned_subscription(wire: Wire) {
+/// limit like on a plain leg, and one such answer disables the credential.
+/// llmux2 applies a non-reusable auth error as a dead account, and the
+/// subscription guard records the trip; the bridge labels the upstream's
+/// 403 `server_error`, so a refused request is read as a dead account.
+async fn assert_denial_trips_an_owned_subscription(wire: Wire) {
     let (_dir, server, _upstream, calls) =
         gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
@@ -489,19 +489,19 @@ async fn assert_denial_does_not_trip_an_owned_subscription(wire: Wire) {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{wire:?}: {text}");
     let disabled = credential_disabled(&server.url()).await;
     assert!(
-        !disabled,
-        "{wire:?}: one bridge 403 disabled the owned-subscription credential ({text})"
+        disabled,
+        "{wire:?}: one bridge 403 did not disable the owned-subscription credential ({text})"
     );
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_responses() {
-    assert_denial_does_not_trip_an_owned_subscription(Wire::Responses).await;
+async fn bridge_denial_before_stream_disables_an_owned_subscription_credential_on_responses() {
+    assert_denial_trips_an_owned_subscription(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_chat() {
-    assert_denial_does_not_trip_an_owned_subscription(Wire::Chat).await;
+async fn bridge_denial_before_stream_disables_an_owned_subscription_credential_on_chat() {
+    assert_denial_trips_an_owned_subscription(Wire::Chat).await;
 }
 
 /// A 429 before the stream carries no retry hint and no quota code, so it is
