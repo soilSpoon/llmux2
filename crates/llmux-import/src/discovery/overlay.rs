@@ -115,7 +115,29 @@ fn reconcile_with_diff_kind(
     let mut diff = Vec::new();
     for leg in configured {
         let prior = previous.leg(&leg.id).cloned();
-        let row = leg_scan_row(scan, leg);
+        let matched = leg_scan_row(scan, leg);
+        let scoped_row;
+        let row = if let Some(row) = matched {
+            // `scan_catalog` composes a shared price with account-keyed
+            // `balance_402`. For a leg outside `probe_scope`, restore the
+            // shared verdict; the public price applies, this account's 402
+            // does not.
+            if !leg.probe_scope
+                && leg.shared_verdicts
+                && row.verdict == Some(ProbeVerdict::Billed)
+                && row.park_reason == Some(super::ParkReason::Balance402)
+            {
+                let mut restored = row.clone();
+                restored.verdict = Some(ProbeVerdict::Free);
+                restored.park_reason = None;
+                scoped_row = restored;
+                Some(&scoped_row)
+            } else {
+                Some(row)
+            }
+        } else {
+            None
+        };
         if partial_scan && row.is_none() {
             continue;
         }
@@ -288,7 +310,6 @@ fn decide(
     // still stores the provider end above as evidence; this value decides
     // only whether the scan revives or parks an expired offer.
     let expiry_free_until = leg.free_until.or(scan_free_until);
-    let states_free_until = expiry_free_until.is_some();
     let operator_park =
         parked_reason.is_some_and(|reason| reason.recovery_signal() == RecoverySignal::Operator);
     if scan_free_until.is_some_and(|end| end <= now)
@@ -307,13 +328,15 @@ fn decide(
         expired.free_until_source = next.free_until_source.clone();
         return expired;
     }
-    // An expired park lifts on a later end. A legacy park with no recorded
-    // provider end came from a config-only expiry; once the override is
-    // gone, an undated free row is the only fact left and clears it.
-    // A park that does carry an end stays until a later end revives it.
-    let legacy_config_only =
-        parked_reason == Some(ParkReason::Expired) && prior_free_until.is_none();
-    if parked_reason == Some(ParkReason::Expired) && (states_free_until || legacy_config_only) {
+    // An expired park lifts on a later end. Without a configured end,
+    // only an end stated by this scan counts; a past end cannot revive
+    // what it expired, and an undated scan states no expiry fact.
+    // A legacy park with no recorded provider end carries no contrary
+    // evidence. An expired park that does carry an end stays until a
+    // later end revives it.
+    let recovery_free_until = leg.free_until.or(scan_free_until);
+    let recovery_end_is_future = recovery_free_until.is_some_and(|end| end > now);
+    if parked_reason == Some(ParkReason::Expired) && recovery_end_is_future {
         diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
         next.state = LegState::Active;
         next.reason = None;
@@ -376,7 +399,13 @@ fn decide(
                 candidate.free_until_source = next.free_until_source.clone();
                 return candidate;
             }
-            if was_parked && free_row_lifts(parked_reason) {
+            // `balance_402` recovery checks one account; a shared price
+            // does not prove that account's credit returned. Other parks
+            // recover by shared catalog evidence; `operator` parks were
+            // already returned above.
+            let balance_402_scoped =
+                parked_reason != Some(ParkReason::Balance402) || leg.probe_scope;
+            if was_parked && free_row_lifts(parked_reason) && balance_402_scoped {
                 diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
                 next.state = LegState::Active;
                 next.reason = None;
@@ -392,6 +421,11 @@ fn decide(
         ProbeVerdict::Billed => {
             let correction_listed = next.state == LegState::Candidate
                 && next.reason == Some(ParkReason::CorrectionToFree);
+            // An operator park is never replaced by a scan, only by the
+            // operator; catalog price metadata still updates above.
+            if operator_park {
+                return next;
+            }
             if leg.billing != Billing::Free {
                 if correction_listed {
                     diff.push(OverlayDiff::Recovered { id: leg.id.clone() });

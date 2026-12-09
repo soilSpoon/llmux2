@@ -1712,18 +1712,96 @@ fn a_config_only_free_end_does_not_write_an_expired_park() {
 /// still must not clear an expired park that carries provider-stated expiry
 /// evidence (covered above).
 #[test]
-fn removing_a_config_only_end_lets_an_undated_free_row_clear_its_legacy_expired_park() {
-    let before = parked("leg", ParkReason::Expired);
-    assert_eq!(before.leg[0].free_until, None);
-    let (file, diff) =
-        reconcile_with_diff(&[kilo_leg("leg", "x")], &[free("x")], &before, observed());
+fn removing_a_config_only_end_leaves_no_expired_park_to_recover() {
+    let mut leg = kilo_leg("leg", "x");
+    leg.free_until = Some(observed() - Duration::from_secs(1));
+    let (before, _) =
+        reconcile_with_diff(&[leg], &[free("x")], &LegStateFile::default(), observed());
+    let (file, _) = reconcile_with_diff(&[kilo_leg("leg", "x")], &[free("x")], &before, observed());
     let row = file.leg("leg").expect("row");
     assert_eq!(row.state, LegState::Active);
     assert_eq!(row.reason, None);
-    assert!(
-        diff.contains(&OverlayDiff::Recovered { id: "leg".into() }),
-        "{diff:?}"
+}
+
+/// Scope account-specific evidence without hiding shared pricing.
+#[test]
+fn one_accounts_402_does_not_bill_another_account() {
+    let mut row = free("x");
+    row.verdict = Some(ProbeVerdict::Billed);
+    row.park_reason = Some(ScanParkReason::Balance402);
+    let (file, _) = reconcile_with_diff(
+        &[
+            ConfiguredLeg {
+                probe_scope: true,
+                ..kilo_leg("k-one", "x")
+            },
+            ConfiguredLeg {
+                probe_scope: false,
+                ..kilo_leg("k-two", "x")
+            },
+        ],
+        &[row],
+        &LegStateFile::default(),
+        observed(),
     );
+    assert_eq!(
+        file.leg("k-one").unwrap().reason,
+        Some(ParkReason::Balance402)
+    );
+    assert_eq!(file.leg("k-two").unwrap().state, LegState::Active);
+    assert_eq!(file.leg("k-two").unwrap().reason, None);
+}
+
+#[test]
+fn shared_price_does_not_erase_another_accounts_balance_cooldown() {
+    let mut previous = LegStateFile::default();
+    previous.upsert_leg(LegRow::parked(
+        "k-two",
+        ParkReason::Balance402,
+        Some(at(3600)),
+        observed(),
+    ));
+    let (file, _) = reconcile_with_diff(
+        &[
+            ConfiguredLeg {
+                probe_scope: true,
+                ..kilo_leg("k-one", "x")
+            },
+            ConfiguredLeg {
+                probe_scope: false,
+                ..kilo_leg("k-two", "x")
+            },
+        ],
+        &[free("x")],
+        &previous,
+        observed(),
+    );
+    let row = file.leg("k-two").expect("row");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.reason, Some(ParkReason::Balance402));
+    assert_eq!(row.parked_until, Some(at(3600)));
+}
+
+#[test]
+fn catalog_price_does_not_replace_an_operator_park() {
+    let mut previous = LegStateFile::default();
+    previous.upsert_leg(LegRow::parked(
+        "k-two",
+        ParkReason::Manual,
+        Some(at(3600)),
+        observed(),
+    ));
+    let original = previous.leg("k-two").unwrap().clone();
+    let (file, _) = reconcile_with_diff(
+        &[kilo_leg("k-two", "x")],
+        &[billed("x")],
+        &previous,
+        observed(),
+    );
+    let row = file.leg("k-two").expect("row");
+    assert_eq!(row.reason, original.reason);
+    assert_eq!(row.parked_until, original.parked_until);
+    assert_eq!(row.state, LegState::Parked);
 }
 
 /// `CorrectionToFree` is for a leg the operator marked `Billed`. Included
