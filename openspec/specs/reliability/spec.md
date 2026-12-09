@@ -209,7 +209,10 @@ signal when `parked_until` is omitted; a park in this file is the same park
 the budget guard sets, so routing, `deployment_available` and the retry
 hint SHALL agree on it. The state file is the source of truth for runtime
 parks; a deployment's config `expires_at` remains a compatible input that
-closes the leg on its own. An unknown key in the file (a key this version
+closes the leg on its own. A `[[leg]]` row's `free_until` SHALL be the
+free offer's end when the config states no `free_until`; the config's own
+`free_until` wins when present, and `expires_at` still bounds the leg at
+the earlier instant. An unknown key in the file (a key this version
 does not read, in a `[[leg]]` row, a `[[ledger]]` row or at the top level)
 SHALL be ignored with every known key of that row keeping its value, and
 SHALL be reported in one warning per row that names the key and the row id

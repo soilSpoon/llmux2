@@ -973,9 +973,29 @@ end the evidence of a `free` row when the `--leg-state` file holds no
 this free verdict has no 402 evidence behind it. A row turned `billed` by
 balance evidence SHALL NOT carry it.
 
-Limit: no code writes a `balance_402` row into the leg state file yet. The
-writer is a separate change after #301; until it lands a runtime file holds
-no such row and `--leg-state` changes no verdict.
+With `--leg-state` alone the scan SHALL only read the file as evidence;
+it SHALL NOT rewrite the file. With both `--scan-config CONFIG` and
+`--leg-state PATH` the scan SHALL
+reconcile one successful catalog read with only the scanned provider's
+configured deployments and atomically replace `PATH` with the next runtime
+leg state. The scan SHALL never delete a leg row. A configured free
+upstream id absent from that successful catalog read SHALL be written
+`parked` with `reason = "gone"`; a later catalog row for the same model
+SHALL recover it. A catalog the scan cannot read SHALL fail a writing run
+rather than park every leg as `gone`. A scan row that states no free end
+states no expiry fact: it SHALL NOT park a leg `expired` and SHALL NOT
+recover an `expired` park; only a free end stated by the current scan can
+do either. A free end stated by the scan SHALL NOT expire a leg the
+operator routes as billed, and SHALL NOT replace a park only the operator
+lifts.
+
+A scan write SHALL not reassign a model identity. A free catalog id inside
+the reviewed substitution range of a configured leg SHALL be reported as
+an adoption diff for that leg; an id outside the range SHALL be written as
+`state = "candidate"` with `reason = "out_of_substitution_range"`. A
+version difference is outside the range even inside one model family: a
+retired `flint-v1.0` leg is parked `gone` while a listed `flint-v1.1` free
+id remains a candidate, never an automatic replacement.
 
 A row the provider reports `free` whose id is not in the operator's
 configured ids (`--scan-configured`, one upstream id per line) SHALL be
@@ -1050,6 +1070,23 @@ WHEN a provider's catalog reports an id `free` and the id is not among the
 operator's configured ids
 THEN the output line contains `adoption candidate` and no line says the
 model was adopted.
+
+#### Scenario: A retired model version is not reassigned
+
+WHEN a writing scan reconciles a configured free leg for
+`recursive/flint-v1.0` and the successful catalog lists only
+`recursive/flint-v1.1:free` from that family
+THEN the v1.0 leg is written `parked` with `reason = "gone"`, the v1.1 id
+is written as a candidate with `reason = "out_of_substitution_range"`,
+and no automatic adoption or replacement is written.
+
+#### Scenario: A row without a free end states no expiry fact
+
+WHEN a leg has a recorded free end in the past but the current scan row
+states no free end
+THEN the scan does not write or lift an `expired` park on that evidence
+alone; a billed leg stays routable as billed and an operator park keeps
+its operator reason and end.
 
 #### Scenario: Subscription-only 402
 
