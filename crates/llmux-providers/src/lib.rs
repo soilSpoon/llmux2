@@ -38,6 +38,31 @@ pub use opencode::OpenCode;
 pub use truncate::{truncate_middle, truncate_middle_for_format, Truncated};
 pub use xai::Xai;
 
+use llmux_types::{provider, ProviderRegistry};
+use std::sync::Arc;
+
+/// Register the adapters whose construction has no process-local or operator
+/// configuration. `llmux-server` adds the Devin and agent-CLI bridges and
+/// replaces DeepAI Code with its version-tracked form after calling this.
+pub fn register_static_adapters(registry: &mut ProviderRegistry) {
+    for kind in [
+        provider::OPENAI,
+        provider::OPENAI_COMPAT,
+        provider::DEEPAI_CODE,
+        provider::AUTOCLAW,
+    ] {
+        registry.register(Arc::new(OpenAiCompat::new(kind)));
+    }
+    registry.register(Arc::new(Anthropic::new(provider::ANTHROPIC)));
+    registry.register(Arc::new(OpenAiResponses::new()));
+    registry.register(Arc::new(OpenCode::new()));
+    registry.register(Arc::new(DeepAi::new()));
+    registry.register(Arc::new(Freebuff::new()));
+    registry.register(Arc::new(Xai::new()));
+    registry.register(Arc::new(Antigravity::new()));
+    registry.register(Arc::new(AwsQuick::new()));
+}
+
 fn upstream_model<'a>(
     req: &'a llmux_types::GatewayRequest,
     dep: &'a llmux_types::Deployment,

@@ -10,10 +10,11 @@ use bytes::Bytes;
 use http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use llmux_login::{GoogleEndpoints, GoogleFlow, PendingGoogleLogin};
+use llmux_core::Executor;
+use llmux_login::{GoogleEndpoints, GoogleFlow, GoogleLoginResult, PendingGoogleLogin};
 use llmux_providers::oauth::{OAuthConfig, OAuthCredentialSource};
 use llmux_testkit::TestServer;
-use llmux_types::{AuthMaterial, CredentialSource};
+use llmux_types::{AuthMaterial, CredentialSource, ProviderRegistry};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, sync::Arc};
@@ -178,6 +179,36 @@ async fn callback(params: &HashMap<String, String>, values: &[(&str, &str)]) -> 
     status
 }
 
+async fn complete_login(
+    dir: &std::path::Path,
+    flow: GoogleFlow,
+    fake: &Arc<Mutex<Fake>>,
+) -> GoogleLoginResult {
+    let pending = PendingGoogleLogin::start(dir, flow).await.unwrap();
+    let first = params(&pending);
+    prepare(fake, &first).await;
+    let complete = tokio::spawn(pending.finish());
+    assert_eq!(
+        callback(&first, &[("state", &first["state"]), ("code", "code +&")]).await,
+        StatusCode::OK
+    );
+    complete.await.unwrap().unwrap()
+}
+
+fn assert_startup_validation(snippet: &str, credential: &str, client_key: &std::path::Path) {
+    let config = format!(
+        "[server]\nclient_keys = [\"file:{}\"]\n{}\n[[models]]\nname = \"model\"\n[[models.deployments]]\nid = \"{}-deployment\"\ncredential = \"{}\"\nbase_url = \"https://example.com/v1\"\nupstream_model = \"upstream\"\n",
+        client_key.display(),
+        snippet,
+        credential,
+        credential,
+    );
+    let parsed = llmux_config::RuntimeConfig::parse(&config).unwrap();
+    let mut registry = ProviderRegistry::default();
+    llmux_providers::register_static_adapters(&mut registry);
+    Executor::validate(&parsed, &registry, &parsed.oauth.keys().cloned().collect()).unwrap();
+}
+
 #[tokio::test]
 async fn gemini_cli_login_saves_private_files_and_config_parse_roundtrips() {
     std::env::set_var("LLMUX_GOOGLE_TEST_KEY", "synthetic-client-key");
@@ -318,23 +349,44 @@ async fn antigravity_login_uses_its_own_client_scopes_and_callback() {
 }
 
 #[tokio::test]
-async fn wrong_callback_state_is_rejected_before_token_exchange_or_write() {
+async fn both_generated_snippets_pass_server_startup_validation() {
     let (_server, fake, endpoints) = fixture().await;
-    let dir = tempfile::tempdir().unwrap();
-    let pending = PendingGoogleLogin::start(dir.path(), GoogleFlow::gemini_cli(endpoints))
-        .await
-        .unwrap();
-    let first = params(&pending);
-    prepare(&fake, &first).await;
-    let complete = tokio::spawn(pending.finish());
-    assert_eq!(
-        callback(&first, &[("state", "wrong-state"), ("code", "code +&")]).await,
-        StatusCode::BAD_REQUEST
-    );
-    assert!(complete.await.unwrap().is_err());
-    assert_eq!(fake.lock().await.exchanges, 0);
-    assert!(!dir.path().join("credentials.json").exists());
-    assert!(!dir.path().join("refresh_token").exists());
+    for (credential, flow) in [
+        ("gemini-cli", GoogleFlow::gemini_cli(endpoints.clone())),
+        ("antigravity", GoogleFlow::antigravity(endpoints.clone())),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let client_key = dir.path().join("client-key");
+        fs::write(&client_key, "synthetic-client-key\n").unwrap();
+        let result = complete_login(dir.path(), flow, &fake).await;
+        assert_startup_validation(&result.snippet, credential, &client_key);
+    }
+}
+
+#[tokio::test]
+async fn malformed_callback_is_rejected_and_the_login_keeps_waiting() {
+    for case in 0..3 {
+        let (_server, fake, endpoints) = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingGoogleLogin::start(dir.path(), GoogleFlow::gemini_cli(endpoints))
+            .await
+            .unwrap();
+        let first = params(&pending);
+        prepare(&fake, &first).await;
+        let complete = tokio::spawn(pending.finish());
+        let bad = match case {
+            0 => vec![("state", "wrong-state"), ("code", "code +&")],
+            1 => vec![("code", "code +&")],
+            _ => vec![("state", first["state"].as_str())],
+        };
+        assert_eq!(callback(&first, &bad).await, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            callback(&first, &[("state", &first["state"]), ("code", "code +&")]).await,
+            StatusCode::OK
+        );
+        complete.await.unwrap().unwrap();
+        assert_eq!(fake.lock().await.exchanges, 1);
+    }
 }
 
 #[tokio::test]
