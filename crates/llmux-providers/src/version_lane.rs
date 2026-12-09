@@ -392,14 +392,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let hits_in_listener = Arc::clone(&hits);
         let accept = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((socket, _)) => {
-                        hits_in_listener.fetch_add(1, Ordering::Relaxed);
-                        drop(socket);
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((socket, _)) = listener.accept().await {
+                hits_in_listener.fetch_add(1, Ordering::Relaxed);
+                drop(socket);
             }
         });
 

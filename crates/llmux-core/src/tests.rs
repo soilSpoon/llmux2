@@ -9016,6 +9016,7 @@ async fn an_unconfirmed_account_requirement_hides_its_free_legs_from_free_only_t
             ..request()
         })
         .await
+        .map(|_response| ())
         .unwrap_err();
     let no_attempt = match &err {
         GatewayError::AllCandidatesExhausted { attempts, .. } => *attempts == 0,
