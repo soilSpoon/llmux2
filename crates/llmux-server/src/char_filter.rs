@@ -941,6 +941,18 @@ mod tests {
         assert_eq!(stream(&["闲鱼"], &["闲闲闲闲鱼"]), "闲鱼");
     }
 
+    #[test]
+    fn an_overlapping_name_prefix_survives_a_failed_longer_match() {
+        assert_eq!(stream(&["北京", "北京市"], &["北京好"]), "北京");
+    }
+
+    #[test]
+    fn a_mixed_script_allowed_name_is_kept_whole() {
+        assert_eq!(stream(&["東京AI"], &["東京AI"]), "東京AI");
+        assert_eq!(stream(&["東京AI"], &["東", "京A", "I"]), "東京AI");
+        assert_eq!(stream(&["東京AI"], &["東京AX"]), "AX");
+    }
+
     /// 불일치하면 첫 금지 글자만 제거하고 남은 글자는 같은 규칙으로 다시
     /// 검사해 즉시 처리한다. 목록 대조에 실패한 뒤 이어지는 다음 금지
     /// 글자도 일반 문장으로 전송되지 않아야 한다.
