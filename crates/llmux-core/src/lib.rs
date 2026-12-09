@@ -1592,9 +1592,10 @@ impl Executor {
             // The flag follows the file's own park, the slot it is set
             // for: a park of the budget guard's or a spent balance's does
             // not turn it on, and dropping the file's park turns it off.
-            binding
-                .auth_parked
-                .store(until > 0 && row.reason == Some(ParkReason::Auth), Ordering::Relaxed);
+            binding.auth_parked.store(
+                until > 0 && row.reason == Some(ParkReason::Auth),
+                Ordering::Relaxed,
+            );
             Self::set_file_park(binding, until);
         }
     }
