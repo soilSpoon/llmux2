@@ -1594,7 +1594,10 @@ impl Executor {
             // not turn it on, and dropping the file's park turns it off.
             binding
                 .auth_parked
-                .store(until > 0 && row.reason == Some(ParkReason::Auth), Ordering::Relaxed);
+                .store(
+                    until > 0 && row.reason == Some(ParkReason::Auth),
+                    Ordering::Relaxed,
+                );
             Self::set_file_park(binding, until);
         }
     }
