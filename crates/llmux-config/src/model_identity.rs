@@ -27,8 +27,8 @@
 //! An explicit `[[model_upgrades]]` pair has its own lane. A strictly higher
 //! same-line version is one valid shape ([`upgrade_substitution_conflict`]).
 //! A serving-variant pair is the other: one or both names carry a serving
-//! variant and, without the variants, both name the same model
-//! ([`variant_substitution_pair`]). Any other pair is rejected.
+//! variant and, without the variants, both name the same exact two-part-version
+//! model without packaging or extra numeric tokens. Any other pair is rejected.
 
 use std::collections::BTreeSet;
 
@@ -217,8 +217,10 @@ impl UpgradeSubstitutionConflict {
 /// Returns why `supply` may not explicitly serve requests for `request`, or
 /// `None` for one of two shapes: the same model line, same two-part version
 /// shape, no snapshot or serving variant, and a strictly higher version; or a
-/// [`variant_substitution_pair`]. This deliberately does not infer quality or
-/// compatibility from ordering; it only validates an operator-approved pair.
+/// [`variant_substitution_pair`] whose stripped names keep an exact two-part
+/// version, matching snapshots, and no packaging or extra numeric tokens. This
+/// deliberately does not infer quality or compatibility from ordering; it only
+/// validates an operator-approved pair.
 pub fn upgrade_substitution_conflict(
     request: &str,
     supply: &str,
@@ -241,10 +243,20 @@ pub fn upgrade_substitution_conflict(
         .chain(&supply_tokens)
         .any(|token| SERVING_VARIANTS.contains(&token.as_str()))
     {
-        if variant_pair_tokens(&request_tokens, &supply_tokens) {
-            return None;
+        if !variant_pair_tokens(&request_tokens, &supply_tokens) {
+            return Some(UpgradeSubstitutionConflict::ServingVariant);
         }
-        return Some(UpgradeSubstitutionConflict::ServingVariant);
+        if request_tokens
+            .iter()
+            .chain(&supply_tokens)
+            .any(|token| is_packaging_token(token))
+        {
+            return Some(UpgradeSubstitutionConflict::Packaging);
+        }
+        if !valid_variant_shape(&strip_serving_variants(&request_tokens)) {
+            return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+        }
+        return None;
     }
     if request_tokens
         .iter()
@@ -343,6 +355,39 @@ fn strip_serving_variants(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn valid_variant_shape(tokens: &[String]) -> bool {
+    let Some((version_start, _)) = two_part_version_allowing_snapshots(tokens) else {
+        return false;
+    };
+    let snapshot_positions = snapshot_positions_after(tokens, version_start + 2);
+    !tokens.iter().enumerate().any(|(index, token)| {
+        index != version_start
+            && index != version_start + 1
+            && token.bytes().all(|byte| byte.is_ascii_digit())
+            && !snapshot_positions.contains(&index)
+    })
+}
+
+fn snapshot_positions_after(tokens: &[String], start: usize) -> BTreeSet<usize> {
+    let mut positions = BTreeSet::new();
+    let mut index = start;
+    while index < tokens.len() {
+        if compact_snapshot(&tokens[index]) {
+            positions.insert(index);
+            index += 1;
+            continue;
+        }
+        if index + 1 < tokens.len() && valid_month_day(&tokens[index], &tokens[index + 1]) {
+            positions.insert(index);
+            positions.insert(index + 1);
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    positions
+}
+
 fn is_serving_variant(token: &str) -> bool {
     SERVING_VARIANTS.contains(&token)
 }
@@ -373,6 +418,17 @@ fn version_prefix(token: &str) -> &str {
 /// minor, and `v4.1` keeps its prefixed major. Exactly two components are
 /// accepted, and the component after them must not be numeric.
 fn two_part_version(tokens: &[String]) -> Option<(usize, (u64, u64))> {
+    two_part_version_shape(tokens, false)
+}
+
+fn two_part_version_allowing_snapshots(tokens: &[String]) -> Option<(usize, (u64, u64))> {
+    two_part_version_shape(tokens, true)
+}
+
+fn two_part_version_shape(
+    tokens: &[String],
+    allow_snapshot_trailer: bool,
+) -> Option<(usize, (u64, u64))> {
     let start = tokens
         .iter()
         .position(|token| version_start(token).is_some())?;
@@ -384,10 +440,21 @@ fn two_part_version(tokens: &[String]) -> Option<(usize, (u64, u64))> {
     if tokens
         .get(start + 2)
         .is_some_and(|next| next.bytes().all(|byte| byte.is_ascii_digit()))
+        && !(allow_snapshot_trailer && starts_snapshot_at(tokens, start + 2))
     {
         return None;
     }
     Some((start, (major, minor.parse().ok()?)))
+}
+
+fn starts_snapshot_at(tokens: &[String], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    compact_snapshot(token)
+        || tokens
+            .get(index + 1)
+            .is_some_and(|day| valid_month_day(token, day))
 }
 
 /// Returns the canonical spelling a deployment leg belongs to when the only
@@ -680,6 +747,49 @@ mod tests {
             IdentityConflict::Version.reason(),
             IdentityConflict::Family.reason()
         );
+    }
+
+    #[test]
+    fn variant_substitution_keeps_strict_version_packaging_and_numeric_shape_guards() {
+        for (request, supply, expected) in [
+            (
+                "acme-fast",
+                "acme",
+                UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+            (
+                "acme-4-fast",
+                "acme-4",
+                UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+            (
+                "acme-4.1-preview-fast",
+                "acme-4.1-preview",
+                UpgradeSubstitutionConflict::Packaging,
+            ),
+            (
+                "acme-4.1-128-fast",
+                "acme-4.1-128",
+                UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+        ] {
+            assert_eq!(
+                upgrade_substitution_conflict(request, supply),
+                Some(expected),
+                "{request} -> {supply}"
+            );
+        }
+        for (request, supply) in [
+            ("acme-4.1-fast", "acme-4.1"),
+            ("acme-4.1-low", "acme-4.1-high"),
+            ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
+        ] {
+            assert_eq!(
+                upgrade_substitution_conflict(request, supply),
+                None,
+                "{request} -> {supply}"
+            );
+        }
     }
 
     #[test]

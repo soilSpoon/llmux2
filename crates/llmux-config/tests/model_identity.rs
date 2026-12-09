@@ -1124,6 +1124,42 @@ fn variant_substitution_still_rejects_other_versions_snapshots_families_and_tier
     }
 }
 
+#[test]
+fn variant_substitution_keeps_strict_version_packaging_and_numeric_shape_guards() {
+    let mut wrong = Vec::new();
+    for (request, supply, expected_reason) in [
+        (
+            "acme-fast",
+            "acme",
+            "model shape is not an exact same-line version upgrade",
+        ),
+        (
+            "acme-4-fast",
+            "acme-4",
+            "model shape is not an exact same-line version upgrade",
+        ),
+        (
+            "acme-4.1-preview-fast",
+            "acme-4.1-preview",
+            "packaging tokens are not upgrade substitutions",
+        ),
+        (
+            "acme-4.1-128-fast",
+            "acme-4.1-128",
+            "model shape is not an exact same-line version upgrade",
+        ),
+    ] {
+        match parse_variant_upgrade(request, supply) {
+            Ok(_) => wrong.push(format!("{request} -> {supply} was accepted")),
+            Err(error) if !error.to_string().contains(expected_reason) => wrong.push(format!(
+                "{request} -> {supply} missed {expected_reason:?}: {error}"
+            )),
+            Err(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // A variant pair never falls back to every supply deployment: the operator
 // names the legs, so an unpriced supply is not opened by sharing the model.
 #[test]
