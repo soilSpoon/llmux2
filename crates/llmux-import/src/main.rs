@@ -430,7 +430,7 @@ fn scan_free_candidates(
     {
         // Only the scanned provider's legs: the scan says nothing about
         // any other provider, so their rows stay as they are.
-        let configured = configured_legs(config_path, scan_service_host(&scan)?)?;
+        let configured = configured_legs(config_path, scan_service_host(scan)?)?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
                 .map(|(file, _)| file)
