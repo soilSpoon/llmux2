@@ -16,6 +16,30 @@ configured deployment with its own credential source.
 WHEN two deployments use OAuth (refreshable) and static API keys respectively
 THEN both are usable through the same gateway configuration.
 
+#### Scenario: A running OAuth credential shares a rotating refresh token file
+
+WHEN another gateway replaces a file-backed OAuth refresh token
+THEN the next refresh SHALL use the changed token from disk. Gateways sharing
+the file SHALL serialize the read, refresh and atomic write with an advisory
+lock when available. If the issuer rejects the refresh grant while the file
+changes again, the gateway SHALL retry once with the changed token within the
+same refresh timeout. Grant timeouts on an adopted token SHALL NOT disable the
+credential, even across refreshes, until the token succeeds or is definitively
+rejected. A file that has not changed SHALL NOT supersede an in-memory rotation
+that could not be persisted.
+
+#### Scenario: A shared OAuth token lock remains held at the refresh deadline
+
+WHEN another process holds the shared token lock through the refresh timeout
+THEN the gateway SHALL report a timeout without sending an unlocked grant or
+disabling the credential for later requests. Time spent waiting for the lock
+SHALL NOT reduce the timeout for the subsequent grant exchange. The initial
+token-file read SHALL share the lock deadline; a retry read SHALL share the
+grant deadline. A read timeout SHALL NOT disable the credential. A credential
+source SHALL NOT start another sidecar open or token-file read while its prior
+operation of the same kind is still in flight. Reads SHALL ignore token files
+larger than 64 KiB.
+
 ### Requirement: Dahl account-key rotation
 
 A `dahl` credential SHALL authenticate inference with the current account API
@@ -213,6 +237,41 @@ when the count is absent or invalid.
 WHEN an upstream `response.completed` reports a cached-token count
 THEN the converted non-streaming usage and the terminal streaming usage,
 when emitted, include that count without changing the token totals.
+
+### Requirement: Absent usage counters stay absent
+
+When an upstream's usage object states only some of its counters, the
+converted usage SHALL include only the counters that were stated. An absent
+count SHALL NOT be reported as `0`: a reported zero is a measurement, and
+spend settlement refunds the reservation of a side it reads as measured at
+zero, so an absent output count reported as zero would let repeated
+partially reported responses overspend the allowance. With a counter absent
+the request's usage is incomplete, the reported cost is unknown, and the
+reservation stays in place. A counter the upstream states as `0` SHALL be
+kept as `0`.
+
+#### Scenario: Usage states only the input count
+
+WHEN an upstream reports `usage` with `prompt_tokens` and no
+`completion_tokens` or `output_tokens`
+THEN the converted usage has `input_tokens` and no `output_tokens` key, and
+the request is settled as cost-unknown rather than as a zero-output request.
+
+This rule SHALL hold for every conversion direction. The native `anthropic`
+adapter converts a Messages response to chat usage for a chat request, and
+SHALL keep each counter's presence in that direction too: `prompt_tokens`
+is stated only when the response states `input_tokens`, `completion_tokens`
+only when it states `output_tokens`, and `total_tokens` only when both are
+stated. A stream's final `message_delta` that states no output count SHALL
+keep the count the `message_start` reported rather than reset it.
+
+#### Scenario: Native Messages response states no output count
+
+WHEN a chat request is served by the native `anthropic` adapter and the
+response's `usage` states `input_tokens` but no `output_tokens`
+THEN the converted chat usage has `prompt_tokens`, no `completion_tokens`
+and no `total_tokens`, and the output reservation is kept rather than
+refunded.
 
 ### Requirement: Freebuff via Codebuff Chat Completions
 
@@ -540,6 +599,16 @@ An `antigravity` deployment SHALL send the upstream request to
 client release. The upstream gates on the advertised client version and
 answers a stale version with a 200 carrying only an unsupported-version
 notice, so the UA moves with the real client line.
+
+The client version MAY be tracked from a configured release feed (a URL
+and the JSON path of the version field) and kept in a per-header state
+file. A feed value that is empty or whitespace only SHALL be a failed
+refresh: the last known value stays in use and is never replaced by an
+empty string. A feed value that cannot be carried in an HTTP header (an
+internal newline or a control byte) SHALL likewise be a failed refresh
+rather than a version, because every request built with it would fail its
+header conversion and silently fall back to the deployment's configured
+value.
 
 The upstream stream ends at EOF without a `data: [DONE]` frame. The adapter
 SHALL treat EOF on a clean SSE event boundary as end-of-stream and EOF with
@@ -871,6 +940,15 @@ rate limit with any retry hint, a JSON 403 whose code or type is
 `model_not_allowed` is a model/deployment failure rather than an auth failure,
 other 403 JSON or plain bodies remain non-refreshable auth failures, and a 401
 remains refreshable.
+
+#### Scenario: Arrearage on an auth status is quota, not auth
+
+WHEN an `openai_compat` upstream answers 401 or 403 with a JSON body whose
+`code`, `type`, or leading `message` word states `Arrearage`
+THEN it is classified as quota exhaustion and the credential is parked until
+the balance settles (next 00:00 UTC without a reset hint), never disabled as
+an authentication failure; the same statuses without that marker stay auth
+failures as above.
 
 #### Scenario: Nous login keeps polling through transient portal responses
 

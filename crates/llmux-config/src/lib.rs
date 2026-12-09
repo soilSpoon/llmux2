@@ -11,7 +11,7 @@ pub use model_identity::{
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
-    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
+    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, FixedUnit, NousState,
     ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
@@ -81,6 +81,11 @@ pub struct ServerConfig {
     /// free-limit ledger: the park lasts this long and then releases the
     /// legs for one attempt.
     pub ledger_recheck: Duration,
+    /// How often the runtime leg state file is re-read while running, so a
+    /// park, a recovery or a billing correction written by discovery applies
+    /// without a reload or a redeploy. `None` turns the re-read off: the
+    /// file is then read at start and on `/admin/reload` only.
+    pub leg_state_poll_interval: Option<Duration>,
 }
 
 /// Whether chat requests may carry an http(s) image URL.
@@ -242,12 +247,18 @@ pub struct RuntimeConfig {
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
+    /// Free legs whose allowance the config does not state, so free-only
+    /// traffic skips them. The server logs the list at load and reload.
+    pub free_allowance_unknown: Box<[Arc<str>]>,
 }
 
 pub struct ConfigInventory {
     pub request_log: Option<PathBuf>,
     pub credentials: HashMap<Arc<str>, CredentialInventory>,
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// The credit pools that state a budget, by name. A free leg bound to
+    /// one of them states an allowance.
+    pub budgeted_credit_pools: HashSet<Arc<str>>,
     pub models: Vec<ModelInventory>,
 }
 
@@ -280,9 +291,49 @@ pub struct DeploymentInventory {
     pub free_until: Option<SystemTime>,
     pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
+    /// A fallback leg serves only when no regular leg can; it is hidden
+    /// supply for a plain lookup.
+    pub fallback: bool,
+}
+
+impl DeploymentInventory {
+    /// The instant a leg stops serving: the earlier of `expires_at` and
+    /// `free_until`, matching [`llmux_types::effective_expiry`] for the
+    /// runtime deployment.
+    pub fn effective_expiry(&self) -> Option<SystemTime> {
+        match (self.expires_at, self.free_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
 }
 
 impl ConfigInventory {
+    /// Whether a free leg states an allowance, read from the same places
+    /// the router reads: the leg's quota, its credential's, its shared
+    /// group's, or the budget of the credit pool it draws on. A doctor row
+    /// says a free leg is reachable by free-only traffic only when this
+    /// holds and the leg has not expired.
+    pub fn free_leg_states_an_allowance(&self, dep: &DeploymentInventory) -> bool {
+        llmux_types::leg_states_an_allowance(llmux_types::AllowanceSources {
+            leg: &dep.quota,
+            credential: dep
+                .credential
+                .as_ref()
+                .and_then(|credential| self.credentials.get(credential))
+                .map(|credential| &credential.quota),
+            shared: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.shared_quotas.get(group)),
+            pool_budget: dep
+                .shared_quota
+                .as_ref()
+                .map(|group| self.budgeted_credit_pools.contains(group)),
+        })
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
         Self::parse(&content)
@@ -389,6 +440,33 @@ impl RuntimeConfig {
     /// counting when the request's key opted into them. Keeps an owned-only
     /// model reachable for an opted-in free-only key while an unoffered name
     /// stays unknown instead of a retryable 429.
+    /// Whether a free leg states the allowance free-only traffic relies on:
+    /// a token or priced spend cap on the leg, its credential, its shared
+    /// group, or the budget of the credit pool it draws on, and no expiry
+    /// already passed.
+    pub fn free_allowance_stated(&self, dep: &Deployment, now: SystemTime) -> bool {
+        llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+            && llmux_types::leg_states_an_allowance(self.allowance_sources(dep))
+    }
+
+    /// The places a leg's allowance can be stated, resolved against this
+    /// config's credential quotas, shared quotas and credit pools.
+    fn allowance_sources<'a>(&'a self, dep: &'a Deployment) -> llmux_types::AllowanceSources<'a> {
+        llmux_types::AllowanceSources {
+            leg: &dep.quota,
+            credential: self.credential_quotas.get(dep.credential.as_ref()),
+            shared: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.shared_quotas.get(group)),
+            pool_budget: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.credit_pools.get(group))
+                .map(|pool| pool.budget_micros.is_some()),
+        }
+    }
+
     pub fn has_structural_offered_leg(
         &self,
         name: &str,
@@ -415,6 +493,7 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+                    && (dep.billing != Billing::Free || self.free_allowance_stated(dep, now))
             })
         })
     }
@@ -541,6 +620,7 @@ struct RawServer {
     max_image_bytes: Option<u64>,
     leg_state_path: Option<PathBuf>,
     ledger_recheck_secs: Option<u64>,
+    leg_state_poll_interval_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
 }
@@ -575,6 +655,7 @@ impl Default for RawServer {
             max_image_bytes: None,
             leg_state_path: None,
             ledger_recheck_secs: None,
+            leg_state_poll_interval_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
         }
@@ -904,9 +985,15 @@ impl RawConfig {
             .collect();
         // A credit pool binds through the same `shared_quota` field, so the
         // inventory accepts its names too; its windows are not request-limit
-        // windows and are not exported.
+        // windows and are not exported. Only which pools state a budget is
+        // kept, the one fact the doctor's allowance check needs from a pool.
         let credit_pool_names: HashSet<Arc<str>> = raw_credit_pools
-            .into_iter()
+            .iter()
+            .map(|pool| Arc::from(pool.name.as_str()))
+            .collect();
+        let budgeted_credit_pools: HashSet<Arc<str>> = raw_credit_pools
+            .iter()
+            .filter(|pool| pool.budget_micros.is_some())
             .map(|pool| Arc::from(pool.name.as_str()))
             .collect();
         let mut inventory_models = Vec::new();
@@ -971,6 +1058,7 @@ impl RawConfig {
                     free_until,
                     free_until_source,
                     billing: deployment.billing,
+                    fallback: deployment.fallback,
                 });
             }
             inventory_models.push(ModelInventory {
@@ -983,6 +1071,7 @@ impl RawConfig {
             request_log: server.request_log,
             credentials: credential_inventories,
             shared_quotas,
+            budgeted_credit_pools,
             models: inventory_models,
         })
     }
@@ -1096,9 +1185,10 @@ impl RawConfig {
                 ]
                 .contains(&Some(0))
                 || invalid_fixed_windows(&group.quota)
+                || unpriced_spend_window(&group.quota)
             {
                 return Err(invalid(
-                    "shared quota supports positive rpm, rpd, tpm, tpd and fixed windows only",
+                    "shared quota supports positive rpm, rpd, tpm, tpd and fixed windows only; a usd_cents window needs a price",
                 ));
             }
             let name: Arc<str> = group.name.as_str().into();
@@ -1203,9 +1293,10 @@ impl RawConfig {
             };
             if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                 || invalid_fixed_windows(&quota)
+                || unpriced_spend_window(&quota)
             {
                 return Err(invalid(
-                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only",
+                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only; a usd_cents window needs a price",
                 ));
             }
             if id.is_empty() || provider.is_empty() || provider_kinds.contains_key(id.as_str()) {
@@ -1712,8 +1803,11 @@ impl RawConfig {
                 let quota = &dep.quota;
                 if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                     || invalid_fixed_windows(quota)
+                    || unpriced_spend_window(quota)
                 {
-                    return Err(invalid("configured limits must be positive"));
+                    return Err(invalid(
+                        "configured limits must be positive; a usd_cents window needs a price",
+                    ));
                 }
                 let shared_quota = dep
                     .shared_quota
@@ -1779,6 +1873,7 @@ impl RawConfig {
             });
         }
 
+        consistent_free_billing(&deployments)?;
         let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
         let mut exact_first_upgrade_requests = HashSet::new();
         let mut upgrade_pairs = HashSet::new();
@@ -1921,8 +2016,9 @@ impl RawConfig {
             resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
         let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
 
-        Ok(RuntimeConfig {
+        let mut config = RuntimeConfig {
             budget_guards,
+            free_allowance_unknown: Box::new([]),
             shared_quotas,
             credit_pools,
             subscription_guards,
@@ -1943,6 +2039,12 @@ impl RawConfig {
                         .ledger_recheck_secs
                         .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
                 ),
+                leg_state_poll_interval: match server.leg_state_poll_interval_secs {
+                    Some(0) => {
+                        return Err(invalid("leg_state_poll_interval_secs must be positive"))
+                    }
+                    secs => secs.map(Duration::from_secs),
+                },
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),
@@ -1979,7 +2081,9 @@ impl RawConfig {
             deployments: deployments.into_boxed_slice(),
             model_upgrade_deployments,
             exact_first_upgrade_requests,
-        })
+        };
+        config.free_allowance_unknown = unknown_free_allowance(&config);
+        Ok(config)
     }
 }
 
@@ -2351,6 +2455,16 @@ fn free_marked(base_url: &str, upstream_model: &str) -> bool {
     FREE_MARKED_HOSTS.contains(&host)
 }
 
+/// Refuses a `usd_cents` quota window without a price, or a price on a
+/// window that does not meter spend: the ledger cannot turn tokens into
+/// cents without one and would count nothing.
+fn unpriced_spend_window(quota: &QuotaSpec) -> bool {
+    quota.fixed.iter().any(|window| match window.unit {
+        FixedUnit::UsdCents => window.price.is_none(),
+        _ => window.price.is_some(),
+    })
+}
+
 fn rfc3339(
     deployment: &str,
     field: &str,
@@ -2415,6 +2529,68 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
         }
     }
     Err(invalid("base_url must be HTTPS (HTTP is allowed only for loopback) with no credentials, query or fragment"))
+}
+
+/// Morph upstream ids the Ultra plan includes without per-token billing
+/// ("No token meter", docs.morphllm.com/ultra-plan). Inclusion is a property
+/// of the account's seat, not of the model, so the loader cannot tell a free
+/// Ultra leg from a list-price leg on its own; it only enforces that one
+/// credential is not split between the two readings of the same supply.
+const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] =
+    &["morph-kimik31", "morph-dsv41flash", "morph-dsv41flash-1017"];
+
+fn ultra_included_model(base_url: &http::Uri, upstream_model: &str) -> bool {
+    let host = base_url.host().unwrap_or_default();
+    host.eq_ignore_ascii_case("api.morphllm.com")
+        && ULTRA_INCLUDED_UPSTREAM_MODELS.contains(&upstream_model)
+}
+
+/// Refuses a credential whose Morph Ultra-included legs disagree on billing:
+/// once one of them is declared `free`, a sibling marked `billed` is the
+/// mislabel that hides free supply from free-only traffic. A credential that
+/// marks every included leg `billed` (a non-Ultra seat paying list price) is
+/// left alone, and so are anonymous legs that share no credential.
+fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError> {
+    let included = |dep: &&Deployment| {
+        !dep.credential.is_empty() && ultra_included_model(&dep.base_url, &dep.upstream_model)
+    };
+    let mut declared_free: HashMap<&str, &Deployment> = HashMap::new();
+    for dep in deployments
+        .iter()
+        .filter(included)
+        .filter(|dep| dep.billing == Billing::Free)
+    {
+        declared_free.entry(dep.credential.as_ref()).or_insert(dep);
+    }
+    for dep in deployments
+        .iter()
+        .filter(included)
+        .filter(|dep| dep.billing == Billing::Billed)
+    {
+        if let Some(free) = declared_free.get(dep.credential.as_ref()) {
+            return Err(invalid(&format!(
+                "deployment {} marks Morph Ultra-included supply ({}) as billed while {} on credential {} marks {} as free; one credential must read the same supply one way",
+                dep.id, dep.upstream_model, free.id, dep.credential, free.upstream_model
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The free legs whose allowance the config does not state: no token cap,
+/// no priced spend cap, no budgeted credit pool, or an expiry already
+/// passed. Free-only traffic skips them (`free_allowance_unknown`); the
+/// list is the operator's cue to add the cap or drop the `free` mark.
+/// Nothing is changed or refused.
+fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
+    let now = SystemTime::now();
+    config
+        .deployments
+        .iter()
+        .filter(|dep| dep.billing == Billing::Free)
+        .filter(|dep| !config.free_allowance_stated(dep, now))
+        .map(|dep| dep.id.clone())
+        .collect()
 }
 
 fn deployment_headers(
@@ -2605,24 +2781,29 @@ credential = "off"
 base_url = "http://127.0.0.1:1/v1"
 upstream_model = "up"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 "#
             .to_owned(),
-            leg("free", "billing = \"free\"").replace(
+            // Every free leg states an allowance: the ledger only lets a free
+            // leg with a stated cap count as free capacity, and this test is
+            // about billing, fallback, expiry and disabled credentials.
+            leg("free", "billing = \"free\"\n{CAP}").replace(
                 "name = \"free\"",
                 "name = \"free\"\naliases = [\"free-alias\"]",
             ),
             leg("billed", "billing = \"billed\""),
             leg("unmarked", ""),
-            leg("fallback-free", "billing = \"free\"\nfallback = true"),
+            leg("fallback-free", "billing = \"free\"\n{CAP}\nfallback = true"),
             leg(
                 "dated",
-                "billing = \"free\"\nexpires_at = 2030-01-01T00:00:00Z",
+                "billing = \"free\"\n{CAP}\nexpires_at = 2030-01-01T00:00:00Z",
             ),
-            leg("*", "billing = \"free\"")
+            leg("*", "billing = \"free\"\n{CAP}")
                 .replace("upstream_model = \"up\"", "upstream_model = \"*\"")
                 .replace("id = \"*-leg\"", "id = \"catch-all\""),
         ]
-        .concat();
+        .concat()
+        .replace("{CAP}", "quota = { fixed = [ { unit = \"tokens\", max = 100000000, span_secs = 86400, anchor = \"2026-12-01T00:00:00Z\" } ] }");
         let config = RuntimeConfig::parse(&text).unwrap();
         let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let after = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
@@ -2832,7 +3013,6 @@ billing = "billed"
             ("NVIDIA_API_KEY", "example-nvidia-key"),
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
-            ("OPENROUTER_API_KEY", "example-openrouter-key"),
             ("MORPH_API_KEY", "example-morph-key"),
         ] {
             std::env::set_var(name, value);
@@ -2840,6 +3020,13 @@ billing = "billed"
         let example = include_str!("../../../examples/llmux.free-providers.example.toml");
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
+            "the shipped free-provider example must not route through OpenRouter"
+        );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let expected = [
             "explabs-gpt-6-luna",
@@ -2869,21 +3056,9 @@ billing = "billed"
             "nvidia-nemotron-3-nano-omni",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
-            "freemodel-grok-4.6",
-            "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
             "freemodel-deepseek-v4.1-flash-1017",
-            "openrouter-ernie-5.5-flash-preview",
-            "openrouter-lfm-3-1.7b",
-            "openrouter-flint-v1.0",
-            "openrouter-nemotron-3.5-super-vl",
-            "openrouter-nemotron-3.5-lightning",
-            "openrouter-nemotron-3-ultra",
-            "openrouter-nemotron-3-nano-omni",
-            "openrouter-gemma-4-26b-a4b-it",
-            "openrouter-gemma-4-31b-it",
-            "openrouter-free-router",
             "morph-kimik31",
             "morph-dsv41flash",
             "morph-dsv41flash-1017",
@@ -2954,8 +3129,6 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
         for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
             assert!(
                 parsed.model_names.contains_key(name),
@@ -3937,6 +4110,18 @@ strip_request_fields = {fields}
             "{err}"
         );
         assert!(RuntimeConfig::parse(&with("max_request_bytes = -1")).is_err());
+        let err = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0"))
+            .err()
+            .expect("zero leg state poll interval");
+        assert!(
+            err.to_string()
+                .contains("leg_state_poll_interval_secs must be positive"),
+            "{err}"
+        );
+        assert!(
+            RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 1")).is_ok(),
+            "one second is a valid poll interval"
+        );
     }
 
     #[test]
@@ -4434,5 +4619,412 @@ external_models = ["DeepSeek V4.1 Flash"]
         assert!(RuntimeConfig::parse(&duplicate).is_err());
         let loopback = GUARD.replace("https://api.example.com", "http://127.0.0.1:9");
         assert!(RuntimeConfig::parse(&budget_guard_config(&loopback)).is_ok());
+    }
+
+    #[test]
+    fn free_named_leg_marked_billed_is_refused() {
+        // Morph Ultra includes some upstream ids without per-token billing.
+        // Whether a key is on an Ultra seat is not visible to the loader, so
+        // the rule is consistency per credential: once one Ultra-included
+        // leg of a credential declares `billing = "free"`, a sibling on the
+        // same supply marked `billed` is the mislabel that hid free legs
+        // from free-only traffic and is refused. A credential that marks
+        // every included leg `billed` (no Ultra seat) is left alone.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let legs = |first: &str, second: &str| {
+            format!(
+                r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-kimik31"
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "{first}"
+
+[[models]]
+name = "morph-dsv41flash-1017"
+[[models.deployments]]
+id = "morph-dsv41flash-1017"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-dsv41flash-1017"
+billing = "{second}"
+
+[[models]]
+name = "morph-v3-large"
+[[models.deployments]]
+id = "morph-v3-large"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-v3-large"
+billing = "billed"
+"#
+            )
+        };
+        let refused = match RuntimeConfig::parse(&legs("free", "billed")) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a billed sibling of a free Ultra-included leg must be refused"),
+        };
+        assert!(
+            refused.contains("marks Morph Ultra-included supply (morph-dsv41flash-1017) as billed"),
+            "refusal must name the billed sibling: {refused}"
+        );
+        // Both free: the list-price model on the same host and credential
+        // stays billed and is never part of the rule.
+        assert!(RuntimeConfig::parse(&legs("free", "free")).is_ok());
+        // No Ultra seat: every included leg pays list price and stays billed.
+        assert!(RuntimeConfig::parse(&legs("billed", "billed")).is_ok());
+    }
+
+    #[test]
+    fn a_billed_morph_kimik3_next_to_a_free_ultra_leg_loads() {
+        // `morph-kimik3` is a distinct model outside the Ultra-included
+        // scope (provider-quota spec): the same credential may serve the
+        // Ultra subset free and this model at list price.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-kimik31"
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "free"
+
+[[models]]
+name = "morph-kimik3"
+[[models.deployments]]
+id = "morph-kimik3"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik3"
+billing = "billed"
+"#;
+        RuntimeConfig::parse(text)
+            .expect("a billed out-of-scope model next to a free Ultra leg loads");
+    }
+
+    fn free_leg_config(quota: &str) -> String {
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "dashscope"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "kimi-k2.7-code"
+[[models.deployments]]
+id = "dashscope-kimi-k27"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "kimi-k2.7-code"
+billing = "free"
+quota = {quota}
+"#
+        )
+    }
+
+    /// freemodel.in's reviewed row (F2: 30 RPM / 400K TPM / 33,333 tokens a
+    /// day, all sliding) is the shape the 2026-12-04 reading found three
+    /// paid leaks on. Two of them reach the ledger and are held by one rule,
+    /// not a per-leak rule: a free leg with no window at all and a free leg
+    /// with only the row's sliding windows are both unknown, therefore never
+    /// advertised to free-only traffic; the row's windows keep working as
+    /// rate limits. The third, a leg whose upstream model is a different
+    /// model than the one requested, never reaches the ledger: the loader
+    /// refuses it (#228), so it cannot be configured at all.
+    #[test]
+    fn freemodel_legs_with_sliding_or_missing_windows_are_not_advertised_as_free() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let held = free_leg_config("{}").replace(
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            "https://freemodel.in/v1",
+        ) + r#"
+[[models]]
+name = "gpt-6-luna"
+[[models.deployments]]
+id = "freemodel-sliding-only"
+credential = "dashscope"
+base_url = "https://freemodel.in/v1"
+upstream_model = "free/gpt-6-luna"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+"#;
+        let config =
+            RuntimeConfig::parse(&held).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            ["dashscope-kimi-k27", "freemodel-sliding-only"],
+            "a free leg with no window and one with only sliding windows are both unknown; the row's rate limits stay in the config"
+        );
+        assert_eq!(
+            config.models.len(),
+            2,
+            "listing changes nothing: every model is still loaded"
+        );
+
+        // The third leak: the production leg that served claude-opus-4.6
+        // from an upstream named orcarouter-free-hy4-preview.
+        let mismatched = held
+            + r#"
+[[models]]
+name = "claude-opus-4.6"
+[[models.deployments]]
+id = "freemodel-mismatched"
+credential = "dashscope"
+base_url = "https://freemodel.in/v1"
+upstream_model = "orcarouter-free-hy4-preview"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+"#;
+        let refused = RuntimeConfig::parse(&mismatched).err().unwrap_or_else(|| {
+            panic!("a leg may not serve one model from another model's upstream")
+        });
+        assert!(
+            refused
+                .to_string()
+                .contains("freemodel-mismatched model identity mismatch"),
+            "{refused}"
+        );
+    }
+
+    /// The allowance a free leg needs is read from the same three places
+    /// at load time, in the inventory the doctor reads, and in the router:
+    /// the leg's own quota, its credential's, or its shared group's. A cap
+    /// on any one of them keeps the leg off the unknown list and lets the
+    /// inventory call it reachable; the leg itself may state nothing.
+    #[test]
+    fn a_credential_or_shared_cap_counts_as_the_free_legs_allowance() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let token_cap = r#"{ fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#;
+        let base = free_leg_config("{}").replace(
+            "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n",
+            &format!("key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\nquota = {token_cap}\n"),
+        );
+        let config =
+            RuntimeConfig::parse(&base).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the credential's cap is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&base).expect("the inventory loads");
+        let (_, leg) = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter().map(move |d| (model, d)))
+            .find(|(_, leg)| leg.id.as_ref() == "dashscope-kimi-k27")
+            .expect("the leg is in the inventory");
+        assert!(inventory.free_leg_states_an_allowance(leg));
+
+        // A credit pool's budget counts the same way, at load time and in
+        // the doctor's inventory. The leg states nothing itself.
+        let pool = |budget: &str| {
+            free_leg_config("{}")
+                .replace(
+                    "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+                    &format!(
+                        "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[credit_pools]]\nname = \"coding\"\nreserve_micros_per_request = 1000\n{budget}reset_at = 2099-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\n"
+                    ),
+                )
+                .replace(
+                    "upstream_model = \"kimi-k2.7-code\"\n",
+                    "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"coding\"\n",
+                )
+        };
+        fn find_leg(inventory: &ConfigInventory) -> &DeploymentInventory {
+            inventory
+                .models
+                .iter()
+                .flat_map(|model| model.deployments.iter())
+                .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
+                .expect("the leg is in the inventory")
+        }
+        let budgeted = pool("budget_micros = 10000\n");
+        let config = RuntimeConfig::parse(&budgeted)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the pool's budget is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&budgeted).expect("the inventory loads");
+        assert!(
+            inventory.free_leg_states_an_allowance(find_leg(&inventory)),
+            "the doctor reads the pool's budget as the leg's allowance"
+        );
+
+        // Control: the same pool without a budget states nothing.
+        let unbudgeted = pool("");
+        let config = RuntimeConfig::parse(&unbudgeted)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let unknown: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            unknown,
+            ["dashscope-kimi-k27"],
+            "a pool without a budget states no allowance"
+        );
+        let inventory = ConfigInventory::parse(&unbudgeted).expect("the inventory loads");
+        assert!(!inventory.free_leg_states_an_allowance(find_leg(&inventory)));
+
+        // A shared group's cap counts the same way. Its quota is flattened
+        // into the table, so the fixed windows are written directly.
+        let fixed = token_cap.trim_matches(|ch| ch == '{' || ch == '}').trim();
+        let shared = free_leg_config("{}").replace(
+            "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+            &format!(
+                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[shared_quotas]]\nname = \"pool\"\n{fixed}\n"
+            ),
+        )
+        .replace(
+            "upstream_model = \"kimi-k2.7-code\"\n",
+            "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"pool\"\n",
+        );
+        let config = RuntimeConfig::parse(&shared)
+            .unwrap_or_else(|error| panic!("the shared config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the shared group's cap is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&shared).expect("the inventory loads");
+        let leg = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
+            .expect("the leg is in the inventory");
+        assert!(inventory.free_leg_states_an_allowance(leg));
+    }
+
+    /// A spend window needs a price: without one the ledger cannot turn
+    /// tokens into cents and would count nothing while the leg looks capped.
+    #[test]
+    fn usd_cents_window_without_price_is_refused() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let unpriced = free_leg_config(
+            r#"{ park_at_percent = 90, fixed = [ { unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#,
+        );
+        let refused = match RuntimeConfig::parse(&unpriced) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a usd_cents window without a price must be refused"),
+        };
+        assert!(
+            refused.contains("usd_cents window needs a price"),
+            "refusal must name the missing price: {refused}"
+        );
+        let priced = free_leg_config(
+            r#"{ park_at_percent = 90, fixed = [ { unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z", price = { input = 1000, output = 2000 } } ] }"#,
+        );
+        let config = RuntimeConfig::parse(&priced).expect("a priced spend window loads");
+        assert!(config.free_allowance_unknown.is_empty());
+        let mispriced = free_leg_config(
+            r#"{ fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z", price = { input = 1000, output = 2000 } } ] }"#,
+        );
+        assert!(
+            RuntimeConfig::parse(&mispriced).is_err(),
+            "a price on a token window is refused too"
+        );
+    }
+
+    /// The loader lists every free leg whose allowance it cannot state, and
+    /// changes nothing else: the leg stays in the config and the server
+    /// logs the list. A free leg with a token cap, or a priced spend cap,
+    /// is not on it; one with no cap or an expired offer is.
+    #[test]
+    fn free_legs_without_a_stated_allowance_are_listed_not_advertised() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let mut config = free_leg_config("{}");
+        config.push_str(
+            r#"
+[[models]]
+name = "qwen3.8-27b"
+[[models.deployments]]
+id = "dashscope-qwen-capped"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "qwen3.8-27b"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "glm-5.3"
+[[models.deployments]]
+id = "dashscope-glm-expired"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "glm-5.3"
+billing = "free"
+expires_at = 2000-01-01T00:00:00Z
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "paid-model"
+[[models.deployments]]
+id = "dashscope-paid"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "paid-model"
+billing = "billed"
+"#,
+        );
+        let config = RuntimeConfig::parse(&config)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            ["dashscope-kimi-k27", "dashscope-glm-expired"],
+            "the uncapped and the expired free leg are listed; the capped and the billed are not"
+        );
+        assert_eq!(
+            config.models.len(),
+            4,
+            "listing changes nothing: every model is still loaded"
+        );
     }
 }

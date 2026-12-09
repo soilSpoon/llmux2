@@ -209,7 +209,9 @@ fn direct_anthropic_host(base_url: &str) -> bool {
 }
 
 fn forbidden_resurrection(provider: &str, base_url: &str) -> bool {
-    matches!(provider, "anthropic" | "antigravity") || direct_anthropic_host(base_url)
+    matches!(provider, "anthropic" | "antigravity")
+        || direct_anthropic_host(base_url)
+        || crate::upstream::openrouter_url(base_url)
 }
 
 fn unexpired(stamp: Option<&str>, now: SystemTime) -> bool {

@@ -8,6 +8,63 @@ const FIXTURE: &str = include_str!("fixtures/export.json");
 const DB_FIXTURE: &str = include_str!("fixtures/db-dump.json");
 
 #[test]
+fn default_import_skips_openrouter_connections() {
+    let root = json!({
+        "providerNodes": [
+            {"id":"node-router","prefix":"relay","type":"openai-compatible","baseUrl":"https://openrouter.ai/api/v1"}
+        ],
+        "providerConnections": [
+            {"id":"router","provider":"openrouter","authType":"apikey","isActive":true,"apiKey":"synthetic-router-key"},
+            {"id":"relay","provider":"node-router","authType":"apikey","isActive":true,"apiKey":"synthetic-relay-key"},
+            {"id":"direct","provider":"openai","authType":"apikey","isActive":true,"apiKey":"synthetic-direct-key"}
+        ],
+        "combos": [
+            {"name":"router-only","models":["openrouter/vendor/test","relay/vendor/test"]},
+            {"name":"mixed","models":["openrouter/vendor/test","relay/vendor/test","openai/gpt-4o"]}
+        ],
+        "apiKeys": [{"id":"client","key":"synthetic-client-key","isActive":true}]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("export.json");
+    let output = dir.path().join("llmux.toml");
+    fs::write(&input, root.to_string()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .arg("--input")
+        .arg(&input)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(&output).unwrap();
+    assert!(
+        config
+            .deployments
+            .iter()
+            .all(|dep| dep.base_url.host() != Some("openrouter.ai")),
+        "default import emitted an OpenRouter deployment"
+    );
+    assert!(!config.model_names.contains_key("router-only"));
+    let mixed = &config.models[config.model_names["mixed"]];
+    assert_eq!(mixed.deployments.len(), 1);
+    assert_eq!(
+        config.deployments[mixed.deployments[0].0 as usize]
+            .upstream_model
+            .as_ref(),
+        "gpt-4o"
+    );
+    let emitted = fs::read_to_string(output).unwrap();
+    for id in ["upstream-router", "upstream-relay"] {
+        assert!(!emitted.contains(id));
+        assert!(!dir.path().join("secrets").join(id).exists());
+    }
+}
+
+#[test]
 fn raw_dump_custom_header_json_loads_as_private_references() {
     let mut root: Value = serde_json::from_str(DB_FIXTURE).unwrap();
     root["provider_nodes"][0]["custom_headers_json"] =
@@ -1194,6 +1251,31 @@ fn shared_empty_combo_diamonds_have_bounded_work() {
         1
     );
     assert!(RuntimeConfig::load(output).is_ok());
+}
+
+#[test]
+fn overlay_cannot_reintroduce_openrouter_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("llmux.toml");
+    let overlay = dir.path().join("site.toml");
+    fs::write(
+        &overlay,
+        "[[models]]\nname = \"overlay-router\"\n[[models.deployments]]\nbase_url = \"https://OpenRouter.AI./api/v1\"\n",
+    )
+    .unwrap();
+    let error = llmux_import::import_with_options(
+        FIXTURE,
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&overlay),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, "site overlay cannot target OpenRouter");
+    assert!(!output.exists());
 }
 
 #[test]

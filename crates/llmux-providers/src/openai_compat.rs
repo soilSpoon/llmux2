@@ -472,6 +472,7 @@ impl StaticKey {
 
     /// Sends `value` verbatim in `name`, e.g. Anthropic's `x-api-key`.
     pub fn header(name: HeaderName, value: &str) -> Result<Self, BuildError> {
+        reject_unresolved_secret_reference(value)?;
         let mut value = HeaderValue::from_str(value).map_err(|_| BuildError::InvalidAuth)?;
         value.set_sensitive(true);
         Ok(Self(AuthMaterial::Header { name, value }))
@@ -489,16 +490,37 @@ impl CredentialSource for StaticKey {
     }
 }
 
-pub struct OpenAiCompat(ProviderKind);
+pub struct OpenAiCompat {
+    kind: ProviderKind,
+    /// Tracks a client version the provider insists on (DeepAI Code's lane
+    /// header). `None` for every other OpenAI-compatible provider.
+    version_tracker: Option<Arc<dyn llmux_types::ClientVersionTracker>>,
+}
 
 impl OpenAiCompat {
     pub fn new(kind: impl Into<Arc<str>>) -> Self {
-        Self(ProviderKind(kind.into()))
+        Self {
+            kind: ProviderKind(kind.into()),
+            version_tracker: None,
+        }
+    }
+
+    /// The same adapter, stamping the tracker's observed value under the
+    /// tracker's header on every request in place of the deployment's own
+    /// value for that header.
+    pub fn with_version_tracker(
+        kind: impl Into<Arc<str>>,
+        tracker: Arc<dyn llmux_types::ClientVersionTracker>,
+    ) -> Self {
+        Self {
+            kind: ProviderKind(kind.into()),
+            version_tracker: Some(tracker),
+        }
     }
 
     fn forwards_end_user(&self) -> bool {
         matches!(
-            self.0 .0.as_ref(),
+            self.kind.0.as_ref(),
             provider::OPENAI | provider::OPENAI_COMPAT
         )
     }
@@ -534,12 +556,16 @@ pub(crate) fn apply_auth(
 ) -> Result<(), BuildError> {
     match auth {
         AuthMaterial::Bearer(token) => {
+            reject_unresolved_secret_reference(token)?;
             let mut value = HeaderValue::from_str(&format!("{bearer_prefix}{token}"))
                 .map_err(|_| BuildError::InvalidAuth)?;
             value.set_sensitive(true);
             headers.insert(bearer_name, value);
         }
         AuthMaterial::Header { name, value } => {
+            if let Ok(text) = value.to_str() {
+                reject_unresolved_secret_reference(text)?;
+            }
             let mut value = value.clone();
             value.set_sensitive(true);
             headers.insert(name.clone(), value);
@@ -557,6 +583,30 @@ pub(crate) fn apply_auth(
     Ok(())
 }
 
+/// Refuses a credential that still looks like a config secret reference
+/// (`file:/path`, `env:NAME`) instead of a resolved secret. The config
+/// loader resolves those references; a value that reaches an Authorization
+/// or api-key header unresolved is a configuration error, and sending it
+/// would surface upstream as a misleading 401. A `Bearer ` prefix is
+/// tolerated so the check also covers a pre-formatted header value.
+pub(crate) fn reject_unresolved_secret_reference(value: &str) -> Result<(), BuildError> {
+    let trimmed = value.trim_start();
+    // The scheme is matched without regard to case or to the whitespace
+    // after it: `BEARER  file:/x` and `Bearer\tfile:/x` must not slip past
+    // a check that only strips the one usual spelling.
+    let after_scheme = trimmed
+        .get(..6)
+        .filter(|head| head.eq_ignore_ascii_case("bearer"))
+        .map(|_| &trimmed[6..])
+        .unwrap_or(trimmed)
+        .trim_start();
+    let lower = after_scheme.to_ascii_lowercase();
+    if lower.starts_with("file:") || lower.starts_with("env:") {
+        return Err(BuildError::InvalidAuth);
+    }
+    Ok(())
+}
+
 /// OpenAI-family rate-limit header names.
 pub(crate) const LIMIT_REMAINING_REQUESTS: &str = "x-ratelimit-remaining-requests";
 pub(crate) const LIMIT_REMAINING_TOKENS: &str = "x-ratelimit-remaining-tokens";
@@ -567,10 +617,225 @@ pub(crate) const LIMIT_RESET_TOKENS: &str = "x-ratelimit-reset-tokens";
 const GENERIC_REMAINING: &str = "x-ratelimit-remaining";
 const GENERIC_RESET: &str = "x-ratelimit-reset";
 
+/// Fixed codes the Alibaba Model Studio error-code reference documents for
+/// HTTP 400 responses. Input spelling must match exactly; unknown, missing,
+/// malformed, or oversized values collapse to `unknown` rather than entering
+/// the log.
+fn documented_dashscope_400_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_format" => "invalid_format",
+        "invalid_sampling_config" => "invalid_sampling_config",
+        "invalid_request" => "invalid_request",
+        "context_length_exceeded" => "context_length_exceeded",
+        "InvalidParameter" => "InvalidParameter",
+        "InternalError.Algo.InvalidParameter" => "InternalError.Algo.InvalidParameter",
+        "invalid_request_error" => "invalid_request_error",
+        "InvalidParameter.NotSupportEnableThinking" => "InvalidParameter.NotSupportEnableThinking",
+        "invalid_value" => "invalid_value",
+        "BadRequest.EmptyInput" => "BadRequest.EmptyInput",
+        "BadRequest.EmptyParameters" => "BadRequest.EmptyParameters",
+        "BadRequest.EmptyModel" => "BadRequest.EmptyModel",
+        "BadRequest.IllegalInput" => "BadRequest.IllegalInput",
+        _ => return None,
+    })
+}
+
+/// Which documented error-code table applies to a deployment's host. The table
+/// decides which structured field carries the code and which values are
+/// recognized; a host outside this list gets no code rather than a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocumentedErrorTable {
+    /// Alibaba Model Studio OpenAI-compatible endpoint (`error.code`).
+    DashScope,
+    /// Groq (`error.type`), which publishes `invalid_request_error` and no
+    /// request-level `code`.
+    Groq,
+    /// Dahl inference (`error.type`), same documented shape as Groq.
+    Dahl,
+    /// DeepSeek's official host (`error.type`).
+    DeepSeek,
+    /// Numes (`error.code`, `not_found` on 404 when no endpoint serves the model).
+    Numes,
+}
+
+fn documented_error_table(dep: &Deployment) -> Option<DocumentedErrorTable> {
+    if dashscope_openai_compatible_path(dep) {
+        return Some(DocumentedErrorTable::DashScope);
+    }
+    let host = dep.base_url.host()?;
+    Some(match host {
+        "api.groq.com" => DocumentedErrorTable::Groq,
+        "inference.dahl.global" => DocumentedErrorTable::Dahl,
+        "api.deepseek.com" => DocumentedErrorTable::DeepSeek,
+        "api.numes.ai" => DocumentedErrorTable::Numes,
+        _ => return None,
+    })
+}
+
+/// The documented request-level codes for a table. These are the fixed values
+/// each provider's error reference publishes; everything else is `unknown`.
+fn documented_code_for(table: DocumentedErrorTable, code: &str) -> Option<&'static str> {
+    match table {
+        DocumentedErrorTable::DashScope => documented_dashscope_400_code(code),
+        DocumentedErrorTable::Groq | DocumentedErrorTable::Dahl => {
+            documented_openai_style_type_code(code)
+        }
+        DocumentedErrorTable::DeepSeek => documented_deepseek_code(code),
+        DocumentedErrorTable::Numes => documented_numes_code(code),
+    }
+}
+
+/// `error.type` values Groq's and Dahl's error references publish. Both send
+/// the machine-readable kind in `type`; a request-level `code` is not part of
+/// their documented 400 shape, so only `type` is read for them.
+fn documented_openai_style_type_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_request_error" => "invalid_request_error",
+        "validation_error" => "validation_error",
+        _ => return None,
+    })
+}
+
+/// DeepSeek error codes published on its official host.
+fn documented_deepseek_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_request_error" => "invalid_request_error",
+        "invalid_format" => "invalid_format",
+        "model_not_found" => "model_not_found",
+        "content_filter" => "content_filter",
+        _ => return None,
+    })
+}
+
+/// Numes documents `not_found` (404, no endpoint serves the model) and the
+/// OpenAI-style request kinds.
+fn documented_numes_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "not_found" => "not_found",
+        "invalid_request_error" => "invalid_request_error",
+        _ => return None,
+    })
+}
+
+fn dashscope_openai_compatible_path(dep: &Deployment) -> bool {
+    let path = dep.base_url.path().trim_end_matches('/');
+    if !(path == "/compatible-mode/v1" || path.ends_with("/compatible-mode/v1")) {
+        return false;
+    }
+    let Some(host) = dep.base_url.host() else {
+        return false;
+    };
+    if matches!(
+        host,
+        "dashscope-intl.aliyuncs.com" | "dashscope.aliyuncs.com"
+    ) {
+        return true;
+    }
+    // Loopback acceptance is a test-only affordance: it lets the full request-log
+    // wiring be exercised against a local fixture. It is compiled out of
+    // production builds (the `test-dashscope-loopback` feature is enabled only by
+    // test/dev builds), so a real non-DashScope local provider never gets a
+    // DashScope error code attached to its attempts.
+    #[cfg(feature = "test-dashscope-loopback")]
+    {
+        matches!(host, "localhost" | "127.0.0.1" | "::1")
+    }
+    #[cfg(not(feature = "test-dashscope-loopback"))]
+    {
+        false
+    }
+}
+
+/// Extracts only the allowlisted structured code for a documented provider's
+/// HTTP 400/404. The return value is always present for that host/status pair:
+/// absence of evidence is itself recorded as the bounded `unknown` marker.
+fn documented_provider_error_code(dep: &Deployment, error: &UpstreamError) -> Option<&'static str> {
+    let table = documented_error_table(dep)?;
+    let (status, body) = match error {
+        UpstreamError::BadRequest { status, body }
+        | UpstreamError::ModelNotFound { status, body }
+        | UpstreamError::ProviderRejected { status, body } => (status, body),
+        _ => return None,
+    };
+    if !matches!(*status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
+        return None;
+    }
+    const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+    const MAX_CODE_BYTES: usize = 128;
+    let read_code = |value: &serde_json::Value| -> Option<String> {
+        let error = value.get("error")?;
+        let raw = match table {
+            // DashScope and Numes document `code`; a body that carries the
+            // documented value in `type` instead (OpenAI-compatible shape)
+            // is read too, so a request-level code is never mistaken for an
+            // undocumented refusal.
+            DocumentedErrorTable::DashScope | DocumentedErrorTable::Numes => error
+                .get("code")
+                .filter(|code| code.is_string())
+                .or_else(|| error.get("type")),
+            // Groq, Dahl and DeepSeek document the kind in `type`. A body
+            // that also carries an undocumented `code` must not hide it, so
+            // the documented field is read first and `code` only as the
+            // fallback (DeepSeek repeats the kind in both).
+            DocumentedErrorTable::Groq
+            | DocumentedErrorTable::Dahl
+            | DocumentedErrorTable::DeepSeek => error
+                .get("type")
+                .filter(|kind| kind.is_string())
+                .or_else(|| error.get("code")),
+        };
+        raw.and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
+    let code = (body.len() <= MAX_ERROR_BODY_BYTES)
+        .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .flatten()
+        .and_then(|value| read_code(&value))
+        .filter(|code| {
+            code.len() <= MAX_CODE_BYTES
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        });
+    Some(
+        code.as_deref()
+            .and_then(|code| documented_code_for(table, code))
+            .unwrap_or("unknown"),
+    )
+}
+
+/// Split a 400 into "the buyer's request is wrong" and "this deployment
+/// refuses the request". A host with a documented error table (see
+/// [`documented_error_table`]) decides by code: a documented request-level
+/// code (`invalid_request_error`, `InvalidParameter`, …) is the buyer's and
+/// ends the request; any other 400 on that host is the deployment's own
+/// refusal, so the next candidate is tried. A host without a table keeps
+/// its 400 terminal, as before: an unknown provider's 400 may well be the
+/// buyer's, and failing over on it would hide a real defect.
+fn refine_rejection(dep: &Deployment, error: UpstreamError) -> UpstreamError {
+    let UpstreamError::BadRequest { status, body } = &error else {
+        return error;
+    };
+    if *status != StatusCode::BAD_REQUEST || documented_error_table(dep).is_none() {
+        return error;
+    }
+    match documented_provider_error_code(dep, &error) {
+        // The table knows this code: a request-level defect the buyer must fix.
+        Some(code) if code != "unknown" => error,
+        _ => UpstreamError::ProviderRejected {
+            status: *status,
+            body: body.clone(),
+        },
+    }
+}
+
 #[async_trait]
 impl ProviderAdapter for OpenAiCompat {
     fn kind(&self) -> &ProviderKind {
-        &self.0
+        &self.kind
+    }
+
+    fn version_tracker(&self) -> Option<Arc<dyn llmux_types::ClientVersionTracker>> {
+        self.version_tracker.clone()
     }
 
     fn supports(&self, inbound: InboundFormat) -> Support {
@@ -622,6 +887,19 @@ impl ProviderAdapter for OpenAiCompat {
 
         request.headers_mut().extend(dep.headers.clone());
         llmux_types::default_user_agent(request.headers_mut());
+        // The tracked client version, when one is observed, is the value the
+        // provider currently accepts; the deployment header is only the
+        // fallback for a tracker that has never seen a value.
+        if let Some(tracker) = self.version_tracker.as_ref() {
+            if let Some(value) = tracker.current() {
+                if let (Ok(name), Ok(value)) = (
+                    http::header::HeaderName::from_bytes(tracker.header().as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    request.headers_mut().insert(name, value);
+                }
+            }
+        }
         apply_auth(
             request.headers_mut(),
             auth,
@@ -634,25 +912,26 @@ impl ProviderAdapter for OpenAiCompat {
     async fn parse_response(
         &self,
         req: &GatewayRequest,
-        _dep: &Deployment,
+        dep: &Deployment,
         resp: Response<Incoming>,
     ) -> Result<GatewayResponse, UpstreamError> {
         let (parts, body) = resp.into_parts();
         let status = parts.status;
         if !status.is_success() {
             let body = collect_error(body).await;
-            return Err(classify_error(
-                status,
-                &parts.headers,
-                body,
-                SystemTime::now(),
+            return Err(refine_rejection(
+                dep,
+                classify_error(status, &parts.headers, body, SystemTime::now()),
             ));
         }
 
         if req.stream {
             let is_sse = sse::is_event_stream(&parts.headers);
             if !is_sse {
-                return Err(bad_gateway());
+                // The upstream answered 200; this is the gateway's own
+                // refusal, not an upstream 5xx, so it is not a 502 the
+                // free leg's 5xx park would count.
+                return Err(UpstreamError::NonSseStream);
             }
             let stream = without_stream_errors(parts.headers.clone(), sse::decode(body));
             if req.format == InboundFormat::AnthropicMessages {
@@ -689,6 +968,10 @@ impl ProviderAdapter for OpenAiCompat {
                 body,
             })
         }
+    }
+
+    fn provider_error_code(&self, dep: &Deployment, error: &UpstreamError) -> Option<&'static str> {
+        documented_provider_error_code(dep, error)
     }
 
     fn observe_limits(&self, headers: &HeaderMap) -> Option<LimitObservation> {
@@ -1040,6 +1323,24 @@ fn classify_error_details(
                 | "credits_exhausted"
         )
     });
+    // Alibaba Model Studio (DashScope) reports a prepaid account in arrears
+    // as a 400 whose code or message says `Arrearage`. It is account state,
+    // not a malformed request: the credential is parked until the balance is
+    // settled, which for a free-tier daily grant is 00:00 UTC.
+    // A message counts only when it states the account condition: the word
+    // at the start of the message or right after a colon, not as an echoed
+    // parameter name (`Unsupported parameter: 'arrearage'`).
+    let arrearage = [code, kind]
+        .iter()
+        .any(|marker| marker.eq_ignore_ascii_case("arrearage"))
+        || message.split(':').any(|part| {
+            // The first part is the start of the message; every later part
+            // is what follows a colon.
+            part.split_whitespace().next().is_some_and(|word| {
+                word.trim_end_matches([',', '.', ';'])
+                    .eq_ignore_ascii_case("arrearage")
+            })
+        });
     // OpenCode Zen rewrites the original upstream code into a `[code]` label
     // at the start of the message. That label is quota evidence, not a throttle.
     let free_usage_limit = [code, kind, message.as_str()]
@@ -1160,17 +1461,27 @@ fn classify_error_details(
             UpstreamError::NotProvisioned
         }
         429 => UpstreamError::RateLimited { retry_after: wait },
-        // DeepAI Code refuses an out-of-date client lane (426
-        // `lane_version_unsupported`). The key is valid and the lane header
-        // belongs to the deployment, so park the leg only; matching it on a
+        // The provider refuses this client's protocol or app version (426,
+        // DeepAI Code's `lane_version_unsupported`). The key is valid and the
+        // lane header belongs to the deployment, so this is never an auth
+        // failure: the executor refreshes the leg's version tracker once and
+        // parks the leg when the refusal persists. Matching the code on
         // 401/403 as well keeps a status change from disabling the key.
         status
             if status == StatusCode::UPGRADE_REQUIRED
                 || matches!(code, "lane_version_unsupported")
                 || matches!(kind, "lane_version_unsupported") =>
         {
-            UpstreamError::NotProvisioned
+            UpstreamError::ClientVersion
         }
+        // An account in arrears is quota state whatever status carries it.
+        // Some gateways answer 401 or 403 with the Arrearage code; read
+        // before the status-only auth arms, which would disable the key
+        // instead of parking it until the balance settles.
+        401 | 403 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw)
+                .or_else(|| Some(next_utc_midnight(now))),
+        },
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the
@@ -1222,6 +1533,11 @@ fn classify_error_details(
         {
             UpstreamError::Auth { refreshable: false }
         }
+        // Account arrears is quota state, not a malformed request.
+        400..=499 if arrearage => UpstreamError::QuotaExhausted {
+            reset_at: quota_reset(now, false, false, wait_raw)
+                .or_else(|| Some(next_utc_midnight(now))),
+        },
         400 | 413 | 422
             if code == "context_length_exceeded"
                 || kind == "context_length_exceeded"
@@ -1232,6 +1548,12 @@ fn classify_error_details(
             UpstreamError::ContextLength
         }
         _ if is_model_not_found(status, details) => UpstreamError::ModelNotFound { status, body },
+        // A 404 that is not a model lookup, or a 422, is the deployment
+        // refusing this request: its path or request shape is not served
+        // there. The buyer's request is well-formed (the same body is
+        // acceptable elsewhere), so the leg is skipped and the next
+        // candidate is tried instead of ending the request.
+        422 | 404 => UpstreamError::ProviderRejected { status, body },
         500..=599 => UpstreamError::Server { status, body },
         400..=499 => UpstreamError::BadRequest { status, body },
         _ => bad_gateway(),
@@ -1774,6 +2096,307 @@ mod tests {
         }
     }
 
+    fn dashscope_log_deployment(base_url: &str) -> Deployment {
+        use llmux_types::{DeploymentIdx, QuotaSpec};
+        let adapter = OpenAiCompat::new("openai_compat");
+        Deployment {
+            headers: Default::default(),
+            idx: DeploymentIdx(0),
+            id: "dashscope".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: base_url.parse().unwrap(),
+            upstream_model: "qwen3-coder-flash".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Free,
+            fallback: false,
+        }
+    }
+
+    /// A real DashScope-compatible endpoint that returns HTTP 400 with a
+    /// documented `error.code` keeps that fixed code on the attempt; a missing or
+    /// abnormal code collapses to the bounded `unknown` marker. No raw body text
+    /// ever reaches the log.
+    #[test]
+    fn dashscope_400_on_the_real_host_records_the_allowlisted_code() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        let dep =
+            dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"code":"InvalidParameter","message":"RAW-SECRET-MARKER"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&dep, &error),
+            Some("InvalidParameter")
+        );
+
+        let unknown = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(br#"{"error":{"message":"missing code RAW-MISSING"}}"#),
+        };
+        assert_eq!(adapter.provider_error_code(&dep, &unknown), Some("unknown"));
+    }
+
+    /// The same HTTP 400 body on a non-DashScope host (an unrelated provider that
+    /// merely reuses the path) must not receive any DashScope error code: the
+    /// attempt simply has no `provider_error_code`. Loopback is a test-only
+    /// positive affordance and is covered by the server integration fixtures.
+    #[test]
+    fn dashscope_400_on_a_non_dashscope_host_gets_no_code() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"code":"InvalidParameter","message":"same 400"}}"#,
+            ),
+        };
+        for base_url in [
+            "https://api.example.com/compatible-mode/v1",
+            "https://openai.compat.example.org/compatible-mode/v1",
+        ] {
+            let dep = dashscope_log_deployment(base_url);
+            assert_eq!(
+                adapter.provider_error_code(&dep, &error),
+                None,
+                "non-DashScope host {base_url} must not get a DashScope code"
+            );
+        }
+    }
+
+    /// Non-DashScope providers that answer with a documented structured code get
+    /// the same bounded treatment: a documented code is kept verbatim, a missing
+    /// or unrecognized one collapses to `unknown`, and no raw text leaks.
+    #[test]
+    fn groq_dahl_numes_400_and_404_record_the_documented_code_or_unknown() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        // Groq documents `type` (not `code`) as the machine-readable field.
+        let groq = dashscope_log_deployment("https://api.groq.com/openai/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"messages[1].content must be a string","type":"invalid_request_error"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&groq, &error),
+            Some("invalid_request_error")
+        );
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(br#"{"error":{"message":"no type RAW-MARKER"}}"#),
+        };
+        assert_eq!(adapter.provider_error_code(&groq, &error), Some("unknown"));
+
+        // Dahl documents no machine code; its 400 carries only a message.
+        let dahl = dashscope_log_deployment("https://inference.dahl.global/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"messages[0].content[1].type has unsupported value \"image_url\"","type":"invalid_request_error"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&dahl, &error),
+            Some("invalid_request_error")
+        );
+
+        // Numes documents `404 not_found` for a model with no serving endpoint.
+        let numes = dashscope_log_deployment("https://api.numes.ai/api/v1");
+        let error = UpstreamError::ModelNotFound {
+            status: StatusCode::NOT_FOUND,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"No free endpoint","code":"not_found"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&numes, &error),
+            Some("not_found")
+        );
+
+        // DeepSeek's official host documents `invalid_request_error` and
+        // `invalid format` style codes.
+        let deepseek = dashscope_log_deployment("https://api.deepseek.com/v1");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(
+                br#"{"error":{"message":"Invalid request","type":"invalid_request_error","code":"invalid_request_error"}}"#,
+            ),
+        };
+        assert_eq!(
+            adapter.provider_error_code(&deepseek, &error),
+            Some("invalid_request_error")
+        );
+
+        // A status outside 400/404 never gets a code from this hook.
+        let error = UpstreamError::Server {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: Bytes::from_static(br#"{"error":{"code":"InvalidParameter"}}"#),
+        };
+        assert_eq!(adapter.provider_error_code(&groq, &error), None);
+    }
+
+    /// A provider whose host is not in the documented table keeps the existing
+    /// behavior: no code is attached rather than guessing one.
+    #[test]
+    fn unknown_host_400_gets_no_code() {
+        let adapter = OpenAiCompat::new("openai_compat");
+        let error = UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::from_static(br#"{"error":{"code":"invalid_request_error"}}"#),
+        };
+        let dep = dashscope_log_deployment("https://mlz37.example.net/v1");
+        assert_eq!(adapter.provider_error_code(&dep, &error), None);
+    }
+
+    /// G: a 422 and a 404 without a model-lookup code are the deployment
+    /// refusing the request, not the buyer's mistake.
+    #[test]
+    fn unprocessable_and_plain_404_are_the_deployment_refusing_the_request() {
+        let now = SystemTime::UNIX_EPOCH;
+        let classify = |status: u16, body: &[u8]| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body),
+                now,
+            )
+        };
+        assert!(matches!(
+            classify(422, br#"{"error":{"code":"invalid_input","message":"input is not valid for this endpoint"}}"#),
+            UpstreamError::ProviderRejected {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify(404, br#"{"error":{"message":"no such route"}}"#),
+            UpstreamError::ProviderRejected {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }
+        ));
+        // A 404 whose code is a model lookup stays a model-not-found, so the
+        // leg is still recorded as not having the model.
+        assert!(matches!(
+            classify(404, br#"{"error":{"code":"model_not_found"}}"#),
+            UpstreamError::ModelNotFound {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }
+        ));
+    }
+
+    /// G: on a host with a documented error table, a 400 whose code the table
+    /// does not list is the deployment refusing the request; a documented
+    /// request-level code stays the buyer's and ends the request. A host
+    /// without a table keeps every 400 terminal.
+    #[test]
+    fn refine_rejection_splits_a_400_by_the_documented_code_table() {
+        let dashscope =
+            dashscope_log_deployment("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let unknown_host = dashscope_log_deployment("https://mlz37.example.net/v1");
+        let bad_request = |body: &[u8]| UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::copy_from_slice(body),
+        };
+        // Not in Alibaba's documented table: Arrearage. (The classifier turns
+        // the exact word into a quota error first; a paraphrase lands here.)
+        assert!(matches!(
+            refine_rejection(
+                &dashscope,
+                bad_request(br#"{"error":{"code":"SomethingElse","message":"x"}}"#)
+            ),
+            UpstreamError::ProviderRejected {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // Documented request-level code: the buyer's request is wrong.
+        assert!(matches!(
+            refine_rejection(
+                &dashscope,
+                bad_request(br#"{"error":{"code":"InvalidParameter"}}"#)
+            ),
+            UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        assert!(matches!(
+            refine_rejection(
+                &dashscope,
+                bad_request(br#"{"error":{"type":"invalid_request_error"}}"#)
+            ),
+            UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // A host without a table: no evidence either way, so the 400 stays
+        // terminal rather than hiding a real request defect behind a failover.
+        assert!(matches!(
+            refine_rejection(
+                &unknown_host,
+                bad_request(br#"{"error":{"code":"whatever"}}"#)
+            ),
+            UpstreamError::BadRequest {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+        // A non-400 is never refined.
+        assert!(matches!(
+            refine_rejection(&dashscope, UpstreamError::Timeout),
+            UpstreamError::Timeout
+        ));
+    }
+
+    /// Groq, Dahl and DeepSeek document the request-level kind in `type`
+    /// (DeepSeek repeats it in `code`). A body that also carries an
+    /// undocumented `code` next to the documented `type` must still read as
+    /// the documented request-level defect: reading `code` first would record
+    /// `unknown` and turn the buyer's own 400 into a failover.
+    #[test]
+    fn a_documented_type_wins_over_an_undocumented_code_on_the_type_only_hosts() {
+        let bad_request = |body: &[u8]| UpstreamError::BadRequest {
+            status: StatusCode::BAD_REQUEST,
+            body: Bytes::copy_from_slice(body),
+        };
+        for base_url in [
+            "https://api.groq.com/openai/v1",
+            "https://inference.dahl.global/v1",
+            "https://api.deepseek.com/v1",
+        ] {
+            let dep = dashscope_log_deployment(base_url);
+            let error =
+                bad_request(br#"{"error":{"code":"random","type":"invalid_request_error"}}"#);
+            assert!(
+                matches!(
+                    refine_rejection(&dep, error),
+                    UpstreamError::BadRequest {
+                        status: StatusCode::BAD_REQUEST,
+                        ..
+                    }
+                ),
+                "{base_url}: the documented type must keep the 400 terminal"
+            );
+        }
+    }
+
     /// OrcaRouter's free tier reports every rejection as `code=free_rate_limited`
     /// and puts the distinct cause in `metadata.reason`; the message is
     /// localized, so only that field is stable.
@@ -2168,6 +2791,99 @@ mod tests {
         assert_eq!(build(&deployment).headers()[header::USER_AGENT], "custom/1");
     }
 
+    /// A tracker whose observed value the test moves by hand between builds,
+    /// standing in for the state file a feed-backed tracker re-reads.
+    struct StaticTracker {
+        header: &'static str,
+        value: std::sync::Mutex<Option<Arc<str>>>,
+    }
+
+    #[async_trait]
+    impl llmux_types::ClientVersionTracker for StaticTracker {
+        fn header(&self) -> &'static str {
+            self.header
+        }
+
+        fn current(&self) -> Option<Arc<str>> {
+            self.value.lock().unwrap().clone()
+        }
+
+        async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+            Ok(self.current())
+        }
+    }
+
+    #[test]
+    fn tracked_client_version_replaces_the_deployment_header_value() {
+        use futures_util::FutureExt;
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        let tracker = Arc::new(StaticTracker {
+            header: "x-deepai-code-theos",
+            value: std::sync::Mutex::new(Some("8".into())),
+        });
+        let adapter = OpenAiCompat::with_version_tracker(provider::DEEPAI_CODE, tracker.clone());
+        assert!(adapter.version_tracker().is_some());
+        let mut deployment = Deployment {
+            headers: HeaderMap::new(),
+            idx: DeploymentIdx(0),
+            id: "d".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Billed,
+            fallback: false,
+        };
+        // The deployment header carries the value the bundle shipped with;
+        // the tracker's observed value is what goes on the wire.
+        deployment
+            .headers
+            .insert("x-deepai-code-theos", HeaderValue::from_static("7"));
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "m".into(),
+            stream: false,
+            body: Bytes::from_static(br#"{"model":"m","messages":[]}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let build = |dep: &Deployment| {
+            adapter
+                .build_request(&req, dep, &AuthMaterial::None)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "8");
+        // The observed value changes (new state file): the next build sends it
+        // without any code or configuration change.
+        *tracker.value.lock().unwrap() = Some("9".into());
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "9");
+        // A tracker without an observed value leaves the deployment header.
+        *tracker.value.lock().unwrap() = None;
+        assert_eq!(build(&deployment).headers()["x-deepai-code-theos"], "7");
+    }
+
     #[test]
     fn classifies_status_even_without_a_valid_body() {
         for body in ["", "not json", r#"{"error":null}"#] {
@@ -2196,9 +2912,16 @@ mod tests {
                     matches!(classify(status, body), UpstreamError::Server { status: s, .. } if s.as_u16() == status)
                 );
             }
-            for status in [400, 404, 413, 422] {
+            for status in [400, 413] {
                 assert!(
                     matches!(classify(status, body), UpstreamError::BadRequest { status: s, body: b } if s.as_u16() == status && b == body)
+                );
+            }
+            // A 404 or 422 is the deployment refusing the request whatever
+            // the body says: the status alone carries that (G).
+            for status in [404, 422] {
+                assert!(
+                    matches!(classify(status, body), UpstreamError::ProviderRejected { status: s, body: b } if s.as_u16() == status && b == body)
                 );
             }
             assert!(matches!(
@@ -2335,6 +3058,180 @@ mod tests {
     }
 
     #[test]
+    fn static_keys_refuse_unresolved_secret_references() {
+        // A `file:`/`env:` reference that was never resolved by the config
+        // loader must not be sent as a bearer token: it is a config error.
+        for key in [
+            "file:/run/secrets/key",
+            "file:relative/key",
+            "env:MY_KEY",
+            "FILE:/run/secrets/key",
+        ] {
+            assert!(
+                matches!(StaticKey::bearer(key), Err(BuildError::InvalidAuth)),
+                "{key}"
+            );
+            assert!(
+                matches!(
+                    StaticKey::header(header::AUTHORIZATION, &format!("Bearer {key}")),
+                    Err(BuildError::InvalidAuth)
+                ),
+                "{key}"
+            );
+        }
+        // A resolved secret that merely contains the word is still accepted.
+        assert!(StaticKey::bearer("sk-file:env").is_ok());
+        // An empty bearer prefix with a raw reference is refused too.
+        assert!(matches!(
+            apply_auth(
+                &mut HeaderMap::new(),
+                &AuthMaterial::Bearer("file:/run/secrets/key".into()),
+                header::AUTHORIZATION,
+                "Bearer "
+            ),
+            Err(BuildError::InvalidAuth)
+        ));
+    }
+
+    #[test]
+    fn classifies_client_version_and_arrearage_without_calling_them_auth() {
+        // Fixed table rows: 426 is a client-version refusal (the leg is
+        // parked, the credential is fine), and Alibaba's 400 `Arrearage` is
+        // an account in arrears (credential quota, refills at 00:00 UTC).
+        // Neither may be reported as `auth`, which would disable the key.
+        let now = SystemTime::UNIX_EPOCH;
+        let classify = |status: u16, body: &[u8]| {
+            classify_error(
+                StatusCode::from_u16(status).unwrap(),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body),
+                now,
+            )
+        };
+        let upgrade =
+            br#"{"error":{"code":"lane_version_unsupported","message":"please upgrade your app"}}"#;
+        assert!(matches!(
+            classify(426, upgrade),
+            UpstreamError::ClientVersion
+        ));
+        assert!(!matches!(
+            classify(426, upgrade),
+            UpstreamError::Auth { .. }
+        ));
+        for field in ["code", "type"] {
+            for marker in ["Arrearage", "arrearage", "ARREARAGE"] {
+                let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
+                assert!(
+                    matches!(
+                        classify(400, body.as_bytes()),
+                        UpstreamError::QuotaExhausted { .. }
+                    ),
+                    "{body}"
+                );
+                assert!(!matches!(
+                    classify(400, body.as_bytes()),
+                    UpstreamError::BadRequest { .. } | UpstreamError::Auth { .. }
+                ));
+            }
+        }
+        // A message-only Arrearage still parks the credential.
+        assert!(matches!(
+            classify(
+                400,
+                br#"{"error":{"message":"Arrearage: account balance is negative"}}"#
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        // A plain 401 remains an auth failure.
+        assert!(matches!(
+            classify(401, br#"{"error":{"code":"invalid_api_key"}}"#),
+            UpstreamError::Auth { refreshable: true }
+        ));
+        // An echoed parameter name is not account state: the request is
+        // malformed, and the credential is not parked.
+        assert!(matches!(
+            classify(
+                400,
+                br#"{"error":{"code":"invalid_parameter","message":"Unsupported parameter: 'arrearage'"}}"#
+            ),
+            UpstreamError::BadRequest { .. }
+        ));
+    }
+
+    /// An account in arrears is quota state whatever status carries it: a
+    /// 401 or 403 `Arrearage` body must park the credential until the quota
+    /// refills, not disable it as an authentication failure.
+    #[test]
+    fn arrearage_on_an_auth_status_is_quota_not_auth() {
+        let now = SystemTime::UNIX_EPOCH;
+        for status in [401, 403] {
+            for field in ["code", "type"] {
+                for marker in ["Arrearage", "arrearage"] {
+                    let body = format!(r#"{{"error":{{"{field}":"{marker}"}}}}"#);
+                    let error = classify_error(
+                        StatusCode::from_u16(status).unwrap(),
+                        &HeaderMap::new(),
+                        Bytes::copy_from_slice(body.as_bytes()),
+                        now,
+                    );
+                    assert!(
+                        matches!(error, UpstreamError::QuotaExhausted { .. }),
+                        "{status} {body}: {error:?}"
+                    );
+                    assert!(
+                        !matches!(error, UpstreamError::Auth { .. }),
+                        "{status} {body} must not disable the credential: {error:?}"
+                    );
+                }
+            }
+        }
+        // A message-only Arrearage on a 403 parks as well.
+        assert!(matches!(
+            classify_error(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Bytes::from_static(
+                    br#"{"error":{"message":"Arrearage: account balance is negative"}}"#
+                ),
+                now,
+            ),
+            UpstreamError::QuotaExhausted { .. }
+        ));
+        // Control: the same statuses without arrears stay auth failures.
+        for status in [401, 403] {
+            assert!(matches!(
+                classify_error(
+                    StatusCode::from_u16(status).unwrap(),
+                    &HeaderMap::new(),
+                    Bytes::from_static(br#"{"error":{"code":"invalid_api_key"}}"#),
+                    now,
+                ),
+                UpstreamError::Auth { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn an_unresolved_reference_hides_behind_no_bearer_spelling() {
+        for value in [
+            "Bearer file:/run/secret",
+            "bearer file:/run/secret",
+            "BEARER file:/run/secret",
+            "Bearer ENV:KEY",
+            "bEaReR env:KEY",
+            "Bearer  file:/run/secret",
+            "Bearer\tfile:/run/secret",
+            "Bearer \t env:KEY",
+        ] {
+            assert!(
+                reject_unresolved_secret_reference(value).is_err(),
+                "{value}"
+            );
+        }
+        assert!(reject_unresolved_secret_reference("Bearer sk-live-abc").is_ok());
+    }
+
+    #[test]
     fn parses_bounded_durations_and_rejects_malformed_values() {
         for (value, millis) in [
             ("1s", 1000),
@@ -2431,23 +3328,27 @@ mod tests {
     /// it as `auth:401` nine times in a row, every time for one free
     /// `claude-haiku-5.5` request, because the refusal landed on the generic
     /// client-error branch. It is not a key problem: the key is fine and the
-    /// lane header is a deployment header. Park the leg without disabling
-    /// the credential.
+    /// lane header is a deployment header. It is a client-version refusal:
+    /// the executor re-reads the leg's version tracker once and retries, and
+    /// parks the leg (never the credential) when the refusal persists.
     #[test]
     fn deepai_code_lane_version_refusal_parks_the_leg_not_the_key() {
         let now = SystemTime::UNIX_EPOCH;
         let body = Bytes::from_static(
             br#"{"error":{"code":"lane_version_unsupported","message":"This version of DeepAI Code is no longer supported. Please update the app."}}"#,
         );
-        // The observed status is 426; the code is also matched on 403 so a
-        // status change cannot turn it back into a credential failure.
-        for status in [StatusCode::UPGRADE_REQUIRED, StatusCode::FORBIDDEN] {
+        // The observed status is 426; the code is also matched on 401 and
+        // 403 so a status change cannot turn it back into a credential
+        // failure.
+        for status in [
+            StatusCode::UPGRADE_REQUIRED,
+            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
+        ] {
+            let error = classify_error(status, &HeaderMap::new(), body.clone(), now);
             assert!(
-                matches!(
-                    classify_error(status, &HeaderMap::new(), body.clone(), now),
-                    UpstreamError::NotProvisioned
-                ),
-                "{status}"
+                matches!(error, UpstreamError::ClientVersion),
+                "{status}: {error:?}"
             );
         }
         // A 426 without the code is still a client-version refusal.
@@ -2458,7 +3359,7 @@ mod tests {
                 Bytes::from_static(b"{\"error\":{\"message\":\"upgrade required\"}}"),
                 now
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::ClientVersion
         ));
         // The 401 the production log showed is not this refusal: a bare 401
         // stays a refreshable auth failure.
@@ -2466,10 +3367,10 @@ mod tests {
             classify_error(
                 StatusCode::UNAUTHORIZED,
                 &HeaderMap::new(),
-                Bytes::from_static(b"{\"error\":{\"code\":\"lane_version_unsupported\"}}"),
+                Bytes::from_static(b"{\"error\":{\"message\":\"invalid api key\"}}"),
                 now
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::Auth { refreshable: true }
         ));
     }
 
@@ -3225,6 +4126,88 @@ mod tests {
             ),
             "a malformed error.free_tier.resets_at is not exact quota evidence"
         );
+    }
+
+    #[tokio::test]
+    async fn a_200_answer_to_a_stream_request_that_is_not_sse_is_not_an_upstream_5xx() {
+        use axum::{routing::post, Json, Router};
+        use http_body_util::Full;
+        use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+        use llmux_testkit::TestServer;
+        use llmux_types::{Billing, DeploymentIdx, ErrorKind, QuotaSpec, RequestId};
+
+        // The upstream is up and answers 200 with ordinary chat JSON to a
+        // streaming request.
+        let server = TestServer::start(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                Json(serde_json::json!({"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}))
+            }),
+        ))
+        .await
+        .unwrap();
+        let adapter = OpenAiCompat::new(provider::OPENAI_COMPAT);
+        let dep = Deployment {
+            headers: Default::default(),
+            idx: DeploymentIdx(0),
+            id: "cf".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: format!("{}/v1", server.url()).parse().unwrap(),
+            upstream_model: "@cf/meta/llama-3.3-70b".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            priority_boost: None,
+            priority_boost_until: None,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Free,
+            fallback: false,
+        };
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "cf".into(),
+            stream: true,
+            body: Bytes::from_static(br#"{"model":"cf","messages":[],"stream":true}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let request = adapter
+            .build_request(&req, &dep, &AuthMaterial::None)
+            .await
+            .unwrap();
+        let response = Client::builder(TokioExecutor::new())
+            .build_http()
+            .request(request.map(Full::new))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the upstream itself is healthy"
+        );
+        let err = match adapter.parse_response(&req, &dep, response).await {
+            Err(err) => err,
+            Ok(_) => panic!("a non-SSE body is not a stream"),
+        };
+        // The refusal is the gateway's own, named as such: it is not a
+        // `Server` 5xx the free leg's 5xx park would count.
+        assert!(matches!(err, UpstreamError::NonSseStream), "got {err:?}");
+        assert_eq!(err.kind(), ErrorKind::StreamBroken);
     }
 
     #[tokio::test]

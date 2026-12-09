@@ -37,7 +37,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -93,6 +93,10 @@ pub struct RoutedResponse {
     pub deployment: Arc<str>,
     pub attempts: usize,
     pub response: GatewayResponse,
+    /// For a stream, settles the serving leg's spend ledger once the
+    /// stream's usage is known. A complete response is settled before it
+    /// leaves the route.
+    pub settle: Option<limits::SettleHook>,
 }
 
 #[derive(Debug)]
@@ -136,6 +140,29 @@ impl RouteTrace {
 
 type HttpClient = llmux_types::HttpClient;
 
+/// What a built attempt sends: the upstream request and the credential it
+/// carries. The credential travels with the request so the request log masks
+/// an error body with the secrets that were on the wire.
+struct BuiltRequest {
+    upstream: Request<Bytes>,
+    auth: AuthMaterial,
+    /// The sensitive header values the adapter actually put on the wire,
+    /// as strings: the deployment's static credential headers (an
+    /// `Authorization` or key header on an `auth = "none"` leg). Read from
+    /// the built request, not the config, so an adapter that adds or
+    /// overwrites a header is still covered.
+    sent_secrets: Vec<String>,
+}
+
+/// The secrets the sent request carried, for redaction from a rejected
+/// send's summary: the credential's own material and the sensitive header
+/// values that were on the wire.
+fn sent_secrets_for_log<'a>(auth: &'a AuthMaterial, sent_secrets: &'a [String]) -> Vec<&'a str> {
+    let mut secrets = request_log::auth_secrets(auth);
+    secrets.extend(sent_secrets.iter().map(String::as_str));
+    secrets
+}
+
 struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
@@ -144,6 +171,14 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
+    /// park of a free leg. Reset by a success or any other outcome.
+    consecutive_5xx: AtomicU32,
+    /// The park the runtime leg state file installed, as nanoseconds since
+    /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
+    /// which the budget guard, a spent balance and the file all write: a
+    /// poll that no longer sees the file's park clears only its own.
+    file_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -155,6 +190,10 @@ struct Binding {
     /// Account-safety trips when the credential is an owned subscription.
     trip: Option<Arc<trip::AccountTrip>>,
     stats: Option<Arc<AttemptStats>>,
+    /// A free leg's fixed token windows are ceilings; a billed leg's are
+    /// soft. The windows themselves are shared across a route, so this is
+    /// read per binding at admission.
+    free: bool,
 }
 
 impl Binding {
@@ -163,7 +202,7 @@ impl Binding {
     /// three have to be carried into every wait, or the retry hint silently
     /// loses one of them.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
-        let ready = self.limits.available_at(now, tokens);
+        let ready = self.limits.available_at(now, tokens, self.free);
         let ready = self
             .observed
             .spent_until(now)
@@ -178,7 +217,7 @@ impl Binding {
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
         let admit = || {
             self.observed
-                .admit(|| self.limits.admit_with_reason(tokens))
+                .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
         match &self.credit {
             Some(credit) => credit.admit(admit),
@@ -212,7 +251,14 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        // Two slots, two owners: the budget guard, a spent balance and the
+        // free ledger write `budget_parked_until`; the runtime leg state
+        // file writes `file_parked_until`. A leg is parked until the later
+        // of the two, so dropping one park never ends the other's.
+        let until = self
+            .budget_parked_until
+            .load(Ordering::Relaxed)
+            .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
@@ -307,6 +353,9 @@ pub struct Executor {
     /// How long a `balance_402` park lasts before the legs are released for
     /// one attempt (`server.ledger_recheck_secs`, 6h by default).
     pub ledger_recheck: Duration,
+    /// How long a free leg stays parked after [`FREE_5XX_PARK_AFTER`]
+    /// consecutive 5xx ([`FREE_5XX_PARK_FOR`]; a test may shorten it).
+    pub free_5xx_park: Duration,
 }
 
 /// Park rows one leg state file accepts while its writer is busy, before
@@ -314,7 +363,23 @@ pub struct Executor {
 /// at a time, so this is the most that can wait for it.
 pub const BALANCE_SPENT_QUEUE: usize = 64;
 
-type ParkRow = (String, String, Option<SystemTime>);
+/// How many consecutive upstream 5xx a free leg may answer before it is
+/// parked. Three is one more than the two tries a single request already
+/// gives a transient failure (`max_attempts` 4 with fall back), so one bad
+/// request never parks a leg; the aihorde incident ran 52 in a row, far
+/// past it. A success or any other outcome resets the count.
+pub const FREE_5XX_PARK_AFTER: u32 = 3;
+
+/// How long a free leg stays parked for consecutive 5xx. Longer than a
+/// provider's worst brief outage and shorter than a day, so a leg that
+/// recovers is tried again the same day without a human: the aihorde
+/// outage lasted about 79 hours and would have been parked for 11 of
+/// these windows.
+pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
+
+/// One park row on its way to the leg state file: the deployment id, the
+/// upstream model sent, why the leg is parked, and when the park ends.
+type ParkRow = (String, String, ParkReason, Option<SystemTime>);
 
 /// Writes a park row spends on its lock before it gives up. A row that
 /// loses its first write is queued once more; the second loss is final.
@@ -579,10 +644,16 @@ impl BalanceSpentWriter {
     /// request does not cancel or stall the write. A write that fails is
     /// retried once; a row given up after that is reported on stderr by
     /// that task, one line per row.
-    fn record(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+    fn record(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+    ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            (id.to_owned(), upstream_model.to_owned(), until),
+            (id.to_owned(), upstream_model.to_owned(), reason, until),
         );
     }
 
@@ -593,13 +664,18 @@ impl BalanceSpentWriter {
     fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
         let rows: Vec<_> = batch
             .iter()
-            .map(|(id, upstream_model, until)| {
-                let mut row = llmux_types::LegRow::parked(
-                    id,
-                    llmux_types::ParkReason::Balance402,
-                    *until,
-                    SystemTime::now(),
-                );
+            .map(|(id, upstream_model, reason, until)| {
+                let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
+                // A 5xx park is written without a reason. The row's
+                // `state` and `parked_until` alone park the leg until the
+                // same instant in every build: an older binary, whose
+                // `ParkReason` has no `server_5xx`, would refuse the whole
+                // file on a value it cannot parse and fail to start after
+                // a rollback. An absent reason is a park that ends by
+                // itself; nothing else revives it.
+                if *reason == ParkReason::Server5xx {
+                    row.reason = None;
+                }
                 row.upstream_model = Some(upstream_model.clone());
                 row
             })
@@ -648,6 +724,9 @@ type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
 /// The named shared constraint tables deployments can bind with `shared_quota`.
 #[derive(Clone, Copy)]
+/// Config-wide lookups every binding's limits are built against: the
+/// shared quota groups, and the routes that have a free binding (whose
+/// route-local windows are hard ceilings for all their bindings).
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
@@ -694,6 +773,15 @@ impl Executor {
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
+        // Legs that authenticate only through different static credential
+        // headers are different upstream accounts, so each spends its own
+        // windows. They are still one route for everything that describes
+        // the upstream rather than the account — a cooldown, a strike or
+        // the in-flight count on one is the route's. A non-credential
+        // header (an organization) is no account.
+        let same_account = |other: &&Deployment| {
+            request_log::account_key(&other.headers) == request_log::account_key(&dep.headers)
+        };
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
@@ -702,7 +790,15 @@ impl Executor {
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
         };
-        if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
+        let route = shared
+            .iter()
+            .find(|(other, _)| same_route(other))
+            .map(|(_, limits)| limits);
+        // The same account on this route: one limit set outright.
+        if let Some((_, limits)) = shared
+            .iter()
+            .find(|(other, _)| same_route(other) && same_account(other))
+        {
             return limits.clone();
         }
         let key = key_windows
@@ -710,14 +806,17 @@ impl Executor {
             .map_or(&[][..], Vec::as_slice);
         // Route-local quota budgets the route, not each binding variant:
         // siblings differing only in `shared_quota` draw on one local window
-        // set — separate windows would double the route's allowance. The
-        // family windows below stay per-binding by contrast.
+        // set — separate windows would double the route's allowance. Billing
+        // is no part of the key either: the windows are shared, and the
+        // free-leg ceiling is read per binding (`Binding::free`). The family
+        // windows below stay per-binding by contrast.
         let same_local_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
+                && same_account(other)
         };
         let local = match local_windows
             .iter()
@@ -725,7 +824,9 @@ impl Executor {
         {
             Some((_, windows)) => windows.clone(),
             None => {
-                let windows = Window::for_quota(dep.quota.clone());
+                // A free leg's fixed token windows are ceilings; see
+                // `Window::for_leg` and `Binding::free`.
+                let windows = Window::for_leg(dep.quota.clone(), true);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -773,6 +874,7 @@ impl Executor {
                                 tpd: Some(0),
                                 concurrent: None,
                                 fixed: vec![],
+                                ..QuotaSpec::default()
                             })
                         }
                     };
@@ -797,14 +899,19 @@ impl Executor {
         let gate = guard.map(|(_, gate)| gate.clone());
         // `with_gate` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
-        let limits = Arc::new(DeploymentLimits::with_gate(
-            QuotaSpec {
-                concurrent: dep.quota.concurrent,
-                ..Default::default()
-            },
-            &windows,
-            gate,
-        ));
+        let limits = Arc::new(match route {
+            // Another account's leg of a route already seen: the route's
+            // cooldowns, strikes and in-flight count, this account's windows.
+            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
+            None => DeploymentLimits::with_gate(
+                QuotaSpec {
+                    concurrent: dep.quota.concurrent,
+                    ..Default::default()
+                },
+                &windows,
+                gate,
+            ),
+        });
         shared.push((dep, limits.clone()));
         limits
     }
@@ -1012,6 +1119,8 @@ impl Executor {
                     auth,
                     disabled,
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
+                    consecutive_5xx: AtomicU32::new(0),
+                    file_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -1033,6 +1142,7 @@ impl Executor {
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
+                    free: dep.billing == Billing::Free,
                 })
             })
             .collect::<Result<Box<[_]>, _>>()?;
@@ -1053,17 +1163,11 @@ impl Executor {
                     .cloned()
                     .collect();
             }
-            // One park representation: the state file's parked rows land in
-            // the same slot `park_budget_guard` and `budget_parked_until`
-            // use, so routing and `deployment_available` agree.
-            if let Some(row) = leg_state_file.leg(&dep.id) {
-                if row.state == LegState::Parked {
-                    binding
-                        .budget_parked_until
-                        .store(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
-                }
-            }
         }
+        // One park representation: the state file's parked rows land in
+        // the same slot `park_budget_guard` and `budget_parked_until`
+        // use, so routing and `deployment_available` agree.
+        Self::install_file_parks(&bindings, &cfg.deployments, &leg_state_file);
         // Free-limit ledgers (G6): one per `[[ledger]]` row. A deployment
         // draws on the row naming it, else its `shared_quota` family (the
         // existing grouping key: no second one), else its credential.
@@ -1192,6 +1296,7 @@ impl Executor {
             ledgers,
             ledger_index: ledger_of,
             ledger_recheck,
+            free_5xx_park: FREE_5XX_PARK_FOR,
         })
     }
 
@@ -1216,7 +1321,17 @@ impl Executor {
     /// already has its answer. The row's end only ever moves later.
     fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
         if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, until);
+            writer.record(id, upstream_model, ParkReason::Balance402, until);
+        }
+    }
+
+    /// Record a 5xx park of a free leg in the runtime leg state file: a
+    /// `parked` row with reason `server_5xx`, ending when the park ends.
+    /// Same writer and same merge rule as the spent-balance row: a shorter
+    /// park never replaces a longer one already in the file.
+    fn record_5xx_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Server5xx, Some(until));
         }
     }
 
@@ -1239,6 +1354,22 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
+    /// Whether a free leg's allowance is stated well enough to advertise it
+    /// to free-only traffic: a token or priced spend cap counted on the leg,
+    /// its credential, or its shared group, or a credit pool with a budget
+    /// the leg draws on, and no expiry already passed.
+    pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
+        let idx = index(idx);
+        let dep = &self.cfg.deployments[idx];
+        dep.billing == Billing::Free
+            && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+            && self.free_allowance_stated_for(dep)
+    }
+
+    fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
+        free_allowance_stated_for(&self.cfg, dep)
+    }
+
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
     /// format gates routing applies before `Send`. The probe is read-only: it
     /// charges no quota, reserves no credit, and takes no concurrency permit.
@@ -1353,19 +1484,21 @@ impl Executor {
         }
     }
 
-    /// Clear the park on a deployment: its recovery signal arrived, or an
-    /// operator revived it by hand. Config `disabled = true` is not a park
-    /// and is never touched, so the state file can never enable what the
-    /// config disables: on a config-disabled (or tripped, or expired) leg
-    /// the park slot is cleared but the call returns false, because nothing
-    /// revived. Returns false when the deployment is unknown or was not
-    /// parked.
+    /// Clear every park on a deployment, the file's and the budget
+    /// guard's, the ledger's and a spent balance's alike: its recovery
+    /// signal arrived, or an operator revived it by hand. Config
+    /// `disabled = true` is not a park and is never touched, so the state
+    /// file can never enable what the config disables: on a
+    /// config-disabled (or tripped, or expired) leg the park slots are
+    /// cleared but the call returns false, because nothing revived. Returns
+    /// false when the deployment is unknown or was not parked.
     pub fn recover_deployment(&self, id: &str) -> bool {
         match self.binding_index(id) {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
-                was > 0 && !binding.closed()
+                let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
+                (was > 0 || file > 0) && !binding.closed()
             }
             None => false,
         }
@@ -1385,6 +1518,63 @@ impl Executor {
                 None => free_until,
             })
             .or(dep.expires_at)
+    }
+
+    /// Park every leg the file marks `parked`, and clear the file's park on
+    /// every other leg the file names. Only the park this file installed is
+    /// cleared: a budget-guard or spent-balance park on the same leg stays.
+    fn install_file_parks(bindings: &[Binding], deployments: &[Deployment], file: &LegStateFile) {
+        for row in &file.leg {
+            let Some(binding) = deployments
+                .iter()
+                .position(|dep| dep.id.as_ref() == row.id)
+                .map(|idx| &bindings[idx])
+            else {
+                continue;
+            };
+            let until = if row.state == LegState::Parked {
+                epoch_nanos(park_until(row.parked_until))
+            } else {
+                0
+            };
+            Self::set_file_park(binding, until);
+        }
+    }
+
+    fn set_file_park(binding: &Binding, until: u64) {
+        // Only the file's own slot: the budget guard, a spent balance and
+        // the free ledger write `budget_parked_until`, and a park of
+        // theirs that outlives the file's must survive the file's park
+        // being lowered or dropped. The effective park is the later of
+        // the two (`Binding::budget_parked_until`).
+        binding.file_parked_until.store(until, Ordering::Relaxed);
+    }
+
+    /// Apply a changed runtime leg state file to the running routes: a park
+    /// or a recovery written since the last read changes routing now, with
+    /// no rebuild. Ledger rows and candidate markers are not applied here
+    /// (a ledger is read at build; a candidate is not a park). Returns how
+    /// many legs changed.
+    pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
+        let mut changed = 0;
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            let id = self.cfg.deployments[idx].id.as_ref();
+            let row = file.leg.iter().find(|row| row.id == id);
+            let parked = row.is_some_and(|row| row.state == LegState::Parked);
+            // A leg the file no longer names, or names without a park, is
+            // released from the file's park: dropping the row is the
+            // recovery.
+            let until = if parked {
+                epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
+            } else {
+                0
+            };
+            if binding.file_parked_until.load(Ordering::Relaxed) != until {
+                Self::set_file_park(binding, until);
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// The leg's routing state: config-disabled and tripped legs are never
@@ -1745,6 +1935,7 @@ impl Executor {
                     });
             if let Ok(RoutedResponse {
                 response: GatewayResponse::Stream(events),
+                settle,
                 ..
             }) = &mut result
             {
@@ -1769,6 +1960,7 @@ impl Executor {
                     latency_ms,
                     candidate_selection,
                     quota_remaining,
+                    settle: settle.take(),
                 };
                 let inner = std::mem::replace(events, Box::pin(stream::empty()));
                 *events = Box::pin(request_log::UsageCaptureStream::new(inner, pending));
@@ -1811,6 +2003,19 @@ impl Executor {
                 });
             }
         }
+        // With logging off the stream still settles its admission estimate
+        // against the usage it reports; nothing else consumes the hook.
+        if let Ok(RoutedResponse {
+            response: GatewayResponse::Stream(events),
+            settle,
+            ..
+        }) = &mut result
+        {
+            if let Some(settle) = settle.take() {
+                let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                *events = Box::pin(request_log::SettleStream::new(inner, Some(settle)));
+            }
+        }
         result.map_err(|error| RoutedError {
             deployment: trace
                 .last_attempted
@@ -1820,17 +2025,45 @@ impl Executor {
         })
     }
 
+    /// Builds the upstream request together with the credential it was
+    /// built with. The caller keeps that material for the request log's
+    /// redaction: an error body is masked with the secrets that were sent,
+    /// not with whatever the credential source answers later.
     async fn build_request(
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-    ) -> Result<Request<Bytes>, BuildError> {
+    ) -> Result<BuiltRequest, BuildError> {
         let auth = binding
             .auth
             .as_ref()
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
-        binding.adapter.build_request(req, dep, &auth).await
+        let upstream = binding.adapter.build_request(req, dep, &auth).await?;
+        // Capture what went on the wire, not what the config says: an
+        // adapter may add or overwrite headers on its own.
+        let sent_secrets = upstream
+            .headers()
+            .values()
+            .filter(|value| value.is_sensitive())
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| {
+                // The whole value, and the token of a `<scheme> <token>`
+                // pair, as `header_secret` lists them.
+                let token = value
+                    .split_once(' ')
+                    .filter(|(scheme, token)| !scheme.is_empty() && !token.is_empty())
+                    .map(|(_, token)| token);
+                std::iter::once(value).chain(token)
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(BuiltRequest {
+            upstream,
+            auth,
+            sent_secrets,
+        })
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1841,9 +2074,9 @@ impl Executor {
         trace: &mut RouteTrace,
     ) {
         let body = match error {
-            UpstreamError::BadRequest { body, .. } | UpstreamError::ModelNotFound { body, .. } => {
-                body
-            }
+            UpstreamError::BadRequest { body, .. }
+            | UpstreamError::ModelNotFound { body, .. }
+            | UpstreamError::ProviderRejected { body, .. } => body,
             _ => return,
         };
         // The response header id stays authoritative: a provider can place a
@@ -1858,10 +2091,15 @@ impl Executor {
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-        upstream: Request<Bytes>,
+        built: BuiltRequest,
         needed: u64,
         trace: &mut RouteTrace,
     ) -> Result<GatewayResponse, GatewayError> {
+        let BuiltRequest {
+            upstream,
+            auth: sent_auth,
+            sent_secrets,
+        } = built;
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -1923,6 +2161,17 @@ impl Executor {
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
+                                error_summary: request_log::UpstreamErrorSummary::from_error(
+                                    &error,
+                                    &sent_secrets_for_log(&sent_auth, &sent_secrets),
+                                ),
+                                upstream_request_id: trace
+                                    .upstream_request_id
+                                    .as_deref()
+                                    .map(Into::into),
+                                provider_error_code: binding
+                                    .adapter
+                                    .provider_error_code(dep, &error),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;
@@ -2065,11 +2314,12 @@ impl Executor {
                                     writer.record(
                                         &ids.0,
                                         &ids.1,
+                                        ParkReason::Balance402,
                                         Some(SystemTime::now() + recheck),
                                     );
                                 }
                             }
-                            UpstreamError::NotProvisioned => {
+                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}
@@ -2175,8 +2425,8 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
 /// A 429 from a leg, before or after its response committed. On an owned
 /// subscription it is an account signal: every leg on the account parks until
 /// the provider's `Retry-After` (capped by `quota_max`) or, without a hint,
-/// the strike backoff, so no sibling model bursts retries at it. Any other leg
-/// cools down alone.
+/// the strike backoff (capped by `max`), so no sibling model bursts retries
+/// at it. Any other leg cools down alone.
 fn rate_limited(
     billing: Billing,
     limits: &DeploymentLimits,
@@ -2185,10 +2435,36 @@ fn rate_limited(
     (default, max, quota_max): (Duration, Duration, Duration),
 ) {
     if billing == Billing::OwnedSubscription {
-        park_credential(limits, peers, retry_after, default, max, quota_max);
+        park_credential(
+            peers,
+            retry_after,
+            |hint| limits.limited_credential(hint, default, max, quota_max),
+            quota_max,
+        );
     } else {
         limits.limited(retry_after, default, max);
     }
+}
+
+/// Whether a free leg's allowance is stated: a token or priced spend cap
+/// counted on the leg, its credential or its shared group, or a credit
+/// pool with a budget the leg draws on. A pool without one blocks the
+/// request before the upstream and states no allowance. Expiry is the
+/// caller's: [`Executor::free_allowance_known`] compares it first.
+pub fn free_allowance_stated_for(config: &RuntimeConfig, dep: &Deployment) -> bool {
+    llmux_types::leg_states_an_allowance(llmux_types::AllowanceSources {
+        leg: &dep.quota,
+        credential: config.credential_quotas.get(dep.credential.as_ref()),
+        shared: dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.shared_quotas.get(group)),
+        pool_budget: dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.credit_pools.get(group))
+            .map(|pool| pool.budget_micros.is_some()),
+    })
 }
 
 /// Park every leg on an owned subscription's account for a day.
@@ -2220,7 +2496,12 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    let until = park_credential(limits, peers, hint, default, max, quota_max);
+    let until = park_credential(
+        peers,
+        hint,
+        |hint| limits.quota_limited(hint, default, max, quota_max),
+        quota_max,
+    );
     if hint.is_some() {
         // An explicit reset is a known, empty window; an unhinted backoff is
         // only an estimate and records none.
@@ -2228,23 +2509,23 @@ fn cool_credential(
     }
 }
 
-/// Parks `limits` and cools every peer on the same credential; returns when
-/// `limits` reopens.
+/// Cools a limit and every peer on the same credential; returns when the
+/// limit reopens. `cool` is the limit's own cooldown (a quota reset or a
+/// transient 429, each with its own backoff rule); an explicit hint applies
+/// to the peers too, capped by `hint_max`.
 fn park_credential(
-    limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
     hint: Option<Duration>,
-    default: Duration,
-    max: Duration,
-    quota_max: Duration,
+    cool: impl FnOnce(Option<Duration>) -> Instant,
+    hint_max: Duration,
 ) -> Instant {
-    let until = limits.quota_limited(hint, default, max, quota_max);
+    let until = cool(hint);
     for peer in peers {
         match hint {
-            // An explicit reset is authoritative: the peers' cooldowns follow
-            // the same quota cap, not the backoff estimate cap.
+            // An explicit hint (a reset or a retry-after) is the provider's
+            // own statement about the credential, and applies to it whole.
             Some(wait) => {
-                peer.cool_down_credential(wait.min(quota_max));
+                peer.cool_down_credential(wait.min(hint_max));
             }
             None => {
                 peer.cool_down_credential(until.saturating_duration_since(Instant::now()));
@@ -2843,6 +3124,7 @@ mod balance_spent_writer_tests {
             .write_batch(&[(
                 "cantrust-tencent-hy3".into(),
                 "tencent/hy3".into(),
+                ParkReason::Balance402,
                 Some(until),
             )])
             .unwrap();
@@ -2863,7 +3145,12 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let started = Instant::now();
         writer
-            .write_batch(&[("cantrust-tencent-hy3".into(), "tencent/hy3".into(), None)])
+            .write_batch(&[(
+                "cantrust-tencent-hy3".into(),
+                "tencent/hy3".into(),
+                ParkReason::Balance402,
+                None,
+            )])
             .expect_err("a write under a lock another writer holds fails");
         let waited = started.elapsed();
         drop(lock);
@@ -2912,7 +3199,10 @@ mod balance_spent_writer_tests {
         let mut dropped = 0;
         for i in 0..rows {
             let id = format!("leg-{i}");
-            if lane.submit(&path, (id, "model".into(), Some(until))) {
+            if lane.submit(
+                &path,
+                (id, "model".into(), ParkReason::Balance402, Some(until)),
+            ) {
                 queued += 1;
             } else {
                 dropped += 1;
@@ -2949,7 +3239,7 @@ mod balance_spent_writer_tests {
             assert!(Instant::now() < deadline, "the lane never went idle");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        writer.record("late", "model", Some(until));
+        writer.record("late", "model", ParkReason::Balance402, Some(until));
         let file = wait_loaded(&path, "late").await;
         assert!(file.leg("late").is_some());
     }
@@ -2964,7 +3254,12 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         for i in 0..20 {
-            writer.record(&format!("leg-{i}"), "model", Some(until));
+            writer.record(
+                &format!("leg-{i}"),
+                "model",
+                ParkReason::Balance402,
+                Some(until),
+            );
         }
         // A drain task is waiting on the lock; the flush must not return
         // while it is.
@@ -3004,12 +3299,14 @@ mod balance_spent_writer_tests {
             writer.record(
                 &format!("leg-{i}"),
                 &format!("model-{i}"),
+                ParkReason::Balance402,
                 Some(base + Duration::from_secs(i as u64)),
             );
         }
         writer.record(
             "leg-11",
             "other-model",
+            ParkReason::Balance402,
             Some(base + Duration::from_secs(500)),
         );
         drop(lock);
@@ -3045,7 +3342,7 @@ mod balance_spent_writer_tests {
         operator_row.free_until = Some(base + Duration::from_secs(7_000));
         operator_row.free_until_source = Some("operator".into());
         llmux_types::LegStateFile::extend_park(&path, operator_row).unwrap();
-        writer.record("leg-30", "model-30", Some(base));
+        writer.record("leg-30", "model-30", ParkReason::Balance402, Some(base));
         super::park_writes_idle(&path).await;
         let file = LegStateFile::load(&path).unwrap();
         // 30 legs of the first batch, the operator's row, and `leg-30`.
@@ -3106,7 +3403,12 @@ mod balance_spent_writer_tests {
         let started = Instant::now();
         // The caller is an async worker (the routing error path, or a
         // committed stream's poll): it must get control back at once.
-        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        writer.record(
+            "cantrust-tencent-hy3",
+            "tencent/hy3",
+            ParkReason::Balance402,
+            Some(until),
+        );
         let returned = started.elapsed();
         assert!(
             returned < Duration::from_millis(500),
@@ -3138,7 +3440,12 @@ mod balance_spent_writer_tests {
             drop(lock);
         });
         let started = Instant::now();
-        writer.record("cantrust-tencent-hy3", "tencent/hy3", Some(until));
+        writer.record(
+            "cantrust-tencent-hy3",
+            "tencent/hy3",
+            ParkReason::Balance402,
+            Some(until),
+        );
         super::park_writes_idle(&path).await;
         let waited = started.elapsed();
         let file = LegStateFile::load(&path)
@@ -3164,7 +3471,7 @@ mod balance_spent_writer_tests {
         let _lock = hold_lock(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         for id in ["leg-a", "leg-b"] {
-            writer.record(id, "model", Some(until));
+            writer.record(id, "model", ParkReason::Balance402, Some(until));
         }
         super::park_writes_idle(&path).await;
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");

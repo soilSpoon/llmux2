@@ -31,3 +31,9 @@ tokio = { workspace = true, features = ["sync", "process", "io-util"] }
 [dev-dependencies]
 axum.workspace = true
 llmux-testkit.workspace = true
+
+[features]
+# Test-only: accept loopback hosts as the DashScope-compatible endpoint so the
+# full request-log wiring can be exercised against a local fixture. Never enabled
+# in production builds, so a real non-DashScope local provider is not mislabeled.
+test-dashscope-loopback = []

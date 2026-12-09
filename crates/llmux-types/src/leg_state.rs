@@ -146,6 +146,10 @@ pub enum ParkReason {
     Balance402,
     /// A 402 whose body says the model needs a subscription.
     SubscriptionOnly,
+    /// A free leg answered 5xx again and again: parked for a fixed time,
+    /// then a candidate again.
+    #[serde(rename = "server_5xx")]
+    Server5xx,
     /// A USD allowance guard (not the free ledger) closed the leg.
     Allowance,
     /// An operator parked it by hand.
@@ -171,6 +175,9 @@ pub enum RecoverySignal {
     CredentialRecheck,
     /// A later `free_until` appeared.
     LaterFreeUntil,
+    /// The park's own `parked_until` passed: the leg is a candidate again
+    /// by itself, with no signal from outside the leg.
+    ParkExpired,
     /// Nothing revives it automatically; an operator or a config change
     /// must.
     Operator,
@@ -187,6 +194,7 @@ impl ParkReason {
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
             Self::SubscriptionOnly => RecoverySignal::Operator,
+            Self::Server5xx => RecoverySignal::ParkExpired,
             Self::Allowance => RecoverySignal::Operator,
             Self::Manual => RecoverySignal::Operator,
             // Candidates are not parked; nothing "revives" them, adoption
@@ -303,6 +311,19 @@ impl LegStateFile {
         // strings). The untyped read only lists the keys this version does
         // not know.
         let file: Self = toml::from_str(text)?;
+        // One row per leg: with two, the build would apply the last one
+        // and a later poll the first, so an unchanged file could reverse
+        // the routing after startup.
+        let mut seen = std::collections::HashSet::new();
+        for (index, row) in file.leg.iter().enumerate() {
+            if !seen.insert(row.id.as_str()) {
+                return Err(<toml::de::Error as serde::de::Error>::custom(format!(
+                    "leg row {} repeats the deployment id `{}`",
+                    index + 1,
+                    row.id
+                )));
+            }
+        }
         let warnings = match toml::from_str::<toml::Value>(text)? {
             toml::Value::Table(table) => unknown_keys(&table),
             _ => Vec::new(),
@@ -911,6 +932,7 @@ mod tests {
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
+            (ParkReason::Server5xx, RecoverySignal::ParkExpired),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
@@ -966,6 +988,27 @@ mod tests {
         assert_eq!(file.leg("morph-kimi").unwrap().parked_until, Some(until));
         assert_eq!(file.leg("kilo-beam").unwrap().parked_until, None);
         assert!(file.leg("unknown").is_none());
+    }
+
+    #[test]
+    fn a_leg_id_that_appears_twice_is_refused() {
+        let text = r#"
+[[leg]]
+id = "dep0"
+state = "parked"
+reason = "gone"
+observed_at = 2026-12-04T00:00:00Z
+
+[[leg]]
+id = "dep0"
+state = "active"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = LegStateFile::parse(text).expect_err("a repeated leg id is an error");
+        assert!(
+            err.to_string().contains("repeats the deployment id `dep0`"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1376,6 +1419,172 @@ observed_at = 2026-12-04T00:00:00Z
             Some(ParkReason::Manual),
             "the row still says why it is parked until then"
         );
+    }
+
+    #[test]
+    fn a_shorter_server_5xx_park_does_not_replace_a_longer_manual_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let manual_end = t0 + Duration::from_secs(86_400);
+        let auto_end = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Manual, Some(manual_end), t0),
+        )
+        .unwrap();
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Server5xx, Some(auto_end), t0),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until,
+            Some(manual_end),
+            "a late 5xx answer must not shorten a manual park"
+        );
+        assert_eq!(
+            row.reason,
+            Some(ParkReason::Manual),
+            "the row still says an operator parked it until then"
+        );
+    }
+
+    /// What a build before the 5xx park had for `reason`: the
+    /// `ParkReason` of main `cc51ef8`, copied verbatim. The gateway
+    /// refuses to start on a value it cannot parse, so a file the 5xx
+    /// park writes must load with this type too.
+    #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum ReasonBeforeThe5xxPark {
+        Gone,
+        PaidNow,
+        #[serde(rename = "quota_90")]
+        Quota90,
+        Expired,
+        #[serde(rename = "balance_402")]
+        Balance402,
+        SubscriptionOnly,
+        Allowance,
+        Manual,
+        CorrectionToFree,
+        OutOfSubstitutionRange,
+    }
+
+    /// A 5xx park as the gateway writes it (`state`, `parked_until`, no
+    /// `reason`) loads in a build whose `ParkReason` has no `server_5xx`:
+    /// a rollback after such a park starts and parks the leg until the
+    /// same instant. The other rows and the ledger keep their values.
+    #[test]
+    fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
+        // The copy is the real definition of main cc51ef8: every value
+        // today's `ParkReason` writes except `server_5xx` parses as the
+        // copy, so a variant added without a row here fails, not a
+        // rollback.
+        for reason in [
+            ParkReason::Gone,
+            ParkReason::PaidNow,
+            ParkReason::Quota90,
+            ParkReason::Expired,
+            ParkReason::Balance402,
+            ParkReason::SubscriptionOnly,
+            ParkReason::Allowance,
+            ParkReason::Manual,
+            ParkReason::CorrectionToFree,
+            ParkReason::OutOfSubstitutionRange,
+        ] {
+            let wire = serde_json::to_string(&reason).unwrap();
+            let parsed: ReasonBeforeThe5xxPark = serde_json::from_str(&wire)
+                .unwrap_or_else(|err| panic!("{reason:?} is on the wire as {wire}: {err}"));
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                wire,
+                "{reason:?} keeps its wire name"
+            );
+        }
+        // The one value the older build lacks: this is the reason a 5xx
+        // park row may not name.
+        assert!(serde_json::from_str::<ReasonBeforeThe5xxPark>(
+            &serde_json::to_string(&ParkReason::Server5xx).unwrap()
+        )
+        .is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let until = t0 + Duration::from_secs(7_200);
+        // The writer's shape: a 5xx park names no reason.
+        let mut park = LegRow::parked("kilo-dep", ParkReason::Server5xx, Some(until), t0);
+        park.reason = None;
+        park.upstream_model = Some("kilo/model".into());
+        LegStateFile::extend_park(&path, park).unwrap();
+        // An operator park and a ledger row ride along and must survive.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked(
+                "other-dep",
+                ParkReason::Manual,
+                Some(t0 + Duration::from_secs(86_400)),
+                t0,
+            ),
+        )
+        .unwrap();
+        let mut file = LegStateFile::load(&path).unwrap();
+        file.ledger.push(LedgerRow {
+            id: "kilo-dep".into(),
+            ledger: FreeQuotaLedger {
+                cap: 1,
+                unit: LedgerUnit::Tokens,
+                reset: LedgerReset::DailyUtc,
+                free_until: None,
+            },
+            used: 10,
+            window_start: Some(t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()),
+        });
+        std::fs::write(&path, file.to_toml()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        // The older build's read of the same file.
+        #[derive(Deserialize)]
+        struct OlderRow {
+            id: String,
+            state: LegState,
+            #[serde(default)]
+            reason: Option<ReasonBeforeThe5xxPark>,
+            #[serde(default, with = "rfc3339_opt")]
+            parked_until: Option<SystemTime>,
+        }
+        #[derive(Deserialize)]
+        struct OlderFile {
+            #[serde(default)]
+            leg: Vec<OlderRow>,
+            #[serde(default)]
+            ledger: Vec<toml::Value>,
+        }
+        let older: OlderFile =
+            toml::from_str(&text).expect("a build without `server_5xx` must start on this file");
+        let park = older.leg.iter().find(|row| row.id == "kilo-dep").unwrap();
+        assert_eq!(park.state, LegState::Parked);
+        assert_eq!(park.reason, None);
+        assert_eq!(
+            park.parked_until,
+            Some(until),
+            "the same park, until the same instant"
+        );
+        let manual = older.leg.iter().find(|row| row.id == "other-dep").unwrap();
+        assert_eq!(manual.reason, Some(ReasonBeforeThe5xxPark::Manual));
+        assert_eq!(older.ledger.len(), 1, "the ledger row survives a rollback");
+
+        // This build reads the same park.
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("kilo-dep").unwrap();
+        assert_eq!(
+            (row.state, row.parked_until),
+            (LegState::Parked, Some(until))
+        );
+        assert_eq!(row.upstream_model.as_deref(), Some("kilo/model"));
     }
 
     #[test]

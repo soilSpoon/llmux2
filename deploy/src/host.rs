@@ -285,14 +285,21 @@ impl Runtime for Host {
     fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool> {
         crate::handoff::health(listen, pid)
     }
+    fn active_free_models(&mut self, listen: &str, config: &[u8]) -> Result<Option<usize>> {
+        crate::handoff::active_free_models(&self.root, listen, config)
+    }
+    fn candidate_free_models(&mut self, listen: &str, pid: &str, config: &[u8]) -> Result<usize> {
+        crate::handoff::candidate_free_models(&self.root, listen, pid, config)
+    }
     fn slot_inference(
         &mut self,
         listen: &str,
         pid: &str,
         config: &[u8],
+        live_config: &[u8],
         probes: crate::ProbeModels<'_>,
     ) -> Result<()> {
-        crate::handoff::inference(&self.root, listen, pid, config, probes)
+        crate::handoff::inference(&self.root, listen, pid, config, live_config, probes)
     }
     fn sleep(&mut self, seconds: f64) {
         thread::sleep(Duration::from_secs_f64(seconds));

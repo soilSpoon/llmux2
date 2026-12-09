@@ -7,6 +7,7 @@ use axum::{
 };
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -1022,6 +1023,47 @@ fn export_upstream_quota_rejects_unusable_inputs() {
 }
 
 #[test]
+fn export_upstream_quota_does_not_report_requests_as_spend() {
+    let config = format!(
+        r#"{EXPORT_CREDENTIAL}
+[[models]]
+name = "spend-model"
+
+[[models.deployments]]
+id = "spend-leg"
+credential = "cred"
+base_url = "https://example.com/v1"
+upstream_model = "spend-upstream"
+quota = {{ fixed = [
+  {{ unit = "requests", max = 100, span_secs = 86400, anchor = "2026-11-25T00:00:00Z" }},
+  {{ unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-11-25T00:00:00Z", price = {{ input = 1000, output = 2000 }} }},
+] }}
+"#
+    );
+    let log = [leg_send(1_795_694_280_000, "spend-model", "spend-leg")].concat();
+    let rows = export_rows(&config, Some(&log), None, "2026-11-26T12:00:00Z");
+    let row = row(&rows, "spend-model");
+    let requests = row["quotaWindows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["unit"] == "requests")
+        .unwrap();
+    let spend = row["quotaWindows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["unit"] == "usd_cents")
+        .unwrap();
+    assert_eq!(requests["usedUnits"], 1);
+    // Request sends are not cents: spend stays unknown rather than reading
+    // the request window's counter.
+    assert_eq!(spend["usedUnits"], Value::Null);
+    assert_eq!(spend["remainingUnits"], Value::Null);
+    assert_eq!(spend["usageSource"], Value::Null);
+}
+
+#[test]
 fn export_upstream_quota_charges_sends_at_admission_not_completion() {
     let config = format!(
         r#"{EXPORT_CREDENTIAL}
@@ -1453,4 +1495,286 @@ upstream_model = "dahl-upstream"
     assert_eq!(dahl["legs"][0]["provider"], "openai_compat");
     assert_eq!(dahl["quotaWindows"][0]["scope"], "credential");
     assert_eq!(dahl["quotaWindows"][0]["max"], 40);
+}
+
+/// `llmux doctor` reads the config inventory (no secrets) and the production
+/// request log, and reports one row per [provider, credential_scope,
+/// billing_mode, model] with 24h 200 counts, the last error class and a
+/// serving status. It never calls a model.
+#[test]
+fn doctor_reports_serving_status_and_fails_on_zero_200_or_billed_contradiction() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[credentials]]
+id = "ok-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_OK"
+
+[[credentials]]
+id = "err-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_ERR"
+
+[[credentials]]
+id = "morph-cred"
+kind = "api_key"
+provider = "morph"
+key = "env:LLMUX_DOCTOR_TEST_MORPH"
+
+[[models]]
+name = "ok-model"
+
+[[models.deployments]]
+id = "ok-leg"
+credential = "ok-cred"
+base_url = "https://example.com/v1"
+upstream_model = "ok-upstream"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "err-model"
+
+[[models.deployments]]
+id = "err-leg"
+credential = "err-cred"
+base_url = "https://example.com/v1"
+upstream_model = "err-upstream"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "uncapped-model"
+
+[[models.deployments]]
+id = "uncapped-leg"
+credential = "ok-cred"
+base_url = "https://example.com/v1"
+upstream_model = "uncapped-upstream"
+billing = "free"
+
+[[models]]
+name = "morph-model"
+
+[[models.deployments]]
+id = "morph-leg"
+credential = "morph-cred"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-ultra"
+billing = "billed"
+"#,
+    )
+    .unwrap();
+    let now = 1_800_000_000_000u64;
+    let log = dir.path().join("requests.jsonl");
+    std::fs::write(
+        &log,
+        format!(
+            concat!(
+                "{{\"ts_ms\":{now},\"request_id\":\"r1\",\"model\":\"ok-model\",\"deployment\":\"ok-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{{\"deployment\":\"ok-leg\",\"provider\":\"openai_compat\",\"outcome\":\"routed\",\"status\":200}}],\"latency_ms\":10,\"outcome\":\"routed\"}}\n",
+                "{{\"ts_ms\":{now},\"request_id\":\"r2\",\"model\":\"err-model\",\"deployment\":\"err-leg\",\"provider\":\"openai_compat\",\"attempts\":1,\"legs\":[{{\"deployment\":\"err-leg\",\"provider\":\"openai_compat\",\"outcome\":\"auth\",\"status\":401,\"error_detail\":\"invalid_auth\"}}],\"latency_ms\":10,\"outcome\":\"error\",\"error_kind\":\"auth\"}}\n",
+                "{{\"ts_ms\":{old},\"request_id\":\"r3\",\"model\":\"morph-model\",\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"attempts\":1,\"legs\":[{{\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"outcome\":\"routed\",\"status\":200}}],\"latency_ms\":10,\"outcome\":\"routed\"}}\n",
+                "{{\"ts_ms\":{now},\"request_id\":\"r4\",\"model\":\"morph-model\",\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"attempts\":1,\"legs\":[{{\"deployment\":\"morph-leg\",\"provider\":\"morph\",\"outcome\":\"rate_limited\",\"status\":429}}],\"latency_ms\":10,\"outcome\":\"error\",\"error_kind\":\"rate_limited\"}}\n"
+            ),
+            now = now,
+            old = now - 90_000_000
+        ),
+    )
+    .unwrap();
+    let out = run(&[
+        "doctor",
+        "--config",
+        config.to_str().unwrap(),
+        "--request-log",
+        log.to_str().unwrap(),
+        "--now",
+        "2027-01-15T08:00:00Z",
+    ]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "doctor must fail on ZERO_200 rows: {text}"
+    );
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(body["source"], "llmux2");
+    let rows = body["rows"].as_array().unwrap();
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| {
+                row["deployments"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|v| v == id))
+            })
+            .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
+    };
+    let ok = row("ok-leg");
+    assert_eq!(ok["provider"], "openai_compat");
+    assert_eq!(ok["billing_mode"], "free");
+    assert_eq!(ok["24h_200_count"], 1);
+    assert_eq!(ok["last_error_class"], Value::Null);
+    assert_eq!(ok["status"], "SERVING_200");
+    let err = row("err-leg");
+    assert_eq!(err["24h_200_count"], 0);
+    // The leg's detail narrows its class.
+    assert_eq!(err["last_error_class"], "invalid_auth");
+    assert_eq!(err["status"], "ZERO_200_ERR");
+    let morph = row("morph-leg");
+    assert_eq!(morph["billing_mode"], "billed");
+    assert_eq!(
+        morph["24h_200_count"], 0,
+        "a 200 older than 24h must not count: {morph}"
+    );
+    assert_eq!(morph["last_error_class"], "rate_limited");
+    // A billed leg with zero 200s is not free supply, so it must not be
+    // reported as a free-only contradiction.
+    assert_eq!(morph["status"], "ZERO_200_ERR");
+    // A free leg that states no allowance is hidden from free-only traffic
+    // by the gateway; the doctor says so instead of calling it idle.
+    let uncapped = row("uncapped-leg");
+    assert_eq!(uncapped["free_only_eligible"], false, "{uncapped}");
+    assert_eq!(uncapped["status"], "ZERO_200_BLOCKED_BILLED", "{uncapped}");
+    assert_eq!(ok["free_only_eligible"], true, "{ok}");
+}
+
+/// One config with a free leg whose credential expires at a known instant,
+/// and a request log with two deployments whose errors arrive out of config
+/// order.
+fn doctor_expiry_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let config = dir.join("llmux.toml");
+    std::fs::write(
+        &config,
+        r#"[server]
+client_keys = ["env:LLMUX_DOCTOR_TEST_KEY"]
+
+[[credentials]]
+id = "exp-cred"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_DOCTOR_TEST_EXP"
+
+[[models]]
+name = "exp-model"
+
+[[models.deployments]]
+id = "exp-leg"
+credential = "exp-cred"
+base_url = "https://example.com/v1"
+upstream_model = "exp-upstream"
+billing = "free"
+expires_at = 2027-01-10T00:00:00Z
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "pair-model"
+
+[[models.deployments]]
+id = "pair-a"
+credential = "exp-cred"
+base_url = "https://example.com/v1"
+upstream_model = "pair-upstream"
+billing = "billed"
+
+[[models.deployments]]
+id = "pair-b"
+credential = "exp-cred"
+base_url = "https://example.com/v1"
+upstream_model = "pair-upstream"
+billing = "billed"
+"#,
+    )
+    .unwrap();
+    let base = 1_800_000_000_000u64; // 2027-01-15T08:00:00Z
+    let log = dir.join("requests.jsonl");
+    std::fs::write(
+        &log,
+        format!(
+            concat!(
+                "{{\"ts_ms\":{newer},\"request_id\":\"p1\",\"model\":\"pair-model\",\"legs\":[{{\"deployment\":\"pair-a\",\"outcome\":\"server\",\"status\":500}}],\"outcome\":\"error\"}}\n",
+                "{{\"ts_ms\":{older},\"request_id\":\"p2\",\"model\":\"pair-model\",\"legs\":[{{\"deployment\":\"pair-b\",\"outcome\":\"auth\",\"status\":401}}],\"outcome\":\"error\"}}\n"
+            ),
+            newer = base - 1_000,
+            older = base - 60_000
+        ),
+    )
+    .unwrap();
+    (config, log)
+}
+
+#[test]
+fn doctor_evaluates_expiry_and_newest_error_at_the_requested_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, log) = doctor_expiry_fixture(dir.path());
+    let out = run(&[
+        "doctor",
+        "--config",
+        config.to_str().unwrap(),
+        "--request-log",
+        log.to_str().unwrap(),
+        "--now",
+        "2027-01-15T08:00:00Z",
+    ]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Both rows are unhealthy at the requested now (one hidden by expiry,
+    // one failing), so the doctor exits with its documented 2, not 0.
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let rows = body["rows"].as_array().unwrap();
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| {
+                row["deployments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == id)
+            })
+            .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
+    };
+    // 2027-01-10 is before the requested now: the leg is hidden supply.
+    let exp = row("exp-leg");
+    assert_eq!(exp["free_only_eligible"], false, "{exp}");
+    assert_eq!(exp["status"], "ZERO_200_BLOCKED_BILLED", "{exp}");
+    // The newer error wins regardless of config order.
+    assert_eq!(row("pair-a")["last_error_class"], "server");
+
+    // The same config before the expiry is eligible.
+    let out = run(&[
+        "doctor",
+        "--config",
+        config.to_str().unwrap(),
+        "--request-log",
+        log.to_str().unwrap(),
+        "--now",
+        "2027-01-05T08:00:00Z",
+    ]);
+    let body: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let rows = body["rows"].as_array().unwrap();
+    let exp = rows
+        .iter()
+        .find(|row| {
+            row["deployments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "exp-leg")
+        })
+        .unwrap();
+    assert_eq!(exp["free_only_eligible"], true, "{exp}");
+    assert_eq!(exp["status"], "ZERO_200_IDLE", "{exp}");
 }
