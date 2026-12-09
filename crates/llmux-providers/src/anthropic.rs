@@ -13,7 +13,7 @@ use hyper::body::Incoming;
 use llmux_types::{
     provider, AuthMaterial, BoxStream, BuildError, Deployment, GatewayRequest, GatewayResponse,
     InboundFormat, LimitObservation, ProviderAdapter, ProviderKind, SseEvent, Support,
-    UpstreamError, Usage,
+    UpstreamError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -253,9 +253,15 @@ fn convert_request(body: &[u8], model: &str, end_user: Option<&str>) -> Result<B
     Ok(Bytes::from(out.to_string()))
 }
 
+/// The chat usage a native Messages response converts to. Each counter is
+/// present only when the upstream stated it: a missing count is not a
+/// zero. Spend settlement reads a reported zero as a real measurement and
+/// refunds that side's reservation, so an absent output count must stay
+/// absent and keep the reservation in place.
 #[derive(Default)]
 struct MessageUsage {
-    tokens: Usage,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
     cached_tokens: Option<u32>,
     cache_creation_input_tokens: Option<u32>,
 }
@@ -266,24 +272,33 @@ impl MessageUsage {
         let cached_tokens = count("cache_read_input_tokens");
         let cache_creation_input_tokens = count("cache_creation_input_tokens");
         Self {
-            tokens: Usage {
-                input_tokens: count("input_tokens")
-                    .unwrap_or_default()
+            // `input_tokens` is Anthropic's uncached count; the chat count
+            // is the total, cache reads and writes included. A cache counter
+            // without an input count still states nothing about the total.
+            input_tokens: count("input_tokens").map(|input| {
+                input
                     .saturating_add(cached_tokens.unwrap_or_default())
-                    .saturating_add(cache_creation_input_tokens.unwrap_or_default()),
-                output_tokens: count("output_tokens").unwrap_or_default(),
-            },
+                    .saturating_add(cache_creation_input_tokens.unwrap_or_default())
+            }),
+            output_tokens: count("output_tokens"),
             cached_tokens,
             cache_creation_input_tokens,
         }
     }
 
     fn chat_json(&self) -> Value {
-        let Usage {
-            input_tokens,
-            output_tokens,
-        } = self.tokens;
-        let mut usage = json!({"prompt_tokens":input_tokens,"completion_tokens":output_tokens,"total_tokens":u64::from(input_tokens)+u64::from(output_tokens)});
+        let mut usage = json!({});
+        // `total_tokens` is the sum of the stated counts; with either
+        // counter absent the total is not a measurement either.
+        if let Some(input) = self.input_tokens {
+            usage["prompt_tokens"] = json!(input);
+        }
+        if let Some(output) = self.output_tokens {
+            usage["completion_tokens"] = json!(output);
+        }
+        if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {
+            usage["total_tokens"] = json!(u64::from(input) + u64::from(output));
+        }
         if let Some(cached) = self.cached_tokens {
             usage["prompt_tokens_details"] = json!({"cached_tokens":cached});
         }
@@ -456,8 +471,12 @@ impl StreamState {
                 )
             }
             Some("message_delta") => {
-                self.usage.tokens.output_tokens =
-                    MessageUsage::parse(&v["usage"]).tokens.output_tokens;
+                // The delta's usage carries the final output count. A delta
+                // that states none keeps whatever `message_start` reported
+                // rather than turning an unmeasured side into a zero.
+                self.usage.output_tokens = MessageUsage::parse(&v["usage"])
+                    .output_tokens
+                    .or(self.usage.output_tokens);
                 (json!({}), json!(finish(&v["delta"]["stop_reason"])))
             }
             Some("message_stop") => {
@@ -920,6 +939,73 @@ mod tests {
         );
     }
 
+    /// A Messages response whose usage object states no output count must
+    /// not become a numeric `0` in chat usage: spend settlement reads a
+    /// reported zero as a real measurement and refunds the output
+    /// reservation, so an unmeasured side has to stay absent. A stated
+    /// zero is still a zero.
+    #[test]
+    fn a_native_response_without_an_output_count_reports_no_output_count() {
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10}});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({"prompt_tokens":10}),
+            "the missing output count stays absent"
+        );
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":0}});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({"prompt_tokens":10,"completion_tokens":0,"total_tokens":10}),
+            "a reported zero stays a zero"
+        );
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"output_tokens":4}});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({"completion_tokens":4}),
+            "an output-only report states no input count"
+        );
+        let response = json!({"id":"msg_1","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"});
+        assert_eq!(
+            convert_response(&response)["usage"],
+            json!({}),
+            "no usage object yields no counters"
+        );
+    }
+
+    /// The streamed final usage follows the same rule: a stream whose
+    /// `message_delta` carries no output count emits none, so the
+    /// reservation is kept rather than refunded.
+    #[test]
+    fn a_native_stream_without_an_output_count_reports_no_output_count() {
+        let source = vec![
+            json!({"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":10}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}),
+            json!({"type":"message_stop"}),
+        ];
+        let result = convert_stream(
+            Box::pin(futures_util::stream::iter(
+                source.into_iter().map(|v| Ok(event(v))),
+            )),
+            None,
+        )
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .unwrap();
+        let events: Vec<_> = result.into_iter().collect::<Result<_, _>>().unwrap();
+        let chunks: Vec<Value> = events[..events.len() - 1]
+            .iter()
+            .map(|e| serde_json::from_str(&e.data).unwrap())
+            .collect();
+        assert_eq!(
+            chunks.last().unwrap()["usage"],
+            json!({"prompt_tokens":10}),
+            "the missing output count stays absent"
+        );
+    }
+
     #[test]
     fn streaming_context_window_exceeded_finishes_with_length() {
         let chunk = StreamState::default()
@@ -1175,6 +1261,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         };
         let mut req = GatewayRequest {
@@ -1195,12 +1283,24 @@ mod tests {
         };
         dep.headers
             .insert("x-deployment", HeaderValue::from_static("static-value"));
+        // Built as a credential source builds it: the token is marked
+        // sensitive by its source, the signature is not.
+        let mut token = HeaderValue::from_static("secret");
+        token.set_sensitive(true);
+        let headers = vec![
+            (http::HeaderName::from_static("x-authorization"), token),
+            (
+                http::HeaderName::from_static("x-signature"),
+                HeaderValue::from_static("public"),
+            ),
+        ];
         for auth in [
             AuthMaterial::Bearer("secret".into()),
             AuthMaterial::Header {
                 name: http::HeaderName::from_static("custom"),
                 value: HeaderValue::from_static("secret"),
             },
+            AuthMaterial::Headers(headers.clone()),
             AuthMaterial::None,
         ] {
             let request = a
@@ -1227,6 +1327,13 @@ mod tests {
                     assert!(request.headers()["x-api-key"].is_sensitive());
                 }
                 AuthMaterial::Header { .. } => assert!(request.headers()["custom"].is_sensitive()),
+                // A list keeps each value's own sensitivity: the token is
+                // marked sensitive by its source, the signature over public
+                // client identifiers is not.
+                AuthMaterial::Headers(_) => {
+                    assert!(request.headers()["x-authorization"].is_sensitive());
+                    assert!(!request.headers()["x-signature"].is_sensitive());
+                }
                 AuthMaterial::None => assert!(!request.headers().contains_key("x-api-key")),
             }
         }
@@ -1300,6 +1407,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         };
         for (format, body) in [
@@ -1398,6 +1507,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         };
         let hash = "31ca399bfc61dac0b442a6bef7c00cd06cf9682c11b9192fb26a918b4a9130f8";

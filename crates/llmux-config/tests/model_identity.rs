@@ -13,6 +13,10 @@ auth = "none"
 provider = "openai_compat"
 base_url = "https://example.com/v1"
 upstream_model = "{upstream}"
+# Identity is judged for free-marked upstreams too (`:free`, `-free`); a
+# free-marked leg registered as billed is a separate config error, so the
+# pair is loaded as the free leg it names.
+billing = "free"
 "#
     );
     RuntimeConfig::parse(&input)

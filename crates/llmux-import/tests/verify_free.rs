@@ -1165,3 +1165,180 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
         .unwrap()
         .contains("probe inconclusive"));
 }
+
+/// A free leg whose offer end is unknown must say so in the report rather
+/// than print a date; the run stays a success because nothing is wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_reports_unknown_free_until_when_metadata_has_no_date() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-unknown-end"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let report = report_of(verify_with_active_probe(&config));
+
+    let row = row(&report, "free-unknown-end");
+    assert_eq!(row["free_until"], Value::Null, "{row}");
+    assert_eq!(row["free_until_source"], Value::Null, "{row}");
+    assert_eq!(row["free_status"], "unknown", "{row}");
+}
+
+/// A free leg still enabled after the end its own metadata announced is a
+/// contradiction the operator must see: a named status and a non-zero exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_exits_non_zero_on_free_expired_still_active() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-lapsed"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+free_until = 2020-01-01T00:00:00Z
+free_until_source = "kilo:expiration_date"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let out = verify_with_active_probe(&config);
+
+    assert!(
+        !out.status.success(),
+        "a lapsed free offer that is still active must fail the run: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = row(&report, "free-lapsed");
+    assert_eq!(row["free_status"], "free_expired_still_active", "{row}");
+}
+
+/// The free-limit ledger table: `[[ledger]]` rows of the leg state file
+/// appear in the report with used/cap/reset, and a ledger past 90% whose
+/// leg is still active fails `--verify-free`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_fails_when_a_ledger_is_past_ninety_percent_with_an_active_leg() {
+    let (router, seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-leg"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+    // The default state file sits next to the config: 950 of 1,000 tokens.
+    let state = config.with_file_name("llmux-leg-state.toml");
+    fs::write(
+        &state,
+        "[[ledger]]\nid = \"upstream\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 950\n",
+    )
+    .unwrap();
+
+    let out = verify(&config);
+    assert!(
+        !out.status.success(),
+        "a ledger past 90% with an active leg must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("free-limit ledger past 90%") && stderr.contains("upstream"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("synthetic-upstream-key"));
+
+    // Park the leg in the state file: the overrun is resolved, exit 0, and
+    // the table shows the ledger with no active leg past the line.
+    fs::write(
+        &state,
+        concat!(
+            "[[ledger]]\nid = \"upstream\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 950\n",
+            "[[leg]]\nid = \"free-leg\"\nstate = \"parked\"\nreason = \"quota_90\"\nobserved_at = 2026-12-04T00:00:00Z\n",
+        ),
+    )
+    .unwrap();
+    let report = report_of(verify(&config));
+    let ledger = &report["ledgers"][0];
+    assert_eq!(ledger["scope"], "upstream");
+    assert_eq!(ledger["used"], 950);
+    assert_eq!(ledger["cap"], 1000);
+    assert_eq!(ledger["percent"], 95);
+    assert_eq!(ledger["past_threshold"], true);
+    assert_eq!(ledger["legs"], json!(["free-leg"]));
+    assert_eq!(ledger["active_past_threshold"], json!([]));
+    assert_eq!(report["ledger_overrun"], false);
+    assert_eq!(report["ledger_error"], json!(null));
+
+    // Under the line: no overrun either.
+    fs::write(
+        &state,
+        "[[ledger]]\nid = \"upstream\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 500\n",
+    )
+    .unwrap();
+    let report = report_of(verify(&config));
+    assert_eq!(report["ledgers"][0]["percent"], 50);
+    assert_eq!(report["ledgers"][0]["past_threshold"], false);
+    // The table itself came from the files: the only upstream calls are
+    // the doctor's usual `GET /v1/models` metadata lookups for the free
+    // leg, never a chat probe (the run has no probe budget).
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|call| call.starts_with("chat ")),
+        "the ledger table is read from files, never from a chat probe: {seen:?}"
+    );
+}
+
+/// A config-disabled leg on an over-run ledger is not an active leg: the
+/// config already keeps it out of routing, so the doctor does not fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_does_not_fail_for_a_config_disabled_leg_on_an_overrun_ledger() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-leg"
+credential = "off"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+    // Append the disabled credential to the config the helper wrote.
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[[credentials]]\nid = \"off\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\ndisabled = true\n",
+        dir.path().join("upstream.key").display()
+    ));
+    fs::write(&config, text).unwrap();
+    let state = config.with_file_name("llmux-leg-state.toml");
+    fs::write(
+        &state,
+        "[[ledger]]\nid = \"off\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 950\n",
+    )
+    .unwrap();
+    let report = report_of(verify(&config));
+    assert_eq!(report["ledgers"][0]["legs"], json!(["free-leg"]));
+    assert_eq!(report["ledgers"][0]["active_past_threshold"], json!([]));
+    assert_eq!(report["ledger_overrun"], false);
+}

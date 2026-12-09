@@ -1,0 +1,1333 @@
+//! Per-provider discovery adapters: one fixture per provider, the free set
+//! each provider's own signal yields, and `unknown` wherever the signal is
+//! missing or the response is not the shape the adapter knows.
+
+use llmux_import::discovery::{self, AdapterKind, CatalogVerdict, ProviderAdapter};
+use serde_json::{json, Value};
+
+const PROVIDERS: [&str; 11] = [
+    "openrouter",
+    "kilo",
+    "apinex",
+    "respan",
+    "orcarouter",
+    "iteracompute",
+    "cantrust",
+    "runcrate",
+    "numes",
+    "kenari",
+    "100milionseek",
+];
+
+fn catalog(provider: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/discovery/{provider}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+        .unwrap_or_else(|e| panic!("{path}: not JSON: {e}"))
+}
+
+fn adapter(provider: &str) -> discovery::ProviderAdapter {
+    discovery::provider_table()
+        .get(provider)
+        .cloned()
+        .unwrap_or_else(|| panic!("no adapter for {provider}"))
+}
+
+fn rows(provider: &str) -> Vec<discovery::CatalogRow> {
+    discovery::classify_catalog(&catalog(provider), &adapter(provider))
+}
+
+fn free_ids(provider: &str) -> Vec<String> {
+    rows(provider)
+        .into_iter()
+        .filter(|row| row.verdict == CatalogVerdict::Free)
+        .map(|row| row.id)
+        .collect()
+}
+
+fn id_list(ids: &[String]) -> Vec<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
+fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::CatalogRow {
+    rows.iter()
+        .find(|row| row.id == id)
+        .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
+}
+
+#[test]
+fn provider_table_covers_every_connected_provider() {
+    for provider in PROVIDERS {
+        adapter(provider);
+    }
+    // The quota multiplier discounts the free daily quota; it is not a
+    // per-model free signal, so metadata alone can never say `free`.
+    assert_eq!(adapter("100milionseek").kind, AdapterKind::NoSignal);
+}
+
+#[test]
+fn openrouter_free_ids_come_from_the_free_suffix_not_from_price() {
+    // `openrouter/free` is priced 0 but is not a `:free` model.
+    assert_eq!(
+        id_list(&free_ids("openrouter")),
+        [
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free"
+        ]
+    );
+}
+
+#[test]
+fn orcarouter_free_ids_require_the_free_suffix() {
+    // An embedding model and a zero-priced non-free row are not free chat.
+    assert_eq!(
+        id_list(&free_ids("orcarouter")),
+        [
+            "deepseek/deepseek-v4-flash-free",
+            "deepseek/deepseek-v4.1-flash-free",
+            "tencent/hy3-free"
+        ]
+    );
+}
+
+#[test]
+fn numes_uses_the_shared_openrouter_compatible_adapter() {
+    assert_eq!(id_list(&free_ids("numes")), ["ergo-1.0:free"]);
+}
+
+#[test]
+fn kilo_is_free_flag_yields_free_ids_and_keeps_expiry() {
+    assert_eq!(
+        id_list(&free_ids("kilo")),
+        [
+            "recursive/flint-v1.1:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "kilo-auto/free"
+        ]
+    );
+    let kilo_rows = rows("kilo");
+    let glm = row(&kilo_rows, "z-ai/glm-4.5");
+    assert_eq!(glm.verdict, CatalogVerdict::Billed);
+}
+
+/// The adapter path reads the free end date through the one parser, so a
+/// catalog date becomes the same instant and source field the Experlabs
+/// path reports, and a bare day means 00:00 UTC that day.
+#[test]
+fn adapter_rows_read_free_until_through_the_one_parser() {
+    let kilo_rows = rows("kilo");
+    let glm = row(&kilo_rows, "z-ai/glm-4.5");
+    let expected = discovery::free_until_from_metadata(&json!({
+        "id": "z-ai/glm-4.5",
+        "expiration_date": "2026-12-31",
+    }))
+    .expect("the fixture date parses");
+    assert_eq!(glm.free_until, Some(expected.free_until));
+    assert_eq!(glm.free_until_source, Some("expiration_date"));
+    assert_eq!(
+        glm.free_until,
+        Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_798_675_200))
+    );
+    // A billed row keeps its date too: the offer's end is metadata, not a
+    // free verdict.
+    let no_date = row(&kilo_rows, "recursive/flint-v1.1:free");
+    assert_eq!(
+        (no_date.free_until, no_date.free_until_source),
+        (None, None)
+    );
+    // A promo end under `pricing` is read on this path as well.
+    let promo = discovery::classify_catalog(
+        &json!({"data": [{"id": "m", "isFree": true, "pricing": {"promo_ends_at": "2026-12-11"}}]}),
+        &adapter("kilo"),
+    );
+    assert_eq!(promo[0].free_until_source, Some("pricing.promo_ends_at"));
+}
+
+#[test]
+fn runcrate_free_tier_yields_free_ids_and_a_paused_allowance_does_not() {
+    assert_eq!(
+        id_list(&free_ids("runcrate")),
+        [
+            "zai-org/GLM-5.3",
+            "openai/gpt-oss-120b",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        ]
+    );
+    assert_eq!(
+        row(&rows("runcrate"), "zai-org/paused-example").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn respan_free_requires_both_costs_zero() {
+    assert_eq!(
+        id_list(&free_ids("respan")),
+        ["glm-4.7-flash", "gemma-4-31b-it", "span-01-free"]
+    );
+    // output_cost 0 with a positive input_cost is not free.
+    assert_eq!(
+        row(&rows("respan"), "gpt-6-luna-decisions").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn cantrust_tier_free_yields_free_ids_and_marks_paid_billed() {
+    let rows = rows("cantrust");
+    let free: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.verdict == CatalogVerdict::Free)
+        .map(|row| row.id.as_str())
+        .collect();
+    // The provider's signal is `tier` alone; image models are free too.
+    // Whether a free id is a chat model is an adoption decision, not a
+    // free-signal one.
+    assert_eq!(
+        free,
+        [
+            "deepseek/deepseek-v4.1-flash",
+            "tencent/hy3",
+            "bytedance-seed/seedream-5-0-flash"
+        ]
+    );
+    assert_eq!(
+        row(&rows, "anthropic/claude-haiku-4.5").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn apinex_free_excludes_subscription_only_and_non_chat_rows() {
+    let free = free_ids("apinex");
+    assert_eq!(
+        id_list(&free),
+        [
+            "free/glm-5.3-flash",
+            "free/glm-5.3",
+            "free/deepseek-v4.1-flash",
+            "free/deepseek-v4-flash-0731",
+            "free/deepseek-v4-pro-0813",
+            "free/glm-5.3-flashx",
+            "free/gemini-4-hydrogen",
+            "free/qwen-3.8-max",
+            "free/minimax-m3.1-flash",
+            "free/gpt-6-luna",
+        ]
+    );
+    // `free/hy4-flash` is subscription-only (allowFree=false) and
+    // `free/drex-v2.0` is a Decision model that chat completions reject.
+    for not_free in ["free/hy4-flash", "free/drex-v2.0", "gemini-4-hydrogen"] {
+        assert!(
+            !free.iter().any(|id| id == not_free),
+            "{not_free} in {free:?}"
+        );
+    }
+}
+
+#[test]
+fn iteracompute_null_is_free_is_unknown_not_free() {
+    assert!(free_ids("iteracompute").is_empty());
+    assert_eq!(
+        row(&rows("iteracompute"), "minimax/MiniMax-H3-Max").verdict,
+        CatalogVerdict::Unknown
+    );
+}
+
+#[test]
+fn kenari_pricing_free_yields_free_ids() {
+    assert_eq!(
+        id_list(&free_ids("kenari")),
+        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
+    );
+}
+
+#[test]
+fn quota_multiplier_is_never_billed_and_never_free() {
+    let rows = rows("100milionseek");
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.verdict == CatalogVerdict::Unknown),
+        "got {rows:?}"
+    );
+}
+
+#[test]
+fn no_signal_provider_is_unknown_even_when_the_body_says_free() {
+    let no_signal = ProviderAdapter {
+        kind: AdapterKind::NoSignal,
+        ..adapter("100milionseek")
+    };
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "x", "isFree": true, "pricing": {"prompt": "0"}}]}),
+        &no_signal,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Unknown);
+}
+
+#[test]
+fn malformed_bodies_are_unknown_and_never_free() {
+    // Not a model catalog: no rows at all.
+    for body in [
+        json!({"data": "not-a-list"}),
+        json!({"models": {"id": "x"}}),
+        json!({}),
+        json!({"unexpected": {"secret": "x"}}),
+        json!("scalar"),
+        json!(null),
+    ] {
+        assert!(
+            !discovery::is_catalog_shape(&body),
+            "{body} must not read as a catalog"
+        );
+        for provider in PROVIDERS {
+            let rows = discovery::classify_catalog(&body, &adapter(provider));
+            assert!(rows.is_empty(), "{provider}: {body} gave {rows:?}");
+        }
+    }
+    // A known envelope whose signal is absent or of the wrong type is
+    // neither free nor billed, and a row without a string id is skipped.
+    // (An id without the free suffix is a genuine `billed` for a suffix
+    // adapter, so those adapters are not part of this table.)
+    let signalless: [(&[&str], Value); 9] = [
+        (&["kilo", "iteracompute"], json!({"data": [{"id": "a"}]})),
+        (&["kilo"], json!({"data": [{"id": "a", "isFree": "true"}]})),
+        (&["cantrust"], json!({"data": [{"id": "a"}]})),
+        (
+            &["cantrust"],
+            json!({"models": [{"id": "a", "tier": true}]}),
+        ),
+        (
+            &["respan"],
+            json!({"data": [{"id": "a", "pricing": {"input_cost": 0}}]}),
+        ),
+        (
+            &["apinex"],
+            json!({"data": [{"id": "a", "allowFree": true}]}),
+        ),
+        (
+            &["runcrate"],
+            json!({"data": [{"id": "a", "free_tier": "true"}]}),
+        ),
+        (
+            &["kenari"],
+            json!({"data": [{"id": "a", "pricing": {"free": "yes"}}]}),
+        ),
+        (
+            &["100milionseek"],
+            json!({"data": [{"id": "a", "quota_multiplier": 1}]}),
+        ),
+    ];
+    for (providers, body) in signalless {
+        for provider in providers {
+            let rows = discovery::classify_catalog(&body, &adapter(provider));
+            assert_eq!(rows.len(), 1, "{provider}: {body} gave {rows:?}");
+            assert_eq!(
+                rows[0].verdict,
+                CatalogVerdict::Unknown,
+                "{provider}: {body} must be unknown"
+            );
+        }
+    }
+    // Rows without a string id never become candidates.
+    for provider in PROVIDERS {
+        let rows = discovery::classify_catalog(
+            &json!({"models": [{"no_id": 1}, {"id": 7}]}),
+            &adapter(provider),
+        );
+        assert!(rows.is_empty(), "{provider}: {rows:?}");
+    }
+}
+
+#[test]
+fn an_empty_catalog_is_a_known_shape_with_no_rows() {
+    for body in [json!([]), json!({"data": []}), json!({"models": []})] {
+        assert!(discovery::is_catalog_shape(&body), "{body}");
+        for provider in PROVIDERS {
+            assert!(discovery::classify_catalog(&body, &adapter(provider)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn unknown_shape_log_line_names_provider_host_and_keys_but_not_the_body() {
+    let line = discovery::unknown_shape_note(
+        "kenari",
+        "https://kenari.example/v1/models",
+        &json!({
+            "unexpected": {"key": "value-that-must-not-appear"},
+            "second": 1
+        }),
+    );
+    assert!(line.contains("kenari"));
+    assert!(line.contains("kenari.example"));
+    assert!(line.contains("unexpected"));
+    assert!(line.contains("second"));
+    assert!(!line.contains("value-that-must-not-appear"));
+}
+
+#[test]
+fn unknown_shape_log_line_never_echoes_a_key_in_the_url() {
+    let line = discovery::unknown_shape_note(
+        "numes",
+        "https://api.numes.ai/api/v1/models?api_key=sk-secret-value",
+        &json!({"data": []}),
+    );
+    assert!(!line.contains("sk-secret-value"), "key leaked: {line}");
+}
+
+#[test]
+fn provider_error_lists_supported_providers() {
+    let error = discovery::unsupported_provider_error("packetrouter");
+    for provider in PROVIDERS {
+        assert!(error.contains(provider), "missing {provider} in: {error}");
+    }
+    assert!(error.contains("packetrouter"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_scan_reads_metadata_makes_no_chat_call_and_sends_no_key_to_public_hosts() {
+    use axum::{http::StatusCode, response::Json, routing::post, Router};
+    use llmux_testkit::TestServer;
+
+    let chats = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_chats = chats.clone();
+    let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth = auth_header.clone();
+    let router = Router::new()
+        .route(
+            "/api/v1/models",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let seen_auth = seen_auth.clone();
+                async move {
+                    *seen_auth.lock().unwrap() = headers
+                        .get("authorization")
+                        .map(|v| v.to_str().unwrap().to_string());
+                    Json(json!({"object": "list", "data": [
+                        {"id": "vendor/alpha:free", "pricing": {"prompt": "0"}},
+                        {"id": "vendor/beta", "pricing": {"prompt": "0.5"}}
+                    ]}))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/chat/completions",
+            post(move |body: Json<Value>| {
+                let seen_chats = seen_chats.clone();
+                async move {
+                    seen_chats
+                        .lock()
+                        .unwrap()
+                        .push(body["model"].as_str().unwrap().into());
+                    (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}})))
+                }
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("candidate vendor/alpha:free\tlisted=false\tverdict=free"));
+    assert!(stdout.contains("candidate vendor/beta\tlisted=false\tverdict=billed"));
+    assert!(
+        chats.lock().unwrap().is_empty(),
+        "a catalog scan must never call chat/completions, got {:?}",
+        chats.lock().unwrap()
+    );
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        None,
+        "a public catalog must not receive the key"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_scan_sends_the_key_only_to_key_only_catalogs() {
+    use axum::{http::HeaderMap, response::Json, Router};
+    use llmux_testkit::TestServer;
+
+    let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth = auth_header.clone();
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move |headers: HeaderMap| {
+            let seen_auth = seen_auth.clone();
+            async move {
+                *seen_auth.lock().unwrap() = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                Json(json!({"object": "list", "data": [{"id": "vendor/alpha:free"}]}))
+            }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+
+    // Keyless: refused before any request, instead of an anonymous 401.
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "numes"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("needs --scan-key-file"),
+        "expected a key requirement, got {stderr}"
+    );
+    assert!(auth_header.lock().unwrap().is_none(), "no keyless request");
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "numes"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        Some("Bearer synthetic-key")
+    );
+}
+
+#[test]
+fn scan_free_cli_without_an_adapter_fails_and_lists_supported_providers() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "packetrouter"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("packetrouter"), "{stderr}");
+    for provider in PROVIDERS {
+        assert!(stderr.contains(provider), "missing {provider} in: {stderr}");
+    }
+}
+
+#[test]
+fn catalog_scan_refuses_to_send_the_key_over_plaintext_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "numes"])
+        .arg("--scan-page-url")
+        .arg("http://203.0.113.10/api/v1/models")
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("https or loopback"),
+        "plaintext catalog with a key must be refused, got {stderr}"
+    );
+    assert!(!stderr.contains("synthetic-key"), "key leaked: {stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_scan_of_an_unknown_shape_logs_keys_not_the_body() {
+    use axum::{response::Json, Router};
+    use llmux_testkit::TestServer;
+
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async {
+            Json(json!({"unexpected": {"secret": "must-not-be-logged"}}))
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown shape"), "{stderr}");
+    assert!(stderr.contains("unexpected"), "{stderr}");
+    assert!(!stderr.contains("must-not-be-logged"), "{stderr}");
+    assert!(out.stdout.is_empty(), "unknown shape yields no candidates");
+}
+
+fn probe_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/discovery/probe/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_402_that_mentions_a_subscription_is_subscription_only() {
+    let reason = discovery::park_reason_for(
+        axum::http::StatusCode::PAYMENT_REQUIRED,
+        &probe_fixture("apinex-402-subscription"),
+    );
+    assert_eq!(reason, Some(discovery::ParkReason::SubscriptionOnly));
+}
+
+#[test]
+fn a_402_without_the_word_subscription_is_a_balance_402() {
+    let reason = discovery::park_reason_for(
+        axum::http::StatusCode::PAYMENT_REQUIRED,
+        &probe_fixture("apinex-402-balance"),
+    );
+    assert_eq!(reason, Some(discovery::ParkReason::Balance402));
+}
+
+#[test]
+fn the_subscription_match_ignores_case_and_no_other_status_parks_for_billing() {
+    for body in [
+        json!({"error": {"message": "available with a SUBSCRIPTION only"}}),
+        json!({"error": {"message": "Subscription required"}}),
+        json!({"message": "needs an active subscription"}),
+        json!({"error": {"type": "subscription_required"}}),
+    ] {
+        assert_eq!(
+            discovery::park_reason_for(
+                axum::http::StatusCode::PAYMENT_REQUIRED,
+                body.to_string().as_bytes()
+            ),
+            Some(discovery::ParkReason::SubscriptionOnly),
+            "{body}"
+        );
+    }
+    for status in [
+        axum::http::StatusCode::OK,
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        axum::http::StatusCode::FORBIDDEN,
+        axum::http::StatusCode::NOT_FOUND,
+    ] {
+        assert_eq!(
+            discovery::park_reason_for(status, probe_fixture("apinex-402-subscription").as_slice()),
+            None,
+            "{status} is not a billing park"
+        );
+    }
+}
+
+#[tokio::test]
+async fn probe_reports_the_park_reason_without_changing_the_billed_outcome() {
+    use axum::{http::StatusCode, response::Json, routing::post, Router};
+    use llmux_testkit::TestServer;
+
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: Json<Value>| async move {
+            match body["model"].as_str().unwrap() {
+                "sub-only" => (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(json!({"error": {"message": "This model is currently available only with a subscription"}})),
+                ),
+                _ => (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(json!({"error": {"message": "insufficient credits"}})),
+                ),
+            }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let client = discovery::client().unwrap();
+    let base = format!("{}/v1", server.url());
+
+    let subscription = discovery::probe_model_detailed(
+        &client,
+        &base,
+        Some("synthetic-key"),
+        "sub-only",
+        &http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(subscription.outcome, discovery::ProbeOutcome::Billed);
+    assert_eq!(
+        subscription.park_reason,
+        Some(discovery::ParkReason::SubscriptionOnly)
+    );
+
+    let balance = discovery::probe_model_detailed(
+        &client,
+        &base,
+        Some("synthetic-key"),
+        "other",
+        &http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(balance.outcome, discovery::ProbeOutcome::Billed);
+    assert_eq!(balance.park_reason, Some(discovery::ParkReason::Balance402));
+}
+
+#[test]
+fn a_free_id_the_operator_has_not_configured_is_an_adoption_candidate() {
+    use llmux_import::discovery::CatalogVerdict;
+
+    let adapter = adapter("apinex");
+    let configured = ["free/glm-5.3"].map(str::to_string);
+    let rows = discovery::classify_catalog(&catalog("apinex"), &adapter);
+    let rows = discovery::with_adoption_state(rows, &configured);
+    let candidate = rows.iter().find(|row| row.id == "free/gpt-6-luna").unwrap();
+    assert_eq!(candidate.verdict, CatalogVerdict::Free);
+    assert!(candidate.adoption_candidate, "unconfigured free id");
+    assert_eq!(candidate.evidence(), "adoption candidate");
+    let listed = rows.iter().find(|row| row.id == "free/glm-5.3").unwrap();
+    assert!(!listed.adoption_candidate, "configured free id");
+
+    // Only a free verdict can be a candidate.
+    let billed = rows.iter().find(|row| row.id == "free/hy4-flash").unwrap();
+    assert!(!billed.adoption_candidate && !billed.id.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_output_names_an_unconfigured_free_id_an_adoption_candidate() {
+    use axum::{response::Json, Router};
+    use llmux_testkit::TestServer;
+
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async {
+            Json(json!({"object": "list", "data": [
+                {"id": "vendor/configured:free"},
+                {"id": "vendor/new-free:free"},
+                {"id": "vendor/paid"}
+            ]}))
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let configured = dir.path().join("configured.txt");
+    std::fs::write(&configured, "# already routed\nvendor/configured:free\n").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-configured")
+        .arg(&configured)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = |id: &str| {
+        stdout
+            .lines()
+            .find(|line| line.contains(&format!("candidate {id}\t")))
+            .unwrap_or_else(|| panic!("no line for {id} in:\n{stdout}"))
+            .to_string()
+    };
+    let new_free = line("vendor/new-free:free");
+    assert!(new_free.contains("verdict=free"), "{new_free}");
+    assert!(new_free.contains("adoption candidate"), "{new_free}");
+    assert!(new_free.contains("listed=false"), "{new_free}");
+    let configured_line = line("vendor/configured:free");
+    assert!(configured_line.contains("listed=true"), "{configured_line}");
+    assert!(
+        !configured_line.contains("adoption candidate"),
+        "{configured_line}"
+    );
+    let paid = line("vendor/paid");
+    assert!(paid.contains("verdict=billed"), "{paid}");
+    assert!(!paid.contains("adoption candidate"), "{paid}");
+    // The scan proposes; it never says a model was adopted.
+    assert!(!stdout.contains("adopted"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_output_reports_the_402_park_reason_on_the_candidate_line() {
+    use axum::{http::StatusCode, response::Json, routing::post, Router};
+    use llmux_testkit::TestServer;
+
+    // Two promotion markers whose probes both answer 402: one because the
+    // model needs a subscription, one because the balance is empty.
+    let router = Router::new()
+        .route(
+            "/models",
+            axum::routing::get(|| async {
+                r#"{"promotion":"Free as sub-plan:free"} Free as balance-empty:free"#
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |body: Json<Value>| async move {
+                match body["model"].as_str().unwrap() {
+                    "sub-plan:free" => (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": {"message": "This model is currently available only with a subscription"}})),
+                    ),
+                    _ => (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": {"message": "Insufficient credits: top up to continue"}})),
+                    ),
+                }
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "experlabs"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/models", server.url()))
+        .arg("--scan-probe-base")
+        .arg(format!("{}/v1", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = |id: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(&format!("candidate {id}\t")))
+            .unwrap_or_else(|| panic!("no line for {id} in:\n{stdout}"))
+            .to_string()
+    };
+    let subscription = line("sub-plan:free");
+    assert!(subscription.contains("verdict=billed"), "{subscription}");
+    assert!(
+        subscription.contains("park=subscription_only"),
+        "the operator must see why the leg parks: {subscription}"
+    );
+    let balance = line("balance-empty:free");
+    assert!(balance.contains("verdict=billed"), "{balance}");
+    assert!(
+        balance.contains("park=balance_402"),
+        "the operator must see why the leg parks: {balance}"
+    );
+    // Each line names exactly its own reason.
+    assert!(!subscription.contains("balance_402"), "{subscription}");
+    assert!(!balance.contains("subscription_only"), "{balance}");
+}
+fn cantrust_402(id: &str) -> discovery::Balance402Answer {
+    discovery::Balance402Answer {
+        id: id.to_string(),
+        status: axum::http::StatusCode::PAYMENT_REQUIRED,
+        body: probe_fixture("cantrust-402-insufficient-balance"),
+    }
+}
+
+#[test]
+fn cantrust_402_fixture_is_the_work_order_answer() {
+    let body: Value =
+        serde_json::from_slice(&probe_fixture("cantrust-402-insufficient-balance")).unwrap();
+    assert_eq!(
+        (
+            body["error"]["code"].as_str(),
+            body["error"]["message"].as_str()
+        ),
+        (Some("insufficient_balance"), Some("need 921.87, have 0"))
+    );
+    assert_eq!(
+        discovery::park_reason_for(
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            &probe_fixture("cantrust-402-insufficient-balance")
+        ),
+        Some(discovery::ParkReason::Balance402)
+    );
+}
+
+#[test]
+fn a_free_row_with_a_402_balance_answer_for_its_id_is_billed() {
+    // The provider marks `tencent/hy3` free; this account's answer on that
+    // id is the work order's 402 `insufficient_balance`.
+    let free = rows("cantrust");
+    assert_eq!(row(&free, "tencent/hy3").verdict, CatalogVerdict::Free);
+    let applied = discovery::with_balance_402(free, &[cantrust_402("tencent/hy3")]);
+    assert_eq!(
+        row(&applied, "tencent/hy3").verdict,
+        CatalogVerdict::Billed,
+        "a free row whose own answer is 402 insufficient_balance must not be reported free"
+    );
+}
+
+#[test]
+fn a_402_answer_applies_to_its_id_only_and_leaves_other_free_rows_free() {
+    let applied = discovery::with_balance_402(rows("cantrust"), &[cantrust_402("tencent/hy3")]);
+    // The other free rows have no 402 answer: `tier: "free"` still means free.
+    assert_eq!(
+        row(&applied, "deepseek/deepseek-v4.1-flash").verdict,
+        CatalogVerdict::Free
+    );
+    assert_eq!(
+        row(&applied, "bytedance-seed/seedream-5-0-flash").verdict,
+        CatalogVerdict::Free
+    );
+    // A row that was never free is not made free, and stays billed.
+    assert_eq!(
+        row(&applied, "anthropic/claude-fable-5.1").verdict,
+        CatalogVerdict::Billed
+    );
+}
+
+#[test]
+fn a_402_subscription_answer_is_not_balance_evidence() {
+    // A subscription-only 402 is a different park reason; it is not balance
+    // evidence and this function must leave the verdict alone.
+    let applied = discovery::with_balance_402(
+        rows("cantrust"),
+        &[discovery::Balance402Answer {
+            id: "tencent/hy3".to_string(),
+            status: axum::http::StatusCode::PAYMENT_REQUIRED,
+            body: probe_fixture("apinex-402-subscription"),
+        }],
+    );
+    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
+}
+
+#[test]
+fn a_non_402_answer_demotes_nothing() {
+    let applied = discovery::with_balance_402(
+        rows("cantrust"),
+        &[discovery::Balance402Answer {
+            status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+            ..cantrust_402("tencent/hy3")
+        }],
+    );
+    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
+}
+
+fn leg_state_fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/discovery/leg-state/{name}.toml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// Run a catalog scan of one provider's fixture through a local catalog
+/// server, with the given leg state text (`None`: no `--leg-state`).
+async fn scan_with_leg_state(
+    provider: &'static str,
+    leg_state: Option<&str>,
+) -> Vec<discovery::ScanRow> {
+    use axum::{response::Json, Router};
+    use llmux_testkit::TestServer;
+    let body = catalog(provider);
+    let router = Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { Json(body) }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let mut plan = discovery::ScanPlan::Catalog {
+        provider,
+        adapter: adapter(provider),
+        url: format!("{}/api/v1/models", server.url()),
+        leg_state: None,
+    };
+    if let Some(text) = leg_state {
+        plan.with_leg_state(text);
+    }
+    plan.run(&discovery::client().unwrap(), None, &[])
+        .await
+        .unwrap()
+}
+
+fn verdict(row: &discovery::ScanRow) -> String {
+    row.verdict.as_ref().map(|v| v.to_string()).unwrap()
+}
+
+fn balance_answers(text: &str) -> Vec<discovery::Balance402Answer> {
+    let (file, _) = llmux_types::LegStateFile::parse(text).unwrap();
+    discovery::balance_402_answers(&file, std::time::SystemTime::now())
+}
+
+#[test]
+fn a_parked_balance_402_leg_row_is_a_402_answer_for_its_id() {
+    let answers = balance_answers(&leg_state_fixture("cantrust-balance-402"));
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, "tencent/hy3");
+    assert_eq!(
+        discovery::park_reason_for(answers[0].status, &answers[0].body),
+        Some(discovery::ParkReason::Balance402)
+    );
+}
+
+#[test]
+fn only_a_parked_balance_402_row_is_balance_evidence() {
+    let answers = balance_answers(&leg_state_fixture("cantrust-mixed"));
+    let ids: Vec<&str> = answers.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["tencent/hy3"],
+        "subscription_only, manual, active and candidate rows are not balance evidence"
+    );
+}
+
+#[test]
+fn a_leg_state_file_with_no_parked_row_changes_no_catalog_row() {
+    let text = r#"
+[[leg]]
+id = "tencent/hy3"
+state = "active"
+observed_at = 2026-12-05T00:00:00Z
+"#;
+    let before = rows("cantrust");
+    let after = discovery::with_balance_402(before.clone(), &balance_answers(text));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn an_empty_leg_state_file_changes_no_catalog_row() {
+    let before = rows("cantrust");
+    let after = discovery::with_balance_402(before.clone(), &balance_answers(""));
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn catalog_scan_with_a_balance_402_leg_state_row_reports_billed_with_the_park_reason() {
+    let out =
+        scan_with_leg_state("cantrust", Some(&leg_state_fixture("cantrust-balance-402"))).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "billed");
+    assert_eq!(hy3.park_reason, Some(discovery::ParkReason::Balance402));
+    assert!(
+        hy3.evidence.contains("leg state: parked balance_402"),
+        "{}",
+        hy3.evidence
+    );
+    // A free row with no balance evidence for its id stays free and says so.
+    let flash = out
+        .iter()
+        .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
+        .unwrap();
+    assert_eq!(verdict(flash), "free");
+    assert!(
+        flash.evidence.contains("no-402-evidence"),
+        "{}",
+        flash.evidence
+    );
+}
+
+#[tokio::test]
+async fn catalog_scan_with_a_subscription_only_leg_state_row_keeps_the_free_row_free() {
+    let out = scan_with_leg_state("cantrust", Some(&leg_state_fixture("cantrust-mixed"))).await;
+    let sub = out
+        .iter()
+        .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
+        .unwrap();
+    assert_eq!(verdict(sub), "free");
+    assert_eq!(sub.park_reason, None);
+    assert!(
+        !sub.evidence.contains("leg state: parked"),
+        "{}",
+        sub.evidence
+    );
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "billed");
+}
+
+#[tokio::test]
+async fn catalog_scan_without_leg_state_keeps_free_rows_and_marks_them_no_402_evidence() {
+    let out = scan_with_leg_state("cantrust", None).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "free");
+    assert_eq!(hy3.park_reason, None);
+    assert!(hy3.evidence.contains("no-402-evidence"), "{}", hy3.evidence);
+}
+
+/// Start a local catalog server for one provider's fixture and run the
+/// `--scan-free` CLI against it with the given extra arguments.
+async fn scan_cli(provider: &str, extra: &[(&str, std::path::PathBuf)]) -> std::process::Output {
+    use llmux_testkit::TestServer;
+    let body = catalog(provider);
+    let router = axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .args(["--scan-free", provider])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()));
+    for (flag, value) in extra {
+        command.arg(flag).arg(value);
+    }
+    // The server lives on this runtime's worker threads; a blocking wait
+    // here would starve a current-thread runtime.
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_with_leg_state_prints_billed_and_park_for_a_balance_402_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, leg_state_fixture("cantrust-balance-402")).unwrap();
+    let out = scan_cli("cantrust", &[("--leg-state", leg_state)]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=billed"), "{hy3}");
+    assert!(hy3.contains("park=balance_402"), "{hy3}");
+    assert!(hy3.contains("leg state: parked balance_402"), "{hy3}");
+    let flash = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate deepseek/deepseek-v4.1-flash\t"))
+        .unwrap();
+    assert!(flash.contains("verdict=free"), "{flash}");
+    assert!(flash.contains("no-402-evidence"), "{flash}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_without_leg_state_keeps_free_and_marks_no_402_evidence() {
+    let out = scan_cli("cantrust", &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=free"), "{hy3}");
+    assert!(hy3.contains("no-402-evidence"), "{hy3}");
+    assert!(!hy3.contains("park="), "{hy3}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_cli_with_a_missing_leg_state_file_warns_and_scans_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-leg-state.toml");
+    let out = scan_cli("cantrust", &[("--leg-state", missing.clone())]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("--leg-state"), "{stderr}");
+    assert!(stderr.contains("scanning without 402 evidence"), "{stderr}");
+    assert!(
+        stderr.contains(missing.display().to_string().as_str()),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=free"), "{hy3}");
+    assert!(hy3.contains("no-402-evidence"), "{hy3}");
+}
+
+fn leg_state_with_parked_until(parked_until: &str) -> String {
+    format!(
+        "[[leg]]\nid = \"tencent/hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\nparked_until = {parked_until}\nobserved_at = 2026-12-05T00:00:00Z\n"
+    )
+}
+
+#[test]
+fn a_balance_402_row_whose_park_has_expired_is_not_evidence() {
+    let past = "2020-01-01T00:00:00Z";
+    let answers = balance_answers(&leg_state_with_parked_until(past));
+    assert!(
+        answers.is_empty(),
+        "a park whose parked_until has passed is over: {answers:?}"
+    );
+    let applied = discovery::with_balance_402(rows("cantrust"), &answers);
+    assert_eq!(row(&applied, "tencent/hy3").verdict, CatalogVerdict::Free);
+}
+
+#[test]
+fn a_balance_402_row_with_a_future_or_open_ended_park_is_evidence() {
+    let future = "2999-01-01T00:00:00Z";
+    let answers = balance_answers(&leg_state_with_parked_until(future));
+    assert_eq!(answers.len(), 1);
+    let open = "[[leg]]\nid = \"tencent/hy3\"\nstate = \"parked\"\nreason = \"balance_402\"\nobserved_at = 2026-12-05T00:00:00Z\n";
+    assert_eq!(balance_answers(open).len(), 1);
+}
+
+#[test]
+fn a_free_row_demoted_by_balance_evidence_is_no_adoption_candidate() {
+    // `tencent/hy3` is free and not configured: an adoption candidate until
+    // its own 402 answer turns it billed. A billed row is never a candidate.
+    let before = discovery::with_adoption_state(rows("cantrust"), &[]);
+    assert!(row(&before, "tencent/hy3").adoption_candidate);
+    let applied = discovery::with_balance_402(before, &[cantrust_402("tencent/hy3")]);
+    let hy3 = row(&applied, "tencent/hy3");
+    assert_eq!(hy3.verdict, CatalogVerdict::Billed);
+    assert!(
+        !hy3.adoption_candidate,
+        "a billed row must not stay an adoption candidate"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_balance_402_row_matching_no_catalog_id_is_reported_on_stderr() {
+    use llmux_testkit::TestServer;
+    let body = catalog("cantrust");
+    let router = axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // The park row is keyed by a deployment id, not a catalog id.
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, leg_state_fixture("cantrust-deployment-id")).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .args(["--scan-free", "cantrust"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state);
+    let out = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("balance_402 row cantrust-hy3 matches no catalog model id"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("park rows are keyed by deployment id"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hy3 = stdout
+        .lines()
+        .find(|l| l.starts_with("candidate tencent/hy3\t"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(hy3.contains("verdict=free"), "{hy3}");
+}
+
+#[tokio::test]
+async fn a_leg_state_file_without_balance_rows_still_marks_free_rows() {
+    // A leg state file with an `active` row and no `balance_402` park: the
+    // free rows still carry no 402 evidence, and their lines say so.
+    let active_only =
+        "[[leg]]\nid = \"tencent/hy3\"\nstate = \"active\"\nobserved_at = 2026-12-05T00:00:00Z\n";
+    let out = scan_with_leg_state("cantrust", Some(active_only)).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "free");
+    assert!(
+        hy3.evidence.ends_with("no-402-evidence"),
+        "{}",
+        hy3.evidence
+    );
+    let flash = out
+        .iter()
+        .find(|r| r.id == "deepseek/deepseek-v4.1-flash")
+        .unwrap();
+    assert!(
+        flash.evidence.ends_with("no-402-evidence"),
+        "{}",
+        flash.evidence
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_billed_row_with_a_balance_402_park_row_gets_no_balance_marker() {
+    // `anthropic/claude-haiku-4.5` is billed by the catalog itself. A park
+    // row for its id does not make it "demoted by a 402": the marker and
+    // the park reason belong to free rows the 402 turned billed only.
+    let leg_state = "[[leg]]\nid = \"anthropic/claude-haiku-4.5\"\nstate = \"parked\"\nreason = \"balance_402\"\nobserved_at = 2026-12-05T00:00:00Z\n";
+    let out = scan_with_leg_state("cantrust", Some(leg_state)).await;
+    let haiku = out
+        .iter()
+        .find(|r| r.id == "anthropic/claude-haiku-4.5")
+        .unwrap();
+    assert_eq!(verdict(haiku), "billed");
+    assert_eq!(haiku.park_reason, None, "{}", haiku.evidence);
+    assert!(
+        !haiku.evidence.contains("leg state: parked balance_402"),
+        "{}",
+        haiku.evidence
+    );
+}
+
+#[tokio::test]
+async fn a_free_row_demoted_by_a_402_answer_carries_the_marker() {
+    let out =
+        scan_with_leg_state("cantrust", Some(&leg_state_fixture("cantrust-balance-402"))).await;
+    let hy3 = out.iter().find(|r| r.id == "tencent/hy3").unwrap();
+    assert_eq!(verdict(hy3), "billed");
+    assert_eq!(hy3.park_reason, Some(discovery::ParkReason::Balance402));
+    assert!(
+        hy3.evidence.ends_with("leg state: parked balance_402"),
+        "{}",
+        hy3.evidence
+    );
+    assert!(
+        !hy3.evidence.contains("no-402-evidence"),
+        "{}",
+        hy3.evidence
+    );
+}

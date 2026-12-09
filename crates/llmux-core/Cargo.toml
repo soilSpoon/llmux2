@@ -19,6 +19,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 hyper.workspace = true

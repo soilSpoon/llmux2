@@ -1,6 +1,6 @@
 //! Operator management surface: one core behind `/admin`, reused by CLI and MCP.
 
-use crate::{authorized, build, Active, AppState};
+use crate::{authorized, build, leg_state_path, Active, AppState};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -9,6 +9,7 @@ use axum::{
     Json, Router,
 };
 use http::{header, HeaderMap};
+use llmux_types::LegStateFile;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -57,6 +58,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "version": env!("CARGO_PKG_VERSION"),
             "commit": crate::BUILD_SHA,
             "responses": dashboard.counters(),
+            "char_filter": state.active.load().char_filter_metrics.snapshot(),
         }))
         .into_response(),
     )
@@ -191,7 +193,40 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     };
     let devin = llmux_providers::DevinAcpConfig::from_env();
     state.catalog.set_config(devin.clone());
-    match build(config, devin, state.catalog.live(), &state.credit_ledgers).await {
+    // The leg state file is re-read with the config, so a park, a recovery
+    // or a candidate written by discovery changes routing on this reload.
+    // A malformed file rejects the reload like a malformed config does: it
+    // must never silently un-park a leg. An unknown key is not malformed;
+    // it is reported in `warnings`.
+    let state_path = leg_state_path(&config, Some(path));
+    let (leg_state, unknown_key_warnings) = match LegStateFile::read_strict(&state_path) {
+        Ok(loaded) => {
+            // Unknown keys are tolerated; each is reported once per reload.
+            let warnings = crate::leg_state_warnings(&state_path, &loaded.1);
+            for warning in &warnings {
+                eprintln!("llmux-server: {warning}");
+            }
+            (loaded.0, warnings)
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":format!("Reload rejected: leg state file: {err}"),"type":"invalid_request_error","param":null,"code":"invalid_leg_state"}})),
+            )
+                .into_response()
+        }
+    };
+    match build(
+        config,
+        devin,
+        state.catalog.live(),
+        &state.credit_ledgers,
+        leg_state,
+        state.tracker.clone(),
+        Some(state_path),
+    )
+    .await
+    {
         Ok((config, executor, guard_auth)) => {
             state
                 .spool
@@ -219,19 +254,25 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         != config.server.request_body_spool_dir,
                 ),
             ];
-            let warnings: Vec<String> = restart_only
+            let mut warnings: Vec<String> = restart_only
                 .into_iter()
                 .filter(|(_, changed)| *changed)
                 .map(|(field, _)| {
                     format!("server.{field} changes apply on restart only")
                 })
                 .collect();
+            warnings.extend(unknown_key_warnings.iter().cloned());
+            // Close the allowance guards before the new routing state is
+            // published, so no free leg serves before the first usage read.
+            crate::budget_guard::close_allowance_guards(&config, &executor);
             state.active.store(Arc::new(Active {
                 config,
                 executor: Arc::new(executor),
                 guard_auth,
+                char_filter_metrics: Arc::clone(&previous.char_filter_metrics),
             }));
             state.budget_wake.notify_one();
+            state.leg_state_wake.notify_one();
             no_store(
                 Json(json!({"reloaded": true, "models": models, "warnings": warnings}))
                     .into_response(),

@@ -2,7 +2,7 @@
 
 use crate::GatewayError;
 use futures_util::Stream;
-use llmux_types::{BoxStream, ErrorKind, SseEvent, TrafficClass, UpstreamError};
+use llmux_types::{AuthMaterial, BoxStream, ErrorKind, SseEvent, TrafficClass, UpstreamError};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -61,6 +61,19 @@ impl TokenUsage {
                 *current = newer;
             }
         }
+    }
+
+    /// Total tokens a usage report bills: input plus output. The cache
+    /// counters are already inside `input_tokens` where a provider reports
+    /// both, so they are a fallback for a report that has only them, never
+    /// an addition. `None` when no counter was reported at all.
+    pub fn total_tokens(&self) -> Option<u64> {
+        let input = self.input_tokens.or_else(|| {
+            self.cached_input_tokens
+                .zip(self.cache_creation_input_tokens)
+                .and_then(|(cached, created)| cached.checked_add(created))
+        });
+        Some(input?.saturating_add(self.output_tokens.unwrap_or(0)))
     }
 }
 
@@ -157,10 +170,21 @@ pub struct PendingStreamRecord {
     pub latency_ms: u64,
     pub candidate_selection: Option<CandidateSelection>,
     pub quota_remaining: Option<QuotaRemaining>,
+    /// Settles the serving leg's spend ledger against the stream's usage
+    /// once it is known: replaces the admission estimate with the cents
+    /// the upstream reported.
+    pub settle: Option<crate::limits::SettleHook>,
 }
 
 impl PendingStreamRecord {
-    fn finish(self, usage: Option<&TokenUsage>) {
+    /// `settled` is the usage the spend ledger may settle on: `None` until
+    /// the stream stated completion, so a stream cut short keeps its
+    /// admission estimate. `usage` is what the stream reported and is
+    /// recorded either way: the log describes what was observed.
+    fn finish(self, settled: Option<&TokenUsage>, usage: Option<&TokenUsage>) {
+        if let (Some(settle), Some(usage)) = (self.settle, settled) {
+            settle(usage);
+        }
         self.log.record(&RequestRecord {
             ts_ms: self.ts_ms,
             request_id: &self.request_id,
@@ -191,6 +215,11 @@ pub struct UsageCaptureStream {
     inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
     pending: Option<PendingStreamRecord>,
     usage: Option<TokenUsage>,
+    /// Whether a completion marker was seen. Usage that arrives before it
+    /// is preliminary (Anthropic's `message_start` opens with an output
+    /// count of zero), and must not replace the admission estimate: a
+    /// stream cut short after generating output keeps its reservation.
+    finished: bool,
 }
 
 impl UsageCaptureStream {
@@ -202,34 +231,63 @@ impl UsageCaptureStream {
             inner,
             pending: Some(pending),
             usage: None,
+            finished: false,
         }
     }
 
     fn finish(&mut self) {
         if let Some(pending) = self.pending.take() {
-            pending.finish(self.usage.as_ref());
+            let settled = self.finished.then_some(self.usage.as_ref()).flatten();
+            pending.finish(settled, self.usage.as_ref());
         }
+    }
+}
+
+/// Whether an event states that the response finished: a chat chunk's
+/// `finish_reason`, Anthropic's `message_delta`/`message_stop`, or the
+/// Responses API's terminal event. Usage is final only once this is seen.
+fn states_completion(value: &serde_json::Value) -> bool {
+    let finish_reason = value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("finish_reason"))
+        .is_some_and(|reason| !reason.is_null());
+    let terminal = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "message_delta" | "message_stop" | "response.completed" | "response.incomplete"
+            )
+        });
+    finish_reason || terminal
+}
+
+/// Records an event's usage and completion marker for a settling stream.
+fn observe_event(usage: &mut Option<TokenUsage>, finished: &mut bool, event: &SseEvent) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+        return;
+    };
+    if states_completion(&value) {
+        *finished = true;
+    }
+    if let Some(newer) = usage_from_json(&value) {
+        usage.get_or_insert_with(TokenUsage::default).merge(newer);
     }
 }
 
 impl Stream for UsageCaptureStream {
     type Item = Result<SseEvent, UpstreamError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let poll = self.inner.as_mut().poll_next(cx);
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this.inner.as_mut().poll_next(cx);
         match &poll {
             Poll::Ready(Some(Ok(event))) => {
-                if event.data.contains("\"usage\"") {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) {
-                        if let Some(usage) = usage_from_json(&value) {
-                            self.usage
-                                .get_or_insert_with(TokenUsage::default)
-                                .merge(usage);
-                        }
-                    }
-                }
+                observe_event(&mut this.usage, &mut this.finished, event);
             }
-            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => self.finish(),
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => this.finish(),
             Poll::Pending => {}
         }
         poll
@@ -237,6 +295,63 @@ impl Stream for UsageCaptureStream {
 }
 
 impl Drop for UsageCaptureStream {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Pass-through stream that only settles the serving leg's spend ledger
+/// once the stream's usage is known. Installed when request logging is
+/// off, so a stream still replaces its admission estimate with the usage
+/// the upstream reported.
+pub struct SettleStream {
+    inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+    settle: Option<crate::limits::SettleHook>,
+    usage: Option<TokenUsage>,
+    /// Same completion requirement as [`UsageCaptureStream::finished`].
+    finished: bool,
+}
+
+impl SettleStream {
+    pub fn new(
+        inner: BoxStream<'static, Result<SseEvent, UpstreamError>>,
+        settle: Option<crate::limits::SettleHook>,
+    ) -> Self {
+        Self {
+            inner,
+            settle,
+            usage: None,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if let (Some(settle), true) = (self.settle.take(), self.finished) {
+            if let Some(usage) = self.usage.as_ref() {
+                settle(usage);
+            }
+        }
+    }
+}
+
+impl Stream for SettleStream {
+    type Item = Result<SseEvent, UpstreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this.inner.as_mut().poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(event))) => {
+                observe_event(&mut this.usage, &mut this.finished, event);
+            }
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => this.finish(),
+            Poll::Pending => {}
+        }
+        poll
+    }
+}
+
+impl Drop for SettleStream {
     fn drop(&mut self) {
         self.finish();
     }
@@ -260,6 +375,387 @@ pub struct AttemptLeg {
     /// broad for backward compatibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<&'static str>,
+    /// Structured summary of a non-2xx upstream body: status, the body's
+    /// `error.code`/`error.type`, and the first bytes of its message. Keys,
+    /// prompts and the full body are never kept; secret-looking fragments in
+    /// the message are masked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<UpstreamErrorSummary>,
+    /// Provider-side request id observed on this exact attempt. The top-level
+    /// record keeps the last attempt's id, so failover cannot use it to attribute
+    /// an earlier leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_request_id: Option<Box<str>>,
+    /// A fixed provider error code admitted by the endpoint-specific allowlist,
+    /// or `unknown`. Never an arbitrary upstream string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<&'static str>,
+}
+
+/// Bounded, key-free summary of one upstream error body for the request log.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UpstreamErrorSummary {
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<Box<str>>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<Box<str>>,
+    /// First [`UPSTREAM_ERROR_BODY_HEAD_CHARS`] printable characters of the
+    /// body, with secret-looking fragments masked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_head: Option<Box<str>>,
+}
+
+pub const UPSTREAM_ERROR_BODY_HEAD_CHARS: usize = 200;
+
+impl UpstreamErrorSummary {
+    pub fn from_error(error: &UpstreamError, secrets: &[&str]) -> Option<Self> {
+        let (status, body) = match error {
+            UpstreamError::BadRequest { status, body }
+            | UpstreamError::ModelNotFound { status, body }
+            | UpstreamError::ProviderRejected { status, body }
+            | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
+            UpstreamError::RateLimited { .. }
+            | UpstreamError::QuotaExhausted { .. }
+            | UpstreamError::DeploymentQuotaExhausted { .. }
+            | UpstreamError::BalanceSpent { .. }
+            | UpstreamError::NotProvisioned
+            | UpstreamError::ClientVersion
+            | UpstreamError::Auth { .. }
+            | UpstreamError::ContextLength
+            | UpstreamError::Timeout
+            | UpstreamError::Connect
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream => return None,
+        };
+        let body = body.filter(|body| !body.is_empty())?;
+        let text = String::from_utf8_lossy(body);
+        // Only the provider's structured `error` object is read for code and
+        // type; a non-JSON body (an HTML block page) yields just the head.
+        let details = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .map(|value| {
+                value
+                    .get("error")
+                    .filter(|error| error.is_object())
+                    .cloned()
+                    .unwrap_or(value)
+            });
+        let field = |name: &str| {
+            details
+                .as_ref()
+                .and_then(|details| details.get(name))
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| mask_secret_fragments(value, secrets).into_boxed_str())
+        };
+        // The head keeps the body's own text, so a secret the body carries
+        // JSON-escaped is masked in that spelling, not after decoding.
+        let head: String = mask_secrets_in_json(&text, secrets)
+            .chars()
+            .take(UPSTREAM_ERROR_BODY_HEAD_CHARS)
+            .collect();
+        Some(Self {
+            status,
+            code: field("code"),
+            r#type: field("type"),
+            body_head: (!head.is_empty()).then(|| head.into_boxed_str()),
+        })
+    }
+}
+
+/// Replaces anything that looks like a credential or secret reference in
+/// log-bound text: `Bearer <token>`, `sk-…` keys, `file:`/`env:` references,
+/// and the actual credential material of the leg that answered, when the
+/// upstream echoed it back without a recognized prefix. Everything after a
+/// marker up to the first whitespace is replaced. A marker only counts at a
+/// word boundary, so `profile:` or `task-` are left alone.
+/// `text` with every occurrence of each secret replaced by `<masked>`,
+/// and nothing else touched. For a body that goes to a client as JSON:
+/// the marker heuristic of [`mask_secret_fragments`] eats the closing
+/// punctuation after a key, where here only the key itself goes.
+pub fn mask_exact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        if out.contains(secret) {
+            out = out.replace(secret, "<masked>");
+        }
+        // A JSON document carries a string with its quotes, backslashes and
+        // control characters escaped (`\"`, `\\`, `\u003c`). A copy of
+        // the key in that form decodes to the whole key, so it goes too.
+        for escaped in json_escapes(secret) {
+            if out.contains(&escaped) {
+                out = out.replace(&escaped, "<masked>");
+            }
+        }
+    }
+    out
+}
+
+/// The forms a JSON string encoder may write `text` in: the compact one
+/// every encoder produces (`\"`, `\\`, `\n`, ...), and the one that
+/// escapes every non-ASCII character as `\uXXXX`, which some providers'
+/// error serializers emit. Both without the enclosing quotes.
+fn json_escapes(text: &str) -> Vec<String> {
+    let compact = serde_json::to_string(text)
+        .ok()
+        .map(|json| json[1..json.len() - 1].to_owned());
+    // The all-ASCII form: every character outside printable ASCII leaves
+    // as `\uXXXX`, so a serializer that escapes `<` or `é` is covered.
+    let mut ascii = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => ascii.push_str("\\\""),
+            '\\' => ascii.push_str("\\\\"),
+            c if c.is_ascii_graphic() || c == ' ' => ascii.push(c),
+            c => {
+                use std::fmt::Write;
+                let _ = write!(ascii, "\\u{:04x}", c as u32);
+            }
+        }
+    }
+    let mut forms = vec![compact, Some(ascii)];
+    forms.retain(|form| form.as_ref().is_some_and(|form| form != text));
+    forms.into_iter().flatten().collect()
+}
+
+pub fn mask_secret_fragments(text: &str, secrets: &[&str]) -> String {
+    let mut out = mask_markers(text);
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        if !out.contains(secret) {
+            continue;
+        }
+        out = out.replace(secret, "<masked>");
+    }
+    out
+}
+
+/// [`mask_secret_fragments`] for text that is JSON, such as an upstream
+/// error body: a secret in it may be written plain or with JSON string
+/// escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case, a surrogate
+/// pair), so the plain replace alone misses it. Each place where the text,
+/// read as a JSON string, spells a secret is replaced as a whole; the
+/// text is not decoded, so the rest of the body keeps its bytes.
+///
+/// The text may also not be JSON (an HTML block page), where a backslash
+/// is a literal character: after the escaped spellings are replaced, the
+/// plain secret is replaced too. A secret whose escaped spelling ends in
+/// `\\` would otherwise survive a plain replace that runs first, since
+/// the replace would cut the escape in half.
+pub fn mask_secrets_in_json(text: &str, secrets: &[&str]) -> String {
+    let mut out = mask_markers(text);
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        out = mask_one_secret_in_json(&out, secret);
+        // The text may not be JSON, where a backslash of the secret is a
+        // literal character that the JSON reading above does not match.
+        out = out.replace(secret, "<masked>");
+    }
+    out
+}
+
+fn mask_one_secret_in_json(text: &str, secret: &str) -> String {
+    let wanted: Vec<char> = secret.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut rest_start = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(end) = json_escaped_span_end(&text[at..], &wanted) else {
+            // Step over one whole character so `at` stays a char boundary.
+            at += text[at..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        out.push_str(&text[rest_start..at]);
+        out.push_str("<masked>");
+        at += end;
+        rest_start = at;
+    }
+    out.push_str(&text[rest_start..]);
+    out
+}
+
+/// When `text` starts with `wanted` written as JSON string content, plain
+/// or escaped, returns the byte length of that spelling.
+fn json_escaped_span_end(text: &str, wanted: &[char]) -> Option<usize> {
+    let mut rest = text;
+    for wanted in wanted {
+        let (ch, len) = json_char_at(rest)?;
+        if ch != *wanted {
+            return None;
+        }
+        rest = &rest[len..];
+    }
+    Some(text.len() - rest.len())
+}
+
+/// The character that JSON string content starting at `text[0]` denotes,
+/// and the byte length of its spelling: a plain character, a short escape
+/// such as `\n`, a `\uXXXX` escape in either hex case, or a surrogate pair.
+fn json_char_at(text: &str) -> Option<(char, usize)> {
+    let first = text.chars().next()?;
+    if first != '\\' {
+        return Some((first, first.len_utf8()));
+    }
+    let escaped = text.chars().nth(1)?;
+    let short = match escaped {
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        'b' => '\u{0008}',
+        'f' => '\u{000c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => return json_unicode_escape(text),
+        _ => return None,
+    };
+    Some((short, 2))
+}
+
+fn json_unicode_escape(text: &str) -> Option<(char, usize)> {
+    let unit = |at: usize| -> Option<u32> {
+        let hex = text.get(at..at + 4)?;
+        u32::from_str_radix(hex, 16).ok()
+    };
+    let first = unit(2)?;
+    let scalar = match char::from_u32(first) {
+        Some(ch) => ch,
+        None if (0xd800..0xdc00).contains(&first) => {
+            let low = unit(8)?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return None;
+            }
+            char::from_u32(0x10000 + ((first - 0xd800) << 10) + (low - 0xdc00))?
+        }
+        None => return None,
+    };
+    let len = if scalar.len_utf8() == 4 { 12 } else { 6 };
+    Some((scalar, len))
+}
+
+fn mask_markers(text: &str) -> String {
+    const MARKERS: [(&str, usize); 3] = [("sk-", 3), ("file:", 5), ("env:", 4)];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest_start = 0;
+    let mut scan = 0;
+    while scan < text.len() {
+        let at = match lower[scan..].find(['b', 's', 'f', 'e']) {
+            Some(at) => scan + at,
+            None => break,
+        };
+        // A marker must start a word: the character before it is not a
+        // letter, digit, `-` or `_`.
+        let at_word_start = at == 0
+            || !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+        if !at_word_start {
+            scan = at + 1;
+            continue;
+        }
+        // `Bearer` is not a secret itself; what follows it, after any run
+        // of whitespace (a space, several, or a tab), is.
+        let token_start = if lower[at..].starts_with("bearer") {
+            let after = at + "bearer".len();
+            let skipped = text[after..]
+                .chars()
+                .take_while(|ch| ch.is_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if skipped == 0 {
+                scan = at + 1;
+                continue;
+            }
+            after + skipped
+        } else {
+            match MARKERS
+                .iter()
+                .find(|(marker, _)| lower[at..].starts_with(marker))
+            {
+                Some((marker, _)) => at + marker.len(),
+                None => {
+                    scan = at + 1;
+                    continue;
+                }
+            }
+        };
+        let token_len = text[token_start..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_graphic())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if token_len == 0 {
+            scan = token_start;
+            continue;
+        }
+        out.push_str(&text[rest_start..token_start]);
+        out.push_str("<masked>");
+        rest_start = token_start + token_len;
+        scan = rest_start;
+    }
+    out.push_str(&text[rest_start..]);
+    out
+}
+
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
+fn header_secret<'a>(secrets: &mut Vec<&'a str>, value: &'a http::HeaderValue) {
+    let Ok(value) = value.to_str() else {
+        return;
+    };
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value);
+    // `<scheme> <token>`: the token runs to the end of the value.
+    if let Some((scheme, token)) = value.split_once(' ') {
+        if !scheme.is_empty() && !token.is_empty() {
+            secrets.push(token);
+        }
+    }
+}
+
+/// The secret values of a credential, for redaction from log-bound text.
+///
+/// A header value of the form `<scheme> <token>` (for example
+/// `Authorization: Bearer <key>`) lists both the whole value and the bare
+/// token: an upstream that echoes the key without its scheme in an error
+/// body must not survive redaction. The scheme word itself is not a secret.
+pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
+    let mut secrets = Vec::new();
+    match material {
+        AuthMaterial::Bearer(token) => secrets.push(token.as_ref()),
+        AuthMaterial::Header { value, .. } => header_secret(&mut secrets, value),
+        AuthMaterial::Headers(entries) => {
+            for (_, value) in entries {
+                header_secret(&mut secrets, value);
+            }
+        }
+        AuthMaterial::None => {}
+    }
+    secrets
+}
+
+/// The credential headers as an account key: `(name, value)` pairs in a
+/// fixed order by name, then value. Two deployments whose keys are equal
+/// authenticate as the same upstream account even when both have no named
+/// credential. The order is fixed because the config parser fills a
+/// `HeaderMap` from a map, so the iteration order of two legs with the
+/// same headers is not guaranteed to match.
+pub fn account_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "api-key", "x-api-key"];
+    // Bytes, not `to_str`: a key may carry bytes outside visible ASCII,
+    // and `to_str` would drop the header and merge two accounts into one.
+    let mut key: Vec<(&str, &[u8])> = headers
+        .iter()
+        .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    key.sort_unstable();
+    key
 }
 
 #[derive(Default, Serialize)]
@@ -465,6 +961,11 @@ pub fn build_error_kind(error: &llmux_types::BuildError) -> &'static str {
 pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'static str> {
     match error {
         llmux_types::UpstreamError::ModelNotFound { .. } => Some("model_not_found"),
+        llmux_types::UpstreamError::ProviderRejected { .. } => Some("provider_rejected"),
+        // The outcome kind is intentionally broad; the detail keeps the
+        // client-version refusal distinguishable from a plan without API
+        // access for nightly analysis.
+        llmux_types::UpstreamError::ClientVersion => Some("client_version"),
         _ => None,
     }
 }
@@ -474,6 +975,7 @@ pub fn upstream_error_kind(error: &llmux_types::UpstreamError) -> &'static str {
         ErrorKind::RateLimited => "rate_limited",
         ErrorKind::QuotaExhausted => "quota_exhausted",
         ErrorKind::NotProvisioned => "not_provisioned",
+        ErrorKind::ClientVersion => "not_provisioned",
         ErrorKind::Auth => "auth",
         ErrorKind::BadRequest => "bad_request",
         ErrorKind::ContextLength => "context_length",
@@ -494,6 +996,170 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn total_tokens_adds_input_and_output_without_double_counting_cache() {
+        let full = TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            cached_input_tokens: Some(60),
+            cache_creation_input_tokens: Some(10),
+        };
+        // The cache counters sit inside the input count: 120, not 190.
+        assert_eq!(full.total_tokens(), Some(120));
+        // A report with only cache counters (Anthropic style, no plain
+        // input) sums them as the input.
+        let cache_only = TokenUsage {
+            input_tokens: None,
+            output_tokens: Some(5),
+            cached_input_tokens: Some(60),
+            cache_creation_input_tokens: Some(10),
+        };
+        assert_eq!(cache_only.total_tokens(), Some(75));
+        // Nothing reported: no number, so a ledger is not charged a fake 0.
+        assert_eq!(TokenUsage::default().total_tokens(), None);
+        let output_only = TokenUsage {
+            output_tokens: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(output_only.total_tokens(), None);
+    }
+
+    #[test]
+    fn bearer_is_masked_after_a_tab_or_several_spaces_and_only_at_a_word_start() {
+        // The scheme word is not the secret; whatever follows it, after any
+        // run of whitespace, is. A tab is as good as a separator for that.
+        assert_eq!(
+            mask_secret_fragments("Bearer\tfile:/run/secrets/key", &[]),
+            "Bearer\t<masked>"
+        );
+        assert_eq!(
+            mask_secret_fragments("Bearer  sk-abcdef", &[]),
+            "Bearer  <masked>"
+        );
+        // Not a scheme word: `rebearer` and `xbearer` keep their text.
+        assert_eq!(
+            mask_secret_fragments("rebearer token xbearer value", &[]),
+            "rebearer token xbearer value"
+        );
+        // A lone `Bearer` with nothing after it is left alone.
+        assert_eq!(mask_secret_fragments("Bearer", &[]), "Bearer");
+        assert_eq!(mask_secret_fragments("Bearer ", &[]), "Bearer ");
+        assert_eq!(
+            mask_secret_fragments("Bearer   ", &[]),
+            "Bearer   ",
+            "a scheme with nothing after it masks nothing"
+        );
+        assert_eq!(
+            mask_secret_fragments("Bearer  file:/run/secrets/key", &[]),
+            "Bearer  <masked>",
+            "the scheme's own marker is not masked a second time"
+        );
+    }
+
+    #[test]
+    fn upstream_error_summary_keeps_status_code_type_and_body_head_without_keys() {
+        // A non-2xx upstream body is summarised into the leg record so the
+        // operator can tell auth from quota from client-version refusals
+        // without replaying the request. The full body is never stored.
+        let body = r#"{"error":{"message":"Bearer file:/run/secrets/upstream-key is not a valid key. Refusing request.","type":"invalid_request_error","code":"invalid_api_key"},"request_id":"req_9"}"#;
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::UNAUTHORIZED,
+            body: bytes::Bytes::from_static(body.as_bytes()),
+        };
+        let summary = UpstreamErrorSummary::from_error(&error, &[])
+            .expect("a body-bearing error yields a summary");
+        assert_eq!(summary.status, 401);
+        assert_eq!(summary.code.as_deref(), Some("invalid_api_key"));
+        assert_eq!(summary.r#type.as_deref(), Some("invalid_request_error"));
+        assert!(
+            summary
+                .body_head
+                .as_deref()
+                .is_some_and(|head| { !head.contains("file:/run/secrets/upstream-key") }),
+            "a secret reference inside a body must be masked"
+        );
+        // A leg record with the summary serialises the fields and no key.
+        let leg = AttemptLeg {
+            deployment: "dep".into(),
+            provider: "openai_compat".into(),
+            upstream_model: "up".into(),
+            outcome: "auth",
+            status: Some(401),
+            error_detail: None,
+            error_summary: Some(summary),
+            upstream_request_id: None,
+            provider_error_code: None,
+        };
+        let json = serde_json::to_value(&leg).unwrap();
+        assert_eq!(json["error_summary"]["status"], 401);
+        assert_eq!(json["error_summary"]["code"], "invalid_api_key");
+        assert_eq!(json["error_summary"]["type"], "invalid_request_error");
+        assert!(!json.to_string().contains("file:/run/secrets/upstream-key"));
+    }
+
+    /// A credential sent as `Authorization: <scheme> <token>` lists both the
+    /// whole header value and the bare token: an upstream that echoes the
+    /// key without its scheme in an error body must not survive redaction.
+    #[test]
+    fn header_auth_secrets_include_the_bare_token_after_a_scheme() {
+        let material = AuthMaterial::Header {
+            name: http::header::AUTHORIZATION,
+            value: http::HeaderValue::from_str("Bearer sk-live-RED-TOKEN-123").unwrap(),
+        };
+        let secrets = auth_secrets(&material);
+        assert!(
+            secrets.contains(&"sk-live-RED-TOKEN-123"),
+            "the bare token is a secret: {secrets:?}"
+        );
+        assert!(
+            secrets.contains(&"Bearer sk-live-RED-TOKEN-123"),
+            "the whole header value stays a secret: {secrets:?}"
+        );
+    }
+
+    #[test]
+    fn upstream_error_summary_masks_a_bare_key_an_upstream_echoes() {
+        // The leg's credential is a preformatted header value. The upstream
+        // echoes only the key, without its scheme, in a 400 body.
+        let key = "live-RED-BARE-KEY-456";
+        let body = format!(
+            r#"{{"error":{{"message":"Incorrect API key: {key}","type":"invalid_request_error","code":"invalid_api_key"}}}}"#
+        );
+        let error = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from(body),
+        };
+        let material = AuthMaterial::Header {
+            name: http::header::AUTHORIZATION,
+            value: http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+        };
+        let summary = UpstreamErrorSummary::from_error(&error, &auth_secrets(&material))
+            .expect("a body-bearing error yields a summary");
+        let head = summary.body_head.as_deref().unwrap_or_default();
+        assert!(
+            !head.contains(key) && !summary.code.as_deref().unwrap_or("").contains(key),
+            "the bare key must not survive in the logged summary: {head}"
+        );
+        assert!(
+            head.contains("<masked>"),
+            "the key is replaced by the mask marker: {head}"
+        );
+        // Control: a body that carries no secret is kept verbatim.
+        let plain = UpstreamError::BadRequest {
+            status: http::StatusCode::BAD_REQUEST,
+            body: bytes::Bytes::from_static(
+                br#"{"error":{"message":"max_tokens must be positive","type":"invalid_request_error"}}"#,
+            ),
+        };
+        let summary = UpstreamErrorSummary::from_error(&plain, &auth_secrets(&material)).unwrap();
+        assert_eq!(
+            summary.body_head.as_deref(),
+            Some(
+                r#"{"error":{"message":"max_tokens must be positive","type":"invalid_request_error"}}"#
+            )
+        );
+    }
 
     #[test]
     fn records_append_one_json_line_each() {
@@ -520,6 +1186,9 @@ mod tests {
                         outcome: "rate_limited",
                         status: None,
                         error_detail: None,
+                        error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                     AttemptLeg {
                         deployment: "dep".into(),
@@ -528,6 +1197,9 @@ mod tests {
                         outcome: "routed",
                         status: None,
                         error_detail: None,
+                        error_summary: None,
+                        upstream_request_id: None,
+                        provider_error_code: None,
                     },
                 ],
                 latency_ms: 42,

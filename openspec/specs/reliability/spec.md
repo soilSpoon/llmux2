@@ -28,8 +28,24 @@ code `model_not_found`, an OpenAI-compatible non-streaming success status
 contains that explicit error instead of a completion, or the Anthropic adapter
 receives HTTP 408
 THEN the gateway SHALL try the next eligible deployment within the existing
-attempt and time budgets, before committing a response. An ordinary upstream
-400 or generic 404 SHALL remain terminal.
+attempt and time budgets, before committing a response. An upstream 400 or 404
+SHALL remain terminal only when it describes the request itself; the 404
+without the code `model_not_found` and the other provider-side 4xx that refuse
+only the leg move to the next eligible deployment, as the next scenario
+describes.
+
+#### Scenario: A provider-side 4xx refuses the leg, not the request
+
+WHEN an OpenAI-compatible deployment answers HTTP 422, or HTTP 404 without the
+explicit error code `model_not_found`, or (on a host with a documented
+error-code table) HTTP 400 with no code that table lists
+THEN the gateway SHALL record the refusal as `provider_rejected`, try the
+next eligible deployment within the existing budgets, and park nothing. WHEN
+every eligible deployment refuses, the gateway SHALL return the last
+refusal's status and body. A documented request-level 400 code
+(`invalid_request_error`, `InvalidParameter`, ...) and every 400 from a host
+without a table SHALL remain terminal, because the buyer's request itself is
+what those describe.
 
 ### Requirement: Same-deployment repair of a deprecated parameter
 
@@ -78,10 +94,11 @@ before any committing frame, sends an SSE data frame whose JSON has an `error`
 object and no non-empty `choices`
 THEN the gateway classifies that frame the same way as a non-streaming embedded
 error (a 429 payload is rate limited, including a `Retry-After` hint from the
-response headers; a quota marker is quota exhausted; an explicit client status
-stays terminal; otherwise it is a server error) and tries the next eligible
-deployment within the attempt budget. The failing deployment receives the same
-cooldown as a non-stream error of that class. If every deployment fails that
+response headers; a quota marker is quota exhausted; a payload
+with an overload marker and no explicit status is rate limited; an explicit
+client status stays terminal; otherwise it is a server error) and tries the
+next eligible deployment within the attempt budget. The failing deployment
+receives the same cooldown as a non-stream error of that class. If every deployment fails that
 way, the client receives the classified error, not an empty 200 stream.
 
 ### Requirement: Cooldowns
@@ -89,7 +106,9 @@ way, the client receives the classified error, not an empty 200 stream.
 The gateway SHALL cool down a deployment after rate-limit or quota errors —
 including ones that arrive after a stream has started — and skip it while it
 cools down. Rate-limit hints and local backoffs stay capped by
-`cooldown.max_ms`. A provider-reported quota reset is authoritative instead:
+`cooldown.max_ms`, except that an owned subscription's credential-wide
+`Retry-After` is honored up to `cooldown.quota_max_ms` like a quota reset.
+A provider-reported quota reset is authoritative instead:
 it SHALL be honored up to `cooldown.quota_max_ms` (default 32 days, always at
 least `max_ms`), so a real reset horizon is not silently shortened to the
 backoff cap. An unhinted quota exhaustion keeps the estimate cap, and a reset
@@ -179,6 +198,98 @@ cooldown
 THEN each cooled deployment reports `cooldown_scope: "credential"`,
 distinguishing the shared reset from a per-deployment backoff, and a parked
 deployment reports `not_provisioned: true`.
+
+### Requirement: Runtime leg state file
+
+The gateway SHALL read one runtime leg state file (`llmux-leg-state.toml`
+next to the active config, or `server.leg_state_path` when set) at startup
+and again on every `/admin/reload`. A `[[leg]]` row with `state = "parked"`
+SHALL park that deployment until its `parked_until`, or until its recovery
+signal when `parked_until` is omitted; a park in this file is the same park
+the budget guard sets, so routing, `deployment_available` and the retry
+hint SHALL agree on it. The state file is the source of truth for runtime
+parks; a deployment's config `expires_at` remains a compatible input that
+closes the leg on its own. An unknown key in the file (a key this version
+does not read, in a `[[leg]]` row, a `[[ledger]]` row or at the top level)
+SHALL be ignored with every known key of that row keeping its value, and
+SHALL be reported in one warning per row that names the key and the row id
+(the file, for a top-level key), once at startup and once per
+`/admin/reload`. A malformed file (a TOML syntax error, or a known key whose
+value does not parse) SHALL refuse the reload instead of loading as "no
+park".
+The file SHALL never enable a deployment the config disables: a recovery
+row for a config-disabled credential or an expired deployment leaves it
+closed. `state = "candidate"` rows SHALL NOT park or adopt anything; they
+record a free-correction candidate (`reason = "correction_to_free"`) or a
+new free variant outside the allowed substitution range (`reason =
+"out_of_substitution_range"`) so a later, reviewed step can act on them.
+`[[ledger]]` rows SHALL carry the free-limit ledger shape (`id`, `cap`,
+`unit`, `reset`, `free_until`, `used`) that the free-limit ledger reads.
+A `[[leg]]` row MAY carry `upstream_model`, the model id the deployment
+sends under when it differs from the row's `id` (a deployment id); a file
+without it SHALL load unchanged.
+
+When an upstream answers a spent-balance 402 (one the gateway classifies as
+`balance_402`, not a subscription-only answer), the gateway SHALL record it
+in the leg state file: a `parked` row with `reason = "balance_402"` for
+that deployment, carrying `upstream_model` and a `parked_until` no earlier
+than the park the gateway applied or the end already in the file. The file
+SHALL be written atomically and SHALL keep its other rows; a file that
+cannot be read or written SHALL NOT fail the request. A 402 that mentions a
+subscription SHALL NOT write such a row. When the resolved file does not
+exist yet, the gateway SHALL create it with that row; rows already in the
+file SHALL be kept, and a row with the same id SHALL be replaced. A file
+that does not parse SHALL NOT be written over. A park row whose write
+fails SHALL be written once more before it is given up, and a row given
+up SHALL be named in one stderr line with the reason and the error.
+
+#### Scenario: A spent balance is recorded in the leg state file
+
+WHEN a deployment's upstream answers a spent-balance 402
+and the config resolves a leg state file
+THEN the file gains one `parked` row with `reason = "balance_402"` for that
+deployment id, its `upstream_model`, and the park end as `parked_until`.
+
+#### Scenario: No leg state file yet
+
+WHEN the resolved leg state file does not exist
+THEN a spent-balance 402 creates it holding the one `balance_402` row.
+
+#### Scenario: A subscription-only 402 records nothing
+
+WHEN the 402 error text mentions a subscription
+THEN the leg is cooled like any quota exhaustion and the leg state file is
+left as it was.
+
+#### Scenario: A parked leg is skipped after reload
+
+WHEN the state file marks a deployment `parked` and `/admin/reload` runs
+THEN requests for its model are routed to another deployment and
+`budget_parked_until` reports the park, with no redeploy.
+
+#### Scenario: A recovery row revives the leg
+
+WHEN the parked row is removed and `/admin/reload` runs
+THEN the deployment is selected again.
+
+#### Scenario: An unknown key is ignored and reported
+
+WHEN the file contains a key this version does not read
+THEN the file loads with every known key unchanged, the park or recovery in
+that row applies, and one warning names the key and the row id.
+
+#### Scenario: A malformed file cannot un-park a leg
+
+WHEN the file has a TOML syntax error, or a known key whose value does not
+parse
+THEN the reload is rejected with `invalid_leg_state` and routing keeps the
+previously loaded state.
+
+#### Scenario: Config-disabled legs stay disabled
+
+WHEN the config disables a credential or expires a deployment and the state
+file has no park for it
+THEN the deployment is not selected after reload.
 
 ### Requirement: Rate-limit avoidance
 
@@ -289,3 +400,63 @@ in `tla/` (names in parentheses):
 
 WHEN `max_attempts` is reached in `Select` or `Admit`
 THEN `step` returns `StopGroups` and no further attempt starts.
+
+#### Scenario: Attempt cap applies across a refresh
+
+WHEN the send that used the last allowed attempt is refused for a stale
+client version or a refreshable credential error, and the refresh that
+follows succeeds
+THEN `step` returns `StopGroups` from `Refresh` instead of `Build` or
+`Admit`, and the upstream is not called a second time.
+
+### Requirement: Request-log error summaries are key-free
+
+The request log's summary of an upstream error body SHALL mask every secret
+value of the credential the request was sent with. A header credential sent
+as `<scheme> <token>` (for example `Authorization: Bearer <key>`) SHALL have
+both the whole header value and the bare token treated as secrets, so an
+upstream that echoes the key without its scheme in a 400 or 500 body does
+not place it in the log in plain text, also when the body carries the key
+with JSON string escapes (`\\`, `\"`, `\n`, `\uXXXX` in either hex case),
+whether the body is JSON or not, so a backslash the credential holds is
+masked as a literal character too.
+A body carrying no secret SHALL be
+summarised unchanged.
+
+The redaction SHALL use the credential material the gateway built the sent
+request with, kept with the attempt until its leg is recorded, and SHALL NOT
+re-read the credential source when the summary is written. A credential
+that expires or rotates between the send and the response must not change
+what is masked.
+
+The secrets SHALL also include every sensitive header value on the request
+that was sent: a deployment with no credential (`auth = "none"`) MAY carry
+its key as a static `Authorization` or key header, and the config loader
+marks every deployment header value sensitive. The gateway SHALL mask the
+values of the deployment's static credential headers (`Authorization`,
+`api-key`, `x-api-key`), and the leg recorded when a rejected send is
+repaired and resent SHALL be masked the same way.
+
+#### Scenario: Key sent as a deployment header
+
+WHEN a deployment with `auth = "none"` carries `Authorization: Bearer <key>`
+in its static headers and the upstream's error body echoes `<key>`
+THEN the logged `error_summary` contains `<masked>` in its place and no
+copy of the key, both for a leg that fails outright and for the rejected
+leg of a repaired and resent attempt.
+
+#### Scenario: Bare key echoed without its scheme
+
+WHEN a leg's credential is a preformatted `Bearer <key>` header and the
+upstream's error body contains only `<key>`
+THEN the logged `body_head` and `error.code`/`error.type` contain
+`<masked>` in its place and no copy of the key.
+
+#### Scenario: Credential rotates or expires after the send
+
+WHEN a request is sent with a credential and that credential then rotates
+to a new token or becomes unreadable before the upstream's error body is
+summarised
+THEN the logged `error_summary` masks the token that was sent, exactly as
+it would have at the moment of the send, and the same holds for the leg
+recorded when a rejected send is repaired and resent.

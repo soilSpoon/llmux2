@@ -14,7 +14,8 @@ use http::{Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::RuntimeConfig;
 use llmux_types::{
-    is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx, HttpClient,
+    effective_expiry, is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx,
+    HttpClient, LedgerView, LegFact,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -88,7 +89,25 @@ pub struct VerifyRow {
     pub observed_at: Option<String>,
     pub probed_at: Option<String>,
     pub expires_at: Option<String>,
+    /// When the provider said this free offer ends, and the metadata field
+    /// it came from. `None` is unknown: the provider gave no date.
+    pub free_until: Option<String>,
+    pub free_until_source: Option<String>,
+    /// `ok` when the offer is open; `unknown` when no end is recorded.
+    /// `free_expired_still_active` when the provider-announced `free_until`
+    /// has passed and the config still enables the leg, which fails the run.
+    /// A past configured `expires_at` alone is not this status: a leg still
+    /// serving free past it is the `promo_extended` case.
+    pub free_status: FreeStatus,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreeStatus {
+    Ok,
+    FreeExpiredStillActive,
+    Unknown,
 }
 
 /// Evidence for one capacity ref, shared by every row on it.
@@ -125,6 +144,17 @@ impl Evidence {
 pub struct VerifyReport {
     pub generated_at: String,
     pub legs: Vec<VerifyRow>,
+    /// The free-limit ledger table (G6): one row per `[[ledger]]` row of the
+    /// leg state file, with the legs it meters and any leg past 90% of its
+    /// cap that is still active. `None` when the state file has no ledger
+    /// rows or cannot be read (the error is in `ledger_error`).
+    pub ledgers: Vec<LedgerView>,
+    /// Set when the ledger table could not be built; the report is still
+    /// printed so the free legs are checked.
+    pub ledger_error: Option<String>,
+    /// True when a ledger is past 90% of its cap and one of its legs is
+    /// still active: `--verify-free` exits non-zero.
+    pub ledger_overrun: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -252,7 +282,7 @@ impl PassiveEvidence {
         let expired_at = legs
             .iter()
             .filter_map(|leg| leg.expires_at)
-            .filter(|expires| *expires < now)
+            .filter(|expires| now >= *expires)
             .max();
         legs.iter()
             .filter_map(|leg| self.latest.get(leg.id.as_ref()).copied())
@@ -312,6 +342,9 @@ pub async fn verify_runtime_config(
     VerifyReport {
         generated_at: rfc3339(now),
         legs,
+        ledgers: Vec::new(),
+        ledger_error: None,
+        ledger_overrun: false,
     }
 }
 
@@ -334,7 +367,61 @@ pub async fn verify_config(
         None => PassiveEvidence::default(),
     };
     let client = discovery::client()?;
-    Ok(verify_runtime_config(&config, &client, options, &passive).await)
+    let mut report = verify_runtime_config(&config, &client, options, &passive).await;
+    build_ledger_table(&mut report, &config, Some(path));
+    Ok(report)
+}
+
+/// Fill the report's free-limit ledger table from the leg state file: one
+/// view per `[[ledger]]` row. The legs' facts come from the config (which
+/// credential and `shared_quota` family each draws on, whether it is
+/// disabled) and from the file's `[[leg]]` rows (whether it is parked). A
+/// ledger past 90% with a still-active leg sets `ledger_overrun`, which
+/// makes `--verify-free` exit non-zero. An unreadable file is reported in
+/// `ledger_error`, never guessed around.
+pub(crate) fn build_ledger_table(
+    report: &mut VerifyReport,
+    config: &RuntimeConfig,
+    config_path: Option<&Path>,
+) {
+    let path = config.leg_state_path(config_path);
+    let state = match llmux_types::LegStateFile::read_strict(&path) {
+        // Unknown keys are tolerated; the report has no field for them.
+        Ok((state, _unknown_keys)) => state,
+        Err(error) => {
+            report.ledger_error = Some(error);
+            return;
+        }
+    };
+    if state.ledger.is_empty() {
+        return;
+    }
+    // One owned fact per deployment.
+    let facts: Vec<LegFact> = config
+        .deployments
+        .iter()
+        .map(|dep| {
+            let id = dep.id.to_string();
+            let credential = Some(dep.credential.to_string());
+            let shared_quota = dep.shared_quota.as_ref().map(|family| family.to_string());
+            let parked = state
+                .leg
+                .iter()
+                .any(|row| row.id == dep.id.as_ref() && row.state == llmux_types::LegState::Parked);
+            LegFact {
+                id,
+                credential,
+                shared_quota,
+                config_disabled: config.credential_disabled.contains(&dep.credential),
+                parked,
+            }
+        })
+        .collect();
+    report.ledgers = llmux_types::ledger_views(&state.ledger, &facts, SystemTime::now());
+    report.ledger_overrun = report
+        .ledgers
+        .iter()
+        .any(|view| !view.active_past_threshold.is_empty());
 }
 
 /// Capacity ref plus the base path and configured headers. A path can name
@@ -687,12 +774,28 @@ fn row(
     evidence: Evidence,
     now: SystemTime,
 ) -> VerifyRow {
+    // The gateway closes a leg at `now >= end`; the verifier judges the
+    // same instant the same way, so the two never disagree at the boundary.
     // Serving free after the configured expiry means the promotion was
     // extended or the expiry metadata is stale; either way, not an end.
-    let expired = deployment.expires_at.is_some_and(|expires| expires < now);
+    let expired = effective_expiry(deployment).is_some_and(|expires| now >= expires);
     let classification = match evidence.classification {
         Classification::StillFree if expired => Classification::PromoExtended,
         other => other,
+    };
+    // A leg whose configured `expires_at` has passed is closed by the
+    // gateway on its own (routing spec: permanently ineligible), so it is
+    // not active whatever its `free_until` says: no contradiction to raise.
+    let closed_by_config = deployment.expires_at.is_some_and(|end| now >= end);
+    let free_status = if deployment.billing == Billing::Free
+        && !closed_by_config
+        && deployment.free_until.is_some_and(|end| now >= end)
+    {
+        FreeStatus::FreeExpiredStillActive
+    } else if deployment.free_until.is_none() && deployment.expires_at.is_none() {
+        FreeStatus::Unknown
+    } else {
+        FreeStatus::Ok
     };
     VerifyRow {
         leg_id: deployment.id.to_string(),
@@ -709,11 +812,15 @@ fn row(
         observed_at: evidence.observed_at.map(rfc3339),
         probed_at: evidence.probed_at.map(rfc3339),
         expires_at: deployment.expires_at.map(rfc3339),
+        free_until: deployment.free_until.map(rfc3339),
+        free_until_source: deployment.free_until_source.as_deref().map(str::to_string),
+        free_status,
         reason: evidence.reason,
     }
 }
 
-fn rfc3339(stamp: SystemTime) -> String {
+/// An instant as RFC 3339, the form every free-end date is reported in.
+pub fn rfc3339(stamp: SystemTime) -> String {
     let nanos: i128 = match stamp.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos() as i128,
         Err(error) => -(error.duration().as_nanos() as i128),
@@ -726,7 +833,123 @@ fn rfc3339(stamp: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_policy;
+    use super::{
+        probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus, Observation,
+        ObservationKind, PassiveEvidence,
+    };
+    use llmux_types::{Billing, Deployment, DeploymentIdx, ProviderKind};
+    use std::{
+        sync::Arc,
+        time::{Duration, SystemTime},
+    };
+
+    /// A fixed instant for the boundary tests. Not a `const`: `SystemTime +
+    /// Duration` is not a const operation.
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    fn leg(expires_at: Option<SystemTime>, free_until: Option<SystemTime>) -> Deployment {
+        Deployment {
+            headers: http::HeaderMap::new(),
+            fallback: false,
+            idx: DeploymentIdx(0),
+            id: "leg".into(),
+            provider: ProviderKind("test".into()),
+            credential: "".into(),
+            base_url: "http://127.0.0.1:9/".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            priority: 0,
+            quota: Default::default(),
+            shared_quota: None,
+            timeout: Duration::from_secs(1),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at,
+            free_until,
+            free_until_source: free_until.map(|_| Arc::from("kilo:expiration_date")),
+            priority_boost: None,
+            priority_boost_until: None,
+            billing: Billing::Free,
+        }
+    }
+
+    fn still_free() -> Evidence {
+        Evidence {
+            classification: Classification::StillFree,
+            evidence_source: EvidenceSource::ActiveProbe,
+            probed: true,
+            cost: Some(0.0),
+            error_class: None,
+            http_status: Some(200),
+            observed_at: Some(now()),
+            probed_at: Some(now()),
+            reason: None,
+        }
+    }
+
+    /// The gateway closes a leg at `now >= end`. The verifier judges the
+    /// same instant the same way: a `free_until` that is exactly now is
+    /// lapsed, not still open.
+    #[test]
+    fn free_until_equal_to_now_is_lapsed_like_the_gateway() {
+        let leg = leg(None, Some(now()));
+        let row = row(&leg, "m".into(), still_free(), now());
+        assert_eq!(row.free_status, FreeStatus::FreeExpiredStillActive);
+        assert_eq!(row.classification, Classification::PromoExtended);
+    }
+
+    /// One instant before the end the offer is still open, on both sides.
+    #[test]
+    fn free_until_one_instant_ahead_is_still_open() {
+        let leg = leg(None, Some(now() + Duration::from_secs(1)));
+        let row = row(&leg, "m".into(), still_free(), now());
+        assert_eq!(row.free_status, FreeStatus::Ok);
+        assert_eq!(row.classification, Classification::StillFree);
+    }
+
+    /// A leg the gateway already closed on its configured `expires_at` is
+    /// not active, so a lapsed `free_until` on it is not a contradiction
+    /// and must not raise `FREE_EXPIRED_STILL_ACTIVE`.
+    #[test]
+    fn free_until_lapsed_on_a_leg_closed_by_expires_at_is_not_still_active() {
+        let leg = leg(
+            Some(now() - Duration::from_secs(60)),
+            Some(now() - Duration::from_secs(60)),
+        );
+        let row = row(&leg, "m".into(), still_free(), now());
+        assert_eq!(row.free_status, FreeStatus::Ok, "{row:?}");
+    }
+
+    /// The boundary agrees with the gateway on `expires_at` too: at the
+    /// instant itself the leg is closed and evidence of free service is an
+    /// extension, not a clean `still_free`.
+    #[test]
+    fn expires_at_equal_to_now_is_expired_like_the_gateway() {
+        let leg = leg(Some(now()), None);
+        let row = row(&leg, "m".into(), still_free(), now());
+        assert_eq!(row.classification, Classification::PromoExtended);
+    }
+
+    /// The passive filter looks for an `expires_at` that has already passed.
+    /// At the instant itself the leg is closed, so that expiry counts.
+    #[test]
+    fn latest_for_counts_an_expires_at_equal_to_now_as_passed() {
+        let leg = leg(Some(now()), None);
+        let mut passive = PassiveEvidence::default();
+        let seen = Observation {
+            at: now() - Duration::from_secs(60),
+            kind: ObservationKind::Routed,
+            status: Some(200),
+        };
+        passive.latest.insert("leg".into(), seen);
+        // The leg expired at `now`, so a record from before it is ignored.
+        assert!(passive.latest_for(&[&leg], now()).is_none());
+        // One instant earlier the leg was still open and the record counts.
+        let kept = passive.latest_for(&[&leg], now() - Duration::from_secs(1));
+        assert!(matches!(kept, Some(Observation { at, status: Some(200), .. }) if at == seen.at));
+    }
 
     #[test]
     fn probe_policy_admits_only_loopback_fixtures() {
