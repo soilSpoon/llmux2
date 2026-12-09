@@ -1338,11 +1338,18 @@ async fn route_request(
         }
     };
     let mut char_filter = char_filter_names.map(|names| {
+        // A catch-all can serve arbitrary requested ids. Group those under
+        // the catch-all itself so the metrics map stays bounded by config.
+        let metrics_model: Arc<str> = if active.config.model_names.contains_key(model.as_ref()) {
+            Arc::clone(&model)
+        } else {
+            Arc::from("*")
+        };
         char_filter::CharFilter::new(
             &names,
             active
                 .char_filter_metrics
-                .row(&model, &client_key.fingerprint),
+                .row(&metrics_model, &client_key.fingerprint),
         )
     });
     let mut response = match routed.response {

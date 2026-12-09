@@ -317,7 +317,7 @@ fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<Target>, ctx: &StateCtx)
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
                 path.push(Seg::Idx(index));
-                go(child, path, out, &ctx);
+                go(child, path, out, ctx);
                 path.pop();
             }
         }
