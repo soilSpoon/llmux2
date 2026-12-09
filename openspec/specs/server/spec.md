@@ -334,3 +334,89 @@ and `/v1/models` for `ci` shows only the surviving names.
 
 WHEN a key has no `key_policies` entry
 THEN all names resolve exactly as before, including the catch-all.
+
+### Requirement: Character filter for response prose
+
+`[server]` SHALL accept optional `[[server.char_filters]]` entries, each with
+an optional glob list `models` on the requested model name, an optional `key`
+naming one `server.client_keys` secret reference, and an optional `names` list
+of unmarked proper nouns to keep. An entry with neither `models` nor `key`
+SHALL be rejected, as SHALL an empty glob, a `key` that is not a client key,
+and a name that is empty or longer than 8 characters. With no entry (the
+default) every response SHALL be byte-identical to the unfiltered path.
+
+A request SHALL be filtered when any entry matches its requested model (empty
+`models` matches every model) or its client key (absent `key` matches every
+key), with `models` and `key` both present requiring both to match. For a
+filtered request the gateway SHALL remove CJK unified ideographs, kana and
+Cyrillic letters from the ordinary prose of the response — chat
+`choices[].delta.content` and `message.content`, Responses `output_text` and
+`refusal` deltas, Anthropic `text_delta` text, and the prose of a non-streamed
+body — and SHALL forward each remaining character with the event that carried
+it. Hangul, digits, punctuation, emoji and Latin text SHALL be kept. Text in
+quotes (`"`, `“”`, `‘’`, `「」`, `『』`), in an inline code span, or in a fenced
+code block SHALL pass untouched and without holding any character, and the
+quote, span or fence state SHALL persist across events; the JSON quotes of the
+transport SHALL NOT count as content quotes. Tool names, tool-call arguments,
+`partial_json`, and other structured fields SHALL NOT be changed.
+
+A banned character that can begin an entry of `names` SHALL be held until the
+next character, whitespace, punctuation, or the end of the stream decides it:
+a held run that equals a listed name SHALL be delivered whole, and otherwise
+only its first character SHALL be removed and the rest processed by the same
+rule without a second held run. At most 8 characters SHALL be held. A banned
+character that begins no name SHALL be removed at once.
+
+Each filtered request SHALL be counted per model and key fingerprint: the
+number of requests from which at least one character was removed and the
+number of characters removed. Cumulative events that repeat text already sent
+as deltas SHALL be filtered to stay consistent, but their removals SHALL NOT be
+counted. No response text and no key value SHALL be recorded. The counters
+SHALL appear under `char_filter` in `GET /admin/status` and SHALL survive a
+config reload.
+
+#### Scenario: Off by default
+
+WHEN no `char_filters` entry matches a request
+THEN the response is byte-identical to the unfiltered path
+AND `char_filter` in `/admin/status` stays empty.
+
+#### Scenario: On for one model
+
+WHEN an entry has `models = ["filtered-model"]`
+THEN banned characters are removed from that model's responses
+AND other models are untouched.
+
+#### Scenario: On for one key
+
+WHEN an entry has `key` naming one client key
+THEN that key's responses are filtered and other keys are untouched.
+
+#### Scenario: Allowed name split across events
+
+WHEN `names = ["闲鱼"]` and one event ends with `闲` and the next begins with `鱼`
+THEN the client receives `闲鱼` and nothing is removed.
+
+#### Scenario: Similar name not listed
+
+WHEN `names = ["闲鱼"]` and the prose holds `闲好`
+THEN `闲` and `好` are both removed and no character is held afterwards.
+
+#### Scenario: Code fence split across events
+
+WHEN a fence opening is split over two events
+THEN the text inside the fence passes untouched
+AND prose after the closing fence is filtered again.
+
+#### Scenario: Name prefix left at the end of the stream
+
+WHEN `names = ["闲鱼"]` and the prose ends with `闲` and nothing follows
+THEN the held `闲` is removed and counted
+AND nothing is delivered for it.
+
+#### Scenario: Cumulative event not double-counted
+
+WHEN a Responses stream sends `中` as a delta and repeats it in
+`response.output_text.done` and `response.completed`
+THEN each copy is filtered
+AND `removed_chars` counts one removal for the request.
