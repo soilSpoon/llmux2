@@ -358,7 +358,9 @@ quotes (`"`, `“”`, `‘’`, `「」`, `『』`), in an inline code span, or
 code block SHALL pass untouched and without holding any character, and the
 quote, span or fence state SHALL persist across events; the JSON quotes of the
 transport SHALL NOT count as content quotes. Tool names, tool-call arguments,
-`partial_json`, and other structured fields SHALL NOT be changed.
+`partial_json`, and other structured fields SHALL NOT be changed. When the
+request explicitly asks for JSON object or JSON schema output, the assistant
+content carrying that structure SHALL bypass the filter.
 
 A banned character that can begin an entry of `names` SHALL be held until the
 next character, whitespace, punctuation, or the end of the stream decides it:
@@ -375,9 +377,12 @@ Each filtered request SHALL be counted per model and key fingerprint: the
 number of requests from which at least one character was removed and the
 number of characters removed. Cumulative events that repeat text already sent
 as deltas SHALL be filtered to stay consistent, but their removals SHALL NOT be
-counted. No response text and no key value SHALL be recorded. The counters
-SHALL appear under `char_filter` in `GET /admin/status` and SHALL survive a
-config reload.
+counted. No response text and no key value SHALL be recorded. A counter row
+SHALL be created only after routing accepts the request, so rejected unknown
+models cannot grow the map; an arbitrary id served by the catch-all SHALL be
+counted under the catch-all rather than under the caller-supplied id. The
+counters SHALL appear under `char_filter` in `GET /admin/status` and SHALL
+survive a config reload.
 
 #### Scenario: Off by default
 
@@ -433,6 +438,7 @@ AND nothing is delivered for it.
 #### Scenario: Cumulative event not double-counted
 
 WHEN a Responses stream sends `中` as a delta and repeats it in
-`response.output_text.done` and `response.completed`
+`response.output_text.done`, `response.content_part.done`,
+`response.output_item.done`, and `response.completed`
 THEN each copy is filtered
 AND `removed_chars` counts one removal for the request.
