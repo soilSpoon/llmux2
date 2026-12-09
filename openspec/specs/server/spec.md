@@ -406,6 +406,18 @@ THEN the client receives `闲鱼` and nothing is removed.
 WHEN `names = ["闲鱼"]` and the prose holds `闲好`
 THEN `闲` and `好` are both removed and no character is held afterwards.
 
+#### Scenario: Failed look-ahead does not leak into following Korean text
+
+WHEN `names = ["闲鱼"]` and the prose holds `闲好中한글`
+THEN `闲`, `好` and `中` are removed
+AND `한글` is delivered complete.
+
+#### Scenario: Re-checking a mismatch keeps a listed suffix in order
+
+WHEN `names = ["闲中鱼", "中", "中文"]` and the prose holds `闲中한글`
+THEN `闲` is removed, `中` is delivered as the listed name before the Korean text,
+AND `한글` is delivered complete.
+
 #### Scenario: Code fence split across events
 
 WHEN a fence opening is split over two events
