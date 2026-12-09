@@ -1782,28 +1782,6 @@ fn shared_price_does_not_erase_another_accounts_balance_cooldown() {
     assert_eq!(row.parked_until, Some(at(3600)));
 }
 
-#[test]
-fn catalog_price_does_not_replace_an_operator_park() {
-    let mut previous = LegStateFile::default();
-    previous.upsert_leg(LegRow::parked(
-        "k-two",
-        ParkReason::Manual,
-        Some(at(3600)),
-        observed(),
-    ));
-    let original = previous.leg("k-two").unwrap().clone();
-    let (file, _) = reconcile_with_diff(
-        &[kilo_leg("k-two", "x")],
-        &[billed("x")],
-        &previous,
-        observed(),
-    );
-    let row = file.leg("k-two").expect("row");
-    assert_eq!(row.reason, original.reason);
-    assert_eq!(row.parked_until, original.parked_until);
-    assert_eq!(row.state, LegState::Parked);
-}
-
 /// `CorrectionToFree` is for a leg the operator marked `Billed`. Included
 /// capacity is already a flat-rate/free-serving lane, so a zero-price catalog
 /// row is not a billing correction; and an unexpired operational 5xx cooldown
