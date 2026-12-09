@@ -27,7 +27,7 @@ const PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
 // the UA the IDE-profile connections send (verified 200 on 2026-11-25); bump it
 // when the real client line moves.
 const USER_AGENT: &str = "antigravity/2.5.5 linux/x64 google-api-nodejs-client/10.3.0";
-const GEMINI_CLI_VERSION: &str = "0.72.1";
+const GEMINI_CLI_VERSION: &str = "0.73.0";
 const SYSTEM: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -686,7 +686,7 @@ mod tests {
             .await
             .unwrap();
         let user_agent = built.headers()["user-agent"].to_str().unwrap();
-        assert!(user_agent.starts_with("GeminiCLI/0.72.1/gemini-3-flash ("));
+        assert!(user_agent.starts_with("GeminiCLI/0.73.0/gemini-3-flash ("));
         assert!(user_agent.ends_with("; terminal)"));
         let body: Value = serde_json::from_slice(built.body()).unwrap();
         assert_eq!(body["user_prompt_id"], "req");
