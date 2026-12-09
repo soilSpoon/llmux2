@@ -264,6 +264,14 @@ pub struct LegRow {
     /// older files and by rows whose id already is the model id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
+    /// The credential an auth park is about: the key it names was refused.
+    /// Omitted by every other reason, by a nameless leg (which has no
+    /// credential id) and by older files. A redeploy that puts another
+    /// credential on the same leg id must not inherit the park, so a
+    /// reader applies an auth row only while this is absent or names the
+    /// leg's current credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
 }
@@ -285,6 +293,7 @@ impl LegRow {
             free_until: None,
             free_until_source: None,
             upstream_model: None,
+            credential: None,
             observed_at,
         }
     }
@@ -299,6 +308,7 @@ impl LegRow {
             free_until: None,
             free_until_source: None,
             upstream_model: None,
+            credential: None,
             observed_at,
         }
     }
@@ -473,6 +483,28 @@ impl LegStateFile {
         Ok(dropped)
     }
 
+    /// Drop every auth park row that names `credential` from the file at
+    /// `path`: an admin re-enabled the credential, so the rows must not
+    /// park it again after a redeploy. Rows of other reasons, rows with no
+    /// credential (older files) and other credentials' rows stay. One lock,
+    /// one read, one write; nothing is written when no such row is there.
+    /// A file that does not parse is an error, never overwritten.
+    pub fn drop_auth_rows_of(path: &std::path::Path, credential: &str) -> std::io::Result<usize> {
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let before = file.leg.len();
+        file.leg.retain(|row| {
+            !(row.state == LegState::Parked
+                && row.reason == Some(ParkReason::Auth)
+                && row.credential.as_deref() == Some(credential))
+        });
+        let dropped = before - file.leg.len();
+        if dropped > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(dropped)
+    }
+
     /// [`extend_park`](Self::extend_park) for several rows at once: one
     /// lock, one read, one write. The rows are merged in the order given.
     pub fn extend_park_all(path: &std::path::Path, rows: Vec<LegRow>) -> std::io::Result<()> {
@@ -512,6 +544,14 @@ impl LegStateFile {
                 && later_end(existing.parked_until, row.parked_until) == existing.parked_until;
             if keep_existing_reason {
                 row.reason = existing.reason;
+                // The credential belongs to the reason kept: an auth park
+                // kept over a new park of another reason keeps its name,
+                // and a new auth park over an older park names the
+                // credential that was refused now.
+                row.credential = existing.credential.clone();
+            }
+            if row.reason != Some(ParkReason::Auth) {
+                row.credential = None;
             }
             if existing_is_parked {
                 row.parked_until = later_end(existing.parked_until, row.parked_until);
@@ -528,6 +568,7 @@ impl LegStateFile {
                 && existing.upstream_model == row.upstream_model
                 && existing.free_until == row.free_until
                 && existing.free_until_source == row.free_until_source
+                && existing.credential == row.credential
             {
                 return;
             }
