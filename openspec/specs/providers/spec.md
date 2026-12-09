@@ -915,6 +915,20 @@ THEN requests go to inference-api.nousresearch.com with the portal access token
 via `openai_compat`, refreshed ahead of expiry and once on a 401, the model is
 exposed as `nous/<portal id>`, and it never joins another vendor's combo.
 
+#### Scenario: Google OAuth login for Gemini CLI and Antigravity
+
+WHEN `llmux-login gemini-cli` or `llmux-login antigravity` completes
+THEN the sign-in uses the matching public installed-application Google OAuth
+client, PKCE S256, a loopback callback with exact state matching, and form-based
+token exchange with that client's public installed-application secret; the
+refresh token and client secret are written as separate mode-0600 files beside
+`credentials.json`, and the printed `[[credentials]]` snippet references those
+files rather than printing either secret value. Gemini CLI uses the Gemini CLI
+client, Cloud Platform/userinfo scopes, and `/oauth2callback`; Antigravity uses
+the Antigravity client, those scopes plus `cclog` and `experimentsandconfigs`,
+and `/oauth-callback`. Errors never include authorization URLs, tokens, client
+secrets, or endpoint response bodies.
+
 #### Scenario: OAuth bearer comes from a configurable token response field
 
 WHEN an `oauth` credential sets `token_field` (default `access_token`)
