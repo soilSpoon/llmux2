@@ -1223,7 +1223,12 @@ impl Executor {
                 let now = SystemTime::now();
                 let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
                 legs.extend(upgrade_deployments.iter().copied());
-                let exact = &model.deployments;
+                let exact: &[DeploymentIdx] = self
+                    .cfg
+                    .exact_first_matching_deployments
+                    .get(&model_idx)
+                    .map(|deployments| &deployments[..])
+                    .unwrap_or(&model.deployments);
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
                     // An ordinary upgrade pair ranks the four candidate classes

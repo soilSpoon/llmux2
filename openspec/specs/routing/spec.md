@@ -173,7 +173,10 @@ pair whose names are identical once every serving-variant token (`low`,
 `high`, `thinking`, `fast`, `ultrafast`) is removed is a valid pair, so one
 side or both may carry a variant (`X-fast` ← `X`, `X-low` ← `X-high`). Such a
 pair SHALL name nonempty `supply_deployments`, so it never opens every leg
-that merely shares the supply model.
+that merely shares the supply model. A serving-variant token inserted between
+numeric version components or split snapshot components is not part of a valid
+pair because stripping it would create a version or snapshot that the original
+name did not contain.
 Validation SHALL also reject the pair when the requested model supports
 streaming and the supply model does not, and when the request model's
 `allowed_keys` is not a subset of the supply model's `allowed_keys` (an
@@ -209,9 +212,13 @@ priority ordering applies and only legs eligible under `billing`, owner and
 approved DeepSeek exception pair or serving-variant pair, every eligible
 same-version candidate SHALL instead rank before every upgrade-supply
 candidate, while the existing free/owned/billed ordering remains inside each
-exactness class. This narrower ordering SHALL apply only to request models
-with such an approved configured pair and SHALL NOT change standard
-same-line upgrades. A configuration without
+exactness class. For this ordering, a same-version or same-variant candidate
+is a direct deployment whose upstream ID is not known by the conservative
+identity comparison to be another version, snapshot, family, SKU or serving
+variant; an opaque upstream ID stays exact because the operator's direct
+deployment choice is the only evidence. This narrower ordering SHALL apply
+only to request models with such an approved configured pair and SHALL NOT
+change standard same-line upgrades. A configuration without
 `[[model_upgrades]]` SHALL keep its previous ordering exactly, including the
 free-only `billed_allow` exception. A same-version leg that is unavailable is
 skipped by the normal eligibility rules, after which upgrade supply may serve.
@@ -258,6 +265,16 @@ THEN the request tries every eligible same-variant deployment first, in the
 existing free/owned/billed order, before the variant substitute
 AND `acme-4.1-fast` ← `acme-4.2` and `acme-4.1-fast` ← `acme-4.1-pro` are
 rejected as model upgrade errors.
+
+#### Scenario: A known base upstream waits behind the matching variant
+
+WHEN `acme-4.1-fast` ← `acme-4.1` is configured, the request has a free direct
+deployment whose upstream ID is `acme-4.1`, and a billed direct deployment
+whose upstream ID is `acme-4.1-fast`
+THEN the billed matching-variant deployment is tried before the free
+base-variant deployment
+AND the base-variant deployment remains eligible only in the substitute class
+with the configured upgrade supply.
 
 #### Scenario: Restricted supply keeps its key boundary
 

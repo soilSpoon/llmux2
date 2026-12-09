@@ -122,6 +122,30 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
     family_conflict(&canonical, &upstream).then_some(IdentityConflict::Family)
 }
 
+/// Whether comparable identity evidence proves that `upstream` is not the
+/// canonical model's own serving variant. Opaque upstream IDs return false:
+/// a direct deployment's operator-chosen alias must not be demoted merely
+/// because the gateway cannot compare it.
+pub fn known_variant_upstream_mismatch(canonical: &str, upstream: &str) -> bool {
+    let canonical_tokens = normalized_tokens(canonical);
+    let upstream_tokens = normalized_tokens(upstream);
+    if claude_tier_conflict(&canonical_tokens, &upstream_tokens) {
+        return true;
+    }
+    let (Some(canonical_identity), Some(upstream_identity)) =
+        (parse(&canonical_tokens), parse(&upstream_tokens))
+    else {
+        return false;
+    };
+    if canonical_identity.version != upstream_identity.version
+        || canonical_identity.snapshots != upstream_identity.snapshots
+        || family_conflict(&canonical_identity, &upstream_identity)
+    {
+        return true;
+    }
+    serving_variant_tokens(&canonical_tokens) != serving_variant_tokens(&upstream_tokens)
+}
+
 /// Family evidence lives before the version run and is compared per position:
 /// a vendor prefix on one side (`nvidia-`) does not conflict with post-version
 /// packaging tokens (`-1t-a52b`) on the other.
@@ -246,6 +270,9 @@ pub fn upgrade_substitution_conflict(
         if !variant_pair_tokens(&request_tokens, &supply_tokens) {
             return Some(UpgradeSubstitutionConflict::ServingVariant);
         }
+        if unstripped_version_or_snapshot_differs(&request_tokens, &supply_tokens) {
+            return Some(UpgradeSubstitutionConflict::ServingVariant);
+        }
         if request_tokens
             .iter()
             .chain(&supply_tokens)
@@ -353,6 +380,14 @@ fn strip_serving_variants(tokens: &[String]) -> Vec<String> {
         .filter(|token| !is_serving_variant(token))
         .cloned()
         .collect()
+}
+
+fn unstripped_version_or_snapshot_differs(request: &[String], supply: &[String]) -> bool {
+    let (Some(request_identity), Some(supply_identity)) = (parse(request), parse(supply)) else {
+        return false;
+    };
+    request_identity.version != supply_identity.version
+        || request_identity.snapshots != supply_identity.snapshots
 }
 
 fn valid_variant_shape(tokens: &[String]) -> bool {
@@ -541,6 +576,14 @@ fn without_snapshot(canonical: &str, snapshot: &str) -> Option<String> {
             .strip_prefix('-')
             .is_some_and(|variant| SERVING_VARIANTS.contains(&variant));
     keep_tail.then(|| join_tag(format!("{base}{tail}"), tag))
+}
+
+fn serving_variant_tokens(tokens: &[String]) -> BTreeSet<&str> {
+    tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|token| SERVING_VARIANTS.contains(token))
+        .collect()
 }
 
 fn has_excess(own: &BTreeSet<String>, other: &BTreeSet<String>) -> bool {
@@ -750,6 +793,24 @@ mod tests {
     }
 
     #[test]
+    fn variant_upstream_mismatch_requires_comparable_evidence() {
+        for (canonical, upstream, expected) in [
+            ("acme-4.1-fast", "acme-4.1", true),
+            ("acme-4.1-fast", "acme-4.1-high", true),
+            ("acme-4.1-fast", "acme-4.2-fast", true),
+            ("acme-4.1-fast", "acme-4.1-fast", false),
+            ("acme-4.1-fast", "provider-native-fast-alias", false),
+            ("acme-4.1-fast", "acme-4.1-fast-experimental", false),
+        ] {
+            assert_eq!(
+                known_variant_upstream_mismatch(canonical, upstream),
+                expected,
+                "{canonical} vs {upstream}"
+            );
+        }
+    }
+
+    #[test]
     fn variant_substitution_keeps_strict_version_packaging_and_numeric_shape_guards() {
         for (request, supply, expected) in [
             (
@@ -771,6 +832,16 @@ mod tests {
                 "acme-4.1-128-fast",
                 "acme-4.1-128",
                 UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+            (
+                "acme-4-fast-1",
+                "acme-4.1",
+                UpgradeSubstitutionConflict::ServingVariant,
+            ),
+            (
+                "acme-4.1-10-fast-17",
+                "acme-4.1-10-17",
+                UpgradeSubstitutionConflict::ServingVariant,
             ),
         ] {
             assert_eq!(

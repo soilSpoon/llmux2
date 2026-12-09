@@ -1152,6 +1152,16 @@ fn variant_substitution_keeps_strict_version_packaging_and_numeric_shape_guards(
             "acme-4.1-128",
             "model shape is not an exact same-line version upgrade",
         ),
+        (
+            "acme-4-fast-1",
+            "acme-4.1",
+            "serving variants substitute only within one version and snapshot",
+        ),
+        (
+            "acme-4.1-10-fast-17",
+            "acme-4.1-10-17",
+            "serving variants substitute only within one version and snapshot",
+        ),
     ] {
         match parse_variant_upgrade(request, supply) {
             Ok(_) => wrong.push(format!("{request} -> {supply} was accepted")),
