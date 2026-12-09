@@ -2159,7 +2159,7 @@ mod tests {
     }
 
     fn dashscope_log_deployment(base_url: &str) -> Deployment {
-        use llmux_types::{DeploymentIdx, QuotaSpec};
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec};
         let adapter = OpenAiCompat::new("openai_compat");
         Deployment {
             headers: Default::default(),
@@ -2182,6 +2182,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Free,
+            balance_consuming: false,
             fallback: false,
         }
     }
@@ -4290,6 +4291,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Free,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {

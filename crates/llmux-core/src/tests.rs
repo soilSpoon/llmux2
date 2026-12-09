@@ -3466,7 +3466,6 @@ fn observed_budget_is_not_shared_across_static_auth_accounts() {
     let quota_groups = super::SharedQuotaGroups {
         quotas: &HashMap::new(),
         credits: &HashMap::new(),
-        free_routes: &[],
     };
     let limits: Vec<_> = deps
         .iter()
@@ -3557,7 +3556,6 @@ fn limits_of(deps: &[Deployment]) -> Vec<Arc<DeploymentLimits>> {
     let quota_groups = super::SharedQuotaGroups {
         quotas: &HashMap::new(),
         credits: &HashMap::new(),
-        free_routes: &[],
     };
     deps.iter()
         .map(|dep| {
