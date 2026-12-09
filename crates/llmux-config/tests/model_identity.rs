@@ -225,6 +225,10 @@ fn speed_grade_fallback_requires_the_same_version_and_snapshot() {
     for (canonical, upstream) in [
         ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
         (
+            "deepseek-v4.1-flash-10-17-fast",
+            "deepseek-v4.1-flash-10-17",
+        ),
+        (
             "deepseek-v4.1-flash-1017-ultrafast",
             "deepseek/deepseek-v4.1-flash-1017-free",
         ),

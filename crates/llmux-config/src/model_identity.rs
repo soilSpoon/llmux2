@@ -783,6 +783,10 @@ mod tests {
             ("acme-4.1-fast", "acme-4.1"),
             ("acme-4.1-low", "acme-4.1-high"),
             ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
+            (
+                "deepseek-v4.1-flash-10-17-fast",
+                "deepseek-v4.1-flash-10-17",
+            ),
         ] {
             assert_eq!(
                 upgrade_substitution_conflict(request, supply),
