@@ -543,22 +543,65 @@ async fn bridge_rate_limit_before_stream_is_reported_as_a_rate_limit_on_chat() {
 }
 
 /// The bridge answers 200 and reports the failure inside the stream body.
-/// On either connection the buyer never gets that 200: the failure surfaces
-/// as a generic 502, and the upstream's 403 or 429 is lost.
-async fn assert_failure_inside_stream_is_a_502(wire: Wire, body: &'static str, label: &str) {
-    let (_dir, server, _upstream, calls) = gateway(ok_sse(body), wire, false).await;
-    let (status, text) = send(&server.url(), wire.path(), &wire.request(true)).await;
-    // The stub answered: a 502 here is a classified answer, not a dead stub.
-    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?} {label}: {text}");
-    assert!(!text.contains("PONG"), "{wire:?} {label}: {text}");
+/// On either connection the upstream's 403 or 429 is lost; the two
+/// connections lose it differently, so each is recorded on its own.
+///
+/// The chat connection holds the bridge's role-only first chunk back, so the
+/// error frame that follows is caught before anything is sent: the buyer
+/// gets a generic 502.
+async fn assert_chat_in_stream_failure_is_a_502(body: &'static str, label: &str) {
+    let (_dir, server, _upstream, calls) = gateway(ok_sse(body), Wire::Chat, false).await;
+    let (status, text) = send(&server.url(), Wire::Chat.path(), &Wire::Chat.request(true)).await;
+    assert_eq!(*calls.lock().unwrap(), 1, "{label}: {text}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: {text}");
+    assert!(!credential_disabled(&server.url()).await);
+}
+
+/// The responses connection: the bridge's first event carries no
+/// `choices`, so llmux2 commits on it and answers 200. The failure that
+/// follows is relayed as a generic `stream_broken` error event after the
+/// 200, and the upstream's status never reaches the buyer as a status.
+async fn assert_responses_in_stream_failure_is_a_200_with_an_error_event(
+    body: &'static str,
+    label: &str,
+) {
+    let (_dir, server, _upstream, calls) = gateway(ok_sse(body), Wire::Responses, false).await;
+    let (status, text) = send(
+        &server.url(),
+        Wire::Responses.path(),
+        &Wire::Responses.request(true),
+    )
+    .await;
+    assert_eq!(*calls.lock().unwrap(), 1, "{label}: {text}");
+    assert_eq!(status, StatusCode::OK, "{label}: {text}");
+    let error = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|value| value["type"] == "error")
+        .unwrap_or_else(|| panic!("no error event in {text}"));
+    assert_eq!(error["code"], "stream_broken", "{label}: {text}");
+    assert!(!text.contains("PONG"), "{label}: {text}");
     assert!(!credential_disabled(&server.url()).await);
 }
 
 #[tokio::test]
-async fn bridge_denial_inside_a_stream_becomes_a_transient_server_error_on_responses() {
-    assert_failure_inside_stream_is_a_502(
-        Wire::Responses,
+async fn bridge_denial_inside_a_chat_stream_becomes_a_transient_server_error() {
+    assert_chat_in_stream_failure_is_a_502(DENIED_IN_STREAM[Wire::Chat.index()], "denied").await;
+}
+
+#[tokio::test]
+async fn bridge_rate_limit_inside_a_chat_stream_becomes_a_transient_server_error() {
+    assert_chat_in_stream_failure_is_a_502(
+        RATE_LIMITED_IN_STREAM[Wire::Chat.index()],
+        "rate limited",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bridge_denial_inside_a_responses_stream_is_relayed_after_a_200() {
+    assert_responses_in_stream_failure_is_a_200_with_an_error_event(
         DENIED_IN_STREAM[Wire::Responses.index()],
         "denied",
     )
@@ -566,30 +609,9 @@ async fn bridge_denial_inside_a_stream_becomes_a_transient_server_error_on_respo
 }
 
 #[tokio::test]
-async fn bridge_denial_inside_a_stream_becomes_a_transient_server_error_on_chat() {
-    assert_failure_inside_stream_is_a_502(
-        Wire::Chat,
-        DENIED_IN_STREAM[Wire::Chat.index()],
-        "denied",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn bridge_rate_limit_inside_a_stream_becomes_a_transient_server_error_on_responses() {
-    assert_failure_inside_stream_is_a_502(
-        Wire::Responses,
+async fn bridge_rate_limit_inside_a_responses_stream_is_relayed_after_a_200() {
+    assert_responses_in_stream_failure_is_a_200_with_an_error_event(
         RATE_LIMITED_IN_STREAM[Wire::Responses.index()],
-        "rate limited",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn bridge_rate_limit_inside_a_stream_becomes_a_transient_server_error_on_chat() {
-    assert_failure_inside_stream_is_a_502(
-        Wire::Chat,
-        RATE_LIMITED_IN_STREAM[Wire::Chat.index()],
         "rate limited",
     )
     .await;
