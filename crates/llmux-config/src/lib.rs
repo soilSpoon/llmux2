@@ -3082,6 +3082,11 @@ billing = "billed"
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // Parked 2026-12-09: the build.nvidia.com pages for these two
+                // no longer resolve to model pages with Free Endpoint markers.
+                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
+                }
                 "packet-deepseek-v4.1-flash"
                 | "packet-minimax-m3.1-flash"
                 | "packet-qwen2.5-1.5b-instruct" => {
