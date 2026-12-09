@@ -1179,3 +1179,210 @@ fn a_row_without_a_free_end_writes_no_expired_park() {
         "no park is reported: {diff:?}"
     );
 }
+
+/// A billed leg that already has a state row still becomes a correction
+/// candidate when the catalog prices it at zero. The row's existence is
+/// not evidence that the operator reviewed the price change.
+#[test]
+fn a_billed_leg_with_a_prior_row_priced_at_zero_is_a_correction_candidate() {
+    let mut previous = LegStateFile::default();
+    previous.upsert_leg(LegRow {
+        id: "paid".into(),
+        state: LegState::Active,
+        reason: None,
+        parked_until: None,
+        free_until: None,
+        free_until_source: None,
+        upstream_model: Some("openai/gpt-oss-120b".into()),
+        observed_at: observed(),
+    });
+    let (file, diff) = reconcile_with_diff(
+        &[configured("paid", "openai/gpt-oss-120b", Billing::Billed)],
+        &[free("openai/gpt-oss-120b")],
+        &previous,
+        observed(),
+    );
+    let leg = file.leg("paid").expect("row");
+    assert_eq!(leg.state, LegState::Candidate);
+    assert_eq!(leg.reason, Some(ParkReason::CorrectionToFree));
+    assert!(
+        diff.contains(&OverlayDiff::Candidate {
+            id: "paid".into(),
+            reason: ParkReason::CorrectionToFree,
+        }),
+        "{diff:?}"
+    );
+}
+
+/// An adoption diff is not written as an out-of-range candidate row: the
+/// substitution judgment already says the id is inside the range, so that
+/// reason would contradict the diff. The operator acts on the adoption
+/// diff; no state row is invented for it.
+#[test]
+fn an_adoption_candidate_is_not_written_with_an_out_of_range_reason() {
+    let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
+    let scan = vec![
+        free("recursive/flint-v1.1"),
+        free("recursive/flint-v1.1-fast:free"),
+    ];
+    let (file, diff) =
+        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
+    assert!(
+        diff.contains(&OverlayDiff::Adopt {
+            id: "recursive/flint-v1.1-fast:free".into(),
+            for_leg: "kilo-flint-1-1".into(),
+        }),
+        "{diff:?}"
+    );
+    assert_eq!(
+        file.leg("recursive/flint-v1.1-fast:free"),
+        None,
+        "no row says the adoptable id is out of range"
+    );
+}
+
+/// Experlabs' promotion page is a partial scan: it names only promoted
+/// ids, not the provider's whole catalog. An id missing from that page is
+/// therefore not evidence that the configured leg is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_experlabs_promo_scan_does_not_park_missing_legs_gone() {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(
+        axum::Router::new()
+            .route(
+                "/models",
+                axum::routing::get(|| async { r#"{"promotion":"Free as promoted-only:free"}"# }),
+            )
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async { r#"{"data":[]}"# }),
+            ),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "xp-key"
+kind = "api_key"
+provider = "experlabs"
+key = "{keyref}"
+
+[[models]]
+name = "alpha"
+[[models.deployments]]
+id = "xp-alpha"
+credential = "xp-key"
+provider = "experlabs"
+base_url = "http://127.0.0.1:1/v1"
+upstream_model = "configured-alpha:free"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "experlabs"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/models", server.url()))
+        .arg("--scan-probe-base")
+        .arg(format!("{}/v1", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let row = after.leg("xp-alpha").expect("row");
+    assert_eq!(row.state, LegState::Active, "a partial scan is not absence");
+    assert_ne!(row.reason, Some(ParkReason::Gone));
+}
+
+/// `--leg-state` alone is a read-only scan: an unreadable catalog is a
+/// warning and a failed scan result, not a write error. Only a run asked
+/// to rewrite the state file (`--scan-config` as well) fails on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_leg_state_scan_tolerates_an_unreadable_catalog() {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async move { r#"{"status":"maintenance"}"# }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    let before = state_before_the_scan();
+    std::fs::write(&leg_state, &before).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "read-only scan must not fail as a write run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&leg_state).unwrap(),
+        before,
+        "the state file is not rewritten"
+    );
+}
+
+/// A catalog response that was read but not recognized still starts the
+/// scan interval: the provider was contacted, so the timer must not retry
+/// it on every tick merely because the rows were unusable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrecognized_catalog_read_records_the_scan_time() {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(|| async move { r#"{"status":"maintenance"}"# }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let last_read = dir.path().join("scan-read.toml");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--scan-min-interval")
+        .arg("900")
+        .arg("--scan-last-read")
+        .arg(&last_read)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded =
+        std::fs::read_to_string(&last_read).expect("the completed catalog read records its time");
+    assert!(recorded.contains("openrouter"), "{recorded}");
+}

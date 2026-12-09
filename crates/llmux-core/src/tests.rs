@@ -7239,13 +7239,36 @@ async fn fixture_with_leg_state(
     fixture_with_leg_state_full(leg_state, credential_disabled, [None; 3]).await
 }
 
+/// The leg-state fixture with every leg marked free: row `free_until` is
+/// a free offer's end, so the expiry gate applies only to these legs.
+async fn fixture_with_free_leg_state(
+    leg_state: llmux_types::LegStateFile,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full_billing(leg_state, &[], [None; 3], [Billing::Free; 3]).await
+}
+
 /// The same fixture with the three legs' config `expires_at` set to `expiry`.
 async fn fixture_with_leg_state_full(
     leg_state: llmux_types::LegStateFile,
     credential_disabled: &[&str],
     expiry: [Option<SystemTime>; 3],
 ) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
-    let (mut executor, adapter, _credential, server) = fixture_full(
+    fixture_with_leg_state_full_billing(
+        leg_state,
+        credential_disabled,
+        expiry,
+        [Billing::Billed; 3],
+    )
+    .await
+}
+
+async fn fixture_with_leg_state_full_billing(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    expiry: [Option<SystemTime>; 3],
+    billing: [Billing; 3],
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full_billing(
         Vec::new(),
         false,
         [None; 3],
@@ -7255,6 +7278,8 @@ async fn fixture_with_leg_state_full(
         false,
         None,
         expiry,
+        [None; 3],
+        billing,
         [None; 3],
     )
     .await;
@@ -7303,7 +7328,7 @@ async fn a_leg_state_free_until_that_has_passed_is_not_selected() {
     let mut file = leg_state_cfg();
     // dep2 is the active leg; give it a lapsed free offer.
     file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(60));
-    let (executor, adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    let (executor, adapter, _server) = fixture_with_free_leg_state(file).await;
     assert_eq!(
         executor.leg_state("dep2"),
         Some(LegState::Parked),
@@ -7332,8 +7357,39 @@ async fn a_leg_state_free_until_that_has_passed_is_not_selected() {
 async fn a_leg_state_free_until_in_the_future_keeps_the_leg_eligible() {
     let mut file = leg_state_cfg();
     file.leg[2].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
-    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    let (executor, _adapter, _server) = fixture_with_free_leg_state(file).await;
     assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
+/// Reloading the state file changes the `free_until` input to expiry even
+/// when no park bit changed: a lapsed offer can be extended back open, and
+/// a newly lapsed offer closes the leg on the next reload.
+#[tokio::test]
+async fn sync_leg_state_replaces_the_free_until_used_by_leg_expiry() {
+    let mut file = leg_state_cfg();
+    file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+    let (executor, _adapter, _server) = fixture_with_free_leg_state(file.clone()).await;
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
+
+    file.leg[2].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+    assert_eq!(executor.sync_leg_state(&file), 0, "no park bit changed");
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Active),
+        "the reloaded later free end reopens the leg"
+    );
+
+    file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(1));
+    assert_eq!(
+        executor.sync_leg_state(&file),
+        0,
+        "still no park bit changed"
+    );
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "the reloaded lapsed free end closes the leg"
+    );
 }
 
 /// A park set by another cause outlives the file's park. The budget guard

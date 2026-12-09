@@ -674,4 +674,23 @@ mod free_until_tests {
             Some(at(20))
         );
     }
+
+    #[test]
+    fn a_state_row_free_end_is_not_a_billed_legs_expiry() {
+        let mut row = crate::LegRow::parked("leg", crate::ParkReason::Gone, None, at(10));
+        row.state = crate::LegState::Active;
+        row.reason = None;
+        row.free_until = Some(at(20));
+        row.free_until_source = Some("expiration_date".into());
+
+        let mut billed = deployment(None, None);
+        billed.billing = super::Billing::Billed;
+        assert_eq!(super::leg_free_until(&billed, Some(&row)), None);
+
+        billed.free_until = Some(at(30));
+        assert_eq!(super::leg_free_until(&billed, Some(&row)), Some(at(30)));
+
+        let free = deployment(None, None);
+        assert_eq!(super::leg_free_until(&free, Some(&row)), Some(at(20)));
+    }
 }
