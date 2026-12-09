@@ -809,8 +809,122 @@ mod tests {
             .collect();
         assert_eq!(names, ["first", "second"]);
         assert_eq!(calls[0]["id"], "first-0");
+        assert_eq!(calls[0]["index"], 0);
         assert_eq!(calls[1]["id"], "second-1");
+        assert_eq!(calls[1]["index"], 1);
         let last: Value = serde_json::from_str(&events[events.len() - 2].data).unwrap();
         assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn cloud_code_does_not_advertise_responses_until_translated() {
+        assert_eq!(
+            Antigravity::new().supports(InboundFormat::OpenAiResponses),
+            Support::No
+        );
+        assert_eq!(
+            GeminiCli::new().supports(InboundFormat::OpenAiResponses),
+            Support::No
+        );
+    }
+
+    #[test]
+    fn parallel_tool_results_follow_their_call_ids() {
+        let chat = json!({"messages":[
+            {"role":"user","content":"check both"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"weather-1","type":"function","function":{"name":"weather","arguments":"{}"}},
+                {"id":"calendar-2","type":"function","function":{"name":"calendar","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"calendar-2","content":"calendar result"},
+            {"role":"tool","tool_call_id":"weather-1","content":"weather result"},
+            {"role":"user","content":"summarize"}
+        ]});
+        let body = envelope(
+            &chat,
+            "gemini-3-flash",
+            "project",
+            "req",
+            CloudCodeProfile::GeminiCli,
+        )
+        .unwrap();
+        assert_eq!(
+            body["request"]["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "calendar"
+        );
+        assert_eq!(
+            body["request"]["contents"][3]["parts"][0]["functionResponse"]["name"],
+            "weather"
+        );
+    }
+
+    #[test]
+    fn user_images_become_inline_cloud_code_parts_in_order() {
+        let chat = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"what total?"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}},
+            {"type":"text","text":"answer briefly"}
+        ]}]});
+        let body = envelope(
+            &chat,
+            "gemini-3-flash",
+            "project",
+            "req",
+            CloudCodeProfile::GeminiCli,
+        )
+        .unwrap();
+        let parts = body["request"]["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "what total?");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "aGVsbG8=");
+        assert_eq!(parts[2]["text"], "answer briefly");
+
+        let remote = json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.com/receipt.png"}}
+        ]}]});
+        assert!(matches!(
+            envelope(
+                &remote,
+                "gemini-3-flash",
+                "project",
+                "req",
+                CloudCodeProfile::GeminiCli,
+            ),
+            Err(BuildError::UnsupportedConversion)
+        ));
+    }
+
+    #[test]
+    fn explicit_tool_choices_change_the_cloud_code_tool_config() {
+        let messages = json!([{"role":"user","content":"hello"}]);
+        let tools = json!([
+            {"type":"function","function":{"name":"weather","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"calendar","parameters":{"type":"object"}}}
+        ]);
+        let build = |tool_choice: Value| {
+            let chat = json!({"messages":messages.clone(),"tools":tools.clone(),"tool_choice":tool_choice});
+            envelope(
+                &chat,
+                "gemini-3-flash",
+                "project",
+                "req",
+                CloudCodeProfile::GeminiCli,
+            )
+            .unwrap()
+        };
+        let disabled = build(json!("none"));
+        assert!(disabled["request"].get("tools").is_none());
+        assert!(disabled["request"].get("toolConfig").is_none());
+
+        let required = build(json!("required"));
+        assert_eq!(
+            required["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+
+        let named = build(json!({"type":"function","function":{"name":"weather"}}));
+        let config = &named["request"]["toolConfig"]["functionCallingConfig"];
+        assert_eq!(config["mode"], "ANY");
+        assert_eq!(config["allowedFunctionNames"], json!(["weather"]));
     }
 }
