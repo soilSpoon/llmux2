@@ -30,8 +30,10 @@ fn run() -> Result<(), String> {
     let mut scan_page_url = None;
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
+    let mut scan_credential = None;
     let mut scan_configured = None;
     let mut scan_leg_state = None;
+    let mut scan_config = None;
     let mut scan_min_interval: Option<u64> = None;
     let mut scan_last_read: Option<PathBuf> = None;
     let mut verify_free = None;
@@ -120,13 +122,15 @@ fn run() -> Result<(), String> {
             Some("--scan-page-url") => &mut scan_page_url,
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
+            Some("--scan-credential") => &mut scan_credential,
             Some("--scan-configured") => &mut scan_configured,
             Some("--leg-state") => &mut scan_leg_state,
+            Some("--scan-config") => &mut scan_config,
             Some("--scan-last-read") => &mut scan_last_read,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -138,17 +142,21 @@ fn run() -> Result<(), String> {
     if let Some(provider) = scan_free {
         return scan_free_candidates(
             &provider,
-            scan_page_url,
-            scan_probe_base,
-            scan_key_file,
-            scan_configured,
-            scan_leg_state,
-            scan_min_interval
-                .zip(scan_last_read)
-                .map(|(secs, path)| ScanInterval {
-                    min_interval: secs,
-                    last_read: path,
-                }),
+            ScanFreeOptions {
+                page_url: scan_page_url,
+                probe_base: scan_probe_base,
+                key_file: scan_key_file,
+                credential: scan_credential,
+                configured_file: scan_configured,
+                leg_state_file: scan_leg_state,
+                config_file: scan_config,
+                interval: scan_min_interval
+                    .zip(scan_last_read)
+                    .map(|(secs, path)| ScanInterval {
+                        min_interval: secs,
+                        last_read: path,
+                    }),
+            },
         );
     }
     if let Some(config) = verify_free {
@@ -212,16 +220,43 @@ struct ScanInterval {
     last_read: PathBuf,
 }
 
-fn scan_free_candidates(
-    provider: &std::path::Path,
+/// The file and interval inputs of one `--scan-free` run.
+struct ScanFreeOptions {
     page_url: Option<PathBuf>,
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    /// The configured credential the one scan key belongs to. Probe
+    /// verdicts are about that account only; catalog metadata is shared.
+    credential: Option<PathBuf>,
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
+    config_file: Option<PathBuf>,
     interval: Option<ScanInterval>,
+}
+
+fn scan_free_candidates(
+    provider: &std::path::Path,
+    options: ScanFreeOptions,
 ) -> Result<(), String> {
     use llmux_import::discovery;
+    let ScanFreeOptions {
+        page_url,
+        probe_base,
+        key_file,
+        credential,
+        configured_file,
+        leg_state_file,
+        config_file,
+        interval,
+    } = options;
+    let credential = credential
+        .as_deref()
+        .map(|path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "--scan-credential must be UTF-8".to_string())
+        })
+        .transpose()?;
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
@@ -273,7 +308,7 @@ fn scan_free_candidates(
                 .ok_or_else(|| discovery::unsupported_provider_error(other))?;
             let url = url_of(page_url, adapter.url)?;
             (
-                discovery::ScanPlan::Catalog {
+                llmux_import::discovery::ScanPlan::Catalog {
                     provider: name,
                     adapter,
                     url,
@@ -325,23 +360,46 @@ fn scan_free_candidates(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let rows = match runtime.block_on(scan.run(&client, key.as_deref(), &known)) {
-        Ok(rows) => rows,
-        Err(err) => {
-            // A 429 is a read the provider refused, not a read that never
-            // happened: record it, so the five-minute timer keeps to the
-            // fifteen-minute minimum instead of retrying every tick.
-            if let Some(ScanInterval {
-                last_read: path, ..
-            }) = interval
-            {
-                if discovery::is_rate_limited(&err) {
-                    discovery::record_scan_read(&path, provider, SystemTime::now())?;
+    // A catalog the scan could not read comes back as no rows and a note
+    // of it. That is a failed read, not evidence that the provider lists
+    // nothing: a run that only lists candidates says so and ends, and a
+    // run that would write the leg state file fails instead of parking
+    // every leg of the provider as gone.
+    let (rows, unreadable) =
+        match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
+            Ok(reported) => reported,
+            Err(err) => {
+                // A 429 is a read the provider refused, not a read that never
+                // happened: record it, so the five-minute timer keeps to the
+                // fifteen-minute minimum instead of retrying every tick.
+                if let Some(ScanInterval {
+                    last_read: path, ..
+                }) = interval.as_ref()
+                {
+                    if discovery::is_rate_limited(&err) {
+                        discovery::record_scan_read(path, provider, SystemTime::now())?;
+                    }
                 }
+                return Err(err);
             }
-            return Err(err);
+        };
+    // The catalog read completed when `run_reported` did, whether its rows
+    // were usable or the overlay below later fails. Start the interval now;
+    // otherwise a maintenance-shaped catalog or a failed state write makes
+    // the timer retry the provider on every tick.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval.as_ref()
+    {
+        discovery::record_scan_read(path, provider, SystemTime::now())?;
+    }
+    if let Some(note) = unreadable {
+        if leg_state_file.is_some() && config_file.is_some() {
+            return Err(note);
         }
-    };
+        eprintln!("llmux-import: {note}");
+        return Ok(());
+    }
     // A park row keyed by a deployment id changes no verdict; say so, once
     // per row, so the operator can map it to the model id.
     if let Some(file) = &leg_state {
@@ -351,9 +409,10 @@ fn scan_free_candidates(
             );
         }
     }
-    for row in rows {
+    for row in &rows {
         let verdict = row
             .verdict
+            .as_ref()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
         // A 402 parks the leg; name which kind so the operator can tell a
@@ -385,15 +444,124 @@ fn scan_free_candidates(
             row.id, row.listed, verdict, free_until, row.evidence
         );
     }
-    // The read happened, so the interval starts now. A failed write is
-    // reported: a timer that runs without the file would read every tick.
-    if let Some(ScanInterval {
-        last_read: path, ..
-    }) = interval
+    // Close the loop: with the gateway's config and the leg state file,
+    // this scan becomes the state the server re-reads on its next reload.
+    if let (Some(state_path), Some(config_path)) =
+        (leg_state_file.as_deref(), config_file.as_deref())
     {
-        discovery::record_scan_read(&path, provider, SystemTime::now())?;
+        // Only the scanned provider's legs: the scan says nothing about
+        // any other provider, so their rows stay as they are. A reviewed
+        // service can serve deployments on a host other than its catalog
+        // URL (Kenari, 100milionseek): match those too.
+        let hosts = scan_service_hosts(scan)?;
+        let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
+        let configured =
+            configured_legs(config_path, &hosts, credential.as_deref(), shared_verdicts)?;
+        let previous = match fs::read_to_string(state_path) {
+            Ok(text) => llmux_types::LegStateFile::parse(&text)
+                .map(|(file, _)| file)
+                .map_err(|e| format!("--leg-state {}: {e}", state_path.display()))?,
+            // A missing file is an empty state: the first scan writes it.
+            Err(_) => llmux_types::LegStateFile::default(),
+        };
+        let now = std::time::SystemTime::now();
+        let (next, diff) = if scan.is_partial_catalog() {
+            discovery::overlay::reconcile_partial_with_diff(&configured, &rows, &previous, now)
+        } else {
+            discovery::overlay::reconcile_with_diff(&configured, &rows, &previous, now)
+        };
+        // Write through a sibling temporary file, so a crash mid-write
+        // leaves the previous state whole and the server never reads a
+        // half-written file.
+        let tmp = state_path.with_extension("toml.tmp");
+        fs::write(&tmp, next.to_toml()).map_err(|e| format!("could not write leg state: {e}"))?;
+        fs::rename(&tmp, state_path)
+            .map_err(|e| format!("could not replace leg state {}: {e}", state_path.display()))?;
+        for change in &diff {
+            eprintln!("leg state: {change:?}");
+        }
     }
     Ok(())
+}
+
+/// The canonical service host a scan reads. `provider` in a runtime config
+/// is the wire protocol (`openai_compatible` for several free services), not
+/// the service; the base URL host is the only service identity the config
+/// carries.
+fn scan_service_host(scan: &llmux_import::discovery::ScanPlan) -> Result<&'static str, String> {
+    let url = match scan {
+        llmux_import::discovery::ScanPlan::Experlabs { .. } => {
+            llmux_import::discovery::EXPERLABS_API
+        }
+        llmux_import::discovery::ScanPlan::Catalog { adapter, .. } => adapter.url,
+    };
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "scan provider url must be absolute".to_string())?;
+    rest.split('/')
+        .next()
+        .and_then(|authority| authority.split(':').next())
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "scan provider url must have a host".to_string())
+}
+
+/// Every host whose deployments this scan speaks for: the catalog host and
+/// the reviewed serving hosts the config validator already treats as the
+/// same service.
+fn scan_service_hosts(
+    scan: &llmux_import::discovery::ScanPlan,
+) -> Result<Vec<&'static str>, String> {
+    let mut hosts = vec![scan_service_host(scan)?];
+    if let llmux_import::discovery::ScanPlan::Catalog { provider, .. } = scan {
+        hosts.extend_from_slice(reviewed_serving_hosts(provider));
+    }
+    Ok(hosts)
+}
+
+/// A provider's deployments can serve from a host that differs from the
+/// catalog URL. `FREE_MARKED_HOSTS` in `llmux-config` pins both pairs; the
+/// scan must match them or an empty catalog can never park the deployment.
+fn reviewed_serving_hosts(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "kenari" => &["api.kenari.dev"],
+        "100milionseek" => &["100milionseek.com"],
+        _ => &[],
+    }
+}
+
+/// The configured legs of the gateway's config that belong to the scanned
+/// service, as the overlay sees them.
+fn configured_legs(
+    config_path: &std::path::Path,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
+    shared_verdicts: bool,
+) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
+    let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
+        format!(
+            "could not load --scan-config {}: {e}",
+            config_path.display()
+        )
+    })?;
+    Ok(config
+        .deployments
+        .iter()
+        .filter(|dep| {
+            dep.base_url
+                .host()
+                .is_some_and(|host| service_hosts.contains(&host))
+        })
+        .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
+            id: dep.id.to_string(),
+            upstream_model: dep.upstream_model.to_string(),
+            billing: dep.billing,
+            free_until: dep.free_until,
+            probe_scope: scan_credential
+                .is_none_or(|credential| dep.credential.as_ref() == credential),
+            shared_verdicts,
+        })
+        .collect())
 }
 
 /// One upstream model id per line; blank lines and `#` comments are

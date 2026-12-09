@@ -14,8 +14,8 @@ use http::{Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_config::RuntimeConfig;
 use llmux_types::{
-    effective_expiry, is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx,
-    HttpClient, LedgerView, LegFact,
+    is_https_or_loopback_http, provider, Billing, Deployment, DeploymentIdx, HttpClient,
+    LedgerView, LegFact,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -304,6 +304,7 @@ pub async fn verify_runtime_config(
     client: &HttpClient,
     options: VerifyOptions,
     passive: &PassiveEvidence,
+    leg_state: Option<&llmux_types::LegStateFile>,
 ) -> VerifyReport {
     let now = SystemTime::now();
     let canonical = canonical_names(config);
@@ -337,7 +338,8 @@ pub async fn verify_runtime_config(
             }
         };
         let canonical = canonical.get(&deployment.idx).cloned().unwrap_or_default();
-        legs.push(row(deployment, canonical, evidence, now));
+        let from_state = leg_state.and_then(|state| state.leg(deployment.id.as_ref()));
+        legs.push(row(deployment, canonical, evidence, now, from_state));
     }
     VerifyReport {
         generated_at: rfc3339(now),
@@ -367,9 +369,23 @@ pub async fn verify_config(
         None => PassiveEvidence::default(),
     };
     let client = discovery::client()?;
-    let mut report = verify_runtime_config(&config, &client, options, &passive).await;
+    // The leg state file, when there is one: its rows carry the free
+    // offer's end the discovery overlay wrote, and the doctor must show
+    // the same instant the gateway closes the leg at.
+    let leg_state = read_leg_state(&config.leg_state_path(Some(path)));
+    let mut report =
+        verify_runtime_config(&config, &client, options, &passive, leg_state.as_ref()).await;
     build_ledger_table(&mut report, &config, Some(path));
     Ok(report)
+}
+
+/// The leg state file for the doctor, read once. A missing file is no
+/// state; an unreadable one is reported by `build_ledger_table`, so here it
+/// is simply absent.
+fn read_leg_state(path: &Path) -> Option<llmux_types::LegStateFile> {
+    llmux_types::LegStateFile::read_strict(path)
+        .ok()
+        .map(|(state, _)| state)
 }
 
 /// Fill the report's free-limit ledger table from the leg state file: one
@@ -773,12 +789,28 @@ fn row(
     canonical_model: Arc<str>,
     evidence: Evidence,
     now: SystemTime,
+    state_row: Option<&llmux_types::LegRow>,
 ) -> VerifyRow {
+    // The leg state row's `free_until` is the offer's end when the config
+    // states none: the same rule the gateway applies (`leg_free_until`).
+    let free_until = llmux_types::leg_free_until(deployment, state_row);
+    let free_until_source = if deployment.free_until.is_some() {
+        deployment.free_until_source.as_deref().map(str::to_string)
+    } else {
+        state_row
+            .and_then(|row| row.free_until_source.as_deref())
+            .map(|source| format!("leg state: {source}"))
+    };
     // The gateway closes a leg at `now >= end`; the verifier judges the
     // same instant the same way, so the two never disagree at the boundary.
     // Serving free after the configured expiry means the promotion was
     // extended or the expiry metadata is stale; either way, not an end.
-    let expired = effective_expiry(deployment).is_some_and(|expires| now >= expires);
+    let expired = match (deployment.expires_at, free_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+    .is_some_and(|expires| now >= expires);
     let classification = match evidence.classification {
         Classification::StillFree if expired => Classification::PromoExtended,
         other => other,
@@ -789,10 +821,10 @@ fn row(
     let closed_by_config = deployment.expires_at.is_some_and(|end| now >= end);
     let free_status = if deployment.billing == Billing::Free
         && !closed_by_config
-        && deployment.free_until.is_some_and(|end| now >= end)
+        && free_until.is_some_and(|end| now >= end)
     {
         FreeStatus::FreeExpiredStillActive
-    } else if deployment.free_until.is_none() && deployment.expires_at.is_none() {
+    } else if free_until.is_none() && deployment.expires_at.is_none() {
         FreeStatus::Unknown
     } else {
         FreeStatus::Ok
@@ -812,8 +844,8 @@ fn row(
         observed_at: evidence.observed_at.map(rfc3339),
         probed_at: evidence.probed_at.map(rfc3339),
         expires_at: deployment.expires_at.map(rfc3339),
-        free_until: deployment.free_until.map(rfc3339),
-        free_until_source: deployment.free_until_source.as_deref().map(str::to_string),
+        free_until: free_until.map(rfc3339),
+        free_until_source,
         free_status,
         reason: evidence.reason,
     }
@@ -834,8 +866,8 @@ pub fn rfc3339(stamp: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus, Observation,
-        ObservationKind, PassiveEvidence,
+        capacity_ref, probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus,
+        Observation, ObservationKind, PassiveEvidence,
     };
     use llmux_types::{Billing, Deployment, DeploymentIdx, ProviderKind};
     use std::{
@@ -889,13 +921,43 @@ mod tests {
         }
     }
 
+    /// The audit names the exact Kilo gateway host. This pure construction
+    /// never probes it; it only pins what the capacity ref extracts from the
+    /// production-shaped leg.
+    #[test]
+    fn kilo_404_capacity_ref_uses_the_exact_gateway_host_and_auth_scope() {
+        let mut anonymous = leg(None, None);
+        anonymous.base_url = "https://ai-gateway.kilo.ai/api/v1".parse().unwrap();
+        anonymous.upstream_model = "recursive/flint-v1.0:free".into();
+        anonymous.credential = "".into();
+        let anonymous_ref = capacity_ref(&anonymous);
+        assert_eq!(anonymous_ref.base_url_host, "ai-gateway.kilo.ai");
+        assert_eq!(anonymous_ref.upstream_model, "recursive/flint-v1.0:free");
+        assert_eq!(anonymous_ref.credential_scope, "anonymous");
+
+        let mut keyed = leg(None, None);
+        keyed.base_url = "https://ai-gateway.kilo.ai/api/v1".parse().unwrap();
+        keyed.upstream_model = "inclusionai/ling-3.2-flash:free".into();
+        keyed.credential = "kilo-external".into();
+        let keyed_ref = capacity_ref(&keyed);
+        assert_eq!(keyed_ref.base_url_host, "ai-gateway.kilo.ai");
+        assert_eq!(keyed_ref.credential_scope, "kilo-external");
+        assert_ne!(keyed_ref, anonymous_ref);
+
+        let mut other_host = leg(None, None);
+        other_host.base_url = "http://127.0.0.1:9/api/v1".parse().unwrap();
+        other_host.upstream_model = keyed.upstream_model.clone();
+        other_host.credential = keyed.credential.clone();
+        assert_ne!(capacity_ref(&other_host), keyed_ref);
+    }
+
     /// The gateway closes a leg at `now >= end`. The verifier judges the
     /// same instant the same way: a `free_until` that is exactly now is
     /// lapsed, not still open.
     #[test]
     fn free_until_equal_to_now_is_lapsed_like_the_gateway() {
         let leg = leg(None, Some(now()));
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.free_status, FreeStatus::FreeExpiredStillActive);
         assert_eq!(row.classification, Classification::PromoExtended);
     }
@@ -904,7 +966,7 @@ mod tests {
     #[test]
     fn free_until_one_instant_ahead_is_still_open() {
         let leg = leg(None, Some(now() + Duration::from_secs(1)));
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.free_status, FreeStatus::Ok);
         assert_eq!(row.classification, Classification::StillFree);
     }
@@ -918,8 +980,35 @@ mod tests {
             Some(now() - Duration::from_secs(60)),
             Some(now() - Duration::from_secs(60)),
         );
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.free_status, FreeStatus::Ok, "{row:?}");
+    }
+
+    /// The discovery overlay writes the provider's `expiration_date` into
+    /// the leg state row, not the config. The doctor shows that instant as
+    /// the leg's `free_until` and flags a lapsed one the same way it flags
+    /// a config `free_until`: the two readers use one rule.
+    #[test]
+    fn a_leg_state_free_until_is_shown_as_the_leg_free_until() {
+        let bare = leg(None, None);
+        let row = llmux_types::LegRow {
+            id: "leg".into(),
+            state: llmux_types::LegState::Active,
+            reason: None,
+            parked_until: None,
+            free_until: Some(now() - Duration::from_secs(60)),
+            free_until_source: Some("expiration_date".into()),
+            upstream_model: None,
+            observed_at: now(),
+        };
+        let effective = llmux_types::leg_free_until(&bare, Some(&row));
+        assert_eq!(effective, row.free_until);
+        // The config's own date still wins over the row's.
+        let configured = leg(None, Some(now() + Duration::from_secs(3_600)));
+        assert_eq!(
+            llmux_types::leg_free_until(&configured, Some(&row)),
+            configured.free_until
+        );
     }
 
     /// The boundary agrees with the gateway on `expires_at` too: at the
@@ -928,7 +1017,7 @@ mod tests {
     #[test]
     fn expires_at_equal_to_now_is_expired_like_the_gateway() {
         let leg = leg(Some(now()), None);
-        let row = row(&leg, "m".into(), still_free(), now());
+        let row = row(&leg, "m".into(), still_free(), now(), None);
         assert_eq!(row.classification, Classification::PromoExtended);
     }
 
