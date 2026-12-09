@@ -383,8 +383,7 @@ impl ConfigInventory {
                 }
                 let has_free_leg = self.has_free_supply(&model.name, now);
                 let has_usable_billed_leg = model.deployments.iter().any(|dep| {
-                    dep.billing.spends_money()
-                        && dep.effective_expiry().is_none_or(|end| now < end)
+                    dep.billing.spends_money() && dep.effective_expiry().is_none_or(|end| now < end)
                 });
                 !has_free_leg
                     && self.free_only_policies.iter().any(|policy| {
