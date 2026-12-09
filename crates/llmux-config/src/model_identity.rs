@@ -103,6 +103,9 @@ impl IdentityConflict {
 /// Returns the explicit conflict between `canonical` and `upstream`, or `None`
 /// when they agree or either name is too opaque to compare.
 pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<IdentityConflict> {
+    if eco_upstream_identity_exception(canonical, upstream) {
+        return None;
+    }
     let canonical = normalized_tokens(canonical);
     let upstream = normalized_tokens(upstream);
     if claude_tier_conflict(&canonical, &upstream) {
@@ -179,6 +182,34 @@ pub const APPROVED_UPGRADE_SHAPE_EXCEPTIONS: [ApprovedUpgradeShapeException; 4] 
         exact_first: true,
     },
 ];
+
+/// Operator-approved request names that the `deepseek-v4.1-flash-eco` serving
+/// leg may attach to (2026-12-03 user decision, ci deepseek advertising SKUs).
+/// Only the identity rule is relaxed for these exact pairs. They are not
+/// upgrade pairs and never enter [`APPROVED_UPGRADE_SHAPE_EXCEPTIONS`]. The
+/// exception is directional: the eco name is accepted only as `upstream`.
+pub const ECO_UPSTREAM_IDENTITY_EXCEPTIONS: [&str; 4] = [
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
+    "deepseek-v4-flash",
+    "deepseek-v4-flash-0731",
+];
+
+/// The single approved eco upstream.
+pub const ECO_UPSTREAM_MODEL: &str = "deepseek-v4.1-flash-eco";
+
+/// Whether `canonical` (request) may be served by the eco `upstream`, compared
+/// with the same normalization the identity rule applies (ASCII case,
+/// namespace, `:tag`, and `-`/`_`/`.` separators).
+fn eco_upstream_identity_exception(canonical: &str, upstream: &str) -> bool {
+    if normalized_tokens(upstream) != normalized_tokens(ECO_UPSTREAM_MODEL) {
+        return false;
+    }
+    let canonical_tokens = normalized_tokens(canonical);
+    ECO_UPSTREAM_IDENTITY_EXCEPTIONS
+        .iter()
+        .any(|request| canonical_tokens == normalized_tokens(request))
+}
 
 pub fn approved_upgrade_shape_exception(request: &str, supply: &str) -> bool {
     APPROVED_UPGRADE_SHAPE_EXCEPTIONS
