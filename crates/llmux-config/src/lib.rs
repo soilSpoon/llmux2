@@ -3,8 +3,9 @@
 mod model_identity;
 
 pub use model_identity::{
-    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
-    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
+    known_variant_upstream_mismatch, model_identity_conflict, snapshot_retarget,
+    upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
     UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
 };
 
@@ -265,6 +266,11 @@ pub struct RuntimeConfig {
     /// exception keeps every eligible same-version candidate ahead of upgrade
     /// supply.
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
+    /// Direct deployments whose upstream IDs are not known to be another
+    /// version, snapshot, family or serving variant, keyed by exact-first
+    /// request model. Opaque upstream IDs stay in this exact class because
+    /// the operator's direct-deployment choice is the only evidence.
+    pub exact_first_matching_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
     /// Free legs whose allowance the config does not state. Free-only
@@ -1938,9 +1944,12 @@ impl RawConfig {
                     conflict.reason()
                 )));
             }
-            let approved_shape_exception =
-                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply);
-            if approved_shape_exception
+            // An exception or variant pair opens only the supply legs the
+            // operator names; it never falls back to every supply deployment.
+            let named_legs_required =
+                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                    || variant_substitution_pair(&upgrade.request, &upgrade.supply);
+            if named_legs_required
                 && upgrade
                     .supply_deployments
                     .as_ref()
@@ -2015,7 +2024,9 @@ impl RawConfig {
                     selected
                 }
             };
-            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply) {
+            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                || variant_substitution_pair(&upgrade.request, &upgrade.supply)
+            {
                 exact_first_upgrade_requests.insert(request_idx);
             }
             model_upgrade_deployments
@@ -2046,6 +2057,25 @@ impl RawConfig {
         let subscription_guards =
             resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
         let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
+        let exact_first_matching_deployments = exact_first_upgrade_requests
+            .iter()
+            .map(|&request_idx| {
+                let request_name = canonical_models[request_idx].name.as_ref();
+                let matching = canonical_models[request_idx]
+                    .deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        !known_variant_upstream_mismatch(
+                            request_name,
+                            deployments[idx.0 as usize].upstream_model.as_ref(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                (request_idx, matching)
+            })
+            .collect();
 
         let mut config = RuntimeConfig {
             budget_guards,
@@ -2113,6 +2143,7 @@ impl RawConfig {
             deployments: deployments.into_boxed_slice(),
             model_upgrade_deployments,
             exact_first_upgrade_requests,
+            exact_first_matching_deployments,
         };
         config.free_allowance_unknown = unknown_free_allowance(&config);
         Ok(config)
