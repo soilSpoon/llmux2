@@ -7,21 +7,24 @@
 //! machine any other way. Mutable state lives in two structs: `RouteState`
 //! for what one request accumulates across candidates, `Attempt` for one.
 
+use bytes::Bytes;
+
 use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_expiry,
     effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    FREE_5XX_PARK_AFTER,
 };
-use crate::limits::{CreditLedger, Permit};
+use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
+use crate::BuiltRequest;
 use crate::GatewayError;
-use bytes::Bytes;
-use http::Request;
 use llmux_types::{
-    Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, GatewayRequest,
-    GatewayResponse, SpooledBody, Support, UpstreamError,
+    AuthError, AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx,
+    ErrorKind, GatewayRequest, GatewayResponse, ParkReason, SpooledBody, Support, TrackerError,
+    UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -47,6 +50,9 @@ struct RouteState {
     /// and fallback legs stay blocked behind it.
     terminal_quota_until: Option<Instant>,
     last_transient: Option<UpstreamError>,
+    /// Secret values this request's legs were sent with: credential and
+    /// static sensitive headers alike.
+    sent_secrets: Vec<String>,
     incompatible: Vec<usize>,
     unavailable: bool,
 }
@@ -60,6 +66,7 @@ impl RouteState {
             credit_limited: Vec::new(),
             terminal_quota_until: None,
             last_transient: None,
+            sent_secrets: Vec::new(),
             incompatible: Vec::new(),
             unavailable: false,
         }
@@ -152,8 +159,17 @@ struct Attempt<'a> {
     permit: Option<Permit>,
     /// The build result, kept until the send so a late failure can be told
     /// apart from a request the gateway could not build at all.
-    built: Option<Result<Result<Request<Bytes>, BuildError>, tokio::time::error::Elapsed>>,
+    built: Option<Result<Result<BuiltRequest, BuildError>, tokio::time::error::Elapsed>>,
     attempt_request: Option<GatewayRequest>,
+    /// The credential the request was built with, i.e. the one sent. Kept
+    /// so the request log masks an error body with the secrets that were
+    /// actually on the wire, even if the credential expires or rotates
+    /// before the answer is summarised.
+    sent_auth: AuthMaterial,
+    /// The sensitive header values the built request carried on the wire,
+    /// as the adapter built them (it may add or overwrite a header the
+    /// deployment's config does not list).
+    sent_headers: Vec<String>,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
 }
@@ -213,6 +229,7 @@ impl Executor {
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+                || credit_needs_operator_input(binding)
             {
                 continue;
             }
@@ -266,58 +283,72 @@ impl Executor {
                 .priority_boost_until
                 .is_some()
         });
-        let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) =
-            if boosted || plan.billed_allowed || has_upgrades {
-                let now = SystemTime::now();
-                let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
-                legs.extend(upgrade_deployments.iter().copied());
-                let exact = &model.deployments;
-                let rank = |idx: DeploymentIdx| {
-                    let dep = &self.cfg.deployments[index(idx)];
-                    // An ordinary upgrade pair ranks the four candidate classes
-                    // as free exact, free upgrade, billed exact, billed upgrade.
-                    // An explicitly configured approved-shape exception instead
-                    // keeps every exact candidate ahead of upgrade supply, with
-                    // the same free/owned/billed order inside each exactness.
-                    // Without an upgrade pair the previous ordering is kept
-                    // exactly: billed is the free-only `billed_allow`
-                    // exception and the exact flag is constant.
-                    if has_upgrades {
-                        if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
-                            (
-                                !exact.contains(&idx),
-                                dep.billing != Billing::Free,
-                                dep.billing == Billing::Billed,
-                                effective_priority(dep, now),
-                            )
-                        } else {
-                            (
-                                dep.billing != Billing::Free,
-                                !exact.contains(&idx),
-                                dep.billing == Billing::Billed,
-                                effective_priority(dep, now),
-                            )
-                        }
+        let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
+            || plan.billed_allowed
+            || has_upgrades
+            || (plan.req.free_only && order.has_unknown_free)
+        {
+            let now = SystemTime::now();
+            let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+            legs.extend(upgrade_deployments.iter().copied());
+            let exact = &model.deployments;
+            let rank = |idx: DeploymentIdx| {
+                let dep = &self.cfg.deployments[index(idx)];
+                let unknown_free = plan.req.free_only
+                    && dep.billing == Billing::Free
+                    && !self.free_allowance_known(idx, now);
+                // An ordinary upgrade pair ranks the four candidate classes
+                // as free exact, free upgrade, billed exact, billed upgrade.
+                // An explicitly configured approved-shape exception instead
+                // keeps every exact candidate ahead of upgrade supply, with
+                // the same free/owned/billed order inside each exactness.
+                // Without an upgrade pair the previous ordering is kept
+                // exactly: billed is the free-only `billed_allow`
+                // exception and the exact flag is constant.
+                if has_upgrades {
+                    if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
+                        (
+                            !exact.contains(&idx),
+                            dep.billing != Billing::Free,
+                            dep.billing == Billing::Billed,
+                            unknown_free,
+                            effective_priority(dep, now),
+                        )
                     } else {
-                        let billed = plan.billed_allowed && dep.billing == Billing::Billed;
-                        (billed, false, billed, effective_priority(dep, now))
+                        (
+                            dep.billing != Billing::Free,
+                            !exact.contains(&idx),
+                            dep.billing == Billing::Billed,
+                            unknown_free,
+                            effective_priority(dep, now),
+                        )
                     }
-                };
-                legs.sort_by_key(|idx| rank(*idx));
-                let mut start = 0;
-                let groups: Vec<Range<usize>> = legs
-                    .chunk_by(|a, b| rank(*a) == rank(*b))
-                    .map(|group| {
-                        let end = start + group.len();
-                        let range = start..end;
-                        start = end;
-                        range
-                    })
-                    .collect();
-                (legs, groups)
-            } else {
-                (model.deployments.to_vec(), order.groups.to_vec())
+                } else {
+                    let billed = plan.billed_allowed && dep.billing == Billing::Billed;
+                    (
+                        billed,
+                        false,
+                        billed,
+                        unknown_free,
+                        effective_priority(dep, now),
+                    )
+                }
             };
+            legs.sort_by_key(|idx| rank(*idx));
+            let mut start = 0;
+            let groups: Vec<Range<usize>> = legs
+                .chunk_by(|a, b| rank(*a) == rank(*b))
+                .map(|group| {
+                    let end = start + group.len();
+                    let range = start..end;
+                    start = end;
+                    range
+                })
+                .collect();
+            (legs, groups)
+        } else {
+            (model.deployments.to_vec(), order.groups.to_vec())
+        };
         (deployments, groups)
     }
 }
@@ -450,6 +481,8 @@ impl Executor {
             permit: None,
             built: None,
             attempt_request: None,
+            sent_auth: AuthMaterial::None,
+            sent_headers: Vec::new(),
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
         };
@@ -475,6 +508,10 @@ impl Executor {
                 Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
                 Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
                 Effect::Respond => {
+                    // A success ends the leg's run of 5xx. It never reaches
+                    // `apply_step`, where every other outcome is counted or
+                    // reset, so it is reset here.
+                    attempt.binding.consecutive_5xx.store(0, Ordering::Relaxed);
                     // A catch-all response counts for the requested name.
                     if self.cfg.catch_all == Some(plan.model_idx) {
                         if let Some(stats) = &self.catch_all_stats {
@@ -499,7 +536,7 @@ impl Executor {
                     outcome,
                     stop_groups,
                 } => {
-                    self.apply_step(plan, state, &mut attempt, outcome);
+                    self.apply_step(plan, state, &mut attempt, outcome, trace);
                     return Ok(if stop_groups {
                         Flow::StopGroups
                     } else {
@@ -566,7 +603,17 @@ impl Executor {
         {
             state.unavailable = true;
         }
-        if cooling {
+        // A cooling candidate says nothing about the request: it was not
+        // asked. A transient that was never answered (a timeout, a 429 on
+        // another leg) is dropped, since the cooling is the fresher fact;
+        // a provider refusal is an answer the request did receive, and the
+        // reliability spec promises the last refusal's status and body.
+        if cooling
+            && !matches!(
+                state.last_transient,
+                Some(UpstreamError::ProviderRejected { .. })
+            )
+        {
             state.last_transient = None;
         }
     }
@@ -623,13 +670,18 @@ impl Executor {
         }
         let request = attempt.attempt_request.as_ref().expect("attempt request");
         attempt.attempt_deadline = plan.deadline.min(Instant::now() + attempt.dep.timeout);
-        attempt.built = Some(
-            timeout_at(
-                attempt.attempt_deadline,
-                Self::build_request(request, attempt.dep, attempt.binding),
-            )
-            .await,
-        );
+        let built = timeout_at(
+            attempt.attempt_deadline,
+            Self::build_request(request, attempt.dep, attempt.binding),
+        )
+        .await;
+        // The credential the request was built with is the one on the wire;
+        // keep it for the log's redaction.
+        if let Ok(Ok(built)) = &built {
+            attempt.sent_auth = built.auth.clone();
+            attempt.sent_headers.clone_from(&built.sent_secrets);
+        }
+        attempt.built = Some(built);
         Ok(Event::Built(match &attempt.built {
             Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
             // No usable credential material: a request built on it can never
@@ -711,13 +763,13 @@ impl Executor {
         // no leg.
         let sent = matches!(built, Ok(Ok(_)));
         attempt.result = match built {
-            Ok(Ok(upstream)) => timeout_at(
+            Ok(Ok(built)) => timeout_at(
                 attempt.attempt_deadline,
                 self.attempt(
                     attempt.attempt_request.as_ref().expect("attempt request"),
                     attempt.dep,
                     attempt.binding,
-                    upstream,
+                    built,
                     plan.needed,
                     trace,
                 ),
@@ -731,6 +783,11 @@ impl Executor {
             Err(_) => timed_out,
         };
         record_sent_attempt(attempt, trace, sent, &attempt_model);
+        if sent {
+            state
+                .sent_secrets
+                .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
+        }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
         state.last_transient = None;
@@ -751,17 +808,33 @@ impl Executor {
         if !state.machine.refresh_for_build {
             drop(attempt.permit.take());
         }
-        let refreshed = match attempt.binding.auth.as_ref() {
-            Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
-                Ok(result) => result.is_ok(),
-                // The request ran out of time, not the credential: a refresh
-                // cut off here may still finish (Dahl rotation runs detached),
-                // so do not latch the credential disabled.
-                Err(_) => {
-                    return Err(GatewayError::Client(UpstreamError::Timeout));
-                }
-            },
-            None => false,
+        // A client-version refusal re-reads the leg's version tracker (a
+        // public feed, never a model call); a credential refresh re-reads the
+        // key.
+        let refreshed = if state.machine.refresh_for_version {
+            match attempt.binding.adapter.version_tracker() {
+                Some(tracker) => match timeout_at(plan.deadline, tracker.refresh()).await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(TrackerError::Unconfigured)) | Ok(Err(TrackerError::Unavailable)) => {
+                        false
+                    }
+                    Err(_) => return Err(GatewayError::Client(UpstreamError::Timeout)),
+                },
+                None => false,
+            }
+        } else {
+            match attempt.binding.auth.as_ref() {
+                Some(source) => match timeout_at(plan.deadline, source.refresh()).await {
+                    // The request ran out of time, not the credential: a refresh
+                    // cut off here may still finish (Dahl rotation runs detached),
+                    // so do not latch the credential disabled.
+                    Ok(Err(AuthError::RefreshTimedOut)) | Err(_) => {
+                        return Err(GatewayError::Client(UpstreamError::Timeout));
+                    }
+                    Ok(result) => result.is_ok(),
+                },
+                None => false,
+            }
         };
         Ok(Event::Refreshed(refreshed))
     }
@@ -775,6 +848,7 @@ impl Executor {
         state: &mut RouteState,
         attempt: &mut Attempt<'_>,
         outcome: Outcome,
+        trace: &RouteTrace,
     ) {
         drop(attempt.permit.take());
         if attempt.binding.credit.is_some()
@@ -795,6 +869,7 @@ impl Executor {
         );
         // The outcome owns the result from here: nothing reads it again.
         let result = std::mem::replace(&mut attempt.result, Err(GatewayError::Internal));
+        self.count_5xx(attempt.dep, attempt.binding, &result);
         match (outcome, result) {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
@@ -844,6 +919,24 @@ impl Executor {
                 // ledger: `balance_402` for a re-check, `subscription_only`
                 // for good.
                 self.park_balance_spent(&attempt.dep.credential, subscription_only);
+                // The leg that answered is also recorded in the runtime
+                // leg state file, with its upstream model, so a reader can
+                // tell this leg is billed for this account. A
+                // subscription-only 402 is a plan problem, not a spent
+                // balance: it is not recorded.
+                if !subscription_only {
+                    // The model of the attempt, not the configured one: a
+                    // catch-all deployment names `*`, the adapter resolves it
+                    // (`send_step` put that value in the trace).
+                    self.record_balance_spent(
+                        &attempt.dep.id,
+                        trace
+                            .upstream_model
+                            .as_deref()
+                            .expect("attempt model before send"),
+                        Some(SystemTime::now() + self.ledger_recheck),
+                    );
+                }
             }
             (Outcome::NotProvisioned, Err(GatewayError::Client(err))) => {
                 // The credential itself works: only this leg is parked,
@@ -861,6 +954,39 @@ impl Executor {
         }
     }
 
+    /// Count one upstream answer towards the automatic 5xx park of a free
+    /// leg. Only a leg billed `free` or `included` is counted: the paid
+    /// path keeps its fall back and cooldowns untouched. A success or any
+    /// other outcome resets the count. When the count reaches
+    /// [`FREE_5XX_PARK_AFTER`] the leg is parked for `free_5xx_park` and
+    /// the park is queued for the leg state file, through the writer and
+    /// the merge rule the spent-balance row uses, so a shorter automatic
+    /// park never replaces a longer one already in the file.
+    fn count_5xx(
+        &self,
+        dep: &Deployment,
+        binding: &Binding,
+        result: &Result<GatewayResponse, GatewayError>,
+    ) {
+        let is_5xx = matches!(
+            result,
+            Err(GatewayError::Client(UpstreamError::Server { status, .. }))
+                if status.is_server_error()
+        );
+        if !matches!(dep.billing, Billing::Free | Billing::Included) || !is_5xx {
+            binding.consecutive_5xx.store(0, Ordering::Relaxed);
+            return;
+        }
+        let count = binding.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
+        if count < FREE_5XX_PARK_AFTER {
+            return;
+        }
+        binding.consecutive_5xx.store(0, Ordering::Relaxed);
+        let until = SystemTime::now() + self.free_5xx_park;
+        self.park_deployment(&dep.id, ParkReason::Server5xx, Some(until));
+        self.record_5xx_park(dep.id.as_ref(), dep.upstream_model.as_ref(), until);
+    }
+
     /// `Effect::Respond`: a complete response settles the leg's limits; a
     /// stream keeps its permit until the stream ends.
     fn respond(
@@ -871,8 +997,19 @@ impl Executor {
         else {
             unreachable!("respond follows success")
         };
-        if matches!(response, GatewayResponse::Complete { .. }) {
+        let complete = matches!(response, GatewayResponse::Complete { .. });
+        let settle = (!complete).then(|| attempt.permit.as_ref().and_then(Permit::settle_hook));
+        if complete {
             attempt.binding.limits.succeeded();
+            let usage = match &response {
+                GatewayResponse::Complete { body, .. } => request_log::usage_from_body(body),
+                _ => None,
+            };
+            if let (Some(settle), Some(usage)) =
+                (attempt.permit.as_ref().and_then(Permit::settle_hook), usage)
+            {
+                settle(&usage);
+            }
         }
         Ok(RoutedResponse {
             deployment: attempt.dep.id.clone(),
@@ -881,6 +1018,7 @@ impl Executor {
                 Some(permit) => hold_permit(response, permit),
                 None => response,
             },
+            settle: settle.flatten(),
         })
     }
 
@@ -901,6 +1039,18 @@ impl Executor {
             }
         }
     }
+}
+
+/// Missing or stale trusted credit input cannot recover as time passes; only
+/// corrected operator input can admit the leg. Such a leg therefore neither
+/// lends a retry instant nor widens a free-only request's context limit.
+fn credit_needs_operator_input(binding: &Binding) -> bool {
+    binding.credit.as_ref().is_some_and(|credit| {
+        matches!(
+            credit.denial(),
+            Some(AdmissionDenial::CreditMissing | AdmissionDenial::CreditStale)
+        )
+    })
 }
 
 /// What a sent attempt's result means to the machine.
@@ -926,13 +1076,24 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             fallback: fallback_on.contains(&ErrorKind::QuotaExhausted)
                 && attempt.binding.adapter.fallback_on_quota_exhausted(),
         },
+        Err(GatewayError::Client(UpstreamError::ClientVersion)) => {
+            // One re-read of the version tracker and one retry with the new
+            // value; a refusal that persists parks the leg below.
+            Outcome::StaleClientVersion
+        }
         Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
+        // The deployment refused the request as sent to it. The request
+        // is fine, so the leg is left for this request and the next
+        // candidate is tried; nothing is parked, since the refusal may be
+        // specific to this request's shape.
+        Err(GatewayError::Client(UpstreamError::ProviderRejected { .. })) => Outcome::Transient,
         Err(GatewayError::Client(
             UpstreamError::Server { .. }
             | UpstreamError::Timeout
             | UpstreamError::Connect
-            | UpstreamError::StreamBroken { .. },
+            | UpstreamError::StreamBroken { .. }
+            | UpstreamError::NonSseStream,
         )) => Outcome::Transient,
         Err(_) => Outcome::Fatal,
     }
@@ -965,8 +1126,71 @@ fn record_sent_attempt(
                 GatewayError::Client(error) => request_log::upstream_error_detail(error),
                 _ => None,
             }),
+            error_summary: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => {
+                    request_log::UpstreamErrorSummary::from_error(error, &attempt_secrets(attempt))
+                }
+                _ => None,
+            }),
+            upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),
+            provider_error_code: attempt.result.as_ref().err().and_then(|error| match error {
+                GatewayError::Client(error) => attempt
+                    .binding
+                    .adapter
+                    .provider_error_code(attempt.dep, error),
+                _ => None,
+            }),
         });
     }
+}
+
+/// The refusal that ends the request, with every secret the request was
+/// sent with masked from its body. The body otherwise reaches the gateway's
+/// client as the provider wrote it, and a provider that echoes the key it
+/// was given would hand that client the credential.
+fn mask_refusal(error: UpstreamError, secrets: &[String]) -> UpstreamError {
+    let mut body = match &error {
+        UpstreamError::ProviderRejected { body, .. }
+        | UpstreamError::BadRequest { body, .. }
+        | UpstreamError::ModelNotFound { body, .. }
+        | UpstreamError::Server { body, .. } => body.clone(),
+        _ => return error,
+    };
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    if secrets
+        .iter()
+        .any(|secret| body.as_ref() == secret.as_bytes() || contains(&body, secret))
+    {
+        // Only the secrets themselves go: the provider's JSON around them
+        // stays readable by the gateway's client.
+        body = request_log::mask_exact_secrets(&String::from_utf8_lossy(&body), &secrets).into();
+    }
+    match error {
+        UpstreamError::ProviderRejected { status, .. } => {
+            UpstreamError::ProviderRejected { status, body }
+        }
+        UpstreamError::BadRequest { status, .. } => UpstreamError::BadRequest { status, body },
+        UpstreamError::ModelNotFound { status, .. } => {
+            UpstreamError::ModelNotFound { status, body }
+        }
+        UpstreamError::Server { status, .. } => UpstreamError::Server { status, body },
+        _ => unreachable!("the body was read from a refusal above"),
+    }
+}
+
+/// Whether the UTF-8 text of `body` contains `secret`.
+fn contains(body: &Bytes, secret: &str) -> bool {
+    String::from_utf8_lossy(body).contains(secret)
+}
+
+/// The secret values of the credential the attempt was sent with, for
+/// redaction from the request log. It is the material the request was
+/// built with, never a fresh read: a credential that expired or rotated
+/// since the send must not let the sent token through unmasked.
+fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> Vec<&'a str> {
+    let mut secrets = request_log::auth_secrets(&attempt.sent_auth);
+    secrets.extend(attempt.sent_headers.iter().map(String::as_str));
+    secrets
 }
 
 impl Executor {
@@ -980,7 +1204,7 @@ impl Executor {
         trace: &mut RouteTrace,
     ) -> Result<RoutedResponse, GatewayError> {
         if let Some(err) = state.last_transient.take() {
-            return Err(GatewayError::Client(err));
+            return Err(GatewayError::Client(mask_refusal(err, &state.sent_secrets)));
         }
         if state.machine.attempts == 0 && !state.unavailable && !state.incompatible.is_empty() {
             return Err(GatewayError::InvalidRequest);
@@ -1005,7 +1229,11 @@ impl Executor {
     }
 
     /// Candidates a later request could use, minus those this request
-    /// proved unusable.
+    /// proved unusable. An unknown-allowance free leg is lower in rank for
+    /// free-only traffic but still usable, so it stays a recovery candidate
+    /// by the same runtime rules as any other eligible leg. Missing or stale
+    /// credit input instead needs corrected operator input, so those legs
+    /// stay out even when an ordinary cooldown kept them from admission.
     fn recovery_candidates<'a>(
         &'a self,
         plan: &'a Plan<'_>,
@@ -1049,6 +1277,7 @@ impl Executor {
                 !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(plan.req.format) != Support::No
+                    && !credit_needs_operator_input(binding)
             })
     }
 
@@ -1074,15 +1303,15 @@ impl Executor {
                 .as_ref()
                 .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
         }) {
-            return binding
-                .credit
-                .as_ref()
-                .and_then(|credit| {
-                    credit
-                        .retry_at()
-                        .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
-                })
-                .map(|wait| now + wait);
+            return binding.credit.as_ref().and_then(|credit| {
+                if !matches!(credit.denial(), Some(AdmissionDenial::CreditExhausted)) {
+                    return None;
+                }
+                credit
+                    .retry_at()
+                    .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
+                    .map(|wait| now + wait)
+            });
         }
         let ready = binding.available_at(now, plan.needed);
         Some(if blocked_by_terminal_quota(dep) {

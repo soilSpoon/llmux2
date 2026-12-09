@@ -65,6 +65,11 @@ pub struct Ledger {
     /// epoch seconds, by index into `covered`. Only this module reads it;
     /// the state file does not carry it.
     parked_window: Mutex<Vec<Option<u64>>>,
+    /// The park end this ledger last set on each covered leg's slot, by
+    /// index into `covered`. A reset clears a slot only while it still
+    /// holds that value: a longer park another cause set since is not the
+    /// ledger's to end.
+    parked_until: Mutex<Vec<Option<u64>>>,
 }
 
 /// A leg's park slot: epoch nanos of the park's end, 0 for none.
@@ -108,6 +113,7 @@ impl Ledger {
             covered: Mutex::new(Vec::new()),
             reasons: Mutex::new(Vec::new()),
             parked_window: Mutex::new(Vec::new()),
+            parked_until: Mutex::new(Vec::new()),
         }
     }
 
@@ -139,6 +145,10 @@ impl Ledger {
             .unwrap_or_else(|err| err.into_inner())
             .push(None);
         self.parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(None);
+        self.parked_until
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .push(None);
@@ -187,10 +197,15 @@ impl Ledger {
             .parked_window
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        for (((slot, _), stored), set_in) in covered
+        let mut parked_until = self
+            .parked_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for ((((slot, _), stored), set_in), self_until) in covered
             .iter()
             .zip(reasons.iter_mut())
             .zip(parked_window.iter_mut())
+            .zip(parked_until.iter_mut())
         {
             // `fetch_max` returns the previous value; equal means it was
             // already parked until then (or longer, which it keeps).
@@ -198,6 +213,9 @@ impl Ledger {
                 *stored = Some(reason);
                 *set_in = Some(window_started);
             }
+            // Whether or not this park landed, it is the ledger's latest
+            // word on the leg: the reset compares the slot against it.
+            *self_until = Some(until);
         }
         covered.len()
     }
@@ -387,17 +405,30 @@ impl Ledger {
         let line = epoch_nanos(reset);
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
-        let parked_window = self
+        let mut parked_window = self
             .parked_window
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        for (((slot, _), stored), set_in) in covered
+        let mut parked_until = self
+            .parked_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for ((((slot, _), stored), set_in), self_until) in covered
             .iter()
             .zip(reasons.iter_mut())
-            .zip(parked_window.iter())
+            .zip(parked_window.iter_mut())
+            .zip(parked_until.iter_mut())
         {
             let until = slot.load(Ordering::Relaxed);
             if until == 0 {
+                continue;
+            }
+            // Another cause has parked the leg for longer since: not the
+            // ledger's park any more, and not the ledger's to end.
+            if self_until.is_some_and(|own| own != until) {
+                *stored = None;
+                *set_in = None;
+                *self_until = None;
                 continue;
             }
             // 1. Ended at or before the reset. 2. A 90% park of a window
@@ -407,6 +438,7 @@ impl Ledger {
             if until <= line || (*stored == Some(ParkReason::Quota90) && past_window) {
                 slot.store(0, Ordering::Relaxed);
                 *stored = None;
+                *self_until = None;
             }
         }
     }
@@ -901,6 +933,36 @@ mod tests {
         tokens.park_all(ParkReason::Balance402, Some(far), 0);
         assert_eq!(a.load(Ordering::Relaxed), epoch_nanos(far));
         assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Balance402));
+    }
+
+    /// A ledger reset clears the ledger's own park, not a longer park
+    /// another cause set on the same leg in the meantime.
+    #[test]
+    fn a_reset_keeps_a_longer_park_from_another_cause() {
+        let tokens = Ledger::at(
+            "t",
+            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            dec(10),
+        );
+        let a = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&a), "dep0");
+        let now = dec(10);
+        assert!(tokens.charge_and_park(100, now));
+        assert_eq!(a.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        // The state file parks the leg for two days, past the reset.
+        a.store(epoch_nanos(dec(48)), Ordering::Relaxed);
+        // The ledger's own window: a tick after the reset starts a new one.
+        let after = dec(24) + Duration::from_secs(1800);
+        assert!(!tokens.tick(dec(23)));
+        assert!(tokens.tick(after));
+        assert_eq!(
+            a.load(Ordering::Relaxed),
+            epoch_nanos(dec(48)),
+            "the reset must clear only the ledger's park"
+        );
     }
 
     #[test]

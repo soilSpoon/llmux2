@@ -1,0 +1,21 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_FIXTURE_ID","object":"response","created_at":1796802532,"status":"in_progress","error":null,"incomplete_details":null,"instructions":null,"model":"gpt-5.6-luna","output":[],"output_text":"","parallel_tool_calls":true,"reasoning":{"effort":"ultra","summary":null},"service_tier":"default","usage":null,"metadata":{"upstream":"codex-cloud-backend","thread_source":"aeon_child"}}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":0,"response":{"id":"resp_FIXTURE_ID","object":"response","created_at":1796802532,"status":"in_progress","error":null,"incomplete_details":null,"instructions":null,"model":"gpt-5.6-luna","output":[],"output_text":"","parallel_tool_calls":true,"reasoning":{"effort":"ultra","summary":null},"service_tier":"default","usage":null,"metadata":{"upstream":"codex-cloud-backend","thread_source":"aeon_child"}}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"fc_3777fc04a9310fd5","type":"function_call","status":"in_progress","call_id":"call-1","name":"get_weather","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":0,"item_id":"fc_3777fc04a9310fd5","output_index":0,"delta":"{\"city\":\"Seoul\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":0,"item_id":"fc_3777fc04a9310fd5","output_index":0,"arguments":"{\"city\":\"Seoul\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{"id":"fc_3777fc04a9310fd5","type":"function_call","status":"completed","call_id":"call-1","name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_FIXTURE_ID","object":"response","created_at":1796802532,"status":"completed","error":null,"incomplete_details":null,"instructions":null,"model":"gpt-5.6-luna","output":[{"id":"fc_3777fc04a9310fd5","type":"function_call","status":"completed","call_id":"call-1","name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}],"output_text":"","parallel_tool_calls":true,"reasoning":{"effort":"ultra","summary":null},"service_tier":"default","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":108},"metadata":{"upstream":"codex-cloud-backend","thread_source":"aeon_child"}}}
+

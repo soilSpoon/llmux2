@@ -58,6 +58,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "version": env!("CARGO_PKG_VERSION"),
             "commit": crate::BUILD_SHA,
             "responses": dashboard.counters(),
+            "char_filter": state.active.load().char_filter_metrics.snapshot(),
         }))
         .into_response(),
     )
@@ -215,7 +216,17 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 .into_response()
         }
     };
-    match build(config, devin, state.catalog.live(), &state.credit_ledgers, leg_state).await {
+    match build(
+        config,
+        devin,
+        state.catalog.live(),
+        &state.credit_ledgers,
+        leg_state,
+        state.tracker.clone(),
+        Some(state_path),
+    )
+    .await
+    {
         Ok((config, executor, guard_auth)) => {
             state
                 .spool
@@ -258,8 +269,10 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 config,
                 executor: Arc::new(executor),
                 guard_auth,
+                char_filter_metrics: Arc::clone(&previous.char_filter_metrics),
             }));
             state.budget_wake.notify_one();
+            state.leg_state_wake.notify_one();
             no_store(
                 Json(json!({"reloaded": true, "models": models, "warnings": warnings}))
                     .into_response(),

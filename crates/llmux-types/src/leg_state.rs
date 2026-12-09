@@ -146,6 +146,10 @@ pub enum ParkReason {
     Balance402,
     /// A 402 whose body says the model needs a subscription.
     SubscriptionOnly,
+    /// A free leg answered 5xx again and again: parked for a fixed time,
+    /// then a candidate again.
+    #[serde(rename = "server_5xx")]
+    Server5xx,
     /// A USD allowance guard (not the free ledger) closed the leg.
     Allowance,
     /// An operator parked it by hand.
@@ -171,6 +175,9 @@ pub enum RecoverySignal {
     CredentialRecheck,
     /// A later `free_until` appeared.
     LaterFreeUntil,
+    /// The park's own `parked_until` passed: the leg is a candidate again
+    /// by itself, with no signal from outside the leg.
+    ParkExpired,
     /// Nothing revives it automatically; an operator or a config change
     /// must.
     Operator,
@@ -187,6 +194,7 @@ impl ParkReason {
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
             Self::SubscriptionOnly => RecoverySignal::Operator,
+            Self::Server5xx => RecoverySignal::ParkExpired,
             Self::Allowance => RecoverySignal::Operator,
             Self::Manual => RecoverySignal::Operator,
             // Candidates are not parked; nothing "revives" them, adoption
@@ -217,6 +225,12 @@ pub struct LegRow {
     /// announcement, ...); omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_until_source: Option<String>,
+    /// The upstream model id the deployment sends under, when it differs
+    /// from `id` (a deployment id). Written by the gateway so a reader that
+    /// knows model ids, not deployment ids, can match the row. Omitted by
+    /// older files and by rows whose id already is the model id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
 }
@@ -237,6 +251,7 @@ impl LegRow {
             parked_until: until,
             free_until: None,
             free_until_source: None,
+            upstream_model: None,
             observed_at,
         }
     }
@@ -250,6 +265,7 @@ impl LegRow {
             parked_until: None,
             free_until: None,
             free_until_source: None,
+            upstream_model: None,
             observed_at,
         }
     }
@@ -295,6 +311,19 @@ impl LegStateFile {
         // strings). The untyped read only lists the keys this version does
         // not know.
         let file: Self = toml::from_str(text)?;
+        // One row per leg: with two, the build would apply the last one
+        // and a later poll the first, so an unchanged file could reverse
+        // the routing after startup.
+        let mut seen = std::collections::HashSet::new();
+        for (index, row) in file.leg.iter().enumerate() {
+            if !seen.insert(row.id.as_str()) {
+                return Err(<toml::de::Error as serde::de::Error>::custom(format!(
+                    "leg row {} repeats the deployment id `{}`",
+                    index + 1,
+                    row.id
+                )));
+            }
+        }
         let warnings = match toml::from_str::<toml::Value>(text)? {
             toml::Value::Table(table) => unknown_keys(&table),
             _ => Vec::new(),
@@ -357,6 +386,157 @@ impl LegStateFile {
     pub fn leg(&self, id: &str) -> Option<&LegRow> {
         self.leg.iter().find(|row| row.id == id)
     }
+
+    /// Replace the `[[leg]]` row whose id is `row.id`, or append `row`.
+    /// Other rows and every `[[ledger]]` row are kept. Rows are compared
+    /// whole, so writing an unchanged row changes nothing.
+    pub fn upsert_leg(&mut self, row: LegRow) {
+        match self.leg.iter_mut().find(|existing| existing.id == row.id) {
+            Some(existing) => *existing = row,
+            None => self.leg.push(row),
+        }
+    }
+
+    /// Record a park the gateway re-records on every spent-balance answer
+    /// in the file at `path`, without losing what is already there: the
+    /// file is read again, the row is upserted (same id means replaced,
+    /// other rows kept), and the result replaces the file atomically. A
+    /// missing file starts an empty state, so the first park creates it; a
+    /// file that does not parse is an error, never overwritten. The row's
+    /// `parked_until` never moves earlier than the one already in the file,
+    /// so a longer park an operator or a provider reset hint set stays, and
+    /// the file is not rewritten when nothing would change.
+    ///
+    /// Two parks recorded at the same time for different legs (two
+    /// requests, each answered 402) each read the file and write it back:
+    /// under one exclusive lock on `path.lock` (load, upsert, write), so
+    /// neither write can replace the other's row.
+    pub fn extend_park(path: &std::path::Path, row: LegRow) -> std::io::Result<()> {
+        Self::extend_park_all(path, vec![row])
+    }
+
+    /// [`extend_park`](Self::extend_park) for several rows at once: one
+    /// lock, one read, one write. The rows are merged in the order given.
+    pub fn extend_park_all(path: &std::path::Path, rows: Vec<LegRow>) -> std::io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // The lock lives as long as this binding, through the write.
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        for row in rows {
+            Self::merge_park(&mut file, row);
+        }
+        crate::persist::atomic_write(path, file.to_toml().as_bytes())
+    }
+
+    /// The merge `extend_park` performs, once the file is locked and read.
+    ///
+    /// A new park never shortens the one in the file and never forgets the
+    /// leg's free window. The end is compared under [`later_end`]: no end
+    /// (until the recovery signal) is later than any end.
+    ///
+    /// | Existing row | New row | End written | Reason written |
+    /// | --- | --- | --- | --- |
+    /// | parked, any reason, end E | parked, any reason, end N | `later_end(E, N)` | the reason of the row whose end was kept; the new one when the ends are equal |
+    /// | not parked (`active`, `candidate`) | parked | the new row's | the new row's |
+    /// | any, with a free window | the same, without one | unchanged | unchanged |
+    fn merge_park(file: &mut LegStateFile, mut row: LegRow) {
+        if let Some(existing) = file.leg(&row.id) {
+            let same_park = existing.state == row.state && existing.reason == row.reason;
+            let existing_is_parked = existing.state == LegState::Parked;
+            // The end of the park is a property of the leg, so a park of
+            // another reason keeps the longer end and the reason that
+            // goes with it.
+            let keep_existing_reason = existing_is_parked
+                && !same_park
+                && existing.parked_until != row.parked_until
+                && later_end(existing.parked_until, row.parked_until) == existing.parked_until;
+            if keep_existing_reason {
+                row.reason = existing.reason;
+            }
+            if existing_is_parked {
+                row.parked_until = later_end(existing.parked_until, row.parked_until);
+            }
+            if row.free_until.is_none() {
+                // The free window is a fact about the leg, not about this
+                // park: a spent-balance park must not forget when the leg
+                // stops being free.
+                row.free_until = existing.free_until;
+                row.free_until_source = existing.free_until_source.clone();
+            }
+            if same_park
+                && existing.parked_until == row.parked_until
+                && existing.upstream_model == row.upstream_model
+                && existing.free_until == row.free_until
+                && existing.free_until_source == row.free_until_source
+            {
+                return;
+            }
+            row.observed_at = existing.observed_at.max(row.observed_at);
+        }
+        file.upsert_leg(row);
+    }
+}
+
+/// The later of two park ends, where no end (parked until the recovery
+/// signal) is later than any end.
+fn later_end(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(a), Some(b)) => Some(a.max(b)),
+    }
+}
+
+/// How long a writer waits for the leg state file's lock before giving
+/// up. A request records a spent-balance park on its own path to the
+/// client, so it must not queue behind a slow or stuck writer for long.
+pub const PARK_LOCK_WAIT: Duration = Duration::from_millis(2_000);
+const PARK_LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// Take the exclusive lock that serializes writers of the leg state file
+/// at `path`: `<path>.lock`, next to it, created when missing, held by the
+/// returned file for as long as it lives. The lock is polled without
+/// blocking; when another writer holds it for longer than
+/// [`PARK_LOCK_WAIT`] this returns [`std::io::ErrorKind::TimedOut`] and the
+/// file is left alone.
+fn park_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    park_lock_within(path, PARK_LOCK_WAIT)
+}
+
+/// [`park_lock`] with its wait given by the caller (a test keeps it short).
+fn park_lock_within(path: &std::path::Path, wait: Duration) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path(path))?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock || std::time::Instant::now() >= deadline {
+            return Err(match err.kind() {
+                std::io::ErrorKind::WouldBlock => {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, err)
+                }
+                _ => err,
+            });
+        }
+        std::thread::sleep(PARK_LOCK_RETRY.min(deadline - std::time::Instant::now()));
+    }
+}
+
+/// Where the writer lock of the leg state file at `path` lives.
+fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    path.with_file_name(name)
 }
 
 impl LedgerReset {
@@ -563,6 +743,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "parked_until",
     "free_until",
     "free_until_source",
+    "upstream_model",
     "observed_at",
 ];
 /// The keys of a `[[ledger]]` row this version reads.
@@ -748,6 +929,7 @@ mod tests {
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
+            (ParkReason::Server5xx, RecoverySignal::ParkExpired),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
@@ -803,6 +985,27 @@ mod tests {
         assert_eq!(file.leg("morph-kimi").unwrap().parked_until, Some(until));
         assert_eq!(file.leg("kilo-beam").unwrap().parked_until, None);
         assert!(file.leg("unknown").is_none());
+    }
+
+    #[test]
+    fn a_leg_id_that_appears_twice_is_refused() {
+        let text = r#"
+[[leg]]
+id = "dep0"
+state = "parked"
+reason = "gone"
+observed_at = 2026-12-04T00:00:00Z
+
+[[leg]]
+id = "dep0"
+state = "active"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let err = LegStateFile::parse(text).expect_err("a repeated leg id is an error");
+        assert!(
+            err.to_string().contains("repeats the deployment id `dep0`"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -879,7 +1082,7 @@ observed_at = 2026-12-04T00:00:00Z
 [[leg]]
 id = "kilo-beam"
 state = "active"
-upstream_model = "kilo-beam-v2"
+future_key = "kilo-beam-v2"
 extra = 1
 observed_at = 2026-12-04T00:00:00Z
 "#;
@@ -887,7 +1090,7 @@ observed_at = 2026-12-04T00:00:00Z
         assert_eq!(
             warnings,
             [
-                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys extra, upstream_model (ignored)"#
+                r#"leg state file: [[leg]] row "kilo-beam" has unknown keys extra, future_key (ignored)"#
             ]
         );
 
@@ -985,6 +1188,461 @@ observed_at = 2026-12-04T00:00:00Z
     #[test]
     fn an_empty_or_missing_file_is_no_park() {
         assert_eq!(LegStateFile::parse("").unwrap().0, LegStateFile::default());
+    }
+
+    #[test]
+    fn upstream_model_round_trips_and_an_old_row_without_it_still_parses() {
+        let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // A row the gateway writes for a spent balance: the deployment id
+        // stays the key and the upstream model id rides along.
+        let mut row = LegRow::parked(
+            "cantrust-tencent-hy3",
+            ParkReason::Balance402,
+            None,
+            observed,
+        );
+        row.upstream_model = Some("tencent/hy3".into());
+        let file = LegStateFile {
+            leg: vec![row],
+            ledger: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(text.contains(r#"upstream_model = "tencent/hy3""#), "{text}");
+        let (parsed, _warnings) = LegStateFile::parse(&text).unwrap();
+        assert_eq!(parsed.leg("cantrust-tencent-hy3"), file.leg.first());
+        assert_eq!(
+            parsed.leg("cantrust-tencent-hy3").unwrap().upstream_model,
+            Some("tencent/hy3".into())
+        );
+
+        // A row written before the field existed: no key, still loads, and
+        // the field is absent rather than an error.
+        let old = r#"
+[[leg]]
+id = "cantrust-tencent-hy3"
+state = "parked"
+reason = "balance_402"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let (parsed, _warnings) = LegStateFile::parse(old).unwrap();
+        assert_eq!(
+            parsed.leg("cantrust-tencent-hy3").unwrap().state,
+            LegState::Parked
+        );
+        assert_eq!(
+            parsed.leg("cantrust-tencent-hy3").unwrap().upstream_model,
+            None
+        );
+
+        // A row with no upstream model does not write the key at all.
+        let plain = LegStateFile {
+            leg: vec![LegRow::parked(
+                "kilo-beam",
+                ParkReason::Gone,
+                None,
+                observed,
+            )],
+            ledger: Vec::new(),
+        };
+        assert!(!plain.to_toml().contains("upstream_model"));
+    }
+
+    #[test]
+    fn two_parks_recorded_at_once_for_different_legs_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // Two requests, each answered a spent-balance 402 on its own leg,
+        // record their park at the same time. Without the lock one read
+        // would not see the other's row and the last write would drop it.
+        let rows = [
+            ("dep-a", "upstream-a"),
+            ("dep-b", "upstream-b"),
+            ("dep-c", "upstream-c"),
+            ("dep-d", "upstream-d"),
+        ];
+        let handles = rows
+            .iter()
+            .map(|(id, upstream)| {
+                let path = path.clone();
+                let id = (*id).to_owned();
+                let upstream = (*upstream).to_owned();
+                std::thread::spawn(move || {
+                    let mut row = LegRow::parked(id, ParkReason::Balance402, Some(t0), t0);
+                    row.upstream_model = Some(upstream);
+                    LegStateFile::extend_park(&path, row).unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let file = LegStateFile::load(&path).unwrap();
+        let mut ids = file
+            .leg
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, ["dep-a", "dep-b", "dep-c", "dep-d"]);
+        for (id, upstream) in rows {
+            assert_eq!(
+                file.leg(id).unwrap().upstream_model.as_deref(),
+                Some(upstream)
+            );
+        }
+        // The lock file is next to the state file, not inside it.
+        assert!(dir.path().join("llmux-leg-state.toml.lock").exists());
+    }
+
+    #[test]
+    fn a_spent_balance_park_keeps_when_the_leg_stops_being_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let free_until = t0 + Duration::from_secs(86_400);
+        // The leg was active, with a known end to its free window.
+        let mut active = LegRow::parked("dep", ParkReason::Balance402, None, t0);
+        active.state = LegState::Active;
+        active.reason = None;
+        active.free_until = Some(free_until);
+        active.free_until_source = Some("expiration_date".into());
+        let file = LegStateFile {
+            leg: vec![active],
+            ledger: Vec::new(),
+        };
+        std::fs::write(&path, file.to_toml()).unwrap();
+        // A spent-balance 402 parks it: the park changes, the free window
+        // is a fact about the leg and stays.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(t0), t0),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.free_until, Some(free_until));
+        assert_eq!(row.free_until_source.as_deref(), Some("expiration_date"));
+    }
+
+    #[test]
+    fn a_second_balance_park_after_the_first_expired_keeps_the_free_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let first_end = t0 + Duration::from_secs(3_600);
+        let free_until = t0 + Duration::from_secs(86_400);
+        // The leg was active with a known end to its free window.
+        let mut active = LegRow::parked("dep", ParkReason::Balance402, None, t0);
+        active.state = LegState::Active;
+        active.reason = None;
+        active.free_until = Some(free_until);
+        active.free_until_source = Some("expiration_date".into());
+        LegStateFile::extend_park(&path, active).unwrap();
+        // The first spent-balance 402 parks it; the free window stays.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(first_end), t0),
+        )
+        .unwrap();
+        // The park expires and the leg takes requests again; the gateway
+        // parks it a second time, later. The row is already a balance_402
+        // park, so this is the same-state, same-reason path.
+        let second_end = first_end + Duration::from_secs(7_200);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(second_end), first_end),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(row.parked_until, Some(second_end));
+        assert_eq!(
+            row.free_until,
+            Some(free_until),
+            "the free window is a fact about the leg"
+        );
+        assert_eq!(row.free_until_source.as_deref(), Some("expiration_date"));
+    }
+
+    #[test]
+    fn an_untimed_park_is_not_shortened_by_a_timed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // A manual park with no end: until the recovery signal, however
+        // long that takes.
+        let untimed = LegRow::parked("dep", ParkReason::Manual, None, t0);
+        LegStateFile::extend_park(&path, untimed).unwrap();
+        // A shorter, timed balance park arrives.
+        let timed = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(timed), t0),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until, None,
+            "an untimed park is the longest park: it must not become a timed one"
+        );
+    }
+
+    #[test]
+    fn a_shorter_balance_park_does_not_replace_a_longer_manual_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let manual_end = t0 + Duration::from_secs(86_400);
+        let balance_end = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Manual, Some(manual_end), t0),
+        )
+        .unwrap();
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Balance402, Some(balance_end), t0),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(row.parked_until, Some(manual_end), "the longer park stays");
+        assert_eq!(
+            row.reason,
+            Some(ParkReason::Manual),
+            "the row still says why it is parked until then"
+        );
+    }
+
+    #[test]
+    fn a_shorter_server_5xx_park_does_not_replace_a_longer_manual_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let manual_end = t0 + Duration::from_secs(86_400);
+        let auto_end = t0 + Duration::from_secs(3_600);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Manual, Some(manual_end), t0),
+        )
+        .unwrap();
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("dep", ParkReason::Server5xx, Some(auto_end), t0),
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until,
+            Some(manual_end),
+            "a late 5xx answer must not shorten a manual park"
+        );
+        assert_eq!(
+            row.reason,
+            Some(ParkReason::Manual),
+            "the row still says an operator parked it until then"
+        );
+    }
+
+    /// What a build before the 5xx park had for `reason`: the
+    /// `ParkReason` of main `cc51ef8`, copied verbatim. The gateway
+    /// refuses to start on a value it cannot parse, so a file the 5xx
+    /// park writes must load with this type too.
+    #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum ReasonBeforeThe5xxPark {
+        Gone,
+        PaidNow,
+        #[serde(rename = "quota_90")]
+        Quota90,
+        Expired,
+        #[serde(rename = "balance_402")]
+        Balance402,
+        SubscriptionOnly,
+        Allowance,
+        Manual,
+        CorrectionToFree,
+        OutOfSubstitutionRange,
+    }
+
+    /// A 5xx park as the gateway writes it (`state`, `parked_until`, no
+    /// `reason`) loads in a build whose `ParkReason` has no `server_5xx`:
+    /// a rollback after such a park starts and parks the leg until the
+    /// same instant. The other rows and the ledger keep their values.
+    #[test]
+    fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
+        // The copy is the real definition of main cc51ef8: every value
+        // today's `ParkReason` writes except `server_5xx` parses as the
+        // copy, so a variant added without a row here fails, not a
+        // rollback.
+        for reason in [
+            ParkReason::Gone,
+            ParkReason::PaidNow,
+            ParkReason::Quota90,
+            ParkReason::Expired,
+            ParkReason::Balance402,
+            ParkReason::SubscriptionOnly,
+            ParkReason::Allowance,
+            ParkReason::Manual,
+            ParkReason::CorrectionToFree,
+            ParkReason::OutOfSubstitutionRange,
+        ] {
+            let wire = serde_json::to_string(&reason).unwrap();
+            let parsed: ReasonBeforeThe5xxPark = serde_json::from_str(&wire)
+                .unwrap_or_else(|err| panic!("{reason:?} is on the wire as {wire}: {err}"));
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                wire,
+                "{reason:?} keeps its wire name"
+            );
+        }
+        // The one value the older build lacks: this is the reason a 5xx
+        // park row may not name.
+        assert!(serde_json::from_str::<ReasonBeforeThe5xxPark>(
+            &serde_json::to_string(&ParkReason::Server5xx).unwrap()
+        )
+        .is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let until = t0 + Duration::from_secs(7_200);
+        // The writer's shape: a 5xx park names no reason.
+        let mut park = LegRow::parked("kilo-dep", ParkReason::Server5xx, Some(until), t0);
+        park.reason = None;
+        park.upstream_model = Some("kilo/model".into());
+        LegStateFile::extend_park(&path, park).unwrap();
+        // An operator park and a ledger row ride along and must survive.
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked(
+                "other-dep",
+                ParkReason::Manual,
+                Some(t0 + Duration::from_secs(86_400)),
+                t0,
+            ),
+        )
+        .unwrap();
+        let mut file = LegStateFile::load(&path).unwrap();
+        file.ledger.push(LedgerRow {
+            id: "kilo-dep".into(),
+            ledger: FreeQuotaLedger {
+                cap: 1,
+                unit: LedgerUnit::Tokens,
+                reset: LedgerReset::DailyUtc,
+                free_until: None,
+            },
+            used: 10,
+            window_start: Some(t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()),
+        });
+        std::fs::write(&path, file.to_toml()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        // The older build's read of the same file.
+        #[derive(Deserialize)]
+        struct OlderRow {
+            id: String,
+            state: LegState,
+            #[serde(default)]
+            reason: Option<ReasonBeforeThe5xxPark>,
+            #[serde(default, with = "rfc3339_opt")]
+            parked_until: Option<SystemTime>,
+        }
+        #[derive(Deserialize)]
+        struct OlderFile {
+            #[serde(default)]
+            leg: Vec<OlderRow>,
+            #[serde(default)]
+            ledger: Vec<toml::Value>,
+        }
+        let older: OlderFile =
+            toml::from_str(&text).expect("a build without `server_5xx` must start on this file");
+        let park = older.leg.iter().find(|row| row.id == "kilo-dep").unwrap();
+        assert_eq!(park.state, LegState::Parked);
+        assert_eq!(park.reason, None);
+        assert_eq!(
+            park.parked_until,
+            Some(until),
+            "the same park, until the same instant"
+        );
+        let manual = older.leg.iter().find(|row| row.id == "other-dep").unwrap();
+        assert_eq!(manual.reason, Some(ReasonBeforeThe5xxPark::Manual));
+        assert_eq!(older.ledger.len(), 1, "the ledger row survives a rollback");
+
+        // This build reads the same park.
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("kilo-dep").unwrap();
+        assert_eq!(
+            (row.state, row.parked_until),
+            (LegState::Parked, Some(until))
+        );
+        assert_eq!(row.upstream_model.as_deref(), Some("kilo/model"));
+    }
+
+    #[test]
+    fn extending_a_park_never_shortens_it_and_keeps_the_other_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let later = t0 + Duration::from_secs(3_600);
+        let sooner = t0 + Duration::from_secs(60);
+        std::fs::write(
+            &path,
+            "[[leg]]\nid = \"other\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = 2026-12-04T00:00:00Z\n\n[[ledger]]\nid = \"other\"\ncap = 1\nunit = \"requests\"\nreset = \"none\"\nused = 0\n",
+        )
+        .unwrap();
+        // No row yet: the park is written with its end and upstream model.
+        let mut row = LegRow::parked("dep", ParkReason::Balance402, Some(later), t0);
+        row.upstream_model = Some("upstream".into());
+        LegStateFile::extend_park(&path, row.clone()).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg("dep").unwrap().parked_until, Some(later));
+        assert_eq!(file.leg.len(), 2, "the other row is kept");
+        assert_eq!(file.ledger.len(), 1, "the ledger row is kept");
+
+        // A sooner answer for the same leg does not shorten the park, and
+        // the file is not rewritten for it.
+        let before = std::fs::read(&path).unwrap();
+        let mut sooner_row = LegRow::parked("dep", ParkReason::Balance402, Some(sooner), t0);
+        sooner_row.upstream_model = Some("upstream".into());
+        LegStateFile::extend_park(&path, sooner_row).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "unchanged: not rewritten"
+        );
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg("dep").unwrap().parked_until, Some(later));
+
+        // A later answer moves the end later.
+        let much_later = later + Duration::from_secs(86_400);
+        let mut later_row = LegRow::parked("dep", ParkReason::Balance402, Some(much_later), t0);
+        later_row.upstream_model = Some("upstream".into());
+        LegStateFile::extend_park(&path, later_row).unwrap();
+        assert_eq!(
+            LegStateFile::load(&path)
+                .unwrap()
+                .leg("dep")
+                .unwrap()
+                .parked_until,
+            Some(much_later)
+        );
+
+        // A file that does not parse is reported, never overwritten.
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "[[leg]]\nid = 1\n").unwrap();
+        let mut row = LegRow::parked("dep", ParkReason::Balance402, Some(later), t0);
+        row.upstream_model = Some("upstream".into());
+        assert!(LegStateFile::extend_park(&broken, row).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "[[leg]]\nid = 1\n"
+        );
     }
 
     #[test]

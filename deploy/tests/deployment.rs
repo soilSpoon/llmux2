@@ -41,8 +41,14 @@ struct Fake {
     states: VecDeque<Value>,
     waits: Vec<f64>,
     failures: BTreeMap<(String, String), String>,
+    block_restore_on_stop: Option<PathBuf>,
     listens: VecDeque<String>,
     health_calls: usize,
+    /// Canonical free models the active slot lists, one entry per deploy.
+    /// `None` (and an empty queue) skips the free-model comparison.
+    active_free: VecDeque<Option<usize>>,
+    /// Canonical free models the candidate lists, one entry per deploy.
+    candidate_free: VecDeque<usize>,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -59,8 +65,11 @@ impl Default for Fake {
             states: VecDeque::new(),
             waits: vec![],
             failures: BTreeMap::new(),
+            block_restore_on_stop: None,
             listens: VecDeque::new(),
             health_calls: 0,
+            active_free: VecDeque::new(),
+            candidate_free: VecDeque::new(),
         }
     }
 }
@@ -84,6 +93,10 @@ impl Runtime for Fake {
             }
             "stop" => {
                 self.active.remove(slot);
+                if let Some(path) = self.block_restore_on_stop.take() {
+                    fs::remove_file(&path)?;
+                    fs::create_dir(path)?;
+                }
             }
             _ => {}
         }
@@ -110,11 +123,27 @@ impl Runtime for Fake {
         let responding_pid = self.health_pids.pop_front().unwrap_or(self.healthy_pid);
         Ok(self.healthy && pid.parse::<u32>().ok() == Some(responding_pid))
     }
-    fn slot_inference(&mut self, _: &str, pid: &str, _: &[u8], _: ProbeModels<'_>) -> Result<()> {
+    fn slot_inference(
+        &mut self,
+        _: &str,
+        pid: &str,
+        _: &[u8],
+        _: &[u8],
+        _: ProbeModels<'_>,
+    ) -> Result<()> {
         self.inference_pids.push(pid.to_owned());
         match self.inference_errors.pop_front().flatten() {
             Some(error) => Err(error.into()),
             None => Ok(()),
+        }
+    }
+    fn active_free_models(&mut self, _: &str, _: &[u8]) -> Result<Option<usize>> {
+        Ok(self.active_free.pop_front().flatten())
+    }
+    fn candidate_free_models(&mut self, _: &str, _: &str, _: &[u8]) -> Result<usize> {
+        match self.candidate_free.pop_front() {
+            Some(count) => Ok(count),
+            None => Err("candidate model discovery is not scripted".into()),
         }
     }
     fn sleep(&mut self, seconds: f64) {
@@ -155,12 +184,16 @@ impl Fixture {
         self.deploy_canary(0.0)
     }
     fn deploy_canary(&mut self, seconds: f64) -> Result<String> {
+        self.deploy_with_options(seconds, false)
+    }
+    fn deploy_with_options(&mut self, seconds: f64, allow_free_model_drop: bool) -> Result<String> {
         self.ops.deploy(
             &self.binary,
             &self.config,
             seconds,
             &[],
             ProbeModels::Free(&[]),
+            allow_free_model_drop,
         )
     }
     fn called(&self, action: &str, slot: &str) -> bool {
@@ -471,6 +504,183 @@ fn canary_failure_keeps_old_and_stops_new() {
     }
 }
 #[test]
+fn inactive_slot_is_restored_after_canary_abort() {
+    let mut f = Fixture::new();
+    let prior_binary = f.temp.0.join("bin/llmux-server-b");
+    let prior_config = f.temp.0.join("llmux-b.toml");
+    fs::create_dir(prior_binary.parent().unwrap()).unwrap();
+    fs::write(&prior_binary, b"rollback binary").unwrap();
+    fs::set_permissions(&prior_binary, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(&prior_config, b"# rollback config").unwrap();
+    fs::set_permissions(&prior_config, fs::Permissions::from_mode(0o640)).unwrap();
+    let record = r#"{"slot":"a","listen":"127.0.0.1:8080"}"#;
+    fs::write(f.temp.0.join("active.json"), record).unwrap();
+    f.ops.runtime.states = std::iter::repeat_with(stable)
+        .take(7)
+        .chain([json!({"ActiveState":"active","NRestarts":"1","MainPID":"4321"})])
+        .collect();
+
+    let error = f.deploy_canary(2.0).unwrap_err().to_string();
+    assert!(error.contains("canary window"), "{error}");
+    assert_eq!(f.ops.runtime.active, BTreeSet::from(["a".into()]));
+    assert_eq!(
+        fs::read_to_string(f.temp.0.join("active.json")).unwrap(),
+        record
+    );
+    assert_eq!(fs::read(&prior_binary).unwrap(), b"rollback binary");
+    assert_eq!(fs::read(&prior_config).unwrap(), b"# rollback config");
+    for (path, mode) in [(&prior_binary, 0o750), (&prior_config, 0o640)] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert_eq!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with('.')
+                })
+                .count(),
+            0
+        );
+    }
+}
+#[test]
+fn inactive_slot_is_restored_after_readiness_refusal_even_if_partial() {
+    for (had_binary, had_config) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut f = Fixture::new();
+        let binary = f.temp.0.join("bin/llmux-server-b");
+        let config = f.temp.0.join("llmux-b.toml");
+        if had_binary {
+            fs::create_dir(binary.parent().unwrap()).unwrap();
+            fs::write(&binary, b"rollback binary").unwrap();
+        }
+        if had_config {
+            fs::write(&config, b"# rollback config").unwrap();
+        }
+        f.ops.runtime.inference_errors = [Some("new slot exposes no eligible free model")].into();
+
+        let error = f.deploy_canary(2.0).unwrap_err().to_string();
+        assert!(error.contains("no eligible free model"), "{error}");
+        assert!(f.called("stop", "b"));
+        assert!(!f.called("stop", "a"));
+        for (path, prior) in [
+            (&binary, had_binary.then_some(b"rollback binary".as_slice())),
+            (
+                &config,
+                had_config.then_some(b"# rollback config".as_slice()),
+            ),
+        ] {
+            match prior {
+                Some(bytes) => assert_eq!(fs::read(path).unwrap(), bytes),
+                None => assert_eq!(fs::read(path).unwrap_err().kind(), io::ErrorKind::NotFound),
+            }
+        }
+    }
+}
+#[test]
+fn inactive_slot_is_restored_after_installed_config_refusal() {
+    let mut f = Fixture::new();
+    let binary = f.temp.0.join("bin/llmux-server-b");
+    fs::create_dir(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, b"rollback binary").unwrap();
+    f.ops.runtime.listens = ["127.0.0.1:8080".into(), "0.0.0.0:8080".into()].into();
+
+    let error = f.deploy_canary(2.0).unwrap_err().to_string();
+    assert!(error.contains("changed its listen address"), "{error}");
+    assert!(!f.called("start", "b"));
+    assert_eq!(fs::read(&binary).unwrap(), b"rollback binary");
+    assert!(!f.temp.0.join("llmux-b.toml").exists());
+}
+#[test]
+fn inactive_slot_restore_failure_reports_both_errors_and_restores_other_file() {
+    let mut f = Fixture::new();
+    let binary = f.temp.0.join("bin/llmux-server-b");
+    let config = f.temp.0.join("llmux-b.toml");
+    fs::create_dir(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, b"rollback binary").unwrap();
+    fs::write(&config, b"# rollback config").unwrap();
+    f.ops.runtime.inference_errors = [Some("new slot exposes no eligible free model")].into();
+    f.ops.runtime.block_restore_on_stop = Some(binary.clone());
+
+    let error = f.deploy_canary(2.0).unwrap_err().to_string();
+    assert!(error.contains("no eligible free model"), "{error}");
+    assert!(
+        error.contains("inactive slot restoration failed"),
+        "{error}"
+    );
+    assert!(error.contains(&*binary.to_string_lossy()), "{error}");
+    assert_eq!(fs::read(&config).unwrap(), b"# rollback config");
+    let backup = fs::read_dir(binary.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"rollback binary");
+    assert!(error.contains(&*backup.to_string_lossy()), "{error}");
+}
+
+fn reject_candidate_with_failed_stop(f: &mut Fixture) -> String {
+    f.ops.runtime.inference_errors = [Some("new slot exposes no eligible free model")].into();
+    f.ops
+        .runtime
+        .failures
+        .insert(("stop".into(), "b".into()), "cleanup failed".into());
+    let error = f.deploy_canary(2.0).unwrap_err().to_string();
+    assert!(error.contains("no eligible free model"), "{error}");
+    assert!(
+        error.contains("new slot cleanup also failed: cleanup failed"),
+        "{error}"
+    );
+    assert_eq!(
+        f.ops.runtime.active,
+        BTreeSet::from(["a".into(), "b".into()])
+    );
+    assert_eq!(
+        fs::read_to_string(f.temp.0.join("bin/llmux-server-b")).unwrap(),
+        "binary"
+    );
+    assert_eq!(
+        fs::read_to_string(f.temp.0.join("llmux-b.toml")).unwrap(),
+        FREE_CONFIG
+    );
+    error
+}
+
+#[test]
+fn failed_candidate_stop_keeps_launch_files_and_reports_retained_backups() {
+    let mut f = Fixture::new();
+    let bin_dir = f.temp.0.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    fs::write(bin_dir.join("llmux-server-b"), b"rollback binary").unwrap();
+    fs::write(f.temp.0.join("llmux-b.toml"), b"# rollback config").unwrap();
+
+    let error = reject_candidate_with_failed_stop(&mut f);
+    for (dir, expected) in [
+        (&bin_dir, b"rollback binary".as_slice()),
+        (&f.temp.0, b"# rollback config".as_slice()),
+    ] {
+        let backup = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == expected))
+            .unwrap();
+        assert!(error.contains(&*backup.to_string_lossy()), "{error}");
+    }
+}
+
+#[test]
+fn failed_candidate_stop_keeps_launch_files_without_backups() {
+    let mut f = Fixture::new();
+    reject_candidate_with_failed_stop(&mut f);
+}
+
+#[test]
 fn canary_window_also_runs_on_first_install() {
     let mut f = Fixture::new();
     f.ops.runtime.active.clear();
@@ -686,6 +896,14 @@ fn cleanup_and_handoff_errors_keep_their_exact_wording() {
         );
         assert!(f.ops.runtime.active.contains("b"));
         assert!(!f.called("stop", "b"));
+        assert_eq!(
+            fs::read(f.temp.0.join("bin/llmux-server-b")).unwrap(),
+            b"binary"
+        );
+        assert_eq!(
+            fs::read_to_string(f.temp.0.join("llmux-b.toml")).unwrap(),
+            FREE_CONFIG
+        );
     }
 }
 #[test]
@@ -699,6 +917,98 @@ fn record_write_failure_after_handoff_leaves_new_slot_running() {
         .starts_with("handoff reached old-slot stop; new slot remains running; inspect status: "));
     assert_eq!(f.ops.runtime.active, BTreeSet::from(["b".into()]));
     assert!(!f.called("stop", "b"));
+}
+
+#[test]
+fn candidate_with_far_fewer_free_models_is_refused_before_readiness_and_old_slot_keeps_serving() {
+    // The 2026-12-08 regression: a readiness fix let a build through that
+    // cut the free-only catalog from 167 models to 2.
+    let mut f = Fixture::new();
+    f.ops.runtime.active_free = [Some(167)].into();
+    f.ops.runtime.candidate_free = [2].into();
+    let error = f.deploy().unwrap_err().to_string();
+    assert!(
+        error.contains("new slot exposes far fewer free models than the active slot: 167 -> 2"),
+        "{error}"
+    );
+    assert!(f.called("stop", "b"));
+    assert!(!f.called("stop", "a"));
+    assert!(
+        f.ops.runtime.inference_pids.is_empty(),
+        "readiness chat must not run after the free-model refusal: {:?}",
+        f.ops.runtime.inference_pids
+    );
+}
+
+#[test]
+fn candidate_below_half_the_active_free_models_is_refused_at_odd_counts() {
+    // Integer division rounded half down: 1 -> 0 and 3 -> 1 passed as "at
+    // least half" although the candidate exposes less than half. The
+    // spec's threshold is "below half", at every count.
+    for (active, candidate) in [(1, 0), (3, 1), (5, 2), (167, 83)] {
+        let mut f = Fixture::new();
+        f.ops.runtime.active_free = [Some(active)].into();
+        f.ops.runtime.candidate_free = [candidate].into();
+        let error = f.deploy().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "new slot exposes far fewer free models than the active slot: {active} -> {candidate}"
+            )),
+            "{active} -> {candidate}: {error}"
+        );
+        assert!(!f.called("stop", "a"), "{active} -> {candidate}");
+        assert!(
+            f.ops.runtime.inference_pids.is_empty(),
+            "{active} -> {candidate}"
+        );
+    }
+}
+
+#[test]
+fn candidate_with_at_least_half_the_active_free_models_continues_to_readiness() {
+    for (active, candidate) in [(167, 160), (167, 84), (20, 10), (20, 19), (1, 1), (0, 0)] {
+        let mut f = Fixture::new();
+        f.ops.runtime.active_free = [Some(active)].into();
+        f.ops.runtime.candidate_free = [candidate].into();
+        assert_eq!(f.deploy().unwrap(), "b", "{active} -> {candidate}");
+        assert_eq!(
+            f.ops.runtime.inference_pids.len(),
+            1,
+            "{active} -> {candidate}"
+        );
+        assert!(f.called("stop", "a"), "{active} -> {candidate}");
+    }
+}
+
+#[test]
+fn free_model_comparison_is_skipped_without_an_active_slot_or_a_readable_active_catalog() {
+    // First install: no slot is active, so there is nothing to compare against.
+    let mut f = Fixture::new();
+    f.ops.runtime.active = BTreeSet::new();
+    f.ops.runtime.active_free = [Some(167)].into();
+    assert_eq!(f.deploy().unwrap(), "a");
+    // The active slot cannot be read (HTTP or transport error, no catalog):
+    // that says nothing about the candidate, so readiness proceeds.
+    let mut f = Fixture::new();
+    f.ops.runtime.active_free = [None].into();
+    assert_eq!(f.deploy().unwrap(), "b");
+    assert_eq!(f.ops.runtime.inference_pids.len(), 1);
+}
+
+#[test]
+fn allow_free_model_drop_skips_only_the_free_model_comparison() {
+    let mut f = Fixture::new();
+    f.ops.runtime.active_free = [Some(167)].into();
+    f.ops.runtime.candidate_free = [2].into();
+    f.ops.runtime.inference_errors = [Some("readiness chat failed")].into();
+    let error = f.deploy_with_options(0.0, true).unwrap_err().to_string();
+    assert!(error.contains("readiness chat failed"), "{error}");
+    assert!(f.called("stop", "b"));
+    assert!(!f.called("stop", "a"));
+    // The bypass skips the comparison only: neither slot's catalog was read.
+    assert_eq!(f.ops.runtime.active_free.len(), 1);
+    assert_eq!(f.ops.runtime.candidate_free.len(), 1);
+    assert_eq!(f.ops.runtime.inference_pids.len(), 1);
 }
 #[test]
 fn atomic_write_replaces_private_files_and_cleans_failed_temporaries() {

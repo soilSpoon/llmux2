@@ -310,11 +310,6 @@ impl Connection {
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("openai", KIND_OPENAI, "https://api.openai.com/v1"),
     ("anthropic", KIND_ANTHROPIC, "https://api.anthropic.com/v1"),
-    (
-        "openrouter",
-        KIND_OPENAI_COMPAT,
-        "https://openrouter.ai/api/v1",
-    ),
     ("groq", KIND_OPENAI_COMPAT, "https://api.groq.com/openai/v1"),
     ("deepseek", KIND_OPENAI_COMPAT, "https://api.deepseek.com"),
     ("mistral", KIND_OPENAI_COMPAT, "https://api.mistral.ai/v1"),
@@ -353,6 +348,12 @@ pub const PROVIDERS: &[(&str, &str, &str)] = &[
 
 fn string<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("").trim()
+}
+
+/// Whether a `billing` value adds no cost to a free-only request: free
+/// offers and flat-rate capacity already paid for both qualify.
+fn no_cost(billing: &str) -> bool {
+    matches!(billing, "free" | "included")
 }
 
 fn array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
@@ -564,11 +565,11 @@ fn merge_relocated(
                 ));
                 continue;
             }
-            let free = string(&leg, "billing") == "free";
-            let position = if free {
+            let leg_is_no_cost = no_cost(string(&leg, "billing"));
+            let position = if leg_is_no_cost {
                 deployments
                     .iter()
-                    .position(|existing| string(existing, "billing") != "free")
+                    .position(|existing| !no_cost(string(existing, "billing")))
                     .unwrap_or(deployments.len())
             } else {
                 deployments.len()
@@ -1111,7 +1112,14 @@ impl Expander<'_> {
                     continue;
                 }
                 let mut deployment = json!({"base_url":c.base_url,"upstream_model":model});
-                deployment["billing"] = if policy::billed(c, &model, self.policy) {
+                // A step's own `billing` or `_reviewed_free` is source data
+                // and is never read: raw JSON cannot declare a leg free. A
+                // reviewed secondary takes the same verdict as every other
+                // leg on its credential, so one credential is not read two
+                // ways (the loader's `consistent_free_billing` check).
+                deployment["billing"] = if morph::is_included(c, &model) {
+                    "included".into()
+                } else if policy::billed(c, &model, self.policy) {
                     "billed".into()
                 } else {
                     "free".into()
@@ -1578,6 +1586,9 @@ pub fn import_with_options(
     };
     let fallback = options.omniroute_fallback;
     if let Some(options) = &fallback {
+        if upstream::openrouter_url(options.base_url) {
+            return Err("--omniroute-fallback cannot target OpenRouter".into());
+        }
         if !["env:", "file:"].iter().any(|prefix| {
             options
                 .key
@@ -1678,6 +1689,15 @@ pub fn import_with_options(
             )
         })
         .transpose()?;
+    if overlay.as_ref().is_some_and(|overlay| {
+        array(overlay, "models").iter().any(|model| {
+            array(model, "deployments")
+                .iter()
+                .any(|dep| upstream::openrouter_url(string(dep, "base_url")))
+        })
+    }) {
+        return Err("site overlay cannot target OpenRouter".into());
+    }
     let trusted = options
         .trusted_config
         .map(|path| regen_guard::load(path, &dir, &mut warnings))
@@ -1697,17 +1717,16 @@ pub fn import_with_options(
             .and_then(|listen| listen.parse::<std::net::SocketAddr>().ok())
             .map_or(8080, |addr| addr.port()),
     };
+    let nodes = array(&root, "providerNodes");
     for (index, c) in array(&root, "providerConnections").iter().enumerate() {
         let label = format!("connection {index} ({})", string(c, "id"));
-        let identity = connection::identity(c, array(&root, "providerNodes"));
+        let identity = connection::identity(c, nodes);
         if let Some(reason) = devin::excluded(identity) {
             warnings.push(format!("{label}: skipped {reason}"));
             continue;
         }
-        if policy.openrouter_replacements && identity == "openrouter" {
-            warnings.push(format!(
-                "{label}: skipped OpenRouter; only verified connected replacements enabled"
-            ));
+        if upstream::openrouter_connection(c, nodes) {
+            warnings.push(format!("{label}: skipped OpenRouter"));
             continue;
         }
         let auth = match connection::select_auth(
@@ -2014,14 +2033,12 @@ pub fn import_with_options(
     let fallback_exclusions = fallback
         .map(|_| {
             let mut excluded = fallback::exclusions(&root, &combos, &combo_ids, "codex")?;
-            if policy.openrouter_replacements {
-                excluded.extend(fallback::exclusions(
-                    &root,
-                    &combos,
-                    &combo_ids,
-                    "openrouter",
-                )?);
-            }
+            excluded.extend(fallback::exclusions(
+                &root,
+                &combos,
+                &combo_ids,
+                "openrouter",
+            )?);
             Ok::<_, String>(excluded)
         })
         .transpose()?;
@@ -2040,7 +2057,6 @@ pub fn import_with_options(
             }
         }
     }
-    let nodes = array(&root, "providerNodes");
     let mut context = context::Overrides::load(&root, &mut warnings);
     let mut direct = direct::collect(&combos, nodes, &connections);
     replacements::seed_antigravity(&mut direct, &connections);
@@ -2274,11 +2290,11 @@ pub fn import_with_options(
                 }
             }
         }
-        // Verified-free legs go ahead of billed ones; stable sort keeps each
+        // Free and included legs go ahead of billed ones; stable sort keeps each
         // group's existing relative order. Deliberate placement passes below
         // (Morph logprobs order, XPLabs placement, secondary expansion) still
         // decide the positions of the legs they manage.
-        deployments.sort_by_key(|dep| usize::from(string(dep, "billing") != "free"));
+        deployments.sort_by_key(|dep| usize::from(!no_cost(string(dep, "billing"))));
         morph::order(&name, &mut deployments, &connections, nodes, &mut warnings);
         if let Some(step) = combos
             .contains_key(&name)

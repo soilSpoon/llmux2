@@ -38,7 +38,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -94,6 +94,10 @@ pub struct RoutedResponse {
     pub deployment: Arc<str>,
     pub attempts: usize,
     pub response: GatewayResponse,
+    /// For a stream, settles the serving leg's spend ledger once the
+    /// stream's usage is known. A complete response is settled before it
+    /// leaves the route.
+    pub settle: Option<limits::SettleHook>,
 }
 
 #[derive(Debug)]
@@ -137,6 +141,29 @@ impl RouteTrace {
 
 type HttpClient = llmux_types::HttpClient;
 
+/// What a built attempt sends: the upstream request and the credential it
+/// carries. The credential travels with the request so the request log masks
+/// an error body with the secrets that were on the wire.
+struct BuiltRequest {
+    upstream: Request<Bytes>,
+    auth: AuthMaterial,
+    /// The sensitive header values the adapter actually put on the wire,
+    /// as strings: the deployment's static credential headers (an
+    /// `Authorization` or key header on an `auth = "none"` leg). Read from
+    /// the built request, not the config, so an adapter that adds or
+    /// overwrites a header is still covered.
+    sent_secrets: Vec<String>,
+}
+
+/// The secrets the sent request carried, for redaction from a rejected
+/// send's summary: the credential's own material and the sensitive header
+/// values that were on the wire.
+fn sent_secrets_for_log<'a>(auth: &'a AuthMaterial, sent_secrets: &'a [String]) -> Vec<&'a str> {
+    let mut secrets = request_log::auth_secrets(auth);
+    secrets.extend(sent_secrets.iter().map(String::as_str));
+    secrets
+}
+
 struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
@@ -145,6 +172,14 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
+    /// park of a free leg. Reset by a success or any other outcome.
+    consecutive_5xx: AtomicU32,
+    /// The park the runtime leg state file installed, as nanoseconds since
+    /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
+    /// which the budget guard, a spent balance and the file all write: a
+    /// poll that no longer sees the file's park clears only its own.
+    file_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -156,6 +191,10 @@ struct Binding {
     /// Account-safety trips when the credential is an owned subscription.
     trip: Option<Arc<trip::AccountTrip>>,
     stats: Option<Arc<AttemptStats>>,
+    /// A free leg's fixed token windows are ceilings; a billed leg's are
+    /// soft. The windows themselves are shared across a route, so this is
+    /// read per binding at admission.
+    free: bool,
 }
 
 impl Binding {
@@ -164,7 +203,7 @@ impl Binding {
     /// three have to be carried into every wait, or the retry hint silently
     /// loses one of them.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
-        let ready = self.limits.available_at(now, tokens);
+        let ready = self.limits.available_at(now, tokens, self.free);
         let ready = self
             .observed
             .spent_until(now)
@@ -179,7 +218,7 @@ impl Binding {
     fn admit(&self, tokens: u64) -> Result<Permit, limits::AdmissionDenial> {
         let admit = || {
             self.observed
-                .admit(|| self.limits.admit_with_reason(tokens))
+                .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
         match &self.credit {
             Some(credit) => credit.admit(admit),
@@ -213,7 +252,14 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        let until = self.budget_parked_until.load(Ordering::Relaxed);
+        // Two slots, two owners: the budget guard, a spent balance and the
+        // free ledger write `budget_parked_until`; the runtime leg state
+        // file writes `file_parked_until`. A leg is parked until the later
+        // of the two, so dropping one park never ends the other's.
+        let until = self
+            .budget_parked_until
+            .load(Ordering::Relaxed)
+            .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
@@ -255,6 +301,9 @@ struct ModelOrder {
     groups: Box<[Range<usize>]>,
     /// Smallest deployment context window; requests within it skip per-deployment checks.
     min_context: u32,
+    /// Whether any candidate is a free leg whose allowance the config does
+    /// not state. Only those models pay for free-only reordering.
+    has_unknown_free: bool,
 }
 
 /// Upstream ids from the last successful Devin CLI catalog. `None` means no catalog has loaded.
@@ -295,6 +344,10 @@ pub struct Executor {
     /// The runtime leg state file as last loaded; `[[leg]]` rows seeded the
     /// park slots of this build and `[[ledger]]` rows are read by G6/F4.
     leg_state_file: Arc<LegStateFile>,
+    /// Where the gateway writes a park row it produces at runtime (a spent
+    /// balance): the resolved leg state file, or `None` when the build was
+    /// given the state directly and names no path, so nothing is written.
+    leg_state_path: Option<std::path::PathBuf>,
     /// Free-limit ledgers (G6), one per `[[ledger]]` row of the state file,
     /// in file order. A deployment is covered by the row whose `id` is its
     /// own id, else its `shared_quota` family, else its credential.
@@ -304,6 +357,335 @@ pub struct Executor {
     /// How long a `balance_402` park lasts before the legs are released for
     /// one attempt (`server.ledger_recheck_secs`, 6h by default).
     pub ledger_recheck: Duration,
+    /// How long a free leg stays parked after [`FREE_5XX_PARK_AFTER`]
+    /// consecutive 5xx ([`FREE_5XX_PARK_FOR`]; a test may shorten it).
+    pub free_5xx_park: Duration,
+}
+
+/// Park rows one leg state file accepts while its writer is busy, before
+/// further answers are dropped with a stderr line. One file has one writer
+/// at a time, so this is the most that can wait for it.
+pub const BALANCE_SPENT_QUEUE: usize = 64;
+
+/// How many consecutive upstream 5xx a free leg may answer before it is
+/// parked. Three is one more than the two tries a single request already
+/// gives a transient failure (`max_attempts` 4 with fall back), so one bad
+/// request never parks a leg; the aihorde incident ran 52 in a row, far
+/// past it. A success or any other outcome resets the count.
+pub const FREE_5XX_PARK_AFTER: u32 = 3;
+
+/// How long a free leg stays parked for consecutive 5xx. Longer than a
+/// provider's worst brief outage and shorter than a day, so a leg that
+/// recovers is tried again the same day without a human: the aihorde
+/// outage lasted about 79 hours and would have been parked for 11 of
+/// these windows.
+pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
+
+/// One park row on its way to the leg state file: the deployment id, the
+/// upstream model sent, why the leg is parked, and when the park ends.
+type ParkRow = (String, String, ParkReason, Option<SystemTime>);
+
+/// Writes a park row spends on its lock before it gives up. A row that
+/// loses its first write is queued once more; the second loss is final.
+const PARK_WRITE_ATTEMPTS: u8 = 2;
+
+/// A queued park row with the number of writes it has lost. A row gets
+/// one retry: the second loss is reported.
+struct QueuedPark {
+    row: ParkRow,
+    attempts: u8,
+}
+
+/// The spent-balance writers of the process, one lane per leg state file:
+/// a bounded queue and at most one blocking task draining it. Without it
+/// every concurrent 402 adds a blocking task polling the same file lock,
+/// with no bound on how many wait (AGENTS.md: no unbounded work). Process
+/// wide: a reload rebuilds the `Executor`, and two executors naming one
+/// file still share one lane.
+#[derive(Default)]
+struct ParkLanes {
+    lanes: Mutex<HashMap<std::path::PathBuf, Arc<ParkLane>>>,
+}
+
+static PARK_LANES: std::sync::OnceLock<Arc<ParkLanes>> = std::sync::OnceLock::new();
+
+fn park_lanes() -> Arc<ParkLanes> {
+    Arc::clone(PARK_LANES.get_or_init(|| Arc::new(ParkLanes::default())))
+}
+
+/// A park row that will not reach the leg state file, as the stderr line
+/// of [`ParkLane::report_loss`] names it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParkLoss {
+    id: String,
+    reason: String,
+}
+
+struct ParkLane {
+    sender: tokio::sync::mpsc::Sender<QueuedPark>,
+    /// The receiving end, taken by the task that drains the lane.
+    receiver: Mutex<Option<tokio::sync::mpsc::Receiver<QueuedPark>>>,
+    /// Set under the same lock as the final empty check, so a row queued
+    /// just before the task exits is never left for a task that never comes.
+    draining: Mutex<bool>,
+    /// Every row this lane reported lost, for tests: stderr cannot be
+    /// read back under the test harness.
+    #[cfg(test)]
+    lost: Mutex<Vec<ParkLoss>>,
+}
+
+impl ParkLanes {
+    fn lane(self: &Arc<Self>, path: &std::path::Path) -> Arc<ParkLane> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(lanes.entry(path.to_path_buf()).or_insert_with(|| {
+            let (sender, receiver) = tokio::sync::mpsc::channel(BALANCE_SPENT_QUEUE);
+            Arc::new(ParkLane {
+                sender,
+                receiver: Mutex::new(Some(receiver)),
+                draining: Mutex::new(false),
+                #[cfg(test)]
+                lost: Mutex::new(Vec::new()),
+            })
+        }))
+    }
+}
+
+impl ParkLane {
+    /// Queue the row and make sure one task drains the lane. Never blocks:
+    /// a full queue drops the row and says so on stderr, since the request
+    /// already has its answer and the next 402 for that leg records the
+    /// park again. Returns whether the row was queued.
+    fn submit(self: &Arc<Self>, path: &std::path::Path, row: ParkRow) -> bool {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(queued)) =
+            self.sender.try_send(QueuedPark { row, attempts: 0 })
+        {
+            self.report_loss(
+                path,
+                &queued.row.0,
+                &format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
+                None,
+            );
+            return false;
+        }
+        let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
+        if *draining {
+            return true;
+        }
+        let Some(receiver) = self
+            .receiver
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        else {
+            return true;
+        };
+        *draining = true;
+        let lane = Arc::clone(self);
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || lane.drain(path, receiver));
+        true
+    }
+
+    /// Name one park row that will not reach the leg state file: one
+    /// stderr line with the leg id, the reason and, when a write failed,
+    /// the error. The same report goes to the lane's test record.
+    fn report_loss(
+        &self,
+        path: &std::path::Path,
+        id: &str,
+        reason: &str,
+        err: Option<&std::io::Error>,
+    ) {
+        let err = err.map(|err| format!(" ({err}, {:?})", err.kind()));
+        eprintln!(
+            "llmux: leg state file {} park row for {id} {reason}{}",
+            path.display(),
+            err.as_deref().unwrap_or("")
+        );
+        #[cfg(test)]
+        self.lost
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(ParkLoss {
+                id: id.to_owned(),
+                reason: reason.to_owned(),
+            });
+    }
+
+    /// After a failed write: a row that has lost fewer than
+    /// [`PARK_WRITE_ATTEMPTS`] writes goes back on the queue, with the
+    /// new rows if any, for its retry; the drain task is the one holding
+    /// the receiver, so the retried rows are its next batch. A row whose
+    /// retry cannot wait because the queue is full, and a row that has
+    /// now lost every attempt, is reported: one stderr line each.
+    fn requeue_or_report(
+        &self,
+        path: &std::path::Path,
+        batch: Vec<QueuedPark>,
+        err: &std::io::Error,
+    ) {
+        for queued in batch {
+            let id = queued.row.0.clone();
+            if queued.attempts + 1 < PARK_WRITE_ATTEMPTS {
+                let retry = QueuedPark {
+                    attempts: queued.attempts + 1,
+                    ..queued
+                };
+                if self.sender.try_send(retry).is_err() {
+                    self.report_loss(
+                        path,
+                        &id,
+                        "lost: the park queue is full, so its retry could not wait",
+                        Some(err),
+                    );
+                }
+            } else {
+                self.report_loss(
+                    path,
+                    &id,
+                    "lost: the write failed again after one retry",
+                    Some(err),
+                );
+            }
+        }
+    }
+
+    /// Write every queued row until the queue is empty, then let the lane
+    /// go idle. `draining` is held across the empty check and the hand-back
+    /// of the receiver: a `submit` in the meantime waits for that lock,
+    /// then sees the lane idle and starts its own task for its row.
+    fn drain(
+        &self,
+        path: std::path::PathBuf,
+        mut receiver: tokio::sync::mpsc::Receiver<QueuedPark>,
+    ) {
+        let writer = BalanceSpentWriter {
+            path: path.clone(),
+            lanes: park_lanes(),
+        };
+        loop {
+            let Some(first) = receiver.blocking_recv() else {
+                return;
+            };
+            // Everything queued so far goes under one lock: the file is
+            // read and written once per batch, not once per answer.
+            let mut batch = vec![first];
+            while let Ok(row) = receiver.try_recv() {
+                batch.push(row);
+            }
+            let rows: Vec<ParkRow> = batch.iter().map(|queued| queued.row.clone()).collect();
+            if let Err(err) = writer.write_batch(&rows) {
+                self.requeue_or_report(&path, batch, &err);
+            }
+            let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
+            if receiver.is_empty() {
+                *self.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
+                *draining = false;
+                return;
+            }
+        }
+    }
+}
+
+/// How long [`park_writes_idle`] waits for the writer before it panics.
+/// The writer's own bound is one `PARK_LOCK_WAIT` (2 s) per write and a
+/// row gets one retry, so two per row, plus the file work; a wait longer
+/// than this means the writer is stuck. (`PARK_LOCK_WAIT * 2 + 3 s`.)
+pub const PARK_WRITES_IDLE_WAIT: Duration = Duration::from_secs(7);
+
+/// Resolves when no park row for the leg state file at `path` is waiting
+/// or being written: the queue for that file is empty and the drain task
+/// has finished its current write. Every row queued before this call is
+/// then in the file, or was dropped or given up after its retry (each is
+/// reported on stderr). Waits at most [`PARK_WRITES_IDLE_WAIT`], then panics.
+///
+/// Test and diagnostic use only. The request path never calls it:
+/// `record` stays fire-and-forget. Nothing in the crate calls it outside
+/// its own tests; the server tests reach it because it is `pub`.
+#[doc(hidden)]
+pub async fn park_writes_idle(path: &std::path::Path) {
+    let lanes = park_lanes();
+    let lane = lanes.lane(path);
+    let deadline = tokio::time::Instant::now() + PARK_WRITES_IDLE_WAIT;
+    loop {
+        {
+            let draining = lane.draining.lock().unwrap_or_else(|err| err.into_inner());
+            let idle = !*draining
+                && lane
+                    .receiver
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .is_some();
+            if idle {
+                // `draining` is still held, so no `submit` can start a task
+                // before this check is done.
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "park rows for {} still not written after {PARK_WRITES_IDLE_WAIT:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Writes a spent-balance park row to one leg state file. Owned by a
+/// request's stream so the write needs no borrow of the executor.
+#[derive(Clone)]
+struct BalanceSpentWriter {
+    path: std::path::PathBuf,
+    lanes: Arc<ParkLanes>,
+}
+
+impl BalanceSpentWriter {
+    /// Queue the park row for this leg state file. Never blocks and never
+    /// waits: the lock, the read and the two fsyncs run on the one blocking
+    /// task that drains the file's lane, so neither the routing error path
+    /// nor a committed stream's poll waits on the file, and a cancelled
+    /// request does not cancel or stall the write. A write that fails is
+    /// retried once; a row given up after that is reported on stderr by
+    /// that task, one line per row.
+    fn record(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+    ) {
+        self.lanes.lane(&self.path).submit(
+            &self.path,
+            (id.to_owned(), upstream_model.to_owned(), reason, until),
+        );
+    }
+
+    /// The file work of [`record`](Self::record), on a blocking thread:
+    /// every row of the batch under one lock, one read and one write.
+    /// On a failure nothing was written; the caller retries the batch
+    /// once and reports each row it gives up.
+    fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
+        let rows: Vec<_> = batch
+            .iter()
+            .map(|(id, upstream_model, reason, until)| {
+                let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
+                // A 5xx park is written without a reason. The row's
+                // `state` and `parked_until` alone park the leg until the
+                // same instant in every build: an older binary, whose
+                // `ParkReason` has no `server_5xx`, would refuse the whole
+                // file on a value it cannot parse and fail to start after
+                // a rollback. An absent reason is a park that ends by
+                // itself; nothing else revives it.
+                if *reason == ParkReason::Server5xx {
+                    row.reason = None;
+                }
+                row.upstream_model = Some(upstream_model.clone());
+                row
+            })
+            .collect();
+        llmux_types::LegStateFile::extend_park_all(&self.path, rows)
+    }
 }
 
 /// Shared, process-lived reservation state for credit pools. A config
@@ -346,6 +728,9 @@ type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
 /// The named shared constraint tables deployments can bind with `shared_quota`.
 #[derive(Clone, Copy)]
+/// Config-wide lookups every binding's limits are built against: the
+/// shared quota groups, and the routes that have a free binding (whose
+/// route-local windows are hard ceilings for all their bindings).
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
@@ -392,6 +777,15 @@ impl Executor {
         guards: &HashMap<Arc<str>, AccountGuard>,
         dep: &'a Deployment,
     ) -> Arc<DeploymentLimits> {
+        // Legs that authenticate only through different static credential
+        // headers are different upstream accounts, so each spends its own
+        // windows. They are still one route for everything that describes
+        // the upstream rather than the account — a cooldown, a strike or
+        // the in-flight count on one is the route's. A non-credential
+        // header (an organization) is no account.
+        let same_account = |other: &&Deployment| {
+            request_log::account_key(&other.headers) == request_log::account_key(&dep.headers)
+        };
         let same_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
@@ -400,7 +794,15 @@ impl Executor {
                 && other.quota == dep.quota
                 && other.shared_quota == dep.shared_quota
         };
-        if let Some((_, limits)) = shared.iter().find(|(other, _)| same_route(other)) {
+        let route = shared
+            .iter()
+            .find(|(other, _)| same_route(other))
+            .map(|(_, limits)| limits);
+        // The same account on this route: one limit set outright.
+        if let Some((_, limits)) = shared
+            .iter()
+            .find(|(other, _)| same_route(other) && same_account(other))
+        {
             return limits.clone();
         }
         let key = key_windows
@@ -408,14 +810,17 @@ impl Executor {
             .map_or(&[][..], Vec::as_slice);
         // Route-local quota budgets the route, not each binding variant:
         // siblings differing only in `shared_quota` draw on one local window
-        // set — separate windows would double the route's allowance. The
-        // family windows below stay per-binding by contrast.
+        // set — separate windows would double the route's allowance. Billing
+        // is no part of the key either: the windows are shared, and the
+        // free-leg ceiling is read per binding (`Binding::free`). The family
+        // windows below stay per-binding by contrast.
         let same_local_route = |other: &&Deployment| {
             other.provider == dep.provider
                 && other.credential == dep.credential
                 && other.base_url == dep.base_url
                 && other.upstream_model == dep.upstream_model
                 && other.quota == dep.quota
+                && same_account(other)
         };
         let local = match local_windows
             .iter()
@@ -423,7 +828,9 @@ impl Executor {
         {
             Some((_, windows)) => windows.clone(),
             None => {
-                let windows = Window::for_quota(dep.quota.clone());
+                // A free leg's fixed token windows are ceilings; see
+                // `Window::for_leg` and `Binding::free`.
+                let windows = Window::for_leg(dep.quota.clone(), true);
                 local_windows.push((dep, windows.clone()));
                 windows
             }
@@ -471,6 +878,7 @@ impl Executor {
                                 tpd: Some(0),
                                 concurrent: None,
                                 fixed: vec![],
+                                ..QuotaSpec::default()
                             })
                         }
                     };
@@ -495,14 +903,19 @@ impl Executor {
         let gate = guard.map(|(_, gate)| gate.clone());
         // `with_gate` would rebuild private local windows from `dep.quota`;
         // pass only `concurrent` so the deduped route-local set is used.
-        let limits = Arc::new(DeploymentLimits::with_gate(
-            QuotaSpec {
-                concurrent: dep.quota.concurrent,
-                ..Default::default()
-            },
-            &windows,
-            gate,
-        ));
+        let limits = Arc::new(match route {
+            // Another account's leg of a route already seen: the route's
+            // cooldowns, strikes and in-flight count, this account's windows.
+            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
+            None => DeploymentLimits::with_gate(
+                QuotaSpec {
+                    concurrent: dep.quota.concurrent,
+                    ..Default::default()
+                },
+                &windows,
+                gate,
+            ),
+        });
         shared.push((dep, limits.clone()));
         limits
     }
@@ -710,6 +1123,8 @@ impl Executor {
                     auth,
                     disabled,
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
+                    consecutive_5xx: AtomicU32::new(0),
+                    file_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -731,6 +1146,7 @@ impl Executor {
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
+                    free: dep.billing == Billing::Free,
                 })
             })
             .collect::<Result<Box<[_]>, _>>()?;
@@ -751,17 +1167,11 @@ impl Executor {
                     .cloned()
                     .collect();
             }
-            // One park representation: the state file's parked rows land in
-            // the same slot `park_budget_guard` and `budget_parked_until`
-            // use, so routing and `deployment_available` agree.
-            if let Some(row) = leg_state_file.leg(&dep.id) {
-                if row.state == LegState::Parked {
-                    binding
-                        .budget_parked_until
-                        .store(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
-                }
-            }
         }
+        // One park representation: the state file's parked rows land in
+        // the same slot `park_budget_guard` and `budget_parked_until`
+        // use, so routing and `deployment_available` agree.
+        Self::install_file_parks(&bindings, &cfg.deployments, &leg_state_file);
         // Free-limit ledgers (G6): one per `[[ledger]]` row. A deployment
         // draws on the row naming it, else its `shared_quota` family (the
         // existing grouping key: no second one), else its credential.
@@ -858,6 +1268,10 @@ impl Executor {
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)
                         .min()
                         .unwrap_or(u32::MAX),
+                    has_unknown_free: cfg.deployment_candidates(model_idx).any(|idx| {
+                        let dep = &cfg.deployments[idx.0 as usize];
+                        dep.billing == Billing::Free && !free_allowance_stated_for(&cfg, dep)
+                    }),
                 }
             })
             .collect();
@@ -868,6 +1282,7 @@ impl Executor {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(30))
             .retry_canceled_requests(false);
+        let leg_state_path = cfg.server.leg_state_path.clone();
         // Read before `cfg` moves into the struct.
         let ledger_recheck = cfg.server.ledger_recheck;
         Ok(Self {
@@ -885,9 +1300,11 @@ impl Executor {
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(leg_state_file),
+            leg_state_path,
             ledgers,
             ledger_index: ledger_of,
             ledger_recheck,
+            free_5xx_park: FREE_5XX_PARK_FOR,
         })
     }
 
@@ -895,6 +1312,44 @@ impl Executor {
     /// whose upstream id is absent, the same way a cooldown does.
     pub fn set_devin_catalog(&mut self, catalog: Arc<LiveModels>) {
         self.devin_catalog = catalog;
+    }
+
+    /// The resolved leg state file the gateway writes runtime park rows to.
+    /// The server sets it because it owns the default (next to the config
+    /// file); `None` writes nothing.
+    pub fn set_leg_state_path(&mut self, path: std::path::PathBuf) {
+        self.leg_state_path = Some(path);
+    }
+
+    /// Record a spent balance on a leg in the runtime leg state file: a
+    /// `parked` row with reason `balance_402`, keyed by the deployment id
+    /// and carrying the upstream model id, ending when the cooldown the
+    /// gateway applied ends. No path writes nothing; a file that cannot be
+    /// read or written is reported, never fatal to the request, which
+    /// already has its answer. The row's end only ever moves later.
+    fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Balance402, until);
+        }
+    }
+
+    /// Record a 5xx park of a free leg in the runtime leg state file: a
+    /// `parked` row with reason `server_5xx`, ending when the park ends.
+    /// Same writer and same merge rule as the spent-balance row: a shorter
+    /// park never replaces a longer one already in the file.
+    fn record_5xx_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Server5xx, Some(until));
+        }
+    }
+
+    /// The writer for a spent balance, owned by a stream that outlives the
+    /// executor borrow; `None` when the build names no file.
+    fn balance_spent_writer(&self) -> Option<BalanceSpentWriter> {
+        self.leg_state_path.clone().map(|path| BalanceSpentWriter {
+            path,
+            lanes: park_lanes(),
+        })
     }
 
     fn devin_upstream_missing(&self, dep: &Deployment) -> bool {
@@ -907,6 +1362,22 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
+    /// Whether a free leg's allowance is stated well enough to rank it in
+    /// the stated tier for free-only traffic: a token or priced spend cap
+    /// counted on the leg, its credential, or its shared group, or a credit
+    /// pool with a budget the leg draws on, and no expiry already passed.
+    pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
+        let idx = index(idx);
+        let dep = &self.cfg.deployments[idx];
+        dep.billing == Billing::Free
+            && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+            && self.free_allowance_stated_for(dep)
+    }
+
+    fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
+        free_allowance_stated_for(&self.cfg, dep)
+    }
+
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
     /// format gates routing applies before `Send`. The probe is read-only: it
     /// charges no quota, reserves no credit, and takes no concurrency permit.
@@ -1019,22 +1490,81 @@ impl Executor {
         }
     }
 
-    /// Clear the park on a deployment: its recovery signal arrived, or an
-    /// operator revived it by hand. Config `disabled = true` is not a park
-    /// and is never touched, so the state file can never enable what the
-    /// config disables: on a config-disabled (or tripped, or expired) leg
-    /// the park slot is cleared but the call returns false, because nothing
-    /// revived. Returns false when the deployment is unknown or was not
-    /// parked.
+    /// Clear every park on a deployment, the file's and the budget
+    /// guard's, the ledger's and a spent balance's alike: its recovery
+    /// signal arrived, or an operator revived it by hand. Config
+    /// `disabled = true` is not a park and is never touched, so the state
+    /// file can never enable what the config disables: on a
+    /// config-disabled (or tripped, or expired) leg the park slots are
+    /// cleared but the call returns false, because nothing revived. Returns
+    /// false when the deployment is unknown or was not parked.
     pub fn recover_deployment(&self, id: &str) -> bool {
         match self.binding_index(id) {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
-                was > 0 && !binding.closed()
+                let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
+                (was > 0 || file > 0) && !binding.closed()
             }
             None => false,
         }
+    }
+
+    /// Park every leg the file marks `parked`, and clear the file's park on
+    /// every other leg the file names. Only the park this file installed is
+    /// cleared: a budget-guard or spent-balance park on the same leg stays.
+    fn install_file_parks(bindings: &[Binding], deployments: &[Deployment], file: &LegStateFile) {
+        for row in &file.leg {
+            let Some(binding) = deployments
+                .iter()
+                .position(|dep| dep.id.as_ref() == row.id)
+                .map(|idx| &bindings[idx])
+            else {
+                continue;
+            };
+            let until = if row.state == LegState::Parked {
+                epoch_nanos(park_until(row.parked_until))
+            } else {
+                0
+            };
+            Self::set_file_park(binding, until);
+        }
+    }
+
+    fn set_file_park(binding: &Binding, until: u64) {
+        // Only the file's own slot: the budget guard, a spent balance and
+        // the free ledger write `budget_parked_until`, and a park of
+        // theirs that outlives the file's must survive the file's park
+        // being lowered or dropped. The effective park is the later of
+        // the two (`Binding::budget_parked_until`).
+        binding.file_parked_until.store(until, Ordering::Relaxed);
+    }
+
+    /// Apply a changed runtime leg state file to the running routes: a park
+    /// or a recovery written since the last read changes routing now, with
+    /// no rebuild. Ledger rows and candidate markers are not applied here
+    /// (a ledger is read at build; a candidate is not a park). Returns how
+    /// many legs changed.
+    pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
+        let mut changed = 0;
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            let id = self.cfg.deployments[idx].id.as_ref();
+            let row = file.leg.iter().find(|row| row.id == id);
+            let parked = row.is_some_and(|row| row.state == LegState::Parked);
+            // A leg the file no longer names, or names without a park, is
+            // released from the file's park: dropping the row is the
+            // recovery.
+            let until = if parked {
+                epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
+            } else {
+                0
+            };
+            if binding.file_parked_until.load(Ordering::Relaxed) != until {
+                Self::set_file_park(binding, until);
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// The leg's routing state: config-disabled and tripped legs are never
@@ -1393,6 +1923,7 @@ impl Executor {
                     });
             if let Ok(RoutedResponse {
                 response: GatewayResponse::Stream(events),
+                settle,
                 ..
             }) = &mut result
             {
@@ -1417,6 +1948,7 @@ impl Executor {
                     latency_ms,
                     candidate_selection,
                     quota_remaining,
+                    settle: settle.take(),
                 };
                 let inner = std::mem::replace(events, Box::pin(stream::empty()));
                 *events = Box::pin(request_log::UsageCaptureStream::new(inner, pending));
@@ -1459,6 +1991,19 @@ impl Executor {
                 });
             }
         }
+        // With logging off the stream still settles its admission estimate
+        // against the usage it reports; nothing else consumes the hook.
+        if let Ok(RoutedResponse {
+            response: GatewayResponse::Stream(events),
+            settle,
+            ..
+        }) = &mut result
+        {
+            if let Some(settle) = settle.take() {
+                let inner = std::mem::replace(events, Box::pin(stream::empty()));
+                *events = Box::pin(request_log::SettleStream::new(inner, Some(settle)));
+            }
+        }
         result.map_err(|error| RoutedError {
             deployment: trace
                 .last_attempted
@@ -1468,17 +2013,45 @@ impl Executor {
         })
     }
 
+    /// Builds the upstream request together with the credential it was
+    /// built with. The caller keeps that material for the request log's
+    /// redaction: an error body is masked with the secrets that were sent,
+    /// not with whatever the credential source answers later.
     async fn build_request(
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-    ) -> Result<Request<Bytes>, BuildError> {
+    ) -> Result<BuiltRequest, BuildError> {
         let auth = binding
             .auth
             .as_ref()
             .map_or(Ok(AuthMaterial::None), |source| source.current())
             .map_err(|_| BuildError::InvalidAuth)?;
-        binding.adapter.build_request(req, dep, &auth).await
+        let upstream = binding.adapter.build_request(req, dep, &auth).await?;
+        // Capture what went on the wire, not what the config says: an
+        // adapter may add or overwrite headers on its own.
+        let sent_secrets = upstream
+            .headers()
+            .values()
+            .filter(|value| value.is_sensitive())
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| {
+                // The whole value, and the token of a `<scheme> <token>`
+                // pair, as `header_secret` lists them.
+                let token = value
+                    .split_once(' ')
+                    .filter(|(scheme, token)| !scheme.is_empty() && !token.is_empty())
+                    .map(|(_, token)| token);
+                std::iter::once(value).chain(token)
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(BuiltRequest {
+            upstream,
+            auth,
+            sent_secrets,
+        })
     }
 
     /// A provider id found only in an error body still gets recorded, so a
@@ -1489,9 +2062,9 @@ impl Executor {
         trace: &mut RouteTrace,
     ) {
         let body = match error {
-            UpstreamError::BadRequest { body, .. } | UpstreamError::ModelNotFound { body, .. } => {
-                body
-            }
+            UpstreamError::BadRequest { body, .. }
+            | UpstreamError::ModelNotFound { body, .. }
+            | UpstreamError::ProviderRejected { body, .. } => body,
             _ => return,
         };
         // The response header id stays authoritative: a provider can place a
@@ -1506,10 +2079,15 @@ impl Executor {
         req: &GatewayRequest,
         dep: &Deployment,
         binding: &Binding,
-        upstream: Request<Bytes>,
+        built: BuiltRequest,
         needed: u64,
         trace: &mut RouteTrace,
     ) -> Result<GatewayResponse, GatewayError> {
+        let BuiltRequest {
+            upstream,
+            auth: sent_auth,
+            sent_secrets,
+        } = built;
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -1571,6 +2149,17 @@ impl Executor {
                                 outcome: request_log::upstream_error_kind(&error),
                                 status: Some(upstream_status),
                                 error_detail: request_log::upstream_error_detail(&error),
+                                error_summary: request_log::UpstreamErrorSummary::from_error(
+                                    &error,
+                                    &sent_secrets_for_log(&sent_auth, &sent_secrets),
+                                ),
+                                upstream_request_id: trace
+                                    .upstream_request_id
+                                    .as_deref()
+                                    .map(Into::into),
+                                provider_error_code: binding
+                                    .adapter
+                                    .provider_error_code(dep, &error),
                             });
                             upstream = Request::from_parts(parts, repaired);
                             repairs += 1;
@@ -1628,10 +2217,32 @@ impl Executor {
                             .trip
                             .clone()
                             .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
+                        self.balance_spent_writer(),
+                        // The model of the attempt, not the configured one:
+                        // a catch-all deployment names `*`, the adapter
+                        // resolves it (the same value the request log records).
+                        (
+                            dep.id.clone(),
+                            trace
+                                .upstream_model
+                                .clone()
+                                .expect("attempt model before send"),
+                        ),
+                        self.ledger_recheck,
                     )),
                     move |state| async move {
-                        let (mut events, stats, limits, observed, key_peers, mut idle, trip) =
-                            state?;
+                        let (
+                            mut events,
+                            stats,
+                            limits,
+                            observed,
+                            key_peers,
+                            mut idle,
+                            trip,
+                            writer,
+                            ids,
+                            recheck,
+                        ) = state?;
                         // Measure idle from each poll, not from the last event: a
                         // downstream pause must not eat into the upstream idle window.
                         idle.as_mut().reset(Instant::now() + idle_timeout);
@@ -1640,7 +2251,18 @@ impl Executor {
                                 Some(Ok(event)) => {
                                     return Some((
                                         Ok(event),
-                                        Some((events, stats, limits, observed, key_peers, idle, trip)),
+                                        Some((
+                                            events,
+                                            stats,
+                                            limits,
+                                            observed,
+                                            key_peers,
+                                            idle,
+                                            trip,
+                                            writer,
+                                            ids,
+                                            recheck,
+                                        )),
                                     ));
                                 }
                                 Some(Err(err)) => err,
@@ -1671,7 +2293,21 @@ impl Executor {
                                     cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::NotProvisioned => {
+                            UpstreamError::BalanceSpent { subscription_only } => {
+                                // The stream already opened: the leg cannot
+                                // move. The spent balance is still recorded
+                                // in the leg state file, as on the complete
+                                // path; a subscription-only 402 is not.
+                                if let (Some(writer), false) = (&writer, subscription_only) {
+                                    writer.record(
+                                        &ids.0,
+                                        &ids.1,
+                                        ParkReason::Balance402,
+                                        Some(SystemTime::now() + recheck),
+                                    );
+                                }
+                            }
+                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}
@@ -1777,8 +2413,8 @@ fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
 /// A 429 from a leg, before or after its response committed. On an owned
 /// subscription it is an account signal: every leg on the account parks until
 /// the provider's `Retry-After` (capped by `quota_max`) or, without a hint,
-/// the strike backoff, so no sibling model bursts retries at it. Any other leg
-/// cools down alone.
+/// the strike backoff (capped by `max`), so no sibling model bursts retries
+/// at it. Any other leg cools down alone.
 fn rate_limited(
     billing: Billing,
     limits: &DeploymentLimits,
@@ -1787,10 +2423,36 @@ fn rate_limited(
     (default, max, quota_max): (Duration, Duration, Duration),
 ) {
     if billing == Billing::OwnedSubscription {
-        park_credential(limits, peers, retry_after, default, max, quota_max);
+        park_credential(
+            peers,
+            retry_after,
+            |hint| limits.limited_credential(hint, default, max, quota_max),
+            quota_max,
+        );
     } else {
         limits.limited(retry_after, default, max);
     }
+}
+
+/// Whether a free leg's allowance is stated: a token or priced spend cap
+/// counted on the leg, its credential or its shared group, or a credit
+/// pool with a budget the leg draws on. A pool without one blocks the
+/// request before the upstream and states no allowance. Expiry is the
+/// caller's: [`Executor::free_allowance_known`] compares it first.
+pub fn free_allowance_stated_for(config: &RuntimeConfig, dep: &Deployment) -> bool {
+    llmux_types::leg_states_an_allowance(llmux_types::AllowanceSources {
+        leg: &dep.quota,
+        credential: config.credential_quotas.get(dep.credential.as_ref()),
+        shared: dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.shared_quotas.get(group)),
+        pool_budget: dep
+            .shared_quota
+            .as_ref()
+            .and_then(|group| config.credit_pools.get(group))
+            .map(|pool| pool.budget_micros.is_some()),
+    })
 }
 
 /// Park every leg on an owned subscription's account for a day.
@@ -1822,7 +2484,12 @@ fn cool_credential(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    let until = park_credential(limits, peers, hint, default, max, quota_max);
+    let until = park_credential(
+        peers,
+        hint,
+        |hint| limits.quota_limited(hint, default, max, quota_max),
+        quota_max,
+    );
     if hint.is_some() {
         // An explicit reset is a known, empty window; an unhinted backoff is
         // only an estimate and records none.
@@ -1830,23 +2497,23 @@ fn cool_credential(
     }
 }
 
-/// Parks `limits` and cools every peer on the same credential; returns when
-/// `limits` reopens.
+/// Cools a limit and every peer on the same credential; returns when the
+/// limit reopens. `cool` is the limit's own cooldown (a quota reset or a
+/// transient 429, each with its own backoff rule); an explicit hint applies
+/// to the peers too, capped by `hint_max`.
 fn park_credential(
-    limits: &DeploymentLimits,
     peers: &[Arc<DeploymentLimits>],
     hint: Option<Duration>,
-    default: Duration,
-    max: Duration,
-    quota_max: Duration,
+    cool: impl FnOnce(Option<Duration>) -> Instant,
+    hint_max: Duration,
 ) -> Instant {
-    let until = limits.quota_limited(hint, default, max, quota_max);
+    let until = cool(hint);
     for peer in peers {
         match hint {
-            // An explicit reset is authoritative: the peers' cooldowns follow
-            // the same quota cap, not the backoff estimate cap.
+            // An explicit hint (a reset or a retry-after) is the provider's
+            // own statement about the credential, and applies to it whole.
             Some(wait) => {
-                peer.cool_down_credential(wait.min(quota_max));
+                peer.cool_down_credential(wait.min(hint_max));
             }
             None => {
                 peer.cool_down_credential(until.saturating_duration_since(Instant::now()));
@@ -2394,5 +3061,428 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
     match dep.priority_boost_until {
         Some(until) if now < until => dep.priority_boost.unwrap_or(0),
         _ => dep.priority,
+    }
+}
+
+/// The spent-balance writer does its file work off the caller's thread
+/// and gives up on a lock another writer holds within a bound.
+#[cfg(test)]
+mod balance_spent_writer_tests {
+    use super::park_lanes;
+    use super::BalanceSpentWriter;
+    use llmux_types::leg_state::PARK_LOCK_WAIT;
+    use llmux_types::{LegStateFile, ParkReason};
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn writer(dir: &tempfile::TempDir) -> (BalanceSpentWriter, std::path::PathBuf) {
+        let path = dir.path().join("llmux-leg-state.toml");
+        (
+            BalanceSpentWriter {
+                path: path.clone(),
+                lanes: park_lanes(),
+            },
+            path,
+        )
+    }
+
+    /// Hold the writer lock of `path` from this thread, as a stuck writer
+    /// would, until the returned file is dropped.
+    fn hold_lock(dir: &tempfile::TempDir) -> std::fs::File {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.path().join("llmux-leg-state.toml.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        lock
+    }
+
+    #[test]
+    fn write_records_the_park_row_when_the_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        writer
+            .write_batch(&[(
+                "cantrust-tencent-hy3".into(),
+                "tencent/hy3".into(),
+                ParkReason::Balance402,
+                Some(until),
+            )])
+            .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("cantrust-tencent-hy3").unwrap();
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.parked_until, Some(until));
+        assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+    }
+
+    #[test]
+    fn write_gives_up_within_the_bound_when_another_writer_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        // The state file exists, so an unwanted rewrite would be visible.
+        std::fs::write(&path, "# held\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = hold_lock(&dir);
+        let started = Instant::now();
+        writer
+            .write_batch(&[(
+                "cantrust-tencent-hy3".into(),
+                "tencent/hy3".into(),
+                ParkReason::Balance402,
+                None,
+            )])
+            .expect_err("a write under a lock another writer holds fails");
+        let waited = started.elapsed();
+        drop(lock);
+        assert!(
+            waited < PARK_LOCK_WAIT + Duration::from_secs(5),
+            "write waited {waited:?} on a lock another writer holds"
+        );
+        assert!(
+            waited >= PARK_LOCK_WAIT,
+            "write returned in {waited:?}, before its retry budget was spent"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the file is unchanged"
+        );
+        assert!(
+            LegStateFile::load(&path)
+                .unwrap()
+                .leg("cantrust-tencent-hy3")
+                .is_none(),
+            "no row was written"
+        );
+    }
+
+    /// The lane bounds the work per file: a burst of parks is written by
+    /// one task, and once `BALANCE_SPENT_QUEUE` rows wait, further rows are
+    /// dropped with a stderr line instead of piling up.
+    #[tokio::test]
+    async fn a_burst_of_parks_is_drained_by_one_task_and_bounded() {
+        use super::BALANCE_SPENT_QUEUE;
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lanes = park_lanes();
+        let lane = lanes.lane(&path);
+        // Hold the lock so nothing can be written while the queue fills.
+        let _lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // The drain task may have taken rows off the queue before it
+        // blocked on the lock: the first one in its hand and whatever it
+        // moved into its batch. So at most one row plus two queue's worth
+        // (its batch and the queue itself) are ever accepted unwritten;
+        // every row past that is dropped.
+        let rows = BALANCE_SPENT_QUEUE + 5;
+        let mut queued = 0;
+        let mut dropped = 0;
+        for i in 0..rows {
+            let id = format!("leg-{i}");
+            if lane.submit(
+                &path,
+                (id, "model".into(), ParkReason::Balance402, Some(until)),
+            ) {
+                queued += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        let in_flight_bound = 2 * BALANCE_SPENT_QUEUE + 1;
+        assert!(
+            queued <= in_flight_bound,
+            "queued {queued} rows, more than the {in_flight_bound} that can be in flight"
+        );
+        assert!(
+            (BALANCE_SPENT_QUEUE..=in_flight_bound).contains(&queued),
+            "queued {queued} rows for a queue of {BALANCE_SPENT_QUEUE}"
+        );
+        assert_eq!(dropped, rows - queued, "rows past the bound are dropped");
+        // The drain task is running (it is waiting on the lock); exactly
+        // one lane exists for this file.
+        assert!(lane_is_draining(&lane));
+        drop(_lock);
+        // Every queued row lands, written one after the other.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(file) = LegStateFile::load(&path) {
+                if file.leg.len() == queued {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "not every queued row landed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The lane is idle again: the next row starts a new drain.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lane_is_draining(&lane) {
+            assert!(Instant::now() < deadline, "the lane never went idle");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        writer.record("late", "model", ParkReason::Balance402, Some(until));
+        let file = wait_loaded(&path, "late").await;
+        assert!(file.leg("late").is_some());
+    }
+
+    /// Rows queued while the lock is held are written in one batch once
+    /// it is released: the lock is taken once for the whole queue, and
+    /// `park_writes_idle` returns only after every row is in the file.
+    #[tokio::test]
+    async fn a_batch_queued_behind_a_held_lock_lands_under_one_lock_and_flush_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        for i in 0..20 {
+            writer.record(
+                &format!("leg-{i}"),
+                "model",
+                ParkReason::Balance402,
+                Some(until),
+            );
+        }
+        // A drain task is waiting on the lock; the flush must not return
+        // while it is.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), super::park_writes_idle(&path))
+                .await
+                .is_err(),
+            "flush returned while rows were still waiting"
+        );
+        assert!(
+            !path.exists(),
+            "nothing was written while the lock was held"
+        );
+        drop(lock);
+        super::park_writes_idle(&path).await;
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg.len(), 20, "every queued row landed");
+        assert_eq!(
+            file.leg("leg-7").unwrap().upstream_model.as_deref(),
+            Some("model")
+        );
+    }
+
+    /// Many rows written in one batch keep their own fields: nothing is
+    /// lost, nothing is mixed, a leg queued twice appears once with the
+    /// later end, and a row an operator wrote between batches is kept.
+    #[tokio::test]
+    async fn one_batch_keeps_every_rows_own_fields_and_an_operators_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lock = hold_lock(&dir);
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // 30 legs, each with its own model and end, plus a second row for
+        // one of them with another model and a later end.
+        for i in 0..30 {
+            writer.record(
+                &format!("leg-{i}"),
+                &format!("model-{i}"),
+                ParkReason::Balance402,
+                Some(base + Duration::from_secs(i as u64)),
+            );
+        }
+        writer.record(
+            "leg-11",
+            "other-model",
+            ParkReason::Balance402,
+            Some(base + Duration::from_secs(500)),
+        );
+        drop(lock);
+        super::park_writes_idle(&path).await;
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.leg.len(), 30, "every leg once, the duplicate merged");
+        for i in 0..30 {
+            let row = file
+                .leg(&format!("leg-{i}"))
+                .unwrap_or_else(|| panic!("leg-{i} lost"));
+            assert_eq!(row.reason, Some(ParkReason::Balance402), "leg-{i}");
+            let expected_end = if i == 11 { 500 } else { i as u64 };
+            assert_eq!(
+                row.parked_until,
+                Some(base + Duration::from_secs(expected_end)),
+                "leg-{i} end"
+            );
+            let expected_model = if i == 11 {
+                "other-model"
+            } else {
+                &format!("model-{i}")
+            };
+            assert_eq!(
+                row.upstream_model.as_deref(),
+                Some(expected_model),
+                "leg-{i} model"
+            );
+        }
+        // An operator parks another leg by hand (no end, another reason);
+        // the next batch must not drop or change that row.
+        let mut operator_row =
+            llmux_types::LegRow::parked("operator-leg", ParkReason::Gone, None, SystemTime::now());
+        operator_row.free_until = Some(base + Duration::from_secs(7_000));
+        operator_row.free_until_source = Some("operator".into());
+        llmux_types::LegStateFile::extend_park(&path, operator_row).unwrap();
+        writer.record("leg-30", "model-30", ParkReason::Balance402, Some(base));
+        super::park_writes_idle(&path).await;
+        let file = LegStateFile::load(&path).unwrap();
+        // 30 legs of the first batch, the operator's row, and `leg-30`.
+        assert_eq!(file.leg.len(), 32, "the operator's row is kept");
+        let kept = file.leg("operator-leg").unwrap();
+        assert_eq!(kept.reason, Some(ParkReason::Gone));
+        assert_eq!(kept.parked_until, None, "an untimed park stays untimed");
+        assert_eq!(kept.free_until, Some(base + Duration::from_secs(7_000)));
+        assert_eq!(kept.free_until_source.as_deref(), Some("operator"));
+        let new_row = file.leg("leg-30").unwrap();
+        assert_eq!(new_row.upstream_model.as_deref(), Some("model-30"));
+        assert_eq!(new_row.parked_until, Some(base));
+        // The rows of the first batch are untouched by the second.
+        assert_eq!(
+            file.leg("leg-5").unwrap().upstream_model.as_deref(),
+            Some("model-5")
+        );
+    }
+
+    /// `park_writes_idle` on a file nothing was ever queued for returns at
+    /// once: the server tests call it before the first 402 too.
+    #[tokio::test]
+    async fn flush_on_an_untouched_file_returns_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never-written.toml");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), super::park_writes_idle(&path))
+                .await
+                .is_ok()
+        );
+        assert!(!path.exists());
+    }
+
+    fn lane_is_draining(lane: &super::ParkLane) -> bool {
+        *lane.draining.lock().unwrap()
+    }
+
+    async fn wait_loaded(path: &std::path::Path, id: &str) -> LegStateFile {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(file) = LegStateFile::load(path) {
+                if file.leg(id).is_some() {
+                    return file;
+                }
+            }
+            assert!(Instant::now() < deadline, "no row for {id}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn record_does_not_block_the_caller_on_a_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        // A stuck writer holds the lock for the whole test.
+        let _lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let started = Instant::now();
+        // The caller is an async worker (the routing error path, or a
+        // committed stream's poll): it must get control back at once.
+        writer.record(
+            "cantrust-tencent-hy3",
+            "tencent/hy3",
+            ParkReason::Balance402,
+            Some(until),
+        );
+        let returned = started.elapsed();
+        assert!(
+            returned < Duration::from_millis(500),
+            "record blocked its caller for {returned:?}"
+        );
+        assert!(
+            !path.exists(),
+            "the write runs elsewhere; the caller did not wait for it"
+        );
+        // The write gives up at its bound, writes nothing, and the lane
+        // goes idle.
+        super::park_writes_idle(&path).await;
+        assert!(!path.exists(), "a park that gave up wrote nothing");
+    }
+
+    /// A park row whose first write failed (another writer held the lock
+    /// past the writer's wait) is written once more: it lands in the file
+    /// once the lock is released, without a new 402 for that leg.
+    #[tokio::test]
+    async fn a_row_whose_first_write_fails_is_retried_and_lands_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        // Another writer holds the lock past the writer's own wait, so
+        // its first write fails, then lets go while the retry waits.
+        let lock = hold_lock(&dir);
+        std::thread::spawn(move || {
+            std::thread::sleep(PARK_LOCK_WAIT + Duration::from_secs(1));
+            drop(lock);
+        });
+        let started = Instant::now();
+        writer.record(
+            "cantrust-tencent-hy3",
+            "tencent/hy3",
+            ParkReason::Balance402,
+            Some(until),
+        );
+        super::park_writes_idle(&path).await;
+        let waited = started.elapsed();
+        let file = LegStateFile::load(&path)
+            .unwrap_or_else(|err| panic!("no file after {waited:?}: {err}"));
+        let row = file
+            .leg("cantrust-tencent-hy3")
+            .unwrap_or_else(|| panic!("the park row was lost after its first write failed (the writer went idle after {waited:?})"));
+        assert_eq!(row.reason, Some(ParkReason::Balance402));
+        assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+        assert_eq!(row.parked_until, Some(until));
+    }
+
+    /// A row whose retry fails too is reported once, by leg id, with the
+    /// reason and the error: one report per row, so two rows give two.
+    #[tokio::test]
+    async fn a_row_lost_after_the_retry_is_logged_per_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, path) = writer(&dir);
+        let lane = park_lanes().lane(&path);
+        std::fs::write(&path, "# held\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // The lock is held through the first write and the retry.
+        let _lock = hold_lock(&dir);
+        let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        for id in ["leg-a", "leg-b"] {
+            writer.record(id, "model", ParkReason::Balance402, Some(until));
+        }
+        super::park_writes_idle(&path).await;
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+        let lost = lane
+            .lost
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let ids: Vec<&str> = lost.iter().map(|loss| loss.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["leg-a", "leg-b"],
+            "one loss report per row after the retry failed"
+        );
+        for loss in &lost {
+            assert!(
+                loss.reason.contains("retry"),
+                "{}: {}",
+                loss.id,
+                loss.reason
+            );
+        }
     }
 }

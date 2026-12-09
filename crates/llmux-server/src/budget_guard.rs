@@ -538,11 +538,17 @@ fn parse_morph_allowance(body: &[u8], date: &str) -> Result<DailyUsage, String> 
 mod tests {
     use super::*;
     use crate::app_with_state;
-    use axum::{extract::Query, routing::get, Router};
+    use axum::{
+        extract::{Query, State},
+        routing::{get, post},
+        Json, Router,
+    };
     use llmux_config::RuntimeConfig;
     use llmux_providers::DevinAcpConfig;
     use llmux_testkit::TestServer;
+    use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 2026-11-29T12:00:00Z and the following 00:00 UTC.
     const NOON: u64 = 1_795_953_600;
@@ -752,6 +758,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -820,6 +827,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -885,6 +893,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -933,6 +942,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -974,6 +984,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1008,6 +1019,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1029,6 +1041,7 @@ mod tests {
             RuntimeConfig::parse(&ultra_config()).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1041,6 +1054,7 @@ mod tests {
             RuntimeConfig::parse(&config("https://usage.example/api/v1/account/usage")).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1128,11 +1142,138 @@ priority = 2
         }
     }
 
+    /// The request the parked-leg tests send: a free-only OpenAI chat
+    /// request for the model whose first leg is the free one.
+    fn free_only_request() -> llmux_types::GatewayRequest {
+        llmux_types::GatewayRequest {
+            format: llmux_types::InboundFormat::OpenAiChat,
+            model: "kimi".into(),
+            stream: false,
+            body: Bytes::from_static(
+                br#"{"model":"kimi","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            anthropic_headers: http::HeaderMap::new(),
+            est_input_tokens: 5000,
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: llmux_types::RequestId("free-only".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: true,
+            owned_subscription: false,
+        }
+    }
+
+    /// The same free-only request through the router, as a client sends
+    /// it: the bearer key the test config names and the explicit
+    /// `x-llmux-free-only` header, over a real loopback HTTP/1.1 connection.
+    /// Returns the status line, the `Retry-After` header and the body.
+    async fn http_free_only(server: &RunningServer) -> (StatusCode, Option<String>, Value) {
+        let body = r#"{"model":"kimi","messages":[{"role":"user","content":"hi"}]}"#;
+        let mut stream = tokio::net::TcpStream::connect(server.address)
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\n\
+                     Host: localhost\r\n\
+                     Authorization: Bearer synthetic-client\r\n\
+                     x-llmux-free-only: true\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, payload) = text
+            .split_once("\r\n\r\n")
+            .expect("a response head and body");
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .expect("a status line");
+        let retry_after = lines
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, value)| value.trim().to_owned());
+        (status, retry_after, serde_json::from_str(payload).unwrap())
+    }
+
+    /// A running server bound to a loopback port, serving the given router.
+    struct RunningServer {
+        address: std::net::SocketAddr,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RunningServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn serve(router: axum::Router) -> RunningServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        RunningServer { address, task }
+    }
+
+    async fn upstream_ok(
+        State(seen): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        seen.lock().unwrap().push(body);
+        Json(serde_json::json!({
+            "id":"ok","object":"chat.completion",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+    }
+
+    async fn loopback_upstream() -> (TestServer, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = TestServer::start(
+            Router::new()
+                .route("/v1/chat/completions", post(upstream_ok))
+                .with_state(seen.clone()),
+        )
+        .await
+        .unwrap();
+        (server, seen)
+    }
+
+    fn config_with_loopback(usage_url: &str, upstream: &TestServer) -> String {
+        config_for(usage_url, None).replace(
+            "https://morph.example/v1",
+            &format!("{}/v1", upstream.url()),
+        )
+    }
+
     async fn state(usage_url: &str) -> Arc<AppState> {
         app_with_state(
             RuntimeConfig::parse(&config(usage_url)).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1223,6 +1364,7 @@ priority = 2
             RuntimeConfig::parse(&config("https://usage.example/api/v1/account/usage")).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1354,6 +1496,7 @@ priority = 2
             .unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1400,7 +1543,7 @@ priority = 2
     }
 
     async fn swap_config(state: &AppState, config: &str) {
-        let rebuilt = app_with_state(RuntimeConfig::parse(config).unwrap(), None, devin())
+        let rebuilt = app_with_state(RuntimeConfig::parse(config).unwrap(), None, devin(), None)
             .await
             .unwrap()
             .1;
@@ -1435,6 +1578,7 @@ priority = 2
             RuntimeConfig::parse(&config_for(url, None)).unwrap(),
             None,
             devin(),
+            None,
         )
         .await
         .unwrap()
@@ -1463,11 +1607,16 @@ priority = 2
     }
 
     #[tokio::test]
-    async fn free_only_request_on_a_parked_free_leg_waits_for_the_reset() {
-        // The free leg fits but is parked; the only other leg is billed and
-        // smaller. Free-only routing can never use it, so it must not turn
-        // the park into a context error.
-        let config = config_for("https://usage.example/api/v1/account/usage", None).replace(
+    async fn free_only_request_on_a_parked_free_leg_without_an_allowance_waits_then_uses_it() {
+        // The free leg fits but is parked; the only other legs are billed
+        // and smaller. Its unstated allowance lowers its rank but does not
+        // hide it, so the park is the honest wait and the leg serves after
+        // the park ends.
+        let (upstream, seen) = loopback_upstream().await;
+        let config = config_with_loopback(
+            "https://usage.example/api/v1/account/usage",
+            &upstream,
+        ).replace(
             "upstream_model = \"morph-kimik31\"\npriority = 0",
             "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000",
         ).replace(
@@ -1477,7 +1626,137 @@ priority = 2
             "upstream_model = \"other\"\npriority = 2",
             "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
         );
-        let state = app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin())
+        let (_router, state) =
+            app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin(), None)
+                .await
+                .unwrap();
+        let active = state.active.load_full();
+        let guard = BudgetGuard {
+            id: "g".into(),
+            credential: "morph".into(),
+            deployments: Box::new([]),
+            usage_url: "https://usage.example/u".parse().unwrap(),
+            usage_format: llmux_config::UsageFormat::Morph,
+            internal_budget_usd: 1.0,
+            external_models: Box::new([]),
+            prices: HashMap::new(),
+            poll_interval: Duration::from_secs(600),
+        };
+        let park_ends = SystemTime::now() + Duration::from_millis(1_100);
+        active.executor.park_budget_guard(&guard, park_ends);
+        let result = active.executor.execute(free_only_request()).await;
+        match result {
+            Err(llmux_core::GatewayError::AllCandidatesExhausted {
+                attempts: 0,
+                retry_after: Some(wait),
+            }) => assert!(!wait.is_zero(), "the wait is the park's remaining time"),
+            Err(other) => panic!("expected exhaustion with the park wait, got {other:?}"),
+            Ok(_) => panic!("expected exhaustion with the park wait, got a response"),
+        }
+        std::thread::sleep(
+            (park_ends + Duration::from_millis(100))
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            active
+                .executor
+                .budget_parked_until("morph-kimi", SystemTime::now()),
+            None,
+            "the park is over"
+        );
+        let response = active
+            .executor
+            .execute(free_only_request())
+            .await
+            .expect("the unknown-allowance free leg serves after the park");
+        assert_eq!(response.deployment.as_ref(), "morph-kimi");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The client-visible form of the same contract: a park on an
+    /// unknown-allowance free leg carries `Retry-After`, and the retry after
+    /// the park reaches the loopback upstream instead of being refused as
+    /// ineligible.
+    #[tokio::test]
+    async fn a_retry_after_a_park_on_a_free_leg_without_an_allowance_reaches_the_upstream() {
+        let (upstream, seen) = loopback_upstream().await;
+        let config = config_with_loopback(
+            "https://usage.example/api/v1/account/usage",
+            &upstream,
+        ).replace(
+            "upstream_model = \"morph-kimik31\"\npriority = 0",
+            "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000",
+        ).replace(
+            "upstream_model = \"morph/morph-kimik31\"\npriority = 1",
+            "upstream_model = \"morph/morph-kimik31\"\npriority = 1\nmax_context = 1000",
+        ).replace(
+            "upstream_model = \"other\"\npriority = 2",
+            "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
+        );
+        let (router, state) =
+            app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin(), None)
+                .await
+                .unwrap();
+        let server = serve(router).await;
+        let active = state.active.load_full();
+        let guard = BudgetGuard {
+            id: "g".into(),
+            credential: "morph".into(),
+            deployments: Box::new([]),
+            usage_url: "https://usage.example/u".parse().unwrap(),
+            usage_format: llmux_config::UsageFormat::Morph,
+            internal_budget_usd: 1.0,
+            external_models: Box::new([]),
+            prices: HashMap::new(),
+            poll_interval: Duration::from_secs(600),
+        };
+        let park_ends = SystemTime::now() + Duration::from_millis(1_100);
+        active.executor.park_budget_guard(&guard, park_ends);
+        let (during_status, during_retry_after, _) = http_free_only(&server).await;
+        std::thread::sleep(
+            (park_ends + Duration::from_millis(100))
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            active
+                .executor
+                .budget_parked_until("morph-kimi", SystemTime::now()),
+            None,
+            "the park is over"
+        );
+        let (after_status, after_retry_after, after_body) = http_free_only(&server).await;
+        assert_eq!(during_status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            during_retry_after.is_some(),
+            "the parked usable free leg lends the park's end"
+        );
+        assert_eq!(after_status, StatusCode::OK, "{after_body}");
+        assert_eq!(after_retry_after, None);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The counterpart for a free leg that states an allowance: free-only
+    /// traffic can use it, so a budget-guard park on it is the request's
+    /// honest wait. The hint is the time left until the park ends, not
+    /// "ready now" and not a missing hint.
+    #[tokio::test]
+    async fn free_only_request_on_a_parked_free_leg_with_an_allowance_waits_for_the_reset() {
+        let config = config_for("https://usage.example/api/v1/account/usage", None)
+            .replace(
+                "upstream_model = \"morph-kimik31\"\npriority = 0",
+                "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000\nquota = { fixed = [ { unit = \"tokens\", max = 1000000, span_secs = 86400, anchor = \"2026-12-01T00:00:00Z\" } ] }",
+            )
+            .replace(
+                "upstream_model = \"morph/morph-kimik31\"\npriority = 1",
+                "upstream_model = \"morph/morph-kimik31\"\npriority = 1\nmax_context = 1000",
+            )
+            .replace(
+                "upstream_model = \"other\"\npriority = 2",
+                "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
+            );
+        let state = app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin(), None)
             .await
             .unwrap()
             .1;
@@ -1493,36 +1772,48 @@ priority = 2
             prices: HashMap::new(),
             poll_interval: Duration::from_secs(600),
         };
-        active
-            .executor
-            .park_budget_guard(&guard, SystemTime::now() + Duration::from_secs(3600));
-        let result = active
-            .executor
-            .execute(llmux_types::GatewayRequest {
-                format: llmux_types::InboundFormat::OpenAiChat,
-                model: "kimi".into(),
-                stream: false,
-                body: Bytes::from_static(b"{}"),
-                anthropic_headers: http::HeaderMap::new(),
-                est_input_tokens: 5000,
-                max_output_tokens: None,
-                context_overflow: None,
-                request_id: llmux_types::RequestId("free-only".into()),
-                end_user: None,
-                client_key: None,
-                image_count: 0,
-                free_only: true,
-                owned_subscription: false,
-            })
-            .await;
-        match result {
-            Err(llmux_core::GatewayError::AllCandidatesExhausted {
-                attempts: 0,
-                retry_after: Some(wait),
-            }) => assert!(wait > Duration::from_secs(3590), "{wait:?}"),
+        let park_ends = SystemTime::now() + Duration::from_secs(3600);
+        active.executor.park_budget_guard(&guard, park_ends);
+        let request = || llmux_types::GatewayRequest {
+            format: llmux_types::InboundFormat::OpenAiChat,
+            model: "kimi".into(),
+            stream: false,
+            body: Bytes::from_static(
+                br#"{"model":"kimi","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            anthropic_headers: http::HeaderMap::new(),
+            est_input_tokens: 5000,
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: llmux_types::RequestId("free-only".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: true,
+            owned_subscription: false,
+        };
+        // The park is the only thing keeping the leg: it is reached for the
+        // request's exhaustion, so the answer is exhaustion with the park's
+        // remaining time, never a context error and never "ready now".
+        let error = match active.executor.execute(request()).await {
+            Err(error @ llmux_core::GatewayError::AllCandidatesExhausted { .. }) => error,
             Err(other) => panic!("expected exhaustion with the park reset, got {other:?}"),
             Ok(_) => panic!("expected exhaustion with the park reset, got a response"),
-        }
+        };
+        let llmux_core::GatewayError::AllCandidatesExhausted {
+            attempts: 0,
+            retry_after: Some(wait),
+        } = error
+        else {
+            panic!("expected exhaustion with the park reset, got {error:?}");
+        };
+        let left = park_ends
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        assert!(
+            wait <= Duration::from_secs(3600) && wait + Duration::from_secs(5) >= left,
+            "the hint is the time left until the park ends: wait {wait:?}, left {left:?}"
+        );
     }
 
     #[test]

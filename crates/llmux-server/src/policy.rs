@@ -333,7 +333,7 @@ pub(crate) fn allows_model(policy: &KeyPolicy, model: &str) -> bool {
 /// characters literal. Case-sensitive: model ids keep their case end to end.
 /// The `*` arm must run before literal equality so a `*` in the text does not
 /// consume the pattern's star without recording a backtrack point.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
@@ -394,6 +394,8 @@ mod tests {
             max_image_bytes,
             leg_state_path: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
+            leg_state_poll_interval: None,
+            char_filters: Box::new([]),
         }
     }
 

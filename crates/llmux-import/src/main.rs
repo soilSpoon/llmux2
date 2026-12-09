@@ -1,5 +1,5 @@
 use llmux_import::verify_free::{rfc3339, FreeStatus};
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, time::SystemTime};
 
 fn run() -> Result<(), String> {
     let mut input = None;
@@ -32,6 +32,8 @@ fn run() -> Result<(), String> {
     let mut scan_key_file = None;
     let mut scan_configured = None;
     let mut scan_leg_state = None;
+    let mut scan_min_interval: Option<u64> = None;
+    let mut scan_last_read: Option<PathBuf> = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -61,6 +63,20 @@ fn run() -> Result<(), String> {
                     .to_str()
                     .and_then(|v| v.parse::<u32>().ok())
                     .ok_or("--verify-free-probe-budget must be a non-negative integer")?,
+            );
+            continue;
+        }
+        if arg == "--scan-min-interval" {
+            if scan_min_interval.is_some() {
+                return Err("duplicate argument".into());
+            }
+            let value = args.next().ok_or("missing argument value")?;
+            scan_min_interval = Some(
+                value
+                    .to_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|secs| *secs > 0)
+                    .ok_or("--scan-min-interval must be a positive integer")?,
             );
             continue;
         }
@@ -106,10 +122,11 @@ fn run() -> Result<(), String> {
             Some("--scan-key-file") => &mut scan_key_file,
             Some("--scan-configured") => &mut scan_configured,
             Some("--leg-state") => &mut scan_leg_state,
+            Some("--scan-last-read") => &mut scan_last_read,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -126,6 +143,12 @@ fn run() -> Result<(), String> {
             scan_key_file,
             scan_configured,
             scan_leg_state,
+            scan_min_interval
+                .zip(scan_last_read)
+                .map(|(secs, path)| ScanInterval {
+                    min_interval: secs,
+                    last_read: path,
+                }),
         );
     }
     if let Some(config) = verify_free {
@@ -182,6 +205,13 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// `--scan-min-interval SECS` with `--scan-last-read PATH`: the timer may
+/// fire more often than the provider should be read.
+struct ScanInterval {
+    min_interval: u64,
+    last_read: PathBuf,
+}
+
 fn scan_free_candidates(
     provider: &std::path::Path,
     page_url: Option<PathBuf>,
@@ -189,11 +219,25 @@ fn scan_free_candidates(
     key_file: Option<PathBuf>,
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
+    interval: Option<ScanInterval>,
 ) -> Result<(), String> {
     use llmux_import::discovery;
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
+    // A timer that fires more often than the provider should be read: the
+    // last read time is kept per provider, and a run inside the minimum
+    // interval ends without contacting the provider.
+    if let Some(ScanInterval {
+        min_interval,
+        last_read: path,
+    }) = interval.as_ref()
+    {
+        if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
+            println!("scan-free {provider}: last read under {min_interval}s ago; not read");
+            return Ok(());
+        }
+    }
     let url_of = |value: Option<PathBuf>, default: &str| -> Result<String, String> {
         match value {
             Some(path) => path
@@ -281,7 +325,23 @@ fn scan_free_candidates(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let rows = runtime.block_on(scan.run(&client, key.as_deref(), &known))?;
+    let rows = match runtime.block_on(scan.run(&client, key.as_deref(), &known)) {
+        Ok(rows) => rows,
+        Err(err) => {
+            // A 429 is a read the provider refused, not a read that never
+            // happened: record it, so the five-minute timer keeps to the
+            // fifteen-minute minimum instead of retrying every tick.
+            if let Some(ScanInterval {
+                last_read: path, ..
+            }) = interval
+            {
+                if discovery::is_rate_limited(&err) {
+                    discovery::record_scan_read(&path, provider, SystemTime::now())?;
+                }
+            }
+            return Err(err);
+        }
+    };
     // A park row keyed by a deployment id changes no verdict; say so, once
     // per row, so the operator can map it to the model id.
     if let Some(file) = &leg_state {
@@ -324,6 +384,14 @@ fn scan_free_candidates(
             "candidate {}\tlisted={}\tverdict={}{park}\tfree_until={}{rate}\tevidence={}",
             row.id, row.listed, verdict, free_until, row.evidence
         );
+    }
+    // The read happened, so the interval starts now. A failed write is
+    // reported: a timer that runs without the file would read every tick.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval
+    {
+        discovery::record_scan_read(&path, provider, SystemTime::now())?;
     }
     Ok(())
 }
@@ -404,5 +472,22 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("llmux-import: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A refused read (429) counts as a read; any other failure does not.
+    #[test]
+    fn only_a_429_counts_as_a_read() {
+        assert!(llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: 429"
+        ));
+        assert!(!llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: 500"
+        ));
+        assert!(!llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: timed out after 20s"
+        ));
     }
 }

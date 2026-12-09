@@ -46,10 +46,10 @@ decisions all favor revenue earned per unit of quota spent.
   challenges, or headless TLS-fingerprint tricks (DuckDuckGo, Cloudflare
   Playground — see the providers spec).
 - Multi-IP distribution to raise limits.
-- OpenRouter as an upstream aggregator (its routed ids are replaced onto
-  official endpoints per the migration spec), Factory integrations (expired,
-  skipped at import), and paid paths the owner has not asked for. Codex
-  (ChatGPT OAuth) is owner-key only.
+- OpenRouter as an upstream aggregator (its connections are skipped; reviewed
+  IDs can opt into official replacements per the migration spec), Factory
+  integrations (expired, skipped at import), and paid paths the owner has not
+  asked for. Codex (ChatGPT OAuth) is owner-key only.
 - Falling back to a larger-context model on context overflow; the gateway
   rejects instead.
 

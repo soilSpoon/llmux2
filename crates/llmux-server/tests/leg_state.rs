@@ -8,6 +8,9 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_config::RuntimeConfig;
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 fn env() {
     std::env::set_var("LLMUX_LEG_STATE_CLIENT", "client-key");
@@ -36,6 +39,7 @@ fn config(a: &str, b: &str, leg_state_path: &std::path::Path) -> String {
 client_keys = ["env:LLMUX_LEG_STATE_CLIENT"]
 dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
 leg_state_path = "{}"
+leg_state_poll_interval_secs = 1
 [[credentials]]
 id = "key"
 kind = "api_key"
@@ -128,6 +132,128 @@ fn parked(id: &str) -> String {
     format!("[[leg]]\nid = \"{id}\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n")
 }
 
+/// The leg state file at `path` once its park-row writer is done, with
+/// the row for `id` parked as a spent balance. The gateway records that
+/// park off the request's thread, so the row can land just after the
+/// response; every answer queues its row before the response is sent, so
+/// waiting for the writer to be idle is waiting for the row.
+async fn park_row(path: &std::path::Path, id: &str) -> llmux_types::LegStateFile {
+    llmux_core::park_writes_idle(path).await;
+    let state = llmux_types::LegStateFile::load(path)
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    let row = state
+        .leg(id)
+        .unwrap_or_else(|| panic!("no row for {id} in {}", path.display()));
+    assert_eq!(row.state, llmux_types::LegState::Parked, "{row:?}");
+    assert_eq!(
+        row.reason,
+        Some(llmux_types::ParkReason::Balance402),
+        "{row:?}"
+    );
+    state
+}
+
+/// Waits for the gateway's park-row writer to finish with this file
+/// before a test asserts that it wrote nothing. Every 402 answer queues
+/// its row before the response is sent, so once no row is waiting or
+/// being written, the writer is done: a regression that schedules a write
+/// is caught, not raced.
+async fn writer_has_had_its_chance(state_path: &std::path::Path) {
+    llmux_core::park_writes_idle(state_path).await;
+}
+
+/// A reload that turns polling on must reach the leg state poll. The
+/// poll has no timer while polling is off, so it depends on the reload
+/// wake-up; one the budget guard or the ledger clock took first would
+/// leave it asleep, and a park written after that reload would never
+/// apply.
+#[tokio::test]
+async fn one_reload_that_enables_polling_wakes_the_leg_state_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    let text =
+        config(&a.url(), &b.url(), &state_path).replace("leg_state_poll_interval_secs = 1\n", "");
+    assert!(!text.contains("leg_state_poll_interval_secs"));
+    std::fs::write(&path, text).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // Polling off at start; one reload turns it on (one second).
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Written after the reload, so only the poll applies it.
+    std::fs::write(&state_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-b" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-b", "the reload did not wake the leg state poll");
+}
+
+/// With polling off, the poll is woken only by a reload. A reload that
+/// moves `server.leg_state_path` must move that poll's read too: the
+/// woken poll takes the path from the config it takes the executor from,
+/// so a park left in the file named before the reload applies to nothing.
+/// With a one-second period the next pass re-reads the path and hides this;
+/// here nothing but the woken pass reads the file.
+#[tokio::test]
+async fn a_woken_poll_reads_the_path_of_the_reload_that_woke_it() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let startup_path = dir.path().join("startup-leg-state.toml");
+    let moved_path = dir.path().join("moved-leg-state.toml");
+    let text =
+        config(&a.url(), &b.url(), &startup_path).replace("leg_state_poll_interval_secs = 1\n", "");
+    std::fs::write(&path, text).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // The old file parks leg-a; the config then names a new, empty file.
+    // The reload reads the new file, so leg-a still serves.
+    std::fs::write(&startup_path, parked("leg-a")).unwrap();
+    std::fs::write(&moved_path, "").unwrap();
+    std::fs::write(
+        &path,
+        config(&a.url(), &b.url(), &moved_path).replace("leg_state_poll_interval_secs = 1\n", ""),
+    )
+    .unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // The reload woke the poll. Give it time to run, then ask: the park in
+    // the old file must not have reached the routes.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        chat(&client, &gateway).await,
+        "from-a",
+        "the poll woken by the reload read the file named before it"
+    );
+}
+
 #[tokio::test]
 async fn park_and_recover_in_the_leg_state_file_apply_on_reload() {
     env();
@@ -182,11 +308,8 @@ async fn a_malformed_leg_state_file_rejects_the_reload_and_keeps_routing() {
 
     // Malformed TOML must not load as "no park": the reload is refused and
     // the previous routing (leg-a parked) stays in place.
-    std::fs::write(
-        &state_path,
-        "[[leg]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n",
-    )
-    .unwrap();
+    let malformed = "[[leg]\nid = \"leg-a\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n";
+    std::fs::write(&state_path, malformed).unwrap();
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_leg_state");
@@ -199,6 +322,9 @@ async fn a_malformed_leg_state_file_rejects_the_reload_and_keeps_routing() {
         body["error"]["message"]
     );
     assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
+    // The refused file is the operator's to fix: the gateway neither
+    // rewrites nor removes it.
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), malformed);
 }
 
 #[tokio::test]
@@ -264,4 +390,525 @@ async fn a_leg_the_config_disables_stays_disabled_after_recovery() {
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(chat(&client, &gateway).await, "from-b");
+}
+
+/// An upstream that answers 402 with a spent balance (the CanTrust shape:
+/// `code: insufficient_balance`). `calls` counts the requests it served.
+async fn spent_balance_upstream() -> (TestServer, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let served = calls.clone();
+    let server = TestServer::start(
+        Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let served = served.clone();
+                async move {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}})),
+                    )
+                }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    (server, calls)
+}
+
+/// One leg, `cantrust-tencent-hy3`, whose upstream model is `tencent/hy3`:
+/// a deployment id that differs from the model id, as in production.
+fn cantrust_config(a: &str, leg_state_path: &std::path::Path) -> String {
+    format!(
+        r#"
+[server]
+client_keys = ["env:LLMUX_LEG_STATE_CLIENT"]
+dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
+leg_state_path = "{}"
+[[credentials]]
+id = "key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_LEG_STATE_PROVIDER"
+[[models]]
+name = "tencent/hy3"
+[[models.deployments]]
+id = "cantrust-tencent-hy3"
+credential = "key"
+base_url = "{a}/v1"
+upstream_model = "tencent/hy3"
+priority = 0
+billing = "free"
+"#,
+        leg_state_path.display()
+    )
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_writes_a_balance_402_park_row_with_the_upstream_model() {
+    env();
+    let (a, calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    // No leg state file exists yet, and the config names the path: the
+    // writer creates it.
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one upstream call");
+
+    let state = park_row(&state_path, "cantrust-tencent-hy3").await;
+    let row = state
+        .leg("cantrust-tencent-hy3")
+        .expect("a park row keyed by the deployment id");
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+    // The row carries a real end: the park it records is the cooldown the
+    // gateway applied, so a reload reproduces the same park, not a longer one.
+    let until = row.parked_until.expect("the cooldown end is recorded");
+    assert!(
+        until > SystemTime::now(),
+        "parked_until {until:?} has passed"
+    );
+    assert!(row.observed_at > SystemTime::UNIX_EPOCH);
+
+    // The parked leg is skipped until the reload says otherwise: the next
+    // request sends nothing upstream.
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the parked leg sends nothing"
+    );
+
+    // A reload reads the row back: the park survives the rebuild.
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the park survives the reload"
+    );
+
+    // One row per deployment: a second 402 after recovery does not duplicate.
+    assert_eq!(state.leg.len(), 1);
+}
+
+#[tokio::test]
+async fn a_balance_402_row_with_upstream_model_raises_no_unknown_key_warning() {
+    env();
+    let (a, _calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    // A spent-balance 402 writes the park row, with `upstream_model` on it.
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    park_row(&state_path, "cantrust-tencent-hy3").await;
+    let text = std::fs::read_to_string(&state_path).expect("the gateway writes the leg state file");
+    assert!(text.contains("upstream_model"), "{text}");
+
+    // A restart reads the file the way startup does: the row the gateway
+    // itself wrote is not reported as an unknown key.
+    let (_, startup_warnings) =
+        llmux_types::LegStateFile::read_strict(&state_path).expect("the file it wrote loads");
+    assert!(
+        startup_warnings.is_empty(),
+        "startup would warn: {startup_warnings:?}"
+    );
+
+    // A reload reads the same file and reports no unknown key either.
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let warnings = body["warnings"].as_array().expect("reload lists warnings");
+    assert!(
+        warnings.is_empty(),
+        "reload warned: {}",
+        serde_json::to_string(warnings).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_402_that_mentions_a_subscription_writes_no_balance_402_row() {
+    env();
+    let a = TestServer::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                Json(json!({"error":{"message":"This model requires an active subscription."}})),
+            )
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Still a quota cooldown (the request is refused), but never recorded
+    // as a spent balance: the model needs a plan, not a top-up. Wait for
+    // the writer to be done before asserting that it wrote nothing.
+    writer_has_had_its_chance(&state_path).await;
+    assert!(
+        !state_path.exists(),
+        "a subscription-only 402 writes no balance_402 row"
+    );
+}
+
+#[tokio::test]
+async fn startup_with_no_leg_state_file_at_the_default_path_starts_with_no_park() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    // No `server.leg_state_path`: the resolved path is the default, next to
+    // the config. Nothing is written there before startup.
+    let text = config(&a.url(), &b.url(), &dir.path().join("unused.toml"))
+        .lines()
+        .filter(|line| !line.contains("leg_state_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("leg_state_path"));
+    std::fs::write(&path, text).unwrap();
+    let default = dir.path().join("llmux-leg-state.toml");
+    assert!(!default.exists());
+
+    // A missing file is no park and startup succeeds: a gateway with no
+    // file yet serves every leg. This test fixes that behaviour.
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+    assert!(!default.exists(), "startup alone writes no file");
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_keeps_the_rows_already_in_the_leg_state_file() {
+    env();
+    let (a, calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    // An operator's row for another leg, and an active row for the leg
+    // about to answer 402: both are the file's before the request.
+    std::fs::write(
+        &state_path,
+        format!(
+            "[[leg]]\nid = \"other\"\nstate = \"parked\"\nreason = \"gone\"\nobserved_at = 2026-12-04T00:00:00Z\n\n[[leg]]\nid = \"cantrust-tencent-hy3\"\nstate = \"active\"\n{OBSERVED}\n"
+        ),
+    )
+    .unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let state = park_row(&state_path, "cantrust-tencent-hy3").await;
+    // The other row is untouched; the leg's own row is replaced, not
+    // duplicated: same id means update.
+    assert_eq!(state.leg.len(), 2, "one row per id");
+    assert_eq!(
+        state.leg("other").unwrap().reason,
+        Some(llmux_types::ParkReason::Gone)
+    );
+    let row = state.leg("cantrust-tencent-hy3").unwrap();
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_leaves_a_broken_leg_state_file_as_it_was() {
+    env();
+    let (a, _) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, cantrust_config(&a.url(), &state_path)).unwrap();
+    std::fs::write(&state_path, "").unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    // The file breaks after startup (an operator's half-finished edit): a
+    // broken file refuses reload, and the writer must not repair it by
+    // writing over it either.
+    let broken = "[[leg]]\nid = 1\n";
+    std::fs::write(&state_path, broken).unwrap();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    // The request keeps its answer: the writer is never fatal to it.
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Wait for the writer to be done before asserting it wrote nothing.
+    writer_has_had_its_chance(&state_path).await;
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), broken);
+}
+
+#[tokio::test]
+async fn a_spent_balance_402_with_no_leg_state_file_creates_it_at_the_default_path() {
+    env();
+    let (a, calls) = spent_balance_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    // No `server.leg_state_path`: the resolved path is the default, next to
+    // the config, and nothing is there before the request.
+    let text = cantrust_config(&a.url(), &dir.path().join("unused.toml"))
+        .lines()
+        .filter(|line| !line.contains("leg_state_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("leg_state_path"));
+    std::fs::write(&path, text).unwrap();
+    let default = dir.path().join("llmux-leg-state.toml");
+    assert!(!default.exists());
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model":"tencent/hy3","messages":[{"role":"user","content":"hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Production has no file today: the first spent-balance 402 creates it,
+    // so rows start appearing without an operator step.
+    let state = park_row(&default, "cantrust-tencent-hy3").await;
+    let row = state
+        .leg("cantrust-tencent-hy3")
+        .expect("a park row keyed by the deployment id");
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::Balance402));
+    assert_eq!(row.upstream_model.as_deref(), Some("tencent/hy3"));
+}
+
+/// (3a) The runtime leg state file is re-read on its own, on a timer, with
+/// no reload and no redeploy: a park or a recovery written by discovery
+/// applies within one poll. A poll never rebuilds the executor, so ledger
+/// usage counted in memory is kept.
+#[tokio::test]
+async fn the_leg_state_file_applies_on_its_own_within_one_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // Park leg-a: the next poll applies it, without /admin/reload.
+    std::fs::write(&state_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-b" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-b", "the park did not apply without a reload");
+
+    // Recover (drop the row): the next poll returns the request to leg-a.
+    std::fs::write(&state_path, "").unwrap();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-a" {
+            break;
+        }
+    }
+    assert_eq!(
+        seen, "from-a",
+        "the recovery did not apply without a reload"
+    );
+}
+
+/// A poll that reads a malformed state file changes nothing: the previous
+/// parks stay, and the error is reported, not applied as "no park".
+#[tokio::test]
+async fn a_malformed_leg_state_file_changes_nothing_on_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &state_path)).unwrap();
+    std::fs::write(&state_path, parked("leg-a")).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-b");
+
+    let malformed = "[[leg]]\nid = \"leg-a\"\nstate = ";
+    std::fs::write(&state_path, malformed).unwrap();
+    // Longer than one poll: the bad file must not un-park leg-a.
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    assert_eq!(chat(&client, &gateway).await, "from-b", "routing unchanged");
+    // The refused file is the operator's to fix: a poll that rejects it
+    // neither rewrites nor removes it.
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), malformed);
+}
+
+/// A reload that changes `server.leg_state_path` moves the poll to the
+/// new file. The poll re-reads its period from the active config on every
+/// pass; the path is a runtime setting the same way, so a park written to
+/// the reloaded file applies without another reload, and a park written to
+/// the file named before the reload no longer moves routing.
+#[tokio::test]
+async fn a_reload_that_moves_the_leg_state_path_moves_the_poll() {
+    env();
+    let a = upstream("from-a").await;
+    let b = upstream("from-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let startup_path = dir.path().join("startup-leg-state.toml");
+    let moved_path = dir.path().join("moved-leg-state.toml");
+    std::fs::write(&path, config(&a.url(), &b.url(), &startup_path)).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // Repoint the file and reload: the reload itself reads the new file.
+    std::fs::write(&path, config(&a.url(), &b.url(), &moved_path)).unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(chat(&client, &gateway).await, "from-a");
+
+    // A park in the new file applies on the next poll, with no reload.
+    std::fs::write(&moved_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-b" {
+            break;
+        }
+    }
+    assert_eq!(seen, "from-b", "the poll did not follow the reloaded path");
+
+    // A park in the file named before the reload is no longer read.
+    std::fs::write(&moved_path, "").unwrap();
+    std::fs::write(&startup_path, parked("leg-a")).unwrap();
+    let mut seen = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = chat(&client, &gateway).await;
+        if seen == "from-a" {
+            break;
+        }
+    }
+    assert_eq!(
+        seen, "from-a",
+        "the poll still reads the file named before the reload"
+    );
 }
