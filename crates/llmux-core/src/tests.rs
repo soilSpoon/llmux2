@@ -509,6 +509,7 @@ async fn fixture_full_billing_cooldown(
         deployments,
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
+        exact_first_matching_deployments: Default::default(),
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
@@ -2535,6 +2536,7 @@ async fn fixture_shared_group_credit(
         deployments,
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
+        exact_first_matching_deployments: Default::default(),
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
@@ -3419,6 +3421,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
         deployments: Box::new([]),
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
+        exact_first_matching_deployments: Default::default(),
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };

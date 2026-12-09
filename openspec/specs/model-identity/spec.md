@@ -61,6 +61,15 @@ WHEN `claude-opus-5-5-low` and `claude-opus-5-5` both exist
 THEN they remain separate model entries because they request different
 reasoning effort from the upstream.
 
+#### Scenario: Separate variants may still be an explicit substitute
+
+WHEN `acme-4.1-fast` and `acme-4.1` are separate model entries and the
+operator configures `[[model_upgrades]]` with `request = "acme-4.1-fast"`
+and `supply = "acme-4.1"`
+THEN validation accepts the pair only because the two names are identical
+once every serving-variant token is removed, and rejects `acme-4.1-fast` ←
+`acme-4.2-fast` or `acme-4.1-fast` ← `acme-4.1-pro` as different models.
+
 #### Scenario: Free-suffixed entry stays separate
 
 WHEN `qwen3-14b-free` and `qwen3-14b` both exist
