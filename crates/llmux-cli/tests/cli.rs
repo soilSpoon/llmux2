@@ -1640,11 +1640,11 @@ billing = "billed"
     // A billed leg with zero 200s is not free supply, so it must not be
     // reported as a free-only contradiction.
     assert_eq!(morph["status"], "ZERO_200_ERR");
-    // A free leg that states no allowance is hidden from free-only traffic
-    // by the gateway; the doctor says so instead of calling it idle.
+    // A free leg that states no allowance is lower priority, not hidden:
+    // with no traffic and no error the doctor calls it idle.
     let uncapped = row("uncapped-leg");
-    assert_eq!(uncapped["free_only_eligible"], false, "{uncapped}");
-    assert_eq!(uncapped["status"], "ZERO_200_BLOCKED_BILLED", "{uncapped}");
+    assert_eq!(uncapped["free_only_eligible"], true, "{uncapped}");
+    assert_eq!(uncapped["status"], "ZERO_200_IDLE", "{uncapped}");
     assert_eq!(ok["free_only_eligible"], true, "{ok}");
 }
 

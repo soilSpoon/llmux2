@@ -625,6 +625,46 @@ THEN the turn completes normally with the streamed content.
 WHEN the upstream EOFs with a partial SSE event buffered
 THEN the attempt fails as stream-broken.
 
+### Requirement: Gemini CLI v1internal streaming
+
+A `gemini-cli` deployment SHALL send the upstream request to
+`/v1internal:streamGenerateContent?alt=sse` with the deployment's
+`x-llmux-project` header and a User-Agent identifying a current Gemini CLI
+client release. It SHALL use the Gemini CLI Code Assist envelope
+(`user_prompt_id` and snake-case `session_id`) and SHALL NOT use the
+Antigravity envelope identity fields (`requestId`, `userAgent`, `requestType`)
+or inject the Antigravity system instruction.
+
+#### Scenario: Gemini CLI envelope identity
+
+WHEN a `gemini-cli` deployment builds a streaming request
+THEN the body carries `user_prompt_id` and `request.session_id`, and omits the
+Antigravity-only `requestId`, `userAgent`, and `requestType` fields.
+
+### Requirement: Cloud Code chat conversion fidelity
+
+Antigravity and Gemini CLI conversion SHALL preserve ordered user text and
+base64 data-url image parts as Cloud Code `inlineData` parts, reject image
+references it cannot represent rather than dropping them, resolve each tool
+result through its `tool_call_id`, honor explicit `none`, `required`, and named
+`tool_choice` selections, and give every streaming tool-call delta its ordinal
+`index`. The adapters SHALL NOT advertise OpenAI Responses conversion until
+Responses output translation exists.
+
+#### Scenario: Tool and image history keeps its meaning
+
+WHEN a chat history carries a data-url image and out-of-order results for
+parallel tool calls
+THEN the Cloud Code request keeps the image as `inlineData` and labels each
+`functionResponse` with the function named by that result's `tool_call_id`.
+
+#### Scenario: Responses input is not falsely accepted
+
+WHEN a client uses the OpenAI Responses inbound format with a Cloud Code
+deployment
+THEN the adapter reports no conversion support rather than returning Chat
+Completions payloads to a Responses client.
+
 ### Requirement: Keyless deployments
 
 The gateway SHALL support explicit keyless upstreams via `auth = "none"` with
@@ -914,6 +954,24 @@ WHEN a deployment uses a `nous_portal` credential created by `llmux-login nous`
 THEN requests go to inference-api.nousresearch.com with the portal access token
 via `openai_compat`, refreshed ahead of expiry and once on a 401, the model is
 exposed as `nous/<portal id>`, and it never joins another vendor's combo.
+
+#### Scenario: Google OAuth login for Gemini CLI and Antigravity
+
+WHEN `llmux-login gemini-cli` or `llmux-login antigravity` completes
+THEN the sign-in uses the matching public installed-application Google OAuth
+client, PKCE S256, a loopback callback with exact state matching, and form-based
+token exchange with that client's public installed-application secret; a malformed
+or state-mismatched callback returns 400 without completing or cancelling the
+attempt, so a later valid callback can still finish it. The refresh token and
+client secret are written as separate mode-0600 files beside
+`credentials.json`, and the printed `[[credentials]]` snippet references those
+files rather than printing either secret value. Each snippet names a provider the
+server registers, so a deployment inheriting that credential passes startup
+validation. Gemini CLI uses the Gemini CLI
+client, Cloud Platform/userinfo scopes, and `/oauth2callback`; Antigravity uses
+the Antigravity client, those scopes plus `cclog` and `experimentsandconfigs`,
+and `/oauth-callback`. Errors never include authorization URLs, tokens, client
+secrets, or endpoint response bodies.
 
 #### Scenario: OAuth bearer comes from a configurable token response field
 

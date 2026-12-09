@@ -15,7 +15,7 @@ use super::{
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
     FREE_5XX_PARK_AFTER,
 };
-use crate::limits::{CreditLedger, Permit};
+use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
@@ -219,16 +219,15 @@ impl Executor {
             let binding = &self.bindings[index(idx)];
             // Legs routing can never use for this request do not define
             // its context limit: a parked leg, or a billed leg under
-            // free-only (truncating would not make either usable), or a
-            // free leg under free-only whose allowance is not stated,
-            // which the prefilter skips for the same request.
+            // free-only (truncating would not make either usable).
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || !plan.billing_eligible(dep.billing)
-                || self.hidden_from_free_only(plan, dep, index(idx))
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+                || self.unqualified_free_account(plan, dep, index(idx))
+                || credit_needs_operator_input(binding)
             {
                 continue;
             }
@@ -282,58 +281,72 @@ impl Executor {
                 .priority_boost_until
                 .is_some()
         });
-        let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) =
-            if boosted || plan.billed_allowed || has_upgrades {
-                let now = SystemTime::now();
-                let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
-                legs.extend(upgrade_deployments.iter().copied());
-                let exact = &model.deployments;
-                let rank = |idx: DeploymentIdx| {
-                    let dep = &self.cfg.deployments[index(idx)];
-                    // An ordinary upgrade pair ranks the four candidate classes
-                    // as free exact, free upgrade, billed exact, billed upgrade.
-                    // An explicitly configured approved-shape exception instead
-                    // keeps every exact candidate ahead of upgrade supply, with
-                    // the same free/owned/billed order inside each exactness.
-                    // Without an upgrade pair the previous ordering is kept
-                    // exactly: billed is the free-only `billed_allow`
-                    // exception and the exact flag is constant.
-                    if has_upgrades {
-                        if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
-                            (
-                                !exact.contains(&idx),
-                                dep.billing != Billing::Free,
-                                dep.billing == Billing::Billed,
-                                effective_priority(dep, now),
-                            )
-                        } else {
-                            (
-                                dep.billing != Billing::Free,
-                                !exact.contains(&idx),
-                                dep.billing == Billing::Billed,
-                                effective_priority(dep, now),
-                            )
-                        }
+        let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
+            || plan.billed_allowed
+            || has_upgrades
+            || (plan.req.free_only && order.has_unknown_free)
+        {
+            let now = SystemTime::now();
+            let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
+            legs.extend(upgrade_deployments.iter().copied());
+            let exact = &model.deployments;
+            let rank = |idx: DeploymentIdx| {
+                let dep = &self.cfg.deployments[index(idx)];
+                let unknown_free = plan.req.free_only
+                    && dep.billing == Billing::Free
+                    && !self.free_allowance_known(idx, now);
+                // An ordinary upgrade pair ranks the four candidate classes
+                // as free exact, free upgrade, billed exact, billed upgrade.
+                // An explicitly configured approved-shape exception instead
+                // keeps every exact candidate ahead of upgrade supply, with
+                // the same free/owned/billed order inside each exactness.
+                // Without an upgrade pair the previous ordering is kept
+                // exactly: billed is the free-only `billed_allow`
+                // exception and the exact flag is constant.
+                if has_upgrades {
+                    if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
+                        (
+                            !exact.contains(&idx),
+                            dep.billing != Billing::Free,
+                            dep.billing == Billing::Billed,
+                            unknown_free,
+                            effective_priority(dep, now),
+                        )
                     } else {
-                        let billed = plan.billed_allowed && dep.billing == Billing::Billed;
-                        (billed, false, billed, effective_priority(dep, now))
+                        (
+                            dep.billing != Billing::Free,
+                            !exact.contains(&idx),
+                            dep.billing == Billing::Billed,
+                            unknown_free,
+                            effective_priority(dep, now),
+                        )
                     }
-                };
-                legs.sort_by_key(|idx| rank(*idx));
-                let mut start = 0;
-                let groups: Vec<Range<usize>> = legs
-                    .chunk_by(|a, b| rank(*a) == rank(*b))
-                    .map(|group| {
-                        let end = start + group.len();
-                        let range = start..end;
-                        start = end;
-                        range
-                    })
-                    .collect();
-                (legs, groups)
-            } else {
-                (model.deployments.to_vec(), order.groups.to_vec())
+                } else {
+                    let billed = plan.billed_allowed && dep.billing == Billing::Billed;
+                    (
+                        billed,
+                        false,
+                        billed,
+                        unknown_free,
+                        effective_priority(dep, now),
+                    )
+                }
             };
+            legs.sort_by_key(|idx| rank(*idx));
+            let mut start = 0;
+            let groups: Vec<Range<usize>> = legs
+                .chunk_by(|a, b| rank(*a) == rank(*b))
+                .map(|group| {
+                    let end = start + group.len();
+                    let range = start..end;
+                    start = end;
+                    range
+                })
+                .collect();
+            (legs, groups)
+        } else {
+            (model.deployments.to_vec(), order.groups.to_vec())
+        };
         (deployments, groups)
     }
 }
@@ -435,13 +448,11 @@ impl Executor {
         if !plan.billing_eligible(dep.billing) {
             return Some(Prefiltered("free_only_billed"));
         }
-        // A free leg whose allowance is not stated — no token or spend cap,
-        // or an expiry already passed — is not advertised to free-only
-        // traffic: its free offer could end mid-request and bill the
-        // account. The leg stays in the config and keeps serving billed
-        // traffic.
-        if self.hidden_from_free_only(plan, dep, idx) {
-            return Some(Prefiltered("free_allowance_unknown"));
+        // An unconfirmed or refused account requirement is not an unknown
+        // allowance: the account has no confirmed free offer at all, so the
+        // leg is hidden rather than kept as unknown-allowance supply.
+        if self.unqualified_free_account(plan, dep, idx) {
+            return Some(Prefiltered("free_account_unqualified"));
         }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
             return Some(Prefiltered("terminal_quota_billed"));
@@ -449,19 +460,14 @@ impl Executor {
         None
     }
 
-    /// A free-only request cannot use this free leg: its allowance is not
-    /// stated. The same predicate keeps the leg out of the request's
-    /// context limit (`context_limit`) and out of the recovery candidates
-    /// (`recovery_candidates`), so a leg free-only traffic cannot reach
-    /// never hides the recovery (`ContextLengthExceeded`, middle-out
-    /// truncation) the legs it can reach would give, and never lends an
-    /// instant — ready-now, or a budget-guard park's end — to the retry
-    /// hint: this test refuses the leg for free-only traffic whatever the
-    /// park says, so a retry at that instant is refused the same way.
-    fn hidden_from_free_only(&self, plan: &Plan<'_>, dep: &Deployment, idx: usize) -> bool {
+    /// Whether free-only traffic cannot use this leg because its ledger
+    /// does not confirm the account's offer. Unlike an unknown allowance,
+    /// which main ranks as last-resort free supply, an unqualified account
+    /// is no free supply until the operator confirms it.
+    fn unqualified_free_account(&self, plan: &Plan<'_>, dep: &Deployment, idx: usize) -> bool {
         plan.req.free_only
             && dep.billing == Billing::Free
-            && !self.free_allowance_known(DeploymentIdx(idx as u32), SystemTime::now())
+            && !self.free_account_qualifies(DeploymentIdx(idx as u32))
     }
 
     /// Drives one candidate through the machine until it is skipped, lands
@@ -1061,6 +1067,18 @@ impl Executor {
     }
 }
 
+/// Missing or stale trusted credit input cannot recover as time passes; only
+/// corrected operator input can admit the leg. Such a leg therefore neither
+/// lends a retry instant nor widens a free-only request's context limit.
+fn credit_needs_operator_input(binding: &Binding) -> bool {
+    binding.credit.as_ref().is_some_and(|credit| {
+        matches!(
+            credit.denial(),
+            Some(AdmissionDenial::CreditMissing | AdmissionDenial::CreditStale)
+        )
+    })
+}
+
 /// What a sent attempt's result means to the machine.
 fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
     match &attempt.result {
@@ -1235,16 +1253,11 @@ impl Executor {
     }
 
     /// Candidates a later request could use, minus those this request
-    /// proved unusable. A free-only request shares the admission
-    /// predicate (`hidden_from_free_only`): a leg free-only traffic cannot
-    /// reach is not a recovery candidate either, parked or not. The
-    /// admission test does not consult a budget-guard park, so an
-    /// allowance-unknown free leg is refused for free-only traffic before,
-    /// during and after a park. Left in, an idle one would lend a
-    /// ready-now instant that shortens the hint below an eligible leg's
-    /// reset, and a parked one would lend its park end, naming a retry
-    /// time at which the retry is refused the same way. Neither is a wait
-    /// the client can make.
+    /// proved unusable. An unknown-allowance free leg is lower in rank for
+    /// free-only traffic but still usable, so it stays a recovery candidate
+    /// by the same runtime rules as any other eligible leg. Missing or stale
+    /// credit input instead needs corrected operator input, so those legs
+    /// stay out even when an ordinary cooldown kept them from admission.
     fn recovery_candidates<'a>(
         &'a self,
         plan: &'a Plan<'_>,
@@ -1256,11 +1269,11 @@ impl Executor {
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                !self.hidden_from_free_only(plan, dep, *idx)
-                    && plan.billing_eligible(dep.billing)
+                plan.billing_eligible(dep.billing)
                     && plan.fits(dep)
                     && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
+                    && !self.unqualified_free_account(plan, dep, *idx)
             })
             // A leg kept out by another pool's credit denial on the same
             // account scope cannot serve this request; its own unused credit
@@ -1289,6 +1302,7 @@ impl Executor {
                 !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(plan.req.format) != Support::No
+                    && !credit_needs_operator_input(binding)
             })
     }
 
@@ -1314,15 +1328,15 @@ impl Executor {
                 .as_ref()
                 .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
         }) {
-            return binding
-                .credit
-                .as_ref()
-                .and_then(|credit| {
-                    credit
-                        .retry_at()
-                        .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
-                })
-                .map(|wait| now + wait);
+            return binding.credit.as_ref().and_then(|credit| {
+                if !matches!(credit.denial(), Some(AdmissionDenial::CreditExhausted)) {
+                    return None;
+                }
+                credit
+                    .retry_at()
+                    .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
+                    .map(|wait| now + wait)
+            });
         }
         let ready = binding.available_at(now, plan.needed);
         Some(if blocked_by_terminal_quota(dep) {

@@ -368,6 +368,9 @@ struct ModelOrder {
     groups: Box<[Range<usize>]>,
     /// Smallest deployment context window; requests within it skip per-deployment checks.
     min_context: u32,
+    /// Whether any candidate is a free leg whose allowance the config does
+    /// not state. Only those models pay for free-only reordering.
+    has_unknown_free: bool,
 }
 
 /// Upstream ids from the last successful Devin CLI catalog. `None` means no catalog has loaded.
@@ -1372,6 +1375,10 @@ impl Executor {
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)
                         .min()
                         .unwrap_or(u32::MAX),
+                    has_unknown_free: cfg.deployment_candidates(model_idx).any(|idx| {
+                        let dep = &cfg.deployments[idx.0 as usize];
+                        dep.billing == Billing::Free && !free_allowance_stated_for(&cfg, dep)
+                    }),
                 }
             })
             .collect();
@@ -1459,11 +1466,11 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
-    /// Whether a free leg's allowance is stated well enough to advertise it
-    /// to free-only traffic: a token or priced spend cap counted on the leg,
-    /// its credential, or its shared group, or a credit pool with a budget
-    /// the leg draws on, no expiry already passed, and, on a leg a ledger
-    /// meters, an account confirmed to qualify for the offer.
+    /// Whether a free leg's allowance is stated well enough to rank it in
+    /// the stated tier for free-only traffic: a token or priced spend cap
+    /// counted on the leg, its credential, or its shared group, or a credit
+    /// pool with a budget the leg draws on, no expiry already passed, and,
+    /// on a leg a ledger meters, an account confirmed to qualify for the offer.
     pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
@@ -1481,6 +1488,17 @@ impl Executor {
 
     fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
         free_allowance_stated_for(&self.cfg, dep)
+    }
+
+    /// Whether a free leg's ledger confirms that its account qualifies for
+    /// the offer. A leg without a ledger has no account requirement to
+    /// confirm; a non-free leg does not use the free-offer check.
+    pub fn free_account_qualifies(&self, idx: DeploymentIdx) -> bool {
+        let dep = &self.cfg.deployments[index(idx)];
+        dep.billing != Billing::Free
+            || self
+                .ledger_of(dep.id.as_ref())
+                .is_none_or(|ledger| ledger.account_qualifies())
     }
 
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and

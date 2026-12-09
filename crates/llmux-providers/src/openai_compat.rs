@@ -63,6 +63,8 @@ pub struct RequestMetadata<'a> {
     /// The output limit the inbound format forwards: Responses `max_output_tokens`,
     /// Chat `max_completion_tokens` else `max_tokens`, Anthropic `max_tokens`.
     pub max_output_tokens: Option<u32>,
+    /// The caller explicitly asked for JSON or schema-shaped output.
+    pub structured_output: bool,
     pub has_gateway_routing_fields: bool,
 }
 
@@ -80,6 +82,10 @@ struct RawRequestMetadata<'a, M> {
     max_tokens: Option<&'a RawValue>,
     #[serde(default, borrow)]
     max_output_tokens: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    response_format: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    text: Option<&'a RawValue>,
     #[serde(default)]
     messages: M,
     #[serde(default)]
@@ -100,6 +106,24 @@ struct RawRequestMetadata<'a, M> {
 
 fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
+fn structured_type(value: &serde_json::Value) -> bool {
+    matches!(
+        value.get("type").and_then(serde_json::Value::as_str),
+        Some("json_object" | "json_schema")
+    )
+}
+
+fn raw_structured_type(raw: Option<&RawValue>) -> bool {
+    raw.and_then(|value| serde_json::from_str::<serde_json::Value>(value.get()).ok())
+        .is_some_and(|value| structured_type(&value))
+}
+
+fn raw_responses_structured_type(raw: Option<&RawValue>) -> bool {
+    raw.and_then(|value| serde_json::from_str::<serde_json::Value>(value.get()).ok())
+        .and_then(|value| value.get("format").cloned())
+        .is_some_and(|format| structured_type(&format))
 }
 
 impl<'a> RequestMetadata<'a> {
@@ -127,6 +151,8 @@ impl<'a> RequestMetadata<'a> {
             return Err(BuildError::InvalidBody);
         }
         let tokens = |value: Option<&RawValue>| value.and_then(|v| v.get().parse::<u32>().ok());
+        let structured_output =
+            raw_structured_type(raw.response_format) || raw_responses_structured_type(raw.text);
         Ok(Self {
             model,
             stream: raw.stream.unwrap_or_default(),
@@ -148,6 +174,7 @@ impl<'a> RequestMetadata<'a> {
                 }
                 InboundFormat::AnthropicMessages => tokens(raw.max_tokens),
             },
+            structured_output,
             has_gateway_routing_fields: raw.min_discount_percent || raw.zdr || raw.ranking,
         })
     }

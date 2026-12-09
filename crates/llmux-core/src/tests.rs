@@ -473,6 +473,7 @@ async fn fixture_full_billing_cooldown(
             client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
+            char_filters: Box::new([]),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -1750,8 +1751,8 @@ async fn free_only_request_refused_by_a_provider_moves_to_the_next_free_leg_and_
             UpstreamError::QuotaExhausted { reset_at: None },
         ),
     ];
-    // A stated token allowance: a free leg without one is hidden from
-    // free-only traffic (`free_allowance_unknown`).
+    // A stated token allowance keeps both free legs in the higher-priority
+    // stated tier; this test is about failure classification, not rank.
     let allowance = || llmux_types::QuotaSpec {
         fixed: vec![llmux_types::FixedWindowSpec {
             unit: llmux_types::FixedUnit::Tokens,
@@ -2368,6 +2369,33 @@ async fn fixture_shared_group(
     quotas: [llmux_types::QuotaSpec; 3],
     dep2_base_url: Option<&str>,
 ) -> Fixture {
+    fixture_shared_group_credit(
+        models,
+        groups,
+        fams,
+        creds,
+        upstreams,
+        quotas,
+        [Billing::Billed; 3],
+        HashMap::new(),
+        dep2_base_url,
+    )
+    .await
+}
+
+/// `fixture_shared_group` plus credit pools keyed by shared-quota group.
+#[allow(clippy::too_many_arguments)]
+async fn fixture_shared_group_credit(
+    models: &[(&str, &[u32])],
+    groups: &[(&'static str, llmux_types::QuotaSpec)],
+    fams: [Option<&'static str>; 3],
+    creds: [&str; 3],
+    upstreams: [&str; 3],
+    quotas: [llmux_types::QuotaSpec; 3],
+    billing: [Billing; 3],
+    credit_pools: HashMap<Arc<str>, llmux_config::CreditPool>,
+    dep2_base_url: Option<&str>,
+) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
     let wire_calls = Arc::new(AtomicUsize::new(0));
@@ -2434,7 +2462,7 @@ async fn fixture_shared_group(
                 priority_boost_until: None,
                 free_until: None,
                 free_until_source: None,
-                billing: Billing::Billed,
+                billing: billing[i as usize],
             }
         })
         .collect();
@@ -2465,6 +2493,7 @@ async fn fixture_shared_group(
             client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
+            char_filters: Box::new([]),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -2480,7 +2509,7 @@ async fn fixture_shared_group(
             .iter()
             .map(|(name, spec)| (Arc::from(*name), spec.clone()))
             .collect(),
-        credit_pools: HashMap::new(),
+        credit_pools,
         subscription_guards: HashMap::new(),
         credential_quotas: HashMap::new(),
         credential_meta: HashMap::new(),
@@ -3355,6 +3384,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
             expose_routing_headers: true,
             dashboard_key: None,
             leg_state_poll_interval: None,
+            char_filters: Box::new([]),
             request_log: None,
             end_user_header: None,
             end_user_salt: None,
@@ -3421,6 +3451,58 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
         !free_allowance_stated_for(&config(HashMap::new()), &leg),
         "a group that names no pool and no shared quota states nothing"
     );
+}
+
+#[tokio::test]
+async fn missing_or_stale_credit_cooling_before_admission_lends_no_retry_hint() {
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let past = SystemTime::now() - Duration::from_secs(1);
+    let pool = |budget, reset_at, valid_until| llmux_config::CreditPool {
+        name: "credit".into(),
+        budget_micros: budget,
+        reserve_micros_per_request: 1000,
+        reset_at,
+        valid_until,
+    };
+    let cases = vec![
+        ("missing", pool(None, None, None)),
+        ("stale", pool(Some(1_000_000), Some(past), Some(future))),
+    ];
+    for (case, pool) in cases {
+        let (executor, adapter, _, _server) = fixture_shared_group_credit(
+            &[("model", &[0])],
+            &[],
+            [Some("credit"), None, None],
+            ["first", "second", "second"],
+            ["upstream", "upstream", "upstream"],
+            std::array::from_fn(|_| Default::default()),
+            [Billing::Free, Billing::Billed, Billing::Billed],
+            HashMap::from([(Arc::from("credit"), pool)]),
+            None,
+        )
+        .await;
+        executor.bindings[0]
+            .limits
+            .cool_down(Duration::from_secs(30));
+        let error = executor
+            .execute(request())
+            .await
+            .err()
+            .expect("a cooling missing-or-stale credit leg is exhausted");
+        let retry_after = match error {
+            GatewayError::AllCandidatesExhausted { retry_after, .. } => retry_after,
+            other => panic!("expected exhaustion, got {other:?}"),
+        };
+        assert!(
+            retry_after.is_none(),
+            "{case} credit cannot recover by itself, so its cooldown must not lend Retry-After: {retry_after:?}"
+        );
+        assert_eq!(
+            adapter.wire_calls.load(Ordering::Relaxed),
+            0,
+            "{case}: the cooled leg never reaches the upstream"
+        );
+    }
 }
 
 /// Without a named credential, static headers are what pick the upstream
@@ -4963,9 +5045,9 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
     );
 }
 
-/// A free leg whose allowance the config does not state is not advertised
-/// to free-only traffic: the request skips it with a recorded reason and
-/// makes no upstream call. The same leg with a token cap is used.
+/// A fixed token window on a free leg is a hard ceiling even when a billed
+/// sibling shares the same upstream route: whichever binding is built first
+/// must not decide whether the free leg may be overspent.
 #[tokio::test]
 async fn a_free_leg_keeps_its_token_ceiling_when_a_billed_sibling_shares_the_route() {
     // dep0 and dep1 serve one upstream route under one fixed token
@@ -5052,12 +5134,11 @@ async fn a_free_leg_keeps_its_token_ceiling_when_a_billed_sibling_shares_the_rou
 }
 
 #[tokio::test]
-async fn a_free_only_request_too_long_for_every_usable_free_leg_is_a_context_error() {
+async fn a_free_only_request_too_long_for_the_stated_free_leg_uses_the_wider_unknown_one() {
     // dep0 is free with an 8K context and a stated token allowance; dep1
-    // is free with a 128K context and no allowance stated, so routing
-    // never sends to it. A 16K prompt fits only the leg that cannot be
-    // used: the client must hear that the request is too long, not a
-    // retryable exhaustion.
+    // is free with a 128K context and no allowance stated. The unknown
+    // allowance lowers dep1's rank but does not hide it, so a 16K prompt
+    // fails over to dep1 instead of stopping at dep0's context limit.
     let quota = llmux_types::QuotaSpec {
         fixed: vec![llmux_types::FixedWindowSpec {
             unit: llmux_types::FixedUnit::Tokens,
@@ -5069,9 +5150,9 @@ async fn a_free_only_request_too_long_for_every_usable_free_leg_is_a_context_err
         ..Default::default()
     };
     // Both free legs state an allowance through the shared quota at
-    // build time; the 128K one loses it afterwards, so the prefilter
-    // drops it as `free_allowance_unknown` while its windows stay built.
-    let (mut executor, _adapter, _, _server) = fixture_full_billing(
+    // build time; the 128K one loses it afterwards while its windows stay
+    // built.
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
         Vec::new(),
         false,
         [Some(8_000), Some(128_000), None],
@@ -5103,18 +5184,19 @@ async fn a_free_only_request_too_long_for_every_usable_free_leg_is_a_context_err
         !executor.free_allowance_known(DeploymentIdx(1), SystemTime::now()),
         "dep1 states none"
     );
-    let error = executor
+    let response = executor
         .execute(oversized)
         .await
-        .err()
-        .expect("the request is too long for every usable leg");
-    assert!(
-        matches!(
-            error,
-            GatewayError::ContextLengthExceeded { limit: 8_000, .. }
-        ),
-        "the client must hear the context limit: {error:?}"
-    );
+        .expect("the wider unknown-allowance free leg serves");
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep1"], "dep0 cannot fit the request");
 }
 
 #[tokio::test]
@@ -5193,10 +5275,10 @@ async fn siblings_with_other_billing_draw_on_one_route_window() {
 }
 
 #[tokio::test]
-async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
+async fn free_only_uses_a_free_leg_without_a_stated_allowance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
-    let (executor, _adapter, _, _server) = fixture_full_billing(
+    let (executor, adapter, _, _server) = fixture_full_billing(
         Vec::new(),
         false,
         [None; 3],
@@ -5212,19 +5294,16 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
     )
     .await;
 
-    let error = executor
+    let response = executor
         .execute(GatewayRequest {
             free_only: true,
             owned_subscription: false,
             ..request()
         })
         .await
-        .err()
-        .expect("a free leg with no stated allowance must not be advertised");
-    assert!(matches!(
-        &error,
-        GatewayError::AllCandidatesExhausted { attempts: 0, .. }
-    ));
+        .expect("a free leg with no stated allowance still serves free-only traffic");
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
     drop(executor);
     let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
         .unwrap()
@@ -5232,9 +5311,12 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(lines.len(), 1);
-    assert_eq!(
-        lines[0]["candidate_selection"]["skip_reasons"],
-        serde_json::json!({"free_allowance_unknown": 1})
+    assert!(
+        lines[0]["candidate_selection"]["skip_reasons"]
+            .get("free_allowance_unknown")
+            .is_none(),
+        "an unknown allowance is a lower rank, not a skip: {}",
+        lines[0]
     );
 
     // With a token cap the same free leg is advertised and serves the request.
@@ -5274,6 +5356,75 @@ async fn free_only_skips_a_free_leg_without_a_stated_allowance() {
         .expect("a capped free leg serves free-only traffic");
     assert_eq!(response.deployment.as_ref(), "dep0");
     assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
+/// An allowance the config cannot state lowers the free leg below every
+/// free leg with a stated allowance; it does not hide it. The unknown leg
+/// has the better configured priority here, so priority alone would try it
+/// first. The stated leg is still first, and when it times out the unknown
+/// leg is the same-request failover instead of being skipped.
+#[tokio::test]
+async fn an_unknown_allowance_free_leg_is_failover_after_stated_free_legs() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        vec![UpstreamError::Timeout],
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    let executor = {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+        // dep1 states no allowance and has the better priority. The stated
+        // allowance on dep0 must still outrank it for free-only traffic.
+        cfg.deployments[0].priority = 1;
+        cfg.deployments[1].priority = 0;
+        rebuild(
+            executor,
+            adapter.clone(),
+            HashMap::from([
+                (Arc::from("first"), credential()),
+                (Arc::from("second"), credential()),
+            ]),
+            None,
+        )
+    };
+
+    let response = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .expect("the unknown-allowance free leg is the failover");
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(response.attempts, 2);
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep0", "dep1"]);
 }
 
 /// The request log masks an upstream error body with the credential the
@@ -5652,13 +5803,13 @@ async fn a_shared_route_window_is_hard_when_a_free_binding_uses_it() {
     );
 }
 
-/// A free leg whose allowance is not stated is not advertised to free-only
-/// traffic, so it must not define that request's context limit either: a
-/// free-only request too long for the eligible free leg is
-/// `ContextLengthExceeded` (so middle-out truncation can shrink it), not
-/// `AllCandidatesExhausted` because an unusable wider leg happened to fit.
+/// A free leg whose allowance is not stated still counts for the request's
+/// context limit: it is lower in rank than a stated free leg, not hidden.
+/// Here the stated leg is too narrow and the wider unknown-allowance leg is
+/// the one that can serve, so the request reaches it instead of failing as
+/// `ContextLengthExceeded` at the narrower leg.
 #[tokio::test]
-async fn a_free_leg_without_an_allowance_does_not_hide_the_context_limit() {
+async fn a_free_leg_without_an_allowance_can_widen_the_context_limit() {
     let (mut executor, adapter, _, _server) = fixture_full_billing(
         Vec::new(),
         false,
@@ -5676,8 +5827,8 @@ async fn a_free_leg_without_an_allowance_does_not_hide_the_context_limit() {
     )
     .await;
     // dep0 states its allowance (a fixed token cap on its own quota); dep1
-    // states none, so free-only traffic cannot use it. The two legs share a
-    // credential, so the rebuilt executor keeps the fixture's sources.
+    // states none. The two legs share a credential, so the rebuilt executor
+    // keeps the fixture's sources.
     let executor = {
         let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[0].quota = llmux_types::QuotaSpec {
@@ -5700,59 +5851,27 @@ async fn a_free_leg_without_an_allowance_does_not_hide_the_context_limit() {
             None,
         )
     };
-    let error = executor
-        .execute(GatewayRequest {
-            free_only: true,
-            owned_subscription: false,
-            ..sized_request(2_000, None)
-        })
-        .await
-        .err()
-        .expect("a free-only request no eligible leg fits is refused");
-    assert!(
-        matches!(
-            &error,
-            GatewayError::ContextLengthExceeded {
-                limit: 1_000,
-                middle_out: false,
-                ..
-            }
-        ),
-        "the eligible leg's limit is reported, not exhaustion: {error:?}"
-    );
-    // With middle-out allowed the same request is reported as truncatable
-    // to the eligible leg's limit.
-    let error = executor
-        .execute(GatewayRequest {
-            context_overflow: Some(ContextOverflow::MiddleOut),
-            free_only: true,
-            owned_subscription: false,
-            ..sized_request(2_000, None)
-        })
-        .await
-        .err()
-        .expect("the middle-out request is still too long");
-    assert!(
-        matches!(
-            &error,
-            GatewayError::ContextLengthExceeded {
-                limit: 1_000,
-                middle_out: true,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(adapter.calls.lock().unwrap().is_empty());
+    for context_overflow in [None, Some(ContextOverflow::MiddleOut)] {
+        let response = executor
+            .execute(GatewayRequest {
+                context_overflow,
+                free_only: true,
+                owned_subscription: false,
+                ..sized_request(2_000, None)
+            })
+            .await
+            .expect("the wider unknown-allowance free leg fits and serves");
+        assert_eq!(response.deployment.as_ref(), "dep1");
+    }
+    assert_eq!(adapter.calls.lock().unwrap().len(), 2);
 }
 
-/// A free-only request's retry hint comes from the legs it can actually
-/// use. A free sibling with no stated allowance is kept out of admission
-/// by the same predicate as the context limit, so an uncapped idle sibling
-/// must not contribute an immediate recovery instant: with the eligible
-/// leg's fixed allowance spent, the hint is that leg's reset, not zero.
+/// A free-only request fails over to an idle free sibling whose allowance
+/// is unstated when the stated free leg's fixed allowance is spent. The
+/// sibling is lower in rank, not ineligible, so the request is served
+/// instead of waiting for the spent leg's reset.
 #[tokio::test]
-async fn a_free_leg_without_an_allowance_does_not_shorten_the_retry_hint() {
+async fn a_free_leg_without_an_allowance_serves_when_the_stated_leg_is_spent() {
     let (mut executor, adapter, _, _server) = fixture_full_billing(
         Vec::new(),
         false,
@@ -5791,7 +5910,7 @@ async fn a_free_leg_without_an_allowance_does_not_shorten_the_retry_hint() {
             None,
         )
     };
-    // Spend the eligible leg's whole allowance with one request.
+    // Spend the stated leg's whole allowance with one request.
     executor
         .execute(GatewayRequest {
             free_only: true,
@@ -5801,29 +5920,29 @@ async fn a_free_leg_without_an_allowance_does_not_shorten_the_retry_hint() {
         .await
         .expect("the capped free leg serves the first request");
     assert_eq!(adapter.calls.lock().unwrap().len(), 1);
-    // The next request does not fit the spent allowance. The sibling is
-    // idle and uncapped, but free-only traffic cannot use it, so it
-    // contributes no instant and the hint is the spent leg's reset.
-    let Err(GatewayError::AllCandidatesExhausted { retry_after, .. }) = executor
+
+    let response = executor
         .execute(GatewayRequest {
             free_only: true,
             owned_subscription: false,
             ..sized_request(1, None)
         })
         .await
-    else {
-        panic!("expected exhaustion");
-    };
-    assert!(
-        retry_after.is_some_and(|wait| !wait.is_zero()),
-        "the hint is the eligible leg's reset, not the idle sibling's now: {retry_after:?}"
-    );
+        .expect("the unknown-allowance sibling serves the follow-up");
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    let calls: Vec<_> = adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect();
+    assert_eq!(calls, ["dep0", "dep1"]);
 }
 
 /// A free-only request's `billed_allow` exception reaches the billed leg
-/// although the key is free-only and the billed leg states no allowance:
-/// the fail-closed rule keeps a free offer from being advertised, and a
-/// billed leg makes no free offer.
+/// although the key is free-only: allowance unknowns matter only to free
+/// offers, and a billed leg makes no free offer.
 #[tokio::test]
 async fn a_billed_allow_exception_reaches_the_billed_leg_of_a_free_only_request() {
     let (executor, adapter, _, _server) = fixture_full_billing(
@@ -8819,10 +8938,9 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
 }
 
 /// An account whose requirement is not confirmed, or that is confirmed not
-/// to meet it, has no free offer: its legs lend free-only traffic no
-/// allowance, so they are hidden from it, as a free leg with no stated
-/// allowance is. A confirmed account, and a leg with no ledger, are free
-/// supply as before.
+/// to meet it, has no free offer: its legs are hidden from free-only
+/// traffic rather than kept as last-resort unknown-allowance supply. A
+/// confirmed account, and a leg with no ledger, are free supply as before.
 #[tokio::test]
 async fn an_unconfirmed_account_requirement_hides_its_free_legs_from_free_only_traffic() {
     let allowance = llmux_types::QuotaSpec {
@@ -8879,6 +8997,41 @@ async fn an_unconfirmed_account_requirement_hides_its_free_legs_from_free_only_t
             "the hidden legs are not tried (eligible = {eligible:?})"
         );
     }
+    // With no confirmed free sibling the unconfirmed legs are still not
+    // last-resort supply: free-only traffic gets no upstream call.
+    let mut unconfirmed_only = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
+    unconfirmed_only.ledger[0]
+        .ledger
+        .account_requirement = Some("$7 or more in top-ups".into());
+    unconfirmed_only.ledger[0].ledger.account_eligible = None;
+    let (executor, adapter, _server) = fixture_with_leg_state_billing(
+        unconfirmed_only,
+        &[],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        allowance.clone(),
+    )
+    .await;
+    let err = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .unwrap_err();
+    let no_attempt = match &err {
+        GatewayError::AllCandidatesExhausted { attempts, .. } => *attempts == 0,
+        _ => false,
+    };
+    assert!(
+        no_attempt,
+        "the unconfirmed account's legs are refused before any attempt: {err:?}"
+    );
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "an unconfirmed account is never unknown-allowance last-resort supply"
+    );
+
     // Confirmed eligible: free supply again.
     let mut confirmed = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
     confirmed.ledger[0].ledger.account_requirement = Some("$7 or more in top-ups".into());
