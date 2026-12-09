@@ -8856,9 +8856,7 @@ async fn an_unconfirmed_account_requirement_hides_its_free_legs_from_free_only_t
     // With no confirmed free sibling the unconfirmed legs are still not
     // last-resort supply: free-only traffic gets no upstream call.
     let mut unconfirmed_only = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
-    unconfirmed_only.ledger[0]
-        .ledger
-        .account_requirement = Some("$7 or more in top-ups".into());
+    unconfirmed_only.ledger[0].ledger.account_requirement = Some("$7 or more in top-ups".into());
     unconfirmed_only.ledger[0].ledger.account_eligible = None;
     let (executor, adapter, _server) = fixture_with_leg_state_billing(
         unconfirmed_only,

@@ -59,5 +59,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tower-service = "0.3"
 toml = "1"
 uuid = { version = "1", features = ["v4"] }

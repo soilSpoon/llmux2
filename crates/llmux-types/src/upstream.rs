@@ -30,32 +30,37 @@ pub fn host_is_loopback_ip(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether an address is not the public internet: loopback, private
+/// (RFC 1918 and IPv6 unique-local and link-local), unspecified, multicast,
+/// documentation, or a carrier-grade NAT range.
+pub fn ip_addr_is_non_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.segments()[0] & 0xfe00 == 0xfc00
+                || v6.segments()[0] & 0xffc0 == 0xfe80
+        }
+    }
+}
+
 /// Whether a URI host is an IP literal on a network that is not the public
-/// internet: loopback, private (RFC 1918 and IPv6 unique-local and
-/// link-local), unspecified, multicast, or a carrier-grade NAT range. A name
-/// is not resolved here: only what the URI itself states.
+/// internet. A name is not resolved here: only what the URI itself states.
 pub fn host_is_private_ip_literal(host: &str) -> bool {
     host.trim_matches(['[', ']'])
         .parse::<IpAddr>()
-        .is_ok_and(|ip| match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || v4.is_link_local()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-                    || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || v6.segments()[0] & 0xfe00 == 0xfc00
-                    || v6.segments()[0] & 0xffc0 == 0xfe80
-            }
-        })
+        .is_ok_and(ip_addr_is_non_public)
 }
 
 /// Whether a URI host names the local machine: `localhost` or a loopback IP.
