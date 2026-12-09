@@ -495,6 +495,76 @@ fn a_retired_v1_0_is_not_automatically_reassigned_to_v1_1() {
     assert_eq!(candidate.reason, Some(ParkReason::OutOfSubstitutionRange));
 }
 
+/// The 2026-12-09 404 audit: nine exposed free legs on Kilo pointed at
+/// `recursive/flint-v1.0:free` or `inclusionai/ling-3.2-flash:free` under
+/// duplicate aliases and credential scopes. (The four `north-mini-code`
+/// rows from that audit already had no configured legs, so there is nothing
+/// here to park.) When the scan lists neither upstream id, every configured
+/// leg is parked `gone` in place — including duplicate aliases — and no row
+/// or recovery source is deleted. `flint-v1.1:free` remains an out-of-range
+/// candidate; it is never adopted as v1.0 by name.
+#[test]
+fn the_exposed_kilo_404_legs_park_gone_without_losing_their_recovery_source() {
+    let flint = "recursive/flint-v1.0:free";
+    let ling = "inclusionai/ling-3.2-flash:free";
+    let ids = [
+        ("openrouter-recursive-flint-v1.0-free-anon", flint),
+        ("openrouter-recursive-flint-v1.0-free-external", flint),
+        ("kilo-inclusionai-ling-3.2-flash-free-anon", ling),
+        ("kilo-inclusionai-ling-3.2-flash-free-external", ling),
+        ("compat-inclusionai-ling-3.2-flash-free-key", ling),
+        ("compat-inclusionai-ling-3.2-flash-free-anon", ling),
+        ("compat-inclusionai-ling-3.2-flash-free-external", ling),
+        ("openrouter-inclusionai-ling-3.2-flash-free-anon", ling),
+        ("openrouter-inclusionai-ling-3.2-flash-free-external", ling),
+    ];
+    let configured: Vec<_> = ids
+        .iter()
+        .map(|(id, upstream)| kilo_leg(id, upstream))
+        .collect();
+    let scan = vec![free("recursive/flint-v1.1:free")];
+
+    let (file, diff) =
+        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
+
+    for (id, _) in ids {
+        let row = file.leg(id).unwrap_or_else(|| panic!("{id} row deleted"));
+        assert_eq!(row.state, LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(ParkReason::Gone), "{id}");
+        assert!(
+            diff.contains(&OverlayDiff::Parked {
+                id: id.into(),
+                reason: ParkReason::Gone,
+            }),
+            "{id} park missing from {diff:?}"
+        );
+    }
+    assert_eq!(
+        diff.iter()
+            .filter(|change| matches!(change, OverlayDiff::Parked { .. }))
+            .count(),
+        9,
+        "{diff:?}"
+    );
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Adopt { .. })),
+        "no dead v1.0 or ling id is automatically replaced: {diff:?}"
+    );
+    assert!(
+        diff.contains(&OverlayDiff::Candidate {
+            id: "recursive/flint-v1.1:free".into(),
+            reason: ParkReason::OutOfSubstitutionRange,
+        }),
+        "{diff:?}"
+    );
+    assert_eq!(
+        file.leg("recursive/flint-v1.1:free").unwrap().state,
+        LegState::Candidate
+    );
+}
+
 /// A scan with no key gives rows without a verdict: that is no evidence,
 /// so a parked leg stays parked and an active leg stays active.
 #[test]

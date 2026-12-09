@@ -637,6 +637,214 @@ key = "file:{}"
     assert_eq!(chats, 2, "one probe per exact capacity ref, not per row");
 }
 
+/// Regression linkage for the 2026-12-09 production 404 audit. The nine
+/// exposed legs were duplicate aliases of two exact upstream capacities on
+/// Kilo (`recursive/flint-v1.0:free` and `inclusionai/ling-3.2-flash:free`),
+/// split only by credential scope. This loopback fixture uses the same
+/// shape: aliases share one verdict and one probe only when host, upstream
+/// model and credential scope all match. A 404 tombstones the capacity for
+/// publication while leaving the config rows — the recovery source — in
+/// place; 429, 5xx and no traffic never become tombstones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_links_the_kilo_404_regression_to_exact_capacity_refs() {
+    let flint = "recursive/flint-v1.0:free";
+    let ling = "inclusionai/ling-3.2-flash:free";
+    let seen: Seen = Default::default();
+    let chat_seen = seen.clone();
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |body: Json<Value>| {
+                let seen = chat_seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    let model = model.as_str();
+                    match model {
+                        m if m == flint || m == ling => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error": {"message": "model does not exist"}})),
+                        ),
+                        "quota-parked" => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"error": {"message": "quota exhausted"}})),
+                        ),
+                        "server-parked" => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"message": "billing service unavailable"}})),
+                        ),
+                        _ => (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}}))),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data": [
+                    {"id": "recursive/flint-v1.0:free"},
+                    {"id": "inclusionai/ling-3.2-flash:free"},
+                    {"id": "quota-parked"},
+                    {"id": "server-parked"},
+                    {"id": "no-traffic"}
+                ]}))
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let dir = tempfile::tempdir().unwrap();
+    let second_key = dir.path().join("second.key");
+    fs::write(&second_key, "second-upstream-key").unwrap();
+    let mut deployments = String::new();
+    let mut push = |id: &str, upstream: &str, auth: &str| {
+        if auth == "none" {
+            deployments.push_str(&format!(
+                "[[models.deployments]]\nid = \"{id}\"\nauth = \"none\"\nprovider = \"openai_compat\"\nbase_url = \"{base}\"\nupstream_model = \"{upstream}\"\nbilling = \"free\"\n\n"
+            ));
+        } else {
+            deployments.push_str(&format!(
+                "[[models.deployments]]\nid = \"{id}\"\ncredential = \"{auth}\"\nbase_url = \"{base}\"\nupstream_model = \"{upstream}\"\nbilling = \"free\"\n\n"
+            ));
+        }
+    };
+    // Two flint legs (anonymous and kilo-external) and seven ling legs.
+    push("openrouter-recursive-flint-v1.0-free-anon", flint, "none");
+    push(
+        "openrouter-recursive-flint-v1.0-free-external",
+        flint,
+        "upstream",
+    );
+    push("kilo-inclusionai-ling-free-anon", ling, "none");
+    push("kilo-inclusionai-ling-free-external", ling, "upstream");
+    push("compat-inclusionai-ling-free-key", ling, "second");
+    push("compat-inclusionai-ling-free-anon", ling, "none");
+    push("compat-inclusionai-ling-free-external", ling, "upstream");
+    push("openrouter-inclusionai-ling-free-anon", ling, "none");
+    push(
+        "openrouter-inclusionai-ling-free-external",
+        ling,
+        "upstream",
+    );
+    // Transient or absent evidence beside the two dead upstream ids.
+    push("quota-parked", "quota-parked", "upstream");
+    push("server-parked", "server-parked", "upstream");
+    push("no-traffic", "no-traffic", "upstream");
+    deployments.push_str(&format!(
+        "[[credentials]]\nid = \"second\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n",
+        second_key.display()
+    ));
+    let config = write_config(dir.path(), &deployments);
+    let config_before = fs::read(&config).unwrap();
+
+    let report = report_of(run_verify(&config, &["--verify-free-probe-budget", "16"]));
+
+    let nine = [
+        "openrouter-recursive-flint-v1.0-free-anon",
+        "openrouter-recursive-flint-v1.0-free-external",
+        "kilo-inclusionai-ling-free-anon",
+        "kilo-inclusionai-ling-free-external",
+        "compat-inclusionai-ling-free-key",
+        "compat-inclusionai-ling-free-anon",
+        "compat-inclusionai-ling-free-external",
+        "openrouter-inclusionai-ling-free-anon",
+        "openrouter-inclusionai-ling-free-external",
+    ];
+    for id in nine {
+        let row = row(&report, id);
+        assert_eq!(row["classification"], "promo_ended", "{row}");
+        assert_eq!(row["tombstone_candidate"], true, "{row}");
+    }
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-anon")["capacity_ref"]["upstream_model"],
+        flint
+    );
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-anon")["capacity_ref"]
+            ["credential_scope"],
+        "anonymous"
+    );
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-external")["capacity_ref"]
+            ["credential_scope"],
+        "upstream"
+    );
+
+    let ling_upstream = row(&report, "kilo-inclusionai-ling-free-external")["capacity_ref"].clone();
+    assert_eq!(
+        row(&report, "compat-inclusionai-ling-free-external")["capacity_ref"],
+        ling_upstream
+    );
+    assert_eq!(
+        row(&report, "openrouter-inclusionai-ling-free-external")["capacity_ref"],
+        ling_upstream
+    );
+    let ling_anon = row(&report, "kilo-inclusionai-ling-free-anon")["capacity_ref"].clone();
+    assert_eq!(
+        row(&report, "compat-inclusionai-ling-free-anon")["capacity_ref"],
+        ling_anon
+    );
+    assert_eq!(
+        row(&report, "openrouter-inclusionai-ling-free-anon")["capacity_ref"],
+        ling_anon
+    );
+    let ling_key = row(&report, "compat-inclusionai-ling-free-key")["capacity_ref"].clone();
+    assert_ne!(ling_key, ling_upstream);
+    assert_ne!(ling_key, ling_anon);
+    assert_ne!(ling_upstream, ling_anon);
+
+    assert_eq!(
+        row(&report, "quota-parked")["classification"],
+        "quota_drained"
+    );
+    assert_eq!(row(&report, "quota-parked")["tombstone_candidate"], false);
+    assert_eq!(row(&report, "server-parked")["classification"], "unknown");
+    assert_eq!(row(&report, "server-parked")["error_class"], "server_error");
+    assert_eq!(row(&report, "server-parked")["tombstone_candidate"], false);
+
+    // Five exact capacity refs for the nine production-shaped rows
+    // (flint anonymous/keyed; ling anonymous/keyed/second-key), not nine
+    // independent probes.
+    let chats = seen.lock().unwrap().clone();
+    assert_eq!(
+        chats.iter().filter(|model| model.as_str() == flint).count(),
+        2
+    );
+    assert_eq!(
+        chats.iter().filter(|model| model.as_str() == ling).count(),
+        3
+    );
+    assert_eq!(
+        chats
+            .iter()
+            .filter(|model| model.as_str() == "quota-parked")
+            .count(),
+        1
+    );
+    assert_eq!(
+        chats
+            .iter()
+            .filter(|model| model.as_str() == "server-parked")
+            .count(),
+        1
+    );
+
+    // A row with no buyer traffic and no probe budget is still only
+    // unknown/parked capacity, never removal evidence.
+    let chats_before_default = seen.lock().unwrap().len();
+    let default_report = report_of(verify(&config));
+    assert_eq!(seen.lock().unwrap().len(), chats_before_default);
+    let no_traffic = row(&default_report, "no-traffic");
+    assert_eq!(no_traffic["classification"], "unknown", "{no_traffic}");
+    assert_eq!(no_traffic["probed"], false, "{no_traffic}");
+    assert_eq!(no_traffic["tombstone_candidate"], false, "{no_traffic}");
+
+    assert_eq!(
+        fs::read(&config).unwrap(),
+        config_before,
+        "a tombstone suppresses publication; it does not delete the recovery source"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_free_probe_budget_caps_chat_requests_per_run() {
     let (router, seen) = counting_upstream(&["one", "two", "three"]);
