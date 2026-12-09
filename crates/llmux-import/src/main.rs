@@ -334,23 +334,24 @@ fn scan_free_candidates(
     // nothing: a run that only lists candidates says so and ends, and a
     // run that would write the leg state file fails instead of parking
     // every leg of the provider as gone.
-    let (rows, unreadable) = match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
-        Ok(reported) => reported,
-        Err(err) => {
-            // A 429 is a read the provider refused, not a read that never
-            // happened: record it, so the five-minute timer keeps to the
-            // fifteen-minute minimum instead of retrying every tick.
-            if let Some(ScanInterval {
-                last_read: path, ..
-            }) = interval.as_ref()
-            {
-                if discovery::is_rate_limited(&err) {
-                    discovery::record_scan_read(path, provider, SystemTime::now())?;
+    let (rows, unreadable) =
+        match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
+            Ok(reported) => reported,
+            Err(err) => {
+                // A 429 is a read the provider refused, not a read that never
+                // happened: record it, so the five-minute timer keeps to the
+                // fifteen-minute minimum instead of retrying every tick.
+                if let Some(ScanInterval {
+                    last_read: path, ..
+                }) = interval.as_ref()
+                {
+                    if discovery::is_rate_limited(&err) {
+                        discovery::record_scan_read(path, provider, SystemTime::now())?;
+                    }
                 }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
+        };
     if let Some(note) = unreadable {
         if leg_state_file.is_some() {
             return Err(note);
