@@ -857,12 +857,7 @@ async fn a_scan_of_one_provider_leaves_the_legs_of_another_provider_as_they_were
 /// model and the later end.
 #[test]
 fn a_park_from_the_scan_keeps_the_rows_upstream_model_and_a_later_end() {
-    let mut prior = LegRow::parked(
-        "kilo-glm",
-        ParkReason::PaidNow,
-        Some(at(86_400)),
-        observed(),
-    );
+    let mut prior = LegRow::parked("kilo-glm", ParkReason::Gone, Some(at(86_400)), observed());
     prior.upstream_model = Some("z-ai/glm-4.5".into());
     let mut previous = LegStateFile::default();
     previous.leg.push(prior);
