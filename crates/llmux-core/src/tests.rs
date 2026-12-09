@@ -8817,3 +8817,125 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
     let routed = executor.execute(other).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
 }
+
+fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
+    let now = SystemTime::now();
+    llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow {
+            id: id.into(),
+            state: LegState::Active,
+            reason: None,
+            parked_until: None,
+            free_until: Some(now - Duration::from_secs(1)),
+            free_until_source: Some("expiration_date".into()),
+            upstream_model: None,
+            observed_at: now,
+        }],
+        ledger: Vec::new(),
+    }
+}
+
+/// A refresh decision is made after the upstream answer arrives, not with
+/// the expiry snapshot the attempt had when it was selected. If the state
+/// file expires the free leg between those two instants, the expired leg is
+/// not retried; the next candidate serves instead.
+#[tokio::test]
+async fn auth_retry_rereads_expiry_changed_after_the_upstream_answer() {
+    let (executor, adapter, credential, _server) = fixture_full_billing(
+        vec![UpstreamError::Auth { refreshable: true }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    let executor = Arc::new(executor);
+    let hook_executor = Arc::clone(&executor);
+    *adapter.on_parse.lock().unwrap() = Some(Box::new(move || {
+        hook_executor.sync_leg_state(&expired_free_state_row("dep0"));
+    }));
+
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into()), ("dep1".into(), "0".into())],
+        "the expired free leg is not retried"
+    );
+}
+
+/// A committed stream can outlive a leg-state reload. Its fatal auth error
+/// must be judged with the expiry visible when the error is observed, not
+/// with the snapshot captured when the stream started.
+#[tokio::test]
+async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    let guard = llmux_types::SubscriptionGuard {
+        concurrent: 2,
+        rpm: 1_000,
+        rph: 1_000,
+        rpd: 1_000,
+        trip_429s: 3,
+        trip_file: None,
+    };
+    let trip = Arc::new(super::trip::AccountTrip::new("first".into(), &guard));
+    executor
+        .trips
+        .insert("first".into(), Arc::clone(&trip));
+    executor.bindings[0].trip = Some(Arc::clone(&trip));
+    executor.bindings[1].trip = Some(Arc::clone(&trip));
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Auth { refreshable: false });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    tokio::pin!(events);
+    assert!(matches!(events.next().await, Some(Ok(_))));
+
+    executor.sync_leg_state(&expired_free_state_row("dep0"));
+    assert!(matches!(
+        events.next().await,
+        Some(Err(UpstreamError::Auth { refreshable: false }))
+    ));
+    assert!(
+        !trip.is_tripped(),
+        "an auth error after the free leg expired is not account evidence"
+    );
+    assert!(
+        !executor.bindings[0].disabled.load(Ordering::Relaxed),
+        "the shared credential stays enabled"
+    );
+}

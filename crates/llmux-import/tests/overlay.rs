@@ -1497,3 +1497,318 @@ async fn an_unrecognized_catalog_read_records_the_scan_time() {
         std::fs::read_to_string(&last_read).expect("the completed catalog read records its time");
     assert!(recorded.contains("openrouter"), "{recorded}");
 }
+
+/// A config-only free end is enforced by the runtime's expiry reader; the
+/// scan must not persist a second, independent `expired` park for it. The
+/// provider row states no end, so the scan has no expiry evidence of its own.
+#[test]
+fn a_config_only_free_end_does_not_write_an_expired_park() {
+    let mut leg = kilo_leg("kilo-gpt-5", "openai/gpt-5");
+    leg.free_until = Some(observed() - Duration::from_secs(1));
+    let (file, diff) = reconcile_with_diff(
+        &[leg],
+        &[free("openai/gpt-5")],
+        &LegStateFile::default(),
+        observed(),
+    );
+    let row = file.leg("kilo-gpt-5").expect("row");
+    assert_ne!(row.state, LegState::Parked, "config expiry is not a scan park");
+    assert_ne!(row.reason, Some(ParkReason::Expired));
+    assert!(
+        !diff.iter().any(|change| matches!(
+            change,
+            OverlayDiff::Parked {
+                reason: ParkReason::Expired,
+                ..
+            }
+        )),
+        "the scan must not persist config-only expiry: {diff:?}"
+    );
+}
+
+/// Compatibility cleanup for rows written before that rule: a config-only
+/// expired park carries no provider-stated end. Once the config override is
+/// removed, an undated free row may clear that legacy row. An undated row
+/// still must not clear an expired park that carries provider-stated expiry
+/// evidence (covered above).
+#[test]
+fn removing_a_config_only_end_lets_an_undated_free_row_clear_its_legacy_expired_park() {
+    let before = parked("leg", ParkReason::Expired);
+    assert_eq!(before.leg[0].free_until, None);
+    let (file, diff) =
+        reconcile_with_diff(&[kilo_leg("leg", "x")], &[free("x")], &before, observed());
+    let row = file.leg("leg").expect("row");
+    assert_eq!(row.state, LegState::Active);
+    assert_eq!(row.reason, None);
+    assert!(
+        diff.contains(&OverlayDiff::Recovered { id: "leg".into() }),
+        "{diff:?}"
+    );
+}
+
+/// `CorrectionToFree` is for a leg the operator marked `Billed`. Included
+/// capacity is already a flat-rate/free-serving lane, so a zero-price catalog
+/// row is not a billing correction; and an unexpired operational 5xx cooldown
+/// is never review noise for the scan to erase.
+#[test]
+fn a_free_row_neither_corrects_included_capacity_nor_erases_a_live_5xx_cooldown() {
+    for (reason, parked_until) in [
+        (Some(ParkReason::Server5xx), Some(at(3600))),
+        (None, Some(at(3600))),
+    ] {
+        let mut row = LegRow::parked("included", ParkReason::Server5xx, parked_until, observed());
+        row.reason = reason;
+        let mut previous = LegStateFile::default();
+        previous.upsert_leg(row);
+        let (file, diff) = reconcile_with_diff(
+            &[configured("included", "x", Billing::Included)],
+            &[free("x")],
+            &previous,
+            observed(),
+        );
+        let row = file.leg("included").expect("row");
+        assert_eq!(row.state, LegState::Parked, "the cooldown survives");
+        assert_eq!(row.parked_until, Some(at(3600)));
+        assert_ne!(row.reason, Some(ParkReason::CorrectionToFree));
+        assert!(
+            !diff.iter().any(|change| matches!(
+                change,
+                OverlayDiff::Candidate {
+                    reason: ParkReason::CorrectionToFree,
+                    ..
+                }
+            )),
+            "no correction candidate replaces the cooldown: {diff:?}"
+        );
+    }
+
+    let (file, diff) = reconcile_with_diff(
+        &[configured("included", "x", Billing::Included)],
+        &[free("x")],
+        &LegStateFile::default(),
+        observed(),
+    );
+    let row = file.leg("included").expect("row");
+    assert_eq!(row.state, LegState::Active, "included capacity needs no correction");
+    assert_ne!(row.reason, Some(ParkReason::CorrectionToFree));
+    assert!(
+        !diff.iter().any(|change| matches!(
+            change,
+            OverlayDiff::Candidate {
+                reason: ParkReason::CorrectionToFree,
+                ..
+            }
+        )),
+        "{diff:?}"
+    );
+}
+
+/// When the catalog price returns to billed, the correction marker written
+/// while it was priced at zero is stale review input. The row returns to
+/// active instead of advertising a correction that no longer exists.
+#[test]
+fn a_billed_verdict_clears_a_prior_correction_to_free_candidate() {
+    let mut previous = LegStateFile::default();
+    previous.upsert_leg(LegRow::candidate(
+        "paid",
+        ParkReason::CorrectionToFree,
+        observed(),
+    ));
+    let (file, diff) = reconcile_with_diff(
+        &[configured("paid", "openai/gpt-oss-120b", Billing::Billed)],
+        &[billed("openai/gpt-oss-120b")],
+        &previous,
+        observed(),
+    );
+    let row = file.leg("paid").expect("row");
+    assert_eq!(row.state, LegState::Active);
+    assert_eq!(row.reason, None);
+    assert!(
+        diff.contains(&OverlayDiff::Recovered { id: "paid".into() }),
+        "{diff:?}"
+    );
+}
+
+/// Kenari and 100milionseek serve deployments on hosts different from their
+/// catalog URLs. The scan's service matching must include those reviewed
+/// serving hosts, or an empty catalog cannot park the affected deployment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
+    use llmux_testkit::TestServer;
+    for (provider, serving, upstream) in [
+        ("kenari", "https://api.kenari.dev/v1", "hy4-flash:free"),
+        (
+            "100milionseek",
+            "https://100milionseek.com/v1",
+            "deepseek-v4.1-flash-free",
+        ),
+    ] {
+        let server = TestServer::start(axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async { r#"{"data":[]}"# }),
+        ))
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("synthetic-key");
+        std::fs::write(&key, "synthetic").unwrap();
+        let keyref = format!("file:{}", key.display());
+        let config = dir.path().join("llmux.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "{serving}"
+upstream_model = "{upstream}"
+billing = "free"
+"#
+            ),
+        )
+        .unwrap();
+        let leg_state = dir.path().join("llmux-leg-state.toml");
+        std::fs::write(&leg_state, "").unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", provider])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{provider}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
+        let row = after
+            .leg("serving-leg")
+            .unwrap_or_else(|| panic!("{provider}: the serving-host deployment was scanned"));
+        assert_eq!(row.state, LegState::Parked, "{provider}");
+        assert_eq!(row.reason, Some(ParkReason::Gone), "{provider}");
+    }
+}
+
+/// An Experlabs probe is made with exactly one account key. Its 402 is
+/// evidence about that credential, not about every deployment of the same
+/// model under other credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_experlabs_probe_result_is_scoped_to_the_named_credential() {
+    use axum::{http::StatusCode, response::Json, routing::post};
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(
+        axum::Router::new()
+            .route(
+                "/models",
+                axum::routing::get(|| async { r#"{"promotion":"Free as promoted-only:free"}"# }),
+            )
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async { r#"{"data":[]}"# }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(serde_json::json!({"error":{"message":"subscription required"}})),
+                    )
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "xp-key-one"
+kind = "api_key"
+provider = "experlabs"
+key = "{keyref}"
+
+[[credentials]]
+id = "xp-key-two"
+kind = "api_key"
+provider = "experlabs"
+key = "{keyref}"
+
+[[models]]
+name = "promoted"
+[[models.deployments]]
+id = "xp-one"
+credential = "xp-key-one"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "promoted-only:free"
+billing = "free"
+
+[[models.deployments]]
+id = "xp-two"
+credential = "xp-key-two"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "promoted-only:free"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "experlabs"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/models", server.url()))
+        .arg("--scan-probe-base")
+        .arg(format!("{}/v1", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .arg("--scan-credential")
+        .arg("xp-key-one")
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let probed = after.leg("xp-one").expect("the probed credential's row");
+    assert_eq!(probed.state, LegState::Parked);
+    assert_eq!(probed.reason, Some(ParkReason::SubscriptionOnly));
+    let other = after.leg("xp-two").expect("the other credential's row");
+    assert_ne!(other.state, LegState::Parked, "one key's 402 is not the other key's");
+    assert_ne!(other.reason, Some(ParkReason::SubscriptionOnly));
+}
