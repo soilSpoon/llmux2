@@ -983,8 +983,10 @@ balance evidence SHALL NOT carry it.
 With `--leg-state` alone the scan SHALL only read the file as evidence;
 it SHALL NOT rewrite the file. With both `--scan-config CONFIG` and
 `--leg-state PATH` the scan SHALL
-reconcile one successful catalog read with only the scanned provider's
-configured deployments and atomically replace `PATH` with the next runtime
+reconcile one successful catalog read with only the scanned service's
+configured deployments (matched by base-url host, because config `provider`
+is the wire protocol rather than the service) and atomically replace `PATH`
+with the next runtime
 leg state. The scan SHALL never delete a leg row. A configured free
 upstream id absent from that successful complete-catalog read SHALL be
 written `parked` with `reason = "gone"`; a later catalog row for the same
@@ -995,9 +997,13 @@ provider. A catalog the scan cannot read SHALL fail a writing run
 rather than park every leg as `gone`; with `--leg-state` but without
 `--scan-config` the same unreadable catalog SHALL be a warning and a
 read-only result, not a write error. A scan row that states no free end
-states no expiry fact: it SHALL NOT park a leg `expired` and SHALL NOT
-recover an `expired` park; only a free end stated by the current scan can
-do either. A free end stated by the scan SHALL NOT expire a leg the
+states no provider expiry fact: it SHALL NOT park a leg `expired` by
+itself. Expiry precedence is the runtime's precedence: the operator's
+configured `free_until` wins over the provider-stated scan end, so a
+future configured end SHALL recover an `expired` park even when the
+current scan states no end, and a lapsed configured end SHALL expire the
+leg. Without a configured end, only a free end stated by the current scan
+can park or recover `expired`. A free end SHALL NOT expire a leg the
 operator routes as billed, and SHALL NOT replace a park only the operator
 lifts.
 
@@ -1095,6 +1101,13 @@ WHEN a provider's catalog reports an id `free` and the id is not among the
 operator's configured ids
 THEN the output line contains `adoption candidate` and no line says the
 model was adopted.
+
+#### Scenario: A configured free end revives an expired leg
+
+WHEN a leg is parked `expired` on a provider-stated end, the operator's
+configured `free_until` is later, and a scan row states no end
+THEN the scan recovers the leg while keeping the provider-stated end as
+row evidence.
 
 #### Scenario: A partial promotion scan is not absence
 

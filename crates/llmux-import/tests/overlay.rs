@@ -189,6 +189,25 @@ fn a_later_free_until_revives_an_expired_leg() {
     );
 }
 
+/// A scan row that states no end is unknown, not an endless offer: it does
+/// not revive a leg parked `expired` on an earlier stated end.
+#[test]
+fn a_row_without_a_free_end_does_not_revive_an_expired_leg() {
+    let mut before = parked("leg", ParkReason::Expired);
+    before.leg[0].free_until = Some(observed() - Duration::from_secs(1));
+    let (file, diff) =
+        reconcile_with_diff(&[kilo_leg("leg", "x")], &[free("x")], &before, observed());
+    let row = file.leg("leg").expect("row");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.reason, Some(ParkReason::Expired));
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Recovered { .. })),
+        "unknown is not recovery evidence: {diff:?}"
+    );
+}
+
 /// A hand-reviewed configured free end wins over the stale provider end
 /// that parked the leg. When the next scan still states no end, the scan
 /// has no new expiry fact; the configured future end is the recovery fact.
@@ -1277,6 +1296,35 @@ fn a_billed_leg_with_a_prior_row_priced_at_zero_is_a_correction_candidate() {
     );
 }
 
+/// A billed leg already parked `paid_now` does not recover straight to
+/// active when the price returns to zero: the price correction is review
+/// input, so the row becomes a correction candidate instead.
+#[test]
+fn a_billed_leg_parked_paid_now_priced_at_zero_is_a_correction_candidate() {
+    let mut previous = LegStateFile::default();
+    previous.upsert_leg(LegRow::parked(
+        "paid",
+        ParkReason::PaidNow,
+        None,
+        observed(),
+    ));
+    let (file, diff) = reconcile_with_diff(
+        &[configured("paid", "openai/gpt-oss-120b", Billing::Billed)],
+        &[free("openai/gpt-oss-120b")],
+        &previous,
+        observed(),
+    );
+    let leg = file.leg("paid").expect("row");
+    assert_eq!(leg.state, LegState::Candidate);
+    assert_eq!(leg.reason, Some(ParkReason::CorrectionToFree));
+    assert!(
+        !diff
+            .iter()
+            .any(|change| matches!(change, OverlayDiff::Recovered { .. })),
+        "a correction is not a recovery: {diff:?}"
+    );
+}
+
 /// An adoption diff is not written as an out-of-range candidate row: the
 /// substitution judgment already says the id is inside the range, so that
 /// reason would contradict the diff. The operator acts on the adoption
@@ -1347,7 +1395,7 @@ name = "alpha"
 [[models.deployments]]
 id = "xp-alpha"
 credential = "xp-key"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "https://api.experientiallabs.ai/v1"
 upstream_model = "configured-alpha:free"
 billing = "free"
 "#

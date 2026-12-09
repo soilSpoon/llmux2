@@ -265,10 +265,15 @@ fn decide(
     //    priced as the operator routes it, and a park only the operator
     //    lifts is theirs to replace (see 1 and 4).
     let scan_free_until = row.free_until;
-    let scan_states_free_until = scan_free_until.is_some();
+    // Expiry follows the same precedence as the runtime: the operator's
+    // reviewed config end wins over the provider-stated scan end. The row
+    // still stores the provider end above as evidence; this value decides
+    // only whether the scan revives or parks an expired offer.
+    let expiry_free_until = leg.free_until.or(scan_free_until);
+    let states_free_until = expiry_free_until.is_some();
     let operator_park =
         parked_reason.is_some_and(|reason| reason.recovery_signal() == RecoverySignal::Operator);
-    if scan_free_until.is_some_and(|end| end <= now)
+    if expiry_free_until.is_some_and(|end| end <= now)
         && leg.billing == Billing::Free
         && !operator_park
     {
@@ -283,7 +288,7 @@ fn decide(
         expired.free_until_source = next.free_until_source.clone();
         return expired;
     }
-    if parked_reason == Some(ParkReason::Expired) && scan_states_free_until {
+    if parked_reason == Some(ParkReason::Expired) && states_free_until {
         diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
         next.state = LegState::Active;
         next.reason = None;
@@ -319,12 +324,6 @@ fn decide(
         //    leg priced at zero is a correction candidate, never an
         //    automatic free leg.
         ProbeVerdict::Free => {
-            if was_parked && free_row_lifts(parked_reason) {
-                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-                next.state = LegState::Active;
-                next.reason = None;
-                next.parked_until = None;
-            }
             let correction_listed = next.state == LegState::Candidate
                 && next.reason == Some(ParkReason::CorrectionToFree);
             if leg.billing != Billing::Free && !operator_park && !correction_listed {
@@ -337,6 +336,12 @@ fn decide(
                 candidate.free_until = free_until;
                 candidate.free_until_source = next.free_until_source.clone();
                 return candidate;
+            }
+            if was_parked && free_row_lifts(parked_reason) {
+                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
+                next.state = LegState::Active;
+                next.reason = None;
+                next.parked_until = None;
             }
             next
         }
@@ -394,7 +399,7 @@ fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
 fn free_row_lifts(parked_reason: Option<ParkReason>) -> bool {
     matches!(
         parked_reason,
-        Some(ParkReason::Gone | ParkReason::PaidNow | ParkReason::Expired | ParkReason::Balance402)
+        Some(ParkReason::Gone | ParkReason::PaidNow | ParkReason::Balance402)
     )
 }
 
