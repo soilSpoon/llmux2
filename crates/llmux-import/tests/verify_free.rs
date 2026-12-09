@@ -712,25 +712,30 @@ async fn verify_free_links_the_kilo_404_regression_to_exact_capacity_refs() {
     push(
         "openrouter-recursive-flint-v1.0-free-external",
         flint,
-        "upstream",
+        "kilo-external",
     );
     push("kilo-inclusionai-ling-free-anon", ling, "none");
-    push("kilo-inclusionai-ling-free-external", ling, "upstream");
-    push("compat-inclusionai-ling-free-key", ling, "second");
+    push("kilo-inclusionai-ling-free-external", ling, "kilo-external");
+    push("compat-inclusionai-ling-free-key", ling, "kilo-key");
     push("compat-inclusionai-ling-free-anon", ling, "none");
-    push("compat-inclusionai-ling-free-external", ling, "upstream");
+    push(
+        "compat-inclusionai-ling-free-external",
+        ling,
+        "kilo-external",
+    );
     push("openrouter-inclusionai-ling-free-anon", ling, "none");
     push(
         "openrouter-inclusionai-ling-free-external",
         ling,
-        "upstream",
+        "kilo-external",
     );
     // Transient or absent evidence beside the two dead upstream ids.
     push("quota-parked", "quota-parked", "upstream");
     push("server-parked", "server-parked", "upstream");
     push("no-traffic", "no-traffic", "upstream");
     deployments.push_str(&format!(
-        "[[credentials]]\nid = \"second\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n",
+        "[[credentials]]\nid = \"kilo-external\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n\n[[credentials]]\nid = \"kilo-key\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n",
+        second_key.display(),
         second_key.display()
     ));
     let config = write_config(dir.path(), &deployments);
@@ -766,7 +771,7 @@ async fn verify_free_links_the_kilo_404_regression_to_exact_capacity_refs() {
     assert_eq!(
         row(&report, "openrouter-recursive-flint-v1.0-free-external")["capacity_ref"]
             ["credential_scope"],
-        "upstream"
+        "kilo-external"
     );
 
     let ling_upstream = row(&report, "kilo-inclusionai-ling-free-external")["capacity_ref"].clone();
