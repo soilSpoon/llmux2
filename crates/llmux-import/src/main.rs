@@ -140,18 +140,20 @@ fn run() -> Result<(), String> {
     if let Some(provider) = scan_free {
         return scan_free_candidates(
             &provider,
-            scan_page_url,
-            scan_probe_base,
-            scan_key_file,
-            scan_configured,
-            scan_leg_state,
-            scan_config,
-            scan_min_interval
-                .zip(scan_last_read)
-                .map(|(secs, path)| ScanInterval {
-                    min_interval: secs,
-                    last_read: path,
-                }),
+            ScanFreeOptions {
+                page_url: scan_page_url,
+                probe_base: scan_probe_base,
+                key_file: scan_key_file,
+                configured_file: scan_configured,
+                leg_state_file: scan_leg_state,
+                config_file: scan_config,
+                interval: scan_min_interval
+                    .zip(scan_last_read)
+                    .map(|(secs, path)| ScanInterval {
+                        min_interval: secs,
+                        last_read: path,
+                    }),
+            },
         );
     }
     if let Some(config) = verify_free {
@@ -215,8 +217,8 @@ struct ScanInterval {
     last_read: PathBuf,
 }
 
-fn scan_free_candidates(
-    provider: &std::path::Path,
+/// The file and interval inputs of one `--scan-free` run.
+struct ScanFreeOptions {
     page_url: Option<PathBuf>,
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
@@ -224,8 +226,22 @@ fn scan_free_candidates(
     leg_state_file: Option<PathBuf>,
     config_file: Option<PathBuf>,
     interval: Option<ScanInterval>,
+}
+
+fn scan_free_candidates(
+    provider: &std::path::Path,
+    options: ScanFreeOptions,
 ) -> Result<(), String> {
     use llmux_import::discovery;
+    let ScanFreeOptions {
+        page_url,
+        probe_base,
+        key_file,
+        configured_file,
+        leg_state_file,
+        config_file,
+        interval,
+    } = options;
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
