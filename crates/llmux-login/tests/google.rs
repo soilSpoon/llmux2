@@ -278,10 +278,14 @@ async fn gemini_cli_login_saves_private_files_and_config_parse_roundtrips() {
     provider_config.request_timeout = oauth.request_timeout;
     let source = OAuthCredentialSource::start(provider_config).await.unwrap();
     match source.current().unwrap() {
-        AuthMaterial::Bearer(token) => {
-            assert_eq!(token.as_ref(), "provider-refreshed-access-token")
+        AuthMaterial::Header { name, value } => {
+            assert_eq!(name, header::AUTHORIZATION);
+            assert_eq!(
+                value.to_str().unwrap(),
+                "Bearer provider-refreshed-access-token"
+            );
         }
-        _ => panic!("OAuth credentials must produce a bearer token"),
+        _ => panic!("OAuth credentials must produce an authorization header"),
     }
     assert_eq!(fake.lock().await.refresh_exchanges, 1);
 }
