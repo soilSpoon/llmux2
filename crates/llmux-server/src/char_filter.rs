@@ -619,19 +619,19 @@ impl ProseFilter {
     /// Processes one character of prose.
     fn prose(&mut self, c: char) -> (String, u64) {
         if c == '`' || c == '~' {
-            let (kept, removed) = self.settle();
+            let (kept, removed) = self.settle_all();
             self.mode = Mode::MarkRun { ch: c };
             self.run = 1;
             self.at_line_start = self.line_start;
             return (kept + &c.to_string(), removed);
         }
         if OPEN_QUOTES.contains(&c) {
-            let (kept, removed) = self.settle();
+            let (kept, removed) = self.settle_all();
             self.mode = Mode::Quote;
             return (kept + &c.to_string(), removed);
         }
         if !is_banned(c) {
-            let (kept, removed) = self.settle();
+            let (kept, removed) = self.settle_all();
             return (kept + &c.to_string(), removed);
         }
         // Banned: hold it only while it can begin an allowed name.
@@ -690,6 +690,23 @@ impl ProseFilter {
         }
         let (kept, removed) = self.push_prose(skip_first_char(&pending));
         (kept, removed + 1)
+    }
+
+    /// Settles a held run with the arriving non-banned character. Re-checking
+    /// the rest of a mismatch can itself leave a name prefix; that prefix is
+    /// decided by the same arriving character, so no banned character is
+    /// reordered behind it.
+    fn settle_all(&mut self) -> (String, u64) {
+        let mut out = String::new();
+        let mut removed = 0;
+        loop {
+            let (kept, dropped) = self.settle();
+            out.push_str(&kept);
+            removed += dropped;
+            if self.pending.is_empty() {
+                return (out, removed);
+            }
+        }
     }
 
     /// End of stream: a name prefix still held was never completed, so it
