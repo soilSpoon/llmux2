@@ -748,6 +748,23 @@ impl ProseFilter {
             };
             return (kept + &c.to_string(), removed);
         }
+        // While a name candidate is open, an alphanumeric character may
+        // still belong to a mixed-script name (for example `東京AI`). Try
+        // that extension before treating the character as ordinary prose.
+        if !self.pending.is_empty() && c.is_alphanumeric() {
+            let candidate = format!("{}{c}", self.pending);
+            if self.names.iter().any(|n| n.starts_with(&candidate)) {
+                return self.hold_candidate(candidate);
+            }
+            if self.names.iter().any(|n| n == &self.pending) {
+                // A shorter listed name was held only because it also
+                // prefixes a longer one. Now that the longer name missed,
+                // deliver the shorter name before processing this character.
+                let pending = std::mem::take(&mut self.pending);
+                let (kept, removed) = self.prose(c);
+                return (pending + &kept, removed);
+            }
+        }
         if !is_banned(c) {
             let (kept, removed) = self.settle_all();
             return (kept + &c.to_string(), removed);
@@ -764,6 +781,12 @@ impl ProseFilter {
             let (kept, removed) = self.push_prose(skip_first_char(&candidate));
             return (kept, removed + 1);
         }
+        self.hold_candidate(candidate)
+    }
+
+    /// Holds a candidate that still prefixes a listed name, or delivers it
+    /// when it is complete and cannot grow into a longer listed name.
+    fn hold_candidate(&mut self, candidate: String) -> (String, u64) {
         let complete = self.names.iter().any(|n| n == &candidate);
         let longer = self
             .names
