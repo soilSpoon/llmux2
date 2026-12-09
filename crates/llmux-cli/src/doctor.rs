@@ -66,8 +66,17 @@ pub fn run(options: &DoctorOptions) -> Result<Report, String> {
     let inventory = ConfigInventory::load(&options.config)
         .map_err(|err| format!("loading config inventory failed: {err}"))?;
     let now = match options.now.as_deref() {
-        Some(text) => OffsetDateTime::parse(text, &Rfc3339)
-            .map_err(|err| format!("--now must be RFC 3339: {err}"))?,
+        Some(text) => {
+            let parsed = OffsetDateTime::parse(text, &Rfc3339)
+                .map_err(|err| format!("--now must be RFC 3339: {err}"))?;
+            // Rows compare an unexpired leg against the reference time in
+            // nanoseconds since the epoch, which a time before 1970 cannot
+            // give: a usage error, not a panic.
+            if parsed.unix_timestamp() < 0 {
+                return Err("--now must be on or after 1970-01-01T00:00:00Z".to_owned());
+            }
+            parsed
+        }
         None => OffsetDateTime::now_utc(),
     };
     let log_path = options
@@ -449,5 +458,39 @@ mod tests {
             .expect("the deployment has an error recorded");
         assert_eq!(last.class, "server");
         assert_eq!(last.ts_ms, 3000);
+    }
+    /// `--now` before 1970 is a usage error, not a panic: the report's
+    /// reference time cannot be before the epoch.
+    #[test]
+    fn doctor_rejects_a_time_before_1970_with_a_usage_error() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("llmux.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "paid"
+[[models.deployments]]
+id = "paid-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+"#,
+        )
+        .expect("the config is written");
+        let report = run(&DoctorOptions {
+            config: path,
+            request_log: None,
+            now: Some("1969-12-31T23:59:59Z".to_owned()),
+        });
+        assert!(
+            report.is_err(),
+            "a time before 1970 is a usage error, not a panic: {report:?}"
+        );
     }
 }

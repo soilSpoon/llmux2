@@ -138,11 +138,7 @@ impl Ledger {
         // An offer the account is not confirmed to qualify for is not
         // enforced: the requirement is the account's to confirm, and an
         // unconfirmed one is treated like an unpublished cap.
-        let qualifies = match (&ledger.account_requirement, ledger.account_eligible) {
-            (None, _) => true,
-            (Some(_), Some(true)) => true,
-            (Some(_), _) => false,
-        };
+        let qualifies = Self::qualifies(&ledger.account_requirement, ledger.account_eligible);
         Self {
             scope: scope.into(),
             cap: if qualifies { ledger.cap } else { 0 },
@@ -168,6 +164,22 @@ impl Ledger {
             } else {
                 0
             },
+        }
+    }
+
+    /// Whether the account is confirmed to qualify for the offer this
+    /// ledger meters: no requirement was stated, or the account meets it.
+    /// A requirement without a confirmation, or with a refusal, leaves the
+    /// account without the offer.
+    pub fn account_qualifies(&self) -> bool {
+        Self::qualifies(&self.account_requirement, self.account_eligible)
+    }
+
+    fn qualifies(requirement: &Option<String>, eligible: Option<bool>) -> bool {
+        match (requirement, eligible) {
+            (None, _) => true,
+            (Some(_), Some(true)) => true,
+            (Some(_), _) => false,
         }
     }
 

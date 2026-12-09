@@ -272,6 +272,13 @@ pub struct ConfigInventory {
     /// are not blocked and have a free leg; tools that read only the
     /// inventory (the doctor) need the lists to recompute that offer.
     pub free_only_policies: Vec<FreeOnlyListPolicy>,
+    /// The global `server.deny` list: a name it matches is not in the
+    /// catalog, whatever a key's list says.
+    pub deny: Vec<String>,
+    /// The `[[model_upgrades]]` pairs, request name to supply name. Supply
+    /// a pair routes a request to counts as supply for the request's name,
+    /// as in the server's catalog.
+    pub model_upgrades: Vec<(String, String)>,
 }
 
 /// A leg whose `billing` contradicts the class its provider's own metadata
@@ -338,7 +345,8 @@ impl ConfigInventory {
     /// allowance is unknown). A runtime park or cooldown is not visible
     /// here; the server's catalog applies it.
     fn is_free_leg(&self, dep: &DeploymentInventory, now: SystemTime) -> bool {
-        dep.billing == Billing::Free
+        // Included supply serves a free-only request as a free leg does.
+        dep.billing.eligible(true, false)
             && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
@@ -349,12 +357,17 @@ impl ConfigInventory {
             && self.free_leg_states_an_allowance(dep)
     }
 
-    /// Every model name a free-only key's list advertises that has no free
-    /// leg for it. It follows the server's `/v1/models`: an empty `models`
-    /// list offers only the names that have a free leg, so it advertises
-    /// nothing without one; a `models` entry (exact or glob) offers the
-    /// name whether or not a free leg exists; a name in `billed_allow` is
-    /// supply the key may use on purpose and is not advertised without it.
+    /// Every model name a free-only key's list advertises that has no leg
+    /// the key could use, as the server's `/v1/models` decides it. It
+    /// follows the server's `/v1/models`: a name the global `server.deny`
+    /// list matches is not offered, whatever the key's list says; an empty
+    /// `models` list offers only the names that have a free leg, so it
+    /// advertises nothing without one; a `models` entry (exact or glob)
+    /// offers the name. Free supply is a free or included leg, or the one an
+    /// approved `[[model_upgrades]]` pair routes the name to. A name in
+    /// `billed_allow` is supply the key may use on purpose, so it is not
+    /// reported while an allowed billed leg is unexpired; once every one has
+    /// expired it is, like any other name with no usable leg.
     pub fn advertised_without_free_leg(&self) -> Vec<AdvertisedWithoutFreeLeg> {
         self.advertised_without_free_leg_at(SystemTime::now())
     }
@@ -365,19 +378,19 @@ impl ConfigInventory {
         self.models
             .iter()
             .filter(|model| {
-                let has_free_leg = model
-                    .deployments
-                    .iter()
-                    .any(|dep| self.is_free_leg(dep, now));
-                let has_billed_leg = model
-                    .deployments
-                    .iter()
-                    .any(|dep| dep.billing.spends_money());
+                if self.denied(&model.name) {
+                    return false;
+                }
+                let has_free_leg = self.has_free_supply(&model.name, now);
+                let has_usable_billed_leg = model.deployments.iter().any(|dep| {
+                    dep.billing.spends_money()
+                        && dep.effective_expiry().is_none_or(|end| now < end)
+                });
                 !has_free_leg
                     && self.free_only_policies.iter().any(|policy| {
                         policy.allows(&model.name)
                             && !policy.models.is_empty()
-                            && !(has_billed_leg
+                            && !(has_usable_billed_leg
                                 && policy
                                     .billed_allow
                                     .iter()
@@ -393,6 +406,44 @@ impl ConfigInventory {
                     .collect(),
             })
             .collect()
+    }
+
+    /// Whether the global `server.deny` list hides `name`.
+    fn denied(&self, name: &str) -> bool {
+        self.deny.iter().any(|pattern| glob_match(pattern, name))
+    }
+
+    /// Whether a free-only request for `name` has free supply at `now`: a
+    /// free leg of the name, or of a name an approved upgrade pair routes
+    /// it to, that is usable as far as the config can tell.
+    fn has_free_supply(&self, name: &str, now: SystemTime) -> bool {
+        let free_leg = self
+            .models
+            .iter()
+            .find(|model| model.name.as_ref() == name)
+            .is_some_and(|model| {
+                model
+                    .deployments
+                    .iter()
+                    .any(|dep| self.is_free_leg(dep, now))
+            });
+        free_leg
+            || self
+                .model_upgrades
+                .iter()
+                .filter(|(request, _)| request == name)
+                // One hop, as the server routes it: the supply's own legs.
+                .any(|(_, supply)| {
+                    self.models
+                        .iter()
+                        .find(|model| model.name.as_ref() == supply.as_str())
+                        .is_some_and(|model| {
+                            model
+                                .deployments
+                                .iter()
+                                .any(|dep| self.is_free_leg(dep, now))
+                        })
+                })
     }
 }
 
@@ -1119,6 +1170,7 @@ impl RawConfig {
             shared_quotas: raw_shared_quotas,
             credit_pools: raw_credit_pools,
             models,
+            model_upgrades,
             ..
         } = self;
         let mut credential_inventories = HashMap::new();
@@ -1273,6 +1325,11 @@ impl RawConfig {
         }
         Ok(ConfigInventory {
             request_log: server.request_log,
+            deny: server.deny,
+            model_upgrades: model_upgrades
+                .into_iter()
+                .map(|upgrade| (upgrade.request, upgrade.supply))
+                .collect(),
             credentials: credential_inventories,
             shared_quotas,
             budgeted_credit_pools,
@@ -5529,5 +5586,122 @@ billing = "billed"
 "#;
         let inventory = ConfigInventory::parse(config).expect("the config loads");
         assert!(inventory.billing_disagreements().is_empty());
+    }
+    /// A name the global `server.deny` list hides is not in the catalog,
+    /// whatever a key's list says: the doctor must not report it as a name
+    /// advertised without supply.
+    #[test]
+    fn a_name_the_global_deny_list_hides_is_not_reported_as_advertised() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+deny = ["denied-model"]
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["denied-model"]
+free_only = true
+
+[[models]]
+name = "denied-model"
+[[models.deployments]]
+id = "denied-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "denied-upstream"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "a denied name is not advertised: {advertised:?}"
+        );
+    }
+
+    /// Supply an approved upgrade brings in counts as supply: a name whose
+    /// only way to serve a free-only request is the free leg its
+    /// `[[model_upgrades]]` pair routes it to is offered by the catalog,
+    /// so the doctor must not name it.
+    #[test]
+    fn an_upgrade_only_or_included_leg_counts_as_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["muse-spark-1.2"]
+free_only = true
+
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "muse-12-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.2"
+billing = "billed"
+
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "muse-13-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "upgrade supply is supply: {advertised:?}"
+        );
+    }
+
+    /// A billed leg the key is allowed to use on purpose (`billed_allow`)
+    /// is still supply when it is the only leg and it has expired: the
+    /// catalog shows the name, and a request can only fail, so the doctor
+    /// names it.
+    #[test]
+    fn an_expired_only_billed_leg_with_an_allow_exception_is_still_reported() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid-only"]
+billed_allow = ["paid-only"]
+free_only = true
+
+[[models]]
+name = "paid-only"
+[[models.deployments]]
+id = "paid-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["paid-only"],
+            "a name whose every allowed billed leg has expired is advertised without usable supply"
+        );
     }
 }
