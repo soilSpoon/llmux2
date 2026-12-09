@@ -421,6 +421,11 @@ fn decide(
         ProbeVerdict::Billed => {
             let correction_listed = next.state == LegState::Candidate
                 && next.reason == Some(ParkReason::CorrectionToFree);
+            // An operator park is never replaced by a scan, only by the
+            // operator; catalog price metadata still updates above.
+            if operator_park {
+                return next;
+            }
             if leg.billing != Billing::Free {
                 if correction_listed {
                     diff.push(OverlayDiff::Recovered { id: leg.id.clone() });

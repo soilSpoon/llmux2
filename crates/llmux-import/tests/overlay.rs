@@ -852,12 +852,17 @@ async fn a_scan_of_one_provider_leaves_the_legs_of_another_provider_as_they_were
     );
 }
 
-/// A leg parked by an operator until a later end, with its upstream model
-/// in the row, that the scan now parks for its own reason: the row keeps
-/// the upstream model and the later end.
+/// A scan-parked leg until a later end, with its upstream model in the
+/// row, that the scan parks for its own reason: the row keeps the upstream
+/// model and the later end.
 #[test]
 fn a_park_from_the_scan_keeps_the_rows_upstream_model_and_a_later_end() {
-    let mut prior = LegRow::parked("kilo-glm", ParkReason::Manual, Some(at(86_400)), observed());
+    let mut prior = LegRow::parked(
+        "kilo-glm",
+        ParkReason::PaidNow,
+        Some(at(86_400)),
+        observed(),
+    );
     prior.upstream_model = Some("z-ai/glm-4.5".into());
     let mut previous = LegStateFile::default();
     previous.leg.push(prior);
@@ -891,6 +896,38 @@ fn a_park_from_the_scan_keeps_the_rows_upstream_model_and_a_later_end() {
         )),
         "the scan's park is still reported"
     );
+}
+
+/// An operator park is only lifted by the operator. Price changes cannot
+/// replace it with `PaidNow`, and a later free price cannot then recover
+/// what was never replaced; original reason and deadline survive.
+#[test]
+fn billed_to_free_scans_do_not_reopen_operator_parks() {
+    for parked_until in [Some(at(3600)), None] {
+        let mut previous = LegStateFile::default();
+        previous.upsert_leg(LegRow::parked(
+            "k-two",
+            ParkReason::Manual,
+            parked_until,
+            observed(),
+        ));
+        let (after_billed, _) = reconcile_with_diff(
+            &[kilo_leg("k-two", "x")],
+            &[billed("x")],
+            &previous,
+            observed(),
+        );
+        let (after_free, _) = reconcile_with_diff(
+            &[kilo_leg("k-two", "x")],
+            &[free("x")],
+            &after_billed,
+            observed(),
+        );
+        let row = after_free.leg("k-two").expect("row");
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Manual));
+        assert_eq!(row.parked_until, parked_until);
+    }
 }
 
 /// `:free` on one side only is the same model: the leg `x-1.2:free` matches
