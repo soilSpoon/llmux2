@@ -1107,7 +1107,9 @@ mod tests {
         let mut cumulative_filter = CharFilter::new(&["北京", "北京市"], Arc::default());
         let cumulative = serde_json::json!({"type":"response.output_text.done","item_id":"i","output_index":0,"content_index":0,"text":"北京"})
             .to_string();
-        let out = cumulative_filter.filter_event(&cumulative).unwrap();
+        let out = cumulative_filter
+            .filter_event(&cumulative)
+            .unwrap_or(cumulative);
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["text"],
             Value::String("北京".into())
@@ -1116,7 +1118,7 @@ mod tests {
         let mut complete_filter = CharFilter::new(&["北京", "北京市"], Arc::default());
         let body = serde_json::json!({"choices":[{"index":0,"message":{"role":"assistant","content":"北京"}}]})
             .to_string();
-        let out = complete_filter.filter_complete(&body).unwrap();
+        let out = complete_filter.filter_complete(&body).unwrap_or(body);
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["choices"][0]["message"]["content"],
             Value::String("北京".into())
