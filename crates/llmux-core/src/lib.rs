@@ -742,15 +742,12 @@ impl CreditLedgers {
 /// An owned subscription's shared request windows and concurrency gate.
 type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
-/// The named shared constraint tables deployments can bind with `shared_quota`.
-#[derive(Clone, Copy)]
 /// Config-wide lookups every binding's limits are built against: the
-/// shared quota groups, and the routes that have a free binding (whose
-/// route-local windows are hard ceilings for all their bindings).
+/// shared quota groups.
+#[derive(Clone, Copy)]
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
-    free_routes: &'a [RouteKey],
 }
 
 fn fits_context(dep: &Deployment, needed: u64) -> bool {
@@ -766,30 +763,6 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
         || dep
             .nonstream_max_output_tokens
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
-}
-
-/// The identity of a route-local window set: the bindings that differ
-/// only in billing (or in fields the route does not budget on) share one
-/// set of windows. Mirrors `shared_limits`'s `same_local_route`.
-#[derive(Clone, PartialEq, Eq)]
-struct RouteKey {
-    provider: Arc<str>,
-    credential: Arc<str>,
-    base_url: http::Uri,
-    upstream_model: Arc<str>,
-    quota: llmux_types::QuotaSpec,
-}
-
-impl RouteKey {
-    fn of(dep: &Deployment) -> Self {
-        Self {
-            provider: dep.provider.0.clone(),
-            credential: dep.credential.clone(),
-            base_url: dep.base_url.clone(),
-            upstream_model: dep.upstream_model.clone(),
-            quota: dep.quota.clone(),
-        }
-    }
 }
 
 impl Executor {
@@ -1130,14 +1103,6 @@ impl Executor {
                     .get(id)
                     .is_some_and(|guard| guard.tripped())
         };
-        // A route whose bindings disagree on billing reads its route-local
-        // windows as the free binding's ceiling; see `shared_limits`.
-        let free_routes: Box<[RouteKey]> = cfg
-            .deployments
-            .iter()
-            .filter(|dep| dep.billing == Billing::Free)
-            .map(RouteKey::of)
-            .collect();
         let mut bindings = cfg
             .deployments
             .iter()
@@ -1178,7 +1143,6 @@ impl Executor {
                         SharedQuotaGroups {
                             quotas: &cfg.shared_quotas,
                             credits: &cfg.credit_pools,
-                            free_routes: &free_routes,
                         },
                         &key_windows,
                         &guards,
