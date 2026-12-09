@@ -31,9 +31,8 @@ use llmux_providers::autoclaw_portal::{AutoClawPortalConfig, AutoClawPortalSourc
 use llmux_providers::nous_portal::{NousPortalConfig, NousPortalSource};
 use llmux_providers::oauth::{OAuthConfig, OAuthCredentialSource};
 use llmux_providers::{
-    truncate_middle_for_format, AcpAgent, Anthropic, Antigravity, AwsQuick, DeepAi, DevinAcp,
-    DevinAcpConfig, Freebuff, NoAuthSource, OpenAiCompat, OpenAiResponses, OpenCode,
-    RequestMetadata, StaticKey, Xai,
+    truncate_middle_for_format, AcpAgent, DevinAcp, DevinAcpConfig, NoAuthSource, OpenAiCompat,
+    RequestMetadata, StaticKey,
 };
 use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
@@ -201,26 +200,11 @@ fn provider_registry(
     deepai_code_tracker: DeepAiCodeTracker,
 ) -> ProviderRegistry {
     let mut registry = ProviderRegistry::default();
-    for kind in [
-        provider::OPENAI,
-        provider::OPENAI_COMPAT,
-        provider::DEEPAI_CODE,
-        provider::AUTOCLAW,
-    ] {
-        registry.register(Arc::new(OpenAiCompat::new(kind)));
-    }
+    llmux_providers::register_static_adapters(&mut registry);
     registry.register(Arc::new(OpenAiCompat::with_version_tracker(
         provider::DEEPAI_CODE,
         deepai_code_tracker,
     )));
-    registry.register(Arc::new(Anthropic::new(provider::ANTHROPIC)));
-    registry.register(Arc::new(OpenAiResponses::new()));
-    registry.register(Arc::new(OpenCode::new()));
-    registry.register(Arc::new(DeepAi::new()));
-    registry.register(Arc::new(Freebuff::new()));
-    registry.register(Arc::new(Xai::new()));
-    registry.register(Arc::new(Antigravity::new()));
-    registry.register(Arc::new(AwsQuick::new()));
     registry.register(Arc::new(DevinAcp::new(devin)));
     registry.register(Arc::new(AcpAgent::new(acp_agents.clone())));
     registry
