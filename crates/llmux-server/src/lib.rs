@@ -169,11 +169,15 @@ impl DeepAiCodeFeed {
 
 /// Where the tracker keeps its last observed value. Beside the request log
 /// when one is configured, so the two travel together.
-fn deepai_code_state_path() -> std::path::PathBuf {
-    std::env::var("LLMUX_CLIENT_VERSION_STATE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("deepai_code_version.json")
+fn deepai_code_state_path(config: &RuntimeConfig) -> std::path::PathBuf {
+    // The config's directory first; the environment still places the file
+    // when the config does not, so a deployment that cannot carry a config
+    // field keeps its path.
+    let dir = config.server.client_version_state_dir.clone().or_else(|| {
+        std::env::var_os("LLMUX_CLIENT_VERSION_STATE_DIR").map(std::path::PathBuf::from)
+    });
+    dir.unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("deepai_code.json")
 }
 
 type DeepAiCodeTracker = Arc<llmux_providers::version_tracker::FileClientVersionTracker>;
@@ -184,7 +188,7 @@ type DeepAiCodeTracker = Arc<llmux_providers::version_tracker::FileClientVersion
 /// JSON feed named in the environment (`DeepAiCodeFeed`) takes the place of
 /// the release feed. Other providers have the same interface
 /// (`VersionSource`) with no source wired.
-fn deepai_code_tracker(feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
+fn deepai_code_tracker(config: &RuntimeConfig, feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
     let source = match feed {
         // The environment names no complete feed: the release feed.
         DeepAiCodeFeed {
@@ -201,7 +205,7 @@ fn deepai_code_tracker(feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
     Arc::new(
         llmux_providers::version_tracker::FileClientVersionTracker::new(
             provider::DEEPAI_CODE_LANE_HEADER,
-            deepai_code_state_path(),
+            deepai_code_state_path(config),
             source,
         ),
     )
@@ -260,7 +264,7 @@ pub fn validate_startup(mut config: RuntimeConfig) -> Result<(), Box<dyn Error +
     let registry = provider_registry(
         DevinAcpConfig::from_env(),
         &config.acp_agents,
-        deepai_code_tracker(DeepAiCodeFeed::from_env()),
+        deepai_code_tracker(&config, DeepAiCodeFeed::from_env()),
     );
     let sources = static_sources(&mut config)?;
     let credentials = sources
@@ -304,7 +308,7 @@ async fn app_with(
     // One tracker instance serves both the daily poller and the adapter
     // that stamps the lane header: two instances over one state file leave
     // the adapter on a stale value until its own refresh.
-    let tracker = deepai_code_tracker(DeepAiCodeFeed::from_env());
+    let tracker = deepai_code_tracker(&config, DeepAiCodeFeed::from_env());
     let (router, state) = app_with_state(config, config_path, devin, Some(tracker.clone())).await?;
     // Always running, so guards added later by `/admin/reload` are polled
     // too; with no guards configured it only waits for the reload wake-up.
@@ -585,7 +589,8 @@ async fn app_with_state(
     devin: DevinAcpConfig,
     tracker: Option<DeepAiCodeTracker>,
 ) -> Result<(Router, Arc<AppState>), Box<dyn Error + Send + Sync>> {
-    let tracker = tracker.unwrap_or_else(|| deepai_code_tracker(DeepAiCodeFeed::from_env()));
+    let tracker =
+        tracker.unwrap_or_else(|| deepai_code_tracker(&config, DeepAiCodeFeed::from_env()));
     let catalog = Arc::new(catalog::Catalog::new(devin.clone()));
     let spool = SpoolStore::open(
         &config.server.request_body_spool_dir,
@@ -1844,6 +1849,65 @@ priority = 0
         let after = matched_key(&headers, &reordered, InboundFormat::OpenAiChat)
             .map(|matched| matched.fingerprint);
         assert_eq!(before, after);
+    }
+
+    /// `server.client_version_state_dir` places the tracker's state file:
+    /// started with the directory set, the gateway reads the value that
+    /// directory's file holds, not a file in the working directory.
+    #[tokio::test]
+    async fn a_configured_state_dir_places_the_tracker_state_and_enables_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("tracker");
+        let key = dir.path().join("client-key");
+        fs::write(&key, "client-key\n").unwrap();
+        // The value an earlier run recorded in the configured directory.
+        std::fs::create_dir_all(&state_dir).unwrap();
+        llmux_providers::version_tracker::FileClientVersionTracker::persist_for_test(
+            &state_dir.join("deepai_code.json"),
+            "8",
+        );
+        let config_text = format!(
+            r#"
+[server]
+client_keys = ["file:{}"]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "d"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "m"
+"#,
+            key.display()
+        );
+        let mut config = RuntimeConfig::parse(&config_text).expect("the config loads");
+        config.server.client_version_state_dir = Some(state_dir.clone());
+        let (_router, state) = app_with_state(
+            config,
+            None,
+            DevinAcpConfig {
+                binary: dir.path().join("devin"),
+                home: dir.path().to_owned(),
+                turn_timeout: Duration::from_secs(10),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let tracker = state.tracker.clone();
+        assert_eq!(
+            tracker.state_path(),
+            state_dir.join("deepai_code.json"),
+            "the state file is the configured directory's"
+        );
+        assert_eq!(
+            llmux_types::ClientVersionTracker::current(&*tracker).as_deref(),
+            Some("8"),
+            "the value the configured directory's file holds is the one sent"
+        );
     }
 }
 

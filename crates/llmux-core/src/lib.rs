@@ -1421,13 +1421,21 @@ impl Executor {
     /// Whether a free leg's allowance is stated well enough to advertise it
     /// to free-only traffic: a token or priced spend cap counted on the leg,
     /// its credential, or its shared group, or a credit pool with a budget
-    /// the leg draws on, and no expiry already passed.
+    /// the leg draws on, no expiry already passed, and, on a leg a ledger
+    /// meters, an account confirmed to qualify for the offer.
     pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         dep.billing == Billing::Free
             && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             && self.free_allowance_stated_for(dep)
+            // A leg a ledger meters lends free-only traffic an allowance
+            // only while the account is confirmed to meet the offer's
+            // terms: an unconfirmed, or refused, account has no free
+            // offer to lend, whatever the leg's config says.
+            && self
+                .ledger_of(dep.id.as_ref())
+                .is_none_or(|ledger| ledger.account_qualifies())
     }
 
     fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
@@ -1797,11 +1805,14 @@ impl Executor {
             .filter(|ledger| ledger.tick(now))
             .count();
         // A ledger whose account owes today's check-in parks its legs until
-        // the check-in is confirmed; the park ends with the day either way.
+        // the check-in is confirmed. The park has no end of its own: one
+        // that ended at the day's midnight would let the legs out after
+        // midnight and before the first tick of the new day, while that
+        // day's check-in is still owed. Each tick parks them again while it
+        // is, and only the check-in releases them.
         for ledger in self.ledgers.iter() {
             if ledger.needs_checkin() {
-                let until = ledger.reset().next_reset(now);
-                ledger.park_all(ParkReason::CheckinRequired, until, ledger.window_start());
+                ledger.park_all(ParkReason::CheckinRequired, None, ledger.window_start());
             }
         }
         moved

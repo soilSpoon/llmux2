@@ -102,12 +102,27 @@ pub struct FileClientVersionTracker {
     refreshing: tokio::sync::Mutex<()>,
 }
 
+/// The name an earlier release wrote the tracker's state under:
+/// `deepai_code_version.json` beside the current `deepai_code.json`.
+fn legacy_state_path(state_path: &Path) -> PathBuf {
+    let stem = state_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("deepai_code");
+    state_path.with_file_name(format!("{stem}_version.json"))
+}
+
 impl FileClientVersionTracker {
     /// Loads the state file if it exists; a missing or unreadable file leaves
     /// `current()` unset, which is not an error (a fresh host has no value yet).
     pub fn new(header: &'static str, state_path: PathBuf, source: VersionSource) -> Self {
-        let current =
-            Self::read_state(&state_path).map(|tracked| Arc::from(tracked.value.as_str()));
+        // A file under the name an earlier release wrote (`<stem>_version.json`)
+        // still holds the last observed value: read it when the current name
+        // has none, so a rename does not forget the value and re-download.
+        let legacy_path = legacy_state_path(&state_path);
+        let current = Self::read_state(&state_path)
+            .or_else(|| Self::read_state(&legacy_path))
+            .map(|tracked| Arc::from(tracked.value.as_str()));
         Self {
             header,
             state_path,
@@ -263,11 +278,14 @@ impl ClientVersionTracker for FileClientVersionTracker {
 
 impl FileClientVersionTracker {
     /// A public request with no credential: `HEAD` reads only the headers.
+    /// The body is returned as it arrives, not collected: the reader stops
+    /// at the cap while the bytes are still coming, so a response of any
+    /// size is refused without being held first.
     pub(crate) async fn request(
         &self,
         url: &str,
         method: http::Method,
-    ) -> Result<http::Response<http_body_util::Full<bytes::Bytes>>, TrackerError> {
+    ) -> Result<http::Response<hyper::body::Incoming>, TrackerError> {
         let request = http::Request::builder()
             .method(method)
             .uri(url)
@@ -283,23 +301,14 @@ impl FileClientVersionTracker {
             .request(request)
             .await
             .map_err(|_| TrackerError::Unavailable)?;
-        // Collect here so both callers see one body type; a HEAD has none.
-        let (parts, body) = response.into_parts();
-        let bytes = http_body_util::BodyExt::collect(body)
-            .await
-            .map_err(|_| TrackerError::Unavailable)?
-            .to_bytes();
-        Ok(http::Response::from_parts(
-            parts,
-            http_body_util::Full::new(bytes),
-        ))
+        Ok(response)
     }
 
     /// Reads a response body up to `max_bytes`; past the cap it is a faulty
     /// or hostile endpoint, not a release, and the last known value stays.
     pub(crate) async fn body(
         &self,
-        response: http::Response<http_body_util::Full<bytes::Bytes>>,
+        response: http::Response<hyper::body::Incoming>,
         max_bytes: u64,
     ) -> Result<Vec<u8>, TrackerError> {
         const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
@@ -840,5 +849,57 @@ mod tests {
         );
         assert_eq!(tracker.refresh().await, Err(TrackerError::Unavailable));
         assert_eq!(tracker.current().as_deref(), Some("8"));
+    }
+    /// A response streamed in chunks with no `Content-Length`: past the
+    /// cap the read stops while the bytes are still arriving, so the gateway
+    /// never holds more than the cap however large the response is. The
+    /// server sends slowly and forever; a reader that collected the whole
+    /// body first would never return from it, and the streaming reader
+    /// refuses at the cap.
+    #[tokio::test]
+    async fn a_response_over_the_cap_is_refused_while_streaming() {
+        use axum::body::Body;
+        use futures_util::StreamExt;
+        let server = llmux_testkit::TestServer::start(Router::new().route(
+            "/big",
+            get(|| async {
+                let stream = futures_util::stream::unfold((), |()| async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let chunk = axum::body::Bytes::from(vec![b'x'; 64 * 1024]);
+                    Some((Ok::<_, std::io::Error>(chunk), ()))
+                })
+                .take(4096);
+                (
+                    [(http::header::CONTENT_TYPE, "application/octet-stream")],
+                    Body::from_stream(stream),
+                )
+            }),
+        ))
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            dir.path().join("deepai_code.json"),
+            VersionSource::Unconfigured,
+        );
+        let started = std::time::Instant::now();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let response = tracker
+                .request(&format!("{}/big", server.url()), http::Method::GET)
+                .await
+                .unwrap();
+            tracker.body(response, 1024 * 1024).await
+        })
+        .await
+        .expect("the read must stop at the cap, not wait for the whole body");
+        assert_eq!(read, Err(TrackerError::Unavailable));
+        // 16 chunks of 64 KiB is the 1 MiB cap; at 20 ms each that is under
+        // a second, against the 80 s the whole body would take.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "the reader stopped at the cap after {:?}, not after the whole body",
+            started.elapsed()
+        );
     }
 }
