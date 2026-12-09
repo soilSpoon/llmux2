@@ -205,10 +205,13 @@ struct Binding {
     /// which the budget guard, a spent balance and the file all write: a
     /// poll that no longer sees the file's park clears only its own.
     file_parked_until: Arc<AtomicU64>,
-    /// Set when the live park slot holds an auth park: the credential's key
-    /// was refused. Such a leg is closed, not waiting; it names no instant
-    /// for a client to retry at.
-    auth_parked: AtomicBool,
+    /// The end of the auth park, as nanoseconds since the Unix epoch; 0 is
+    /// none. Kept apart from both slots above: an auth failure is about the
+    /// credential, so its park ends when an admin re-enables the credential
+    /// or its row leaves the leg state file, without touching a budget,
+    /// balance or check-in park on the same leg. Such a leg is closed, not
+    /// waiting: it names no instant for a client to retry at.
+    auth_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -238,13 +241,10 @@ impl Binding {
             .spent_until(now)
             .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
-        match self.budget_parked_until(wall) {
-            // An auth park is a closed credential, not a wait: it lends no
-            // instant to the retry hint, as a disabled credential did not.
-            Some(until) if !self.park_is_auth() => {
-                ready.max(now + until.duration_since(wall).unwrap_or_default())
-            }
-            _ => ready,
+        if let Some(until) = self.budget_parked_until(wall) {
+            ready.max(now + until.duration_since(wall).unwrap_or_default())
+        } else {
+            ready
         }
     }
 
@@ -296,16 +296,29 @@ impl Binding {
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
-    /// Whether the live park is an auth park. Read only while a park is
-    /// live: once the slot is empty the flag means nothing, and it is
-    /// cleared here so a later park is not mistaken for an auth park.
+    /// Whether the leg is closed by an auth park: the credential's key was
+    /// refused. Reads its own slot, so it never borrows the deadline of a
+    /// budget or balance park; a slot whose time has passed is no park.
     fn park_is_auth(&self) -> bool {
-        let auth = self.auth_parked.load(Ordering::Relaxed);
-        if auth && self.budget_parked_until(SystemTime::now()).is_none() {
-            self.auth_parked.store(false, Ordering::Relaxed);
-            return false;
+        self.auth_parked_until() > 0
+    }
+
+    /// The live auth park's end, as nanoseconds since the Unix epoch; 0 when
+    /// the leg has none.
+    fn auth_parked_until(&self) -> u64 {
+        let until = self.auth_parked_until.load(Ordering::Relaxed);
+        if until > 0 && until <= epoch_nanos(SystemTime::now()) {
+            // The park lapsed by itself: clear it so a later park of
+            // another kind is not mistaken for it.
+            let _ = self.auth_parked_until.compare_exchange(
+                until,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return 0;
         }
-        auth
+        until
     }
 
     /// Disabled by config, by the admin API or by an auth park, or closed
@@ -434,7 +447,16 @@ pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
 
 /// One park row on its way to the leg state file: the deployment id, the
 /// upstream model sent, why the leg is parked, and when the park ends.
-type ParkRow = (String, String, ParkReason, Option<SystemTime>);
+/// A queued park row: the leg id, the upstream model id, the reason, the
+/// end, and the credential an auth park names (`None` for every other
+/// reason and for a nameless leg).
+type ParkRow = (
+    String,
+    String,
+    ParkReason,
+    Option<SystemTime>,
+    Option<String>,
+);
 
 /// Writes a park row spends on its lock before it gives up. A row that
 /// loses its first write is queued once more; the second loss is final.
@@ -709,9 +731,27 @@ impl BalanceSpentWriter {
         reason: ParkReason,
         until: Option<SystemTime>,
     ) {
+        self.record_credential(id, upstream_model, reason, until, None);
+    }
+
+    /// [`record`](Self::record) with the credential an auth park names.
+    fn record_credential(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+        credential: Option<String>,
+    ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            (id.to_owned(), upstream_model.to_owned(), reason, until),
+            (
+                id.to_owned(),
+                upstream_model.to_owned(),
+                reason,
+                until,
+                credential,
+            ),
         );
     }
 
@@ -722,8 +762,9 @@ impl BalanceSpentWriter {
     fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
         let rows: Vec<_> = batch
             .iter()
-            .map(|(id, upstream_model, reason, until)| {
+            .map(|(id, upstream_model, reason, until, credential)| {
                 let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
+                row.credential = credential.clone();
                 // A 5xx park is written without a reason. The row's
                 // `state` and `parked_until` alone park the leg until the
                 // same instant in every build: an older binary, whose
@@ -1188,7 +1229,7 @@ impl Executor {
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: AtomicU32::new(0),
                     file_parked_until: Arc::new(AtomicU64::new(0)),
-                    auth_parked: AtomicBool::new(false),
+                    auth_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -1569,14 +1610,16 @@ impl Executor {
         let until = park_until(until);
         match self.binding_index(id) {
             Some(idx) => {
-                self.bindings[idx]
-                    .budget_parked_until
-                    .fetch_max(epoch_nanos(until), Ordering::Relaxed);
-                if reason == ParkReason::Auth {
-                    self.bindings[idx]
-                        .auth_parked
-                        .store(true, Ordering::Relaxed);
-                }
+                // An auth park is about the credential and has its own
+                // slot: it ends when an admin re-enables the credential or
+                // its row leaves the file, and never shortens or extends a
+                // budget, balance or check-in park on the same leg.
+                let slot = if reason == ParkReason::Auth {
+                    &self.bindings[idx].auth_parked_until
+                } else {
+                    &self.bindings[idx].budget_parked_until
+                };
+                slot.fetch_max(epoch_nanos(until), Ordering::Relaxed);
                 true
             }
             None => false,
@@ -1597,8 +1640,8 @@ impl Executor {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
-                binding.auth_parked.store(false, Ordering::Relaxed);
-                (was > 0 || file > 0) && !binding.closed()
+                let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
+                (was > 0 || file > 0 || auth > 0) && !binding.closed()
             }
             None => false,
         }
@@ -1609,25 +1652,35 @@ impl Executor {
     /// cleared: a budget-guard or spent-balance park on the same leg stays.
     fn install_file_parks(bindings: &[Binding], deployments: &[Deployment], file: &LegStateFile) {
         for row in &file.leg {
-            let Some(binding) = deployments
-                .iter()
-                .position(|dep| dep.id.as_ref() == row.id)
-                .map(|idx| &bindings[idx])
-            else {
+            let Some(idx) = deployments.iter().position(|dep| dep.id.as_ref() == row.id) else {
                 continue;
             };
-            let until = if row.state == LegState::Parked {
-                epoch_nanos(park_until(row.parked_until))
-            } else {
-                0
-            };
-            // The flag follows the file's own park, the slot it is set
-            // for: a park of the budget guard's or a spent balance's does
-            // not turn it on, and dropping the file's park turns it off.
-            binding.auth_parked.store(
-                until > 0 && row.park_reason() == Some(ParkReason::Auth),
-                Ordering::Relaxed,
-            );
+            let binding = &bindings[idx];
+            // A credentialless leg's id is the empty string; it has no
+            // credential an auth row could belong to.
+            let credential = deployments[idx].credential.as_ref();
+            if row.state != LegState::Parked {
+                Self::set_file_park(binding, 0);
+                continue;
+            }
+            let until = epoch_nanos(park_until(row.parked_until));
+            if row.park_reason() == Some(ParkReason::Auth) {
+                // An auth park row belongs to the credential it names: a
+                // redeploy that put another credential on the same leg id
+                // must not inherit it. A row with no credential (an older
+                // file) parks the leg as before. The runtime's own auth
+                // park goes to its slot, not the file's.
+                let other = row.credential.as_deref().is_some_and(|id| id != credential);
+                if !other {
+                    binding
+                        .auth_parked_until
+                        .fetch_max(until, Ordering::Relaxed);
+                }
+                // The row's park lives in the auth slot alone: a later
+                // park of another cause must not inherit its deadline.
+                Self::set_file_park(binding, 0);
+                continue;
+            }
             Self::set_file_park(binding, until);
         }
     }
@@ -1639,9 +1692,6 @@ impl Executor {
         // being lowered or dropped. The effective park is the later of
         // the two (`Binding::budget_parked_until`).
         binding.file_parked_until.store(until, Ordering::Relaxed);
-        if until == 0 {
-            binding.auth_parked.store(false, Ordering::Relaxed);
-        }
     }
 
     /// Apply a changed runtime leg state file to the running routes: a park
@@ -1655,10 +1705,35 @@ impl Executor {
             let id = self.cfg.deployments[idx].id.as_ref();
             let row = file.leg.iter().find(|row| row.id == id);
             let parked = row.is_some_and(|row| row.state == LegState::Parked);
-            // A leg the file no longer names, or names without a park, is
+            let auth_row =
+                parked && row.is_some_and(|row| row.park_reason() == Some(ParkReason::Auth));
+            let credential = self.cfg.deployments[idx].credential.as_ref();
+            // An auth row belongs to the credential it names: one that
+            // names another credential parks nothing on this leg.
+            let own_auth_row = auth_row
+                && row
+                    .is_none_or(|row| row.credential.as_deref().is_none_or(|id| id == credential));
+            let auth_until = if own_auth_row {
+                epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
+            } else {
+                0
+            };
+            // The file's auth park and the runtime's share the auth slot:
+            // an auth row that left the file, or that names another
+            // credential now, releases the leg. Dropping the row is the
+            // recovery.
+            let live = binding.auth_parked_until.load(Ordering::Relaxed);
+            if live > 0 && (live != auth_until || !own_auth_row) {
+                binding
+                    .auth_parked_until
+                    .store(auth_until, Ordering::Relaxed);
+                changed += 1;
+            }
+            // An auth row's park is in the auth slot, never the file's. A
+            // leg the file no longer names, or names without a park, is
             // released from the file's park: dropping the row is the
             // recovery.
-            let until = if parked {
+            let until = if parked && !auth_row {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
@@ -1685,6 +1760,7 @@ impl Executor {
                 let expired = effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || binding.auth_parked_until() > 0
                     || expired
                 {
                     LegState::Parked
@@ -1760,6 +1836,12 @@ impl Executor {
     /// row: it never runs, so there is nothing to record. Returns how many
     /// legs the park covers.
     pub fn park_credential_auth(&self, credential: &str) -> usize {
+        // Every nameless leg shares the empty credential id, whatever its
+        // upstream: a park by that id would close them all. The caller
+        // parks the leg that failed (`park_deployment`).
+        if credential.is_empty() {
+            return 0;
+        }
         if self.cfg.credential_disabled.contains(credential)
             && !self.credential_admin_enabled(credential)
         {
@@ -1775,16 +1857,64 @@ impl Executor {
             self.park_deployment(&dep.id, ParkReason::Auth, Some(until));
             if let Some(writer) = &writer {
                 // The configured model when it names one; a catch-all leg
-                // (`*`) records none rather than the literal `*`.
+                // (`*`) records none rather than the literal `*`. The row
+                // names the credential the park is about, so a redeploy
+                // that puts another credential on the same leg id does not
+                // inherit it.
                 let model = match dep.upstream_model.as_ref() {
                     "*" => "",
                     model => model,
                 };
-                writer.record(&dep.id, model, ParkReason::Auth, Some(until));
+                writer.record_credential(
+                    &dep.id,
+                    model,
+                    ParkReason::Auth,
+                    Some(until),
+                    Some(credential.to_owned()),
+                );
             }
             parked += 1;
         }
         parked
+    }
+
+    /// Park one leg after its key was refused: the leg of a nameless
+    /// credential, which has no credential to close. The park ends at a
+    /// re-check like a credential's, and its row names no credential.
+    fn park_auth_leg(&self, dep: &Deployment) {
+        let until = SystemTime::now() + self.ledger_recheck;
+        self.park_deployment(&dep.id, ParkReason::Auth, Some(until));
+        if let Some(writer) = self.balance_spent_writer() {
+            // The configured model when it names one; a catch-all leg
+            // (`*`) records none rather than the literal `*`.
+            let model = match dep.upstream_model.as_ref() {
+                "*" => "",
+                model => model,
+            };
+            writer.record(&dep.id, model, ParkReason::Auth, Some(until));
+        }
+    }
+
+    /// End the auth park on every leg of `credential`: an admin re-enabled
+    /// the credential, a person's decision that outranks the park the key's
+    /// refusal wrote. Only the auth slot is touched: a budget, balance or
+    /// check-in park on the same leg stays. The credential's auth rows
+    /// leave the leg state file too, so a redeploy does not park it again.
+    /// Returns how many legs were released.
+    fn clear_auth_park(&self, credential: &str) -> usize {
+        let mut released = 0;
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            if self.cfg.deployments[idx].credential.as_ref() != credential {
+                continue;
+            }
+            if binding.auth_parked_until.swap(0, Ordering::Relaxed) > 0 {
+                released += 1;
+            }
+        }
+        if let Some(path) = &self.leg_state_path {
+            let _ = llmux_types::LegStateFile::drop_auth_rows_of(path, credential);
+        }
+        released
     }
 
     /// Park every leg on `credential` after a 402. Without a subscription
@@ -1918,6 +2048,9 @@ impl Executor {
                 flag.store(disabled, Ordering::Relaxed);
                 if let Some(admin) = self.admin_enabled.get(id) {
                     admin.store(!disabled, Ordering::Relaxed);
+                }
+                if !disabled {
+                    self.clear_auth_park(id);
                 }
                 true
             }
@@ -3311,6 +3444,7 @@ mod balance_spent_writer_tests {
                 "tencent/hy3".into(),
                 ParkReason::Balance402,
                 Some(until),
+                None,
             )])
             .unwrap();
         let file = LegStateFile::load(&path).unwrap();
@@ -3334,6 +3468,7 @@ mod balance_spent_writer_tests {
                 "cantrust-tencent-hy3".into(),
                 "tencent/hy3".into(),
                 ParkReason::Balance402,
+                None,
                 None,
             )])
             .expect_err("a write under a lock another writer holds fails");
@@ -3386,7 +3521,13 @@ mod balance_spent_writer_tests {
             let id = format!("leg-{i}");
             if lane.submit(
                 &path,
-                (id, "model".into(), ParkReason::Balance402, Some(until)),
+                (
+                    id,
+                    "model".into(),
+                    ParkReason::Balance402,
+                    Some(until),
+                    None,
+                ),
             ) {
                 queued += 1;
             } else {

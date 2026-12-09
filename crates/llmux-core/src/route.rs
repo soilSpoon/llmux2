@@ -918,7 +918,14 @@ impl Executor {
                     // state file, not by the in-memory flag alone: a redeploy
                     // starts with it still parked, and a re-check ends the
                     // park. A config-disabled credential gets no park.
-                    self.park_credential_auth(&attempt.dep.credential);
+                    if attempt.dep.credential.is_empty() {
+                        // A nameless leg shares the empty credential id with
+                        // every other nameless leg, whatever its upstream:
+                        // the park is its own alone, and names no credential.
+                        self.park_auth_leg(attempt.dep);
+                    } else {
+                        self.park_credential_auth(&attempt.dep.credential);
+                    }
                 }
                 // A credential that cannot be built or refreshed makes the
                 // candidate unavailable, not the request invalid.
