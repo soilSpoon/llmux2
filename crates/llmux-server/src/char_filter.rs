@@ -165,13 +165,27 @@ impl CharFilter {
             let (kept, dropped) = if cumulative {
                 // A cumulative event carries the whole accumulated string, so
                 // it is filtered from a fresh state and never counted again.
-                ProseFilter::new(self.names.clone()).push(text)
+                // That string is complete for its part: settle a name held at
+                // its end instead of dropping the fresh state with text inside.
+                let mut filter = ProseFilter::new(self.names.clone());
+                let (mut kept, dropped) = filter.push(text);
+                let (tail, end_dropped) = filter.finish_text();
+                kept.push_str(&tail);
+                (kept, dropped + end_dropped)
             } else {
                 let state = self
                     .states
                     .entry(target.state.clone())
                     .or_insert_with(|| ProseFilter::new(self.names.clone()));
-                state.push(text)
+                let (mut kept, mut dropped) = state.push(text);
+                if complete {
+                    // A non-streamed string is complete too: its end decides
+                    // any held name before the body is serialized.
+                    let (tail, end_dropped) = state.finish_text();
+                    kept.push_str(&tail);
+                    dropped += end_dropped;
+                }
+                (kept, dropped)
             };
             if !cumulative {
                 removed += dropped;
@@ -850,16 +864,18 @@ impl ProseFilter {
         }
     }
 
+    /// End of a complete string: settle what is held. An exact name is
+    /// returned so a complete body or cumulative copy can deliver it; an
+    /// incomplete run is re-checked by the usual mismatch rule.
+    fn finish_text(&mut self) -> (String, u64) {
+        self.settle_all()
+    }
+
     /// End of stream: a name prefix still held was never completed, so it
-    /// is removed.
+    /// is removed. Any exact text this settles cannot be emitted here because
+    /// stream finalization has no event of its own.
     fn finish(&mut self) -> u64 {
-        if self.names.iter().any(|n| n == &self.pending) {
-            self.pending.clear();
-            return 0;
-        }
-        let n = self.pending.chars().count() as u64;
-        self.pending.clear();
-        n
+        self.finish_text().1
     }
 }
 

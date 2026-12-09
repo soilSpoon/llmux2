@@ -423,6 +423,24 @@ WHEN `names = ["闲中鱼", "中", "中文"]` and the prose holds `闲中한글`
 THEN `闲` is removed, `中` is delivered as the listed name before the Korean text,
 AND `한글` is delivered complete.
 
+#### Scenario: Mixed-script name kept whole
+
+WHEN `names = ["東京AI"]` and the prose holds `東京AI`, whether in one event
+or split between `東京` and `AI`
+THEN the whole name is delivered.
+
+#### Scenario: Shorter listed prefix survives a longer mismatch
+
+WHEN `names = ["北京", "北京市"]` and the prose holds `北京好`
+THEN `北京` is delivered as the listed name
+AND `好` is removed.
+
+#### Scenario: Exact overlapping name ends a complete copy
+
+WHEN `names = ["北京", "北京市"]` and a non-streamed body or a cumulative
+Responses copy ends with `北京`
+THEN `北京` is delivered in that complete copy.
+
 #### Scenario: Code fence split across events
 
 WHEN a fence opening is split over two events
