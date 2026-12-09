@@ -472,6 +472,7 @@ async fn fixture_full_billing_cooldown(
             leg_state_path: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
+            char_filters: Box::new([]),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -2490,6 +2491,7 @@ async fn fixture_shared_group_credit(
             leg_state_path: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
+            char_filters: Box::new([]),
         },
         routing: llmux_config::RoutingConfig {
             max_attempts: 4,
@@ -3380,6 +3382,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
             expose_routing_headers: true,
             dashboard_key: None,
             leg_state_poll_interval: None,
+            char_filters: Box::new([]),
             request_log: None,
             end_user_header: None,
             end_user_salt: None,

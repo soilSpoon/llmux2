@@ -4,6 +4,7 @@ mod admin;
 mod body_spool;
 mod budget_guard;
 mod catalog;
+mod char_filter;
 mod dashboard;
 mod lifecycle;
 #[cfg(unix)]
@@ -38,7 +39,7 @@ use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
     provider, AcpAgentSpec, Billing, ContextOverflow, CredentialSource, GatewayRequest,
     GatewayResponse, InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore,
-    TrafficClass, UpstreamError, MINIMAL_OPENAI_CHAT_COST,
+    SseEvent, TrafficClass, UpstreamError, MINIMAL_OPENAI_CHAT_COST,
 };
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,9 @@ struct Active {
     executor: Arc<Executor>,
     /// Auth for each budget guard's usage endpoint (its credential's key).
     guard_auth: GuardAuth,
+    /// Character-filter counters; carried across a reload so a reload does
+    /// not reset them.
+    char_filter_metrics: Arc<char_filter::Metrics>,
 }
 
 struct AppState {
@@ -550,6 +554,7 @@ async fn app_with_state(
             config,
             executor: Arc::new(executor),
             guard_auth,
+            char_filter_metrics: Arc::default(),
         }),
         spool,
         dashboard,
@@ -1124,6 +1129,14 @@ async fn route_request(
     let free_only = header_free_only || key_free_only;
     let billed_allowed = billed_allowed(&active.config, key_policy, &model, header_free_only);
     let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
+    // Select the rule before routing, but do not create its metrics row yet:
+    // a rejected or unknown model must not leave a permanent row. Structured
+    // JSON output is data, not prose, so it bypasses the filter entirely.
+    let char_filter_names = if metadata.structured_output {
+        None
+    } else {
+        char_filter::select(&active.config.server.char_filters, &model, client_key.index)
+    };
     if key_policy.is_some_and(|key_policy| !policy::allows_model(key_policy, &model)) {
         return error(
             StatusCode::FORBIDDEN,
@@ -1322,9 +1335,43 @@ async fn route_request(
             return response;
         }
     };
+    let mut char_filter = char_filter_names.map(|names| {
+        // A catch-all can serve arbitrary requested ids. Group those under
+        // the catch-all itself so the metrics map stays bounded by config.
+        let metrics_model: Arc<str> = if active.config.model_names.contains_key(model.as_ref()) {
+            Arc::clone(&model)
+        } else {
+            Arc::from("*")
+        };
+        char_filter::CharFilter::new(
+            &names,
+            active
+                .char_filter_metrics
+                .row(&metrics_model, &client_key.fingerprint),
+        )
+    });
     let mut response = match routed.response {
-        GatewayResponse::Complete { status, body, .. } => json_body(status, Body::from(body)),
+        GatewayResponse::Complete { status, body, .. } => match char_filter.as_mut() {
+            // Dropping the filter counts what the body lost. Off: the body
+            // is passed on as it arrived.
+            Some(filter) => {
+                let filtered = filter
+                    .filter_complete(std::str::from_utf8(&body).unwrap_or_default())
+                    .map_or_else(|| body.clone(), Bytes::from);
+                json_body(status, Body::from(filtered))
+            }
+            None => json_body(status, Body::from(body)),
+        },
         GatewayResponse::Stream(events) => {
+            let events: llmux_types::BoxStream<'_, Result<SseEvent, llmux_types::UpstreamError>> =
+                match char_filter {
+                    // The filter lives inside the stream: it is dropped, and so
+                    // counts the request, when the stream ends or the client goes.
+                    Some(mut filter) => Box::pin(
+                        events.map(move |event| event.map(|event| filter.apply_event(event))),
+                    ),
+                    None => events,
+                };
             let mut sequence_number = 0_u64;
             let stream = events.map(move |event| {
                 let event = match event {
