@@ -1468,6 +1468,180 @@ async fn a_read_only_leg_state_scan_tolerates_an_unreadable_catalog() {
 /// A catalog response that was read but not recognized still starts the
 /// scan interval: the provider was contacted, so the timer must not retry
 /// it on every tick merely because the rows were unusable.
+/// `--scan-credential` scopes account probes, not public catalog pricing:
+/// two keys on the same offer see the same price change; only probe-only
+/// parks are limited to the named key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_credential_does_not_hide_shared_catalog_price_changes() {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(|| async {
+            r#"{"data":[{"id":"hy4-flash","pricing":{"free":false}}]}"#
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    let legs: String = ["k-one", "k-two"]
+        .iter()
+        .map(|cred| {
+            format!(
+                r#"
+[[models.deployments]]
+id = "leg-{cred}"
+credential = "{cred}"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+"#
+            )
+        })
+        .collect();
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "k-one"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[credentials]]
+id = "k-two"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+{legs}"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "kenari"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/v1/models", server.url()))
+        .arg("--scan-key-file")
+        .arg(&key)
+        .arg("--scan-credential")
+        .arg("k-one")
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    for id in ["leg-k-one", "leg-k-two"] {
+        let row = after.leg(id).expect("row");
+        assert_eq!(row.state, LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{id}");
+    }
+}
+
+/// A complete scan on a no-price-signal provider that lists the id again
+/// clears `gone`: confirmed relisting is recovery evidence; `Unknown`
+/// price is not a reason to keep a catalog park.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relisted_no_signal_model_recovers_gone_on_a_complete_scan() {
+    use llmux_testkit::TestServer;
+    let body = std::sync::Arc::new(std::sync::Mutex::new(r#"{"data":[]}"#.to_string()));
+    let body_for_route = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&body_for_route);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://100milionseek.com/v1"
+upstream_model = "deepseek-v4.1-flash-free"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let run = || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "100milionseek"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run();
+    let parked = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let row = parked.leg("serving-leg").expect("row");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.reason, Some(ParkReason::Gone));
+    *body.lock().unwrap() = r#"{"data":[{"id":"deepseek-v4.1-flash-free"}]}"#.to_string();
+    run();
+    let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let row = after.leg("serving-leg").expect("row");
+    assert_eq!(row.state, LegState::Active, "relisting lifts `gone`");
+    assert_eq!(row.reason, None);
+}
+
+/// An unrecognized read does not park anything; this test pins that a
+/// failed read stays a failure while a recognized empty catalog can prove
+/// absence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecognized_catalog_read_records_the_scan_time() {
     use llmux_testkit::TestServer;
