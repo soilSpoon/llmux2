@@ -387,7 +387,7 @@ fn google_snippet(flow: &GoogleFlow, dir: &Path) -> String {
         quote(&format!("file:{}", dir.join("refresh_token").display())),
         flow.scopes
             .split_whitespace()
-            .map(|scope| quote(scope))
+            .map(quote)
             .collect::<Vec<_>>()
             .join(", ")
     )
