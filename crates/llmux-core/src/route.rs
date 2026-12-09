@@ -1231,7 +1231,9 @@ impl Executor {
     /// Candidates a later request could use, minus those this request
     /// proved unusable. An unknown-allowance free leg is lower in rank for
     /// free-only traffic but still usable, so it stays a recovery candidate
-    /// by the same runtime rules as any other eligible leg.
+    /// by the same runtime rules as any other eligible leg. Missing or stale
+    /// credit input instead needs corrected operator input, so those legs
+    /// stay out even when an ordinary cooldown kept them from admission.
     fn recovery_candidates<'a>(
         &'a self,
         plan: &'a Plan<'_>,
@@ -1275,6 +1277,7 @@ impl Executor {
                 !binding.closed()
                     && !binding.limits.not_provisioned()
                     && binding.adapter.supports(plan.req.format) != Support::No
+                    && !credit_needs_operator_input(binding)
             })
     }
 

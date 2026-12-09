@@ -893,7 +893,10 @@ with a stated allowance, but the missing credit input still fails closed: it
 does not appear in a free-only key's `/v1/models` list while unusable, and a
 request gets the retryable credit refusal before any upstream call rather
 than the unknown-model 404. That refusal carries no `Retry-After` hint from
-the missing input itself, because time alone cannot correct it.
+the missing input itself, because time alone cannot correct it. A missing or
+stale credit leg skipped before credit admission, for example by an ordinary
+route cooldown, SHALL NOT lend that unrelated recovery instant as
+`Retry-After` either.
 
 #### Scenario: Exhausted free leg stops counting
 
