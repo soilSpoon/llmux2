@@ -411,6 +411,32 @@ fn a_new_free_variant_inside_the_range_is_marked_for_adoption() {
     );
 }
 
+/// A separately listed free offer is not consumed by the billed row of the
+/// same base id. The configured leg follows its own billed row; the free
+/// offer is still reported for reviewed adoption.
+#[test]
+fn a_separate_free_offer_row_is_not_consumed_by_the_base_row() {
+    let configured = vec![configured(
+        "paid-flint",
+        "recursive/flint-v1.1",
+        Billing::Billed,
+    )];
+    let scan = vec![
+        billed("recursive/flint-v1.1"),
+        free("recursive/flint-v1.1:free"),
+    ];
+    let (file, diff) =
+        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
+    assert!(
+        diff.contains(&OverlayDiff::Adopt {
+            id: "recursive/flint-v1.1:free".into(),
+            for_leg: "paid-flint".into(),
+        }),
+        "{diff:?}"
+    );
+    assert_eq!(file.leg("paid-flint").expect("row").state, LegState::Active);
+}
+
 /// A new free variant outside the range (a different model) is a
 /// candidate only: it is never adopted by name alone.
 #[test]

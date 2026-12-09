@@ -297,10 +297,16 @@ pub fn leg_free_until<'a>(
     dep: &'a Deployment,
     state_row: Option<&'a crate::LegRow>,
 ) -> Option<SystemTime> {
-    match (dep.free_until, state_row.and_then(|row| row.free_until)) {
-        (configured, _) if configured.is_some() => configured,
-        (_, from_state) => from_state,
+    if dep.free_until.is_some() {
+        return dep.free_until;
     }
+    // A state row's end is the end of a free offer the scan saw. It is no
+    // expiry for a leg the operator routes as billed or included capacity:
+    // that leg was never the free offer the row describes.
+    if dep.billing != Billing::Free {
+        return None;
+    }
+    state_row.and_then(|row| row.free_until)
 }
 
 /// Whether a leg of a model can be called at no cost. `Billed` covers paid

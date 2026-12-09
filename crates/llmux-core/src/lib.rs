@@ -12,6 +12,7 @@ mod trip;
 #[cfg(test)]
 mod tests;
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::{HeaderMap, Request, StatusCode};
@@ -340,9 +341,10 @@ pub struct Executor {
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
     request_log: Option<Arc<RequestLog>>,
-    /// The runtime leg state file as last loaded; `[[leg]]` rows seeded the
-    /// park slots of this build and `[[ledger]]` rows are read by G6/F4.
-    leg_state_file: Arc<LegStateFile>,
+    /// The runtime leg state file as last loaded or reloaded. `[[ledger]]`
+    /// rows are read by G6/F4 at build; `[[leg]]` rows' free ends are read
+    /// here so a reload changes expiry without a rebuild.
+    leg_state_file: ArcSwap<LegStateFile>,
     /// Where the gateway writes a park row it produces at runtime (a spent
     /// balance): the resolved leg state file, or `None` when the build was
     /// given the state directly and names no path, so nothing is written.
@@ -1298,7 +1300,7 @@ impl Executor {
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
-            leg_state_file: Arc::new(leg_state_file),
+            leg_state_file: ArcSwap::from_pointee(leg_state_file),
             leg_state_path,
             ledgers,
             ledger_index: ledger_of,
@@ -1519,7 +1521,8 @@ impl Executor {
     /// One reader for routing, `deployment_available`, `leg_state` and the
     /// trip observer, so they all close the leg at the same instant.
     pub fn leg_expiry(&self, dep: &Deployment) -> Option<SystemTime> {
-        llmux_types::leg_free_until(dep, self.leg_state_file.leg(&dep.id))
+        let state_file = self.leg_state_file.load();
+        llmux_types::leg_free_until(dep, state_file.leg(&dep.id))
             .map(|free_until| match dep.expires_at {
                 Some(expires_at) => expires_at.min(free_until),
                 None => free_until,
@@ -1581,6 +1584,10 @@ impl Executor {
                 changed += 1;
             }
         }
+        // Park slots are only half of the file's routing input: its
+        // `free_until` rows gate expiry too. Keep the rows the expiry
+        // reader sees at this reload, even when no park bit changed.
+        self.leg_state_file.store(Arc::new(file.clone()));
         changed
     }
 
@@ -1620,12 +1627,13 @@ impl Executor {
     }
 
     /// Whether the state file's `[[ledger]]` rows name this deployment.
-    pub fn leg_ledger(&self, id: &str) -> Option<&FreeQuotaLedger> {
+    pub fn leg_ledger(&self, id: &str) -> Option<FreeQuotaLedger> {
         self.leg_state_file
+            .load()
             .ledger
             .iter()
             .find(|row| row.id == id)
-            .map(|row| &row.ledger)
+            .map(|row| row.ledger.clone())
     }
 
     /// The ledger that meters `id`, if any: its scope, used and cap.

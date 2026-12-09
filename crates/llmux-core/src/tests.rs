@@ -7442,7 +7442,7 @@ async fn leg_state_file_parks_a_leg_until_recovery_and_revives_it() {
     // can assert it. A candidate leg is a config leg that discovery has not
     // adopted: it stays eligible exactly as the config says.
     assert_eq!(
-        executor.leg_state_file.leg("dep1").unwrap().state,
+        executor.leg_state_file.load().leg("dep1").unwrap().state,
         LegState::Candidate
     );
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
