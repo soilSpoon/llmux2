@@ -1360,7 +1360,7 @@ pub async fn scan_catalog(
         // No leg state file: the free verdicts carry no balance evidence.
         None => (rows, Vec::new()),
     };
-Ok((
+    Ok((
         rows.into_iter()
             .map(|row| {
                 let balance_spent = demoted.iter().any(|id| id == &row.id);
