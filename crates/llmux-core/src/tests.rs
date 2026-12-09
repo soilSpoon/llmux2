@@ -2367,6 +2367,33 @@ async fn fixture_shared_group(
     quotas: [llmux_types::QuotaSpec; 3],
     dep2_base_url: Option<&str>,
 ) -> Fixture {
+    fixture_shared_group_credit(
+        models,
+        groups,
+        fams,
+        creds,
+        upstreams,
+        quotas,
+        [Billing::Billed; 3],
+        HashMap::new(),
+        dep2_base_url,
+    )
+    .await
+}
+
+/// `fixture_shared_group` plus credit pools keyed by shared-quota group.
+#[allow(clippy::too_many_arguments)]
+async fn fixture_shared_group_credit(
+    models: &[(&str, &[u32])],
+    groups: &[(&'static str, llmux_types::QuotaSpec)],
+    fams: [Option<&'static str>; 3],
+    creds: [&str; 3],
+    upstreams: [&str; 3],
+    quotas: [llmux_types::QuotaSpec; 3],
+    billing: [Billing; 3],
+    credit_pools: HashMap<Arc<str>, llmux_config::CreditPool>,
+    dep2_base_url: Option<&str>,
+) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
     let wire_calls = Arc::new(AtomicUsize::new(0));
@@ -2433,7 +2460,7 @@ async fn fixture_shared_group(
                 priority_boost_until: None,
                 free_until: None,
                 free_until_source: None,
-                billing: Billing::Billed,
+                billing: billing[i as usize],
             }
         })
         .collect();
@@ -2478,7 +2505,7 @@ async fn fixture_shared_group(
             .iter()
             .map(|(name, spec)| (Arc::from(*name), spec.clone()))
             .collect(),
-        credit_pools: HashMap::new(),
+        credit_pools,
         subscription_guards: HashMap::new(),
         credential_quotas: HashMap::new(),
         credential_meta: HashMap::new(),
@@ -3418,6 +3445,58 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
         !free_allowance_stated_for(&config(HashMap::new()), &leg),
         "a group that names no pool and no shared quota states nothing"
     );
+}
+
+#[tokio::test]
+async fn missing_or_stale_credit_cooling_before_admission_lends_no_retry_hint() {
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    let past = SystemTime::now() - Duration::from_secs(1);
+    let pool = |budget, reset_at, valid_until| llmux_config::CreditPool {
+        name: "credit".into(),
+        budget_micros: budget,
+        reserve_micros_per_request: 1000,
+        reset_at,
+        valid_until,
+    };
+    let cases = vec![
+        ("missing", pool(None, None, None)),
+        ("stale", pool(Some(1_000_000), Some(past), Some(future))),
+    ];
+    for (case, pool) in cases {
+        let (executor, adapter, _, _server) = fixture_shared_group_credit(
+            &[("model", &[0])],
+            &[],
+            [Some("credit"), None, None],
+            ["first", "second", "second"],
+            ["upstream", "upstream", "upstream"],
+            std::array::from_fn(|_| Default::default()),
+            [Billing::Free, Billing::Billed, Billing::Billed],
+            HashMap::from([(Arc::from("credit"), pool)]),
+            None,
+        )
+        .await;
+        executor.bindings[0]
+            .limits
+            .cool_down(Duration::from_secs(30));
+        let error = executor
+            .execute(request())
+            .await
+            .err()
+            .expect("a cooling missing-or-stale credit leg is exhausted");
+        let retry_after = match error {
+            GatewayError::AllCandidatesExhausted { retry_after, .. } => retry_after,
+            other => panic!("expected exhaustion, got {other:?}"),
+        };
+        assert!(
+            retry_after.is_none(),
+            "{case} credit cannot recover by itself, so its cooldown must not lend Retry-After: {retry_after:?}"
+        );
+        assert_eq!(
+            adapter.wire_calls.load(Ordering::Relaxed),
+            0,
+            "{case}: the cooled leg never reaches the upstream"
+        );
+    }
 }
 
 /// Without a named credential, static headers are what pick the upstream
