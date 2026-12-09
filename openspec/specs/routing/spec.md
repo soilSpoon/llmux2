@@ -777,17 +777,24 @@ configured name their policy allows.
 
 Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
 (canonical or alias, never the catch-all) with at least one free,
-non-fallback deployment that config keeps eligible — it has not expired, it
-states an allowance, and
+non-fallback deployment that config keeps eligible — it has not expired and
 its credential does not start disabled unless an admin override has
 re-enabled it until the next reload. A free deployment states an allowance
-when any one of these holds: its own quota carries a token cap or a priced
-spend cap; its credential's quota does; the shared group it draws on does;
-or the credit pool it draws on states a `budget_micros`. A credit pool
-without a budget states no allowance. The load-time unknown-allowance
-list, the `/v1/models` list, the request admission check and the doctor's
-inventory SHALL read the allowance from these same places, so they never
-disagree about a free leg. Any other name, including one that
+when any one of these holds: its own quota carries a sliding `tpm` or `tpd`
+token cap, an anchored fixed token cap, or a priced spend cap; its
+credential's quota does; the shared group it draws on does; or the credit
+pool it draws on states a `budget_micros`. A credit pool without a budget
+states no allowance, and request-only `rpm`/`rpd` caps state no token or
+spend allowance. The load-time unknown-allowance list, free-only routing
+rank, and the doctor's inventory SHALL read the allowance from these same
+places, so they never disagree about a free leg. `/v1/models` and request
+admission SHALL NOT refuse a free leg merely because its allowance is
+unknown. A free leg that states no allowance SHALL remain offered to
+free-only traffic; when runtime admission otherwise permits it, free-only
+routing SHALL rank it after otherwise comparable free legs whose allowance
+is stated, regardless of configured priority. The unknown-allowance list
+remains the operator's cue to add the missing cap or drop the `free` mark.
+Any other name, including one that
 would only reach the catch-all, SHALL get the unknown-model 404
 `model_not_found` before any upstream call, so the requestable set matches
 what `/v1/models` can ever advertise and recomputes on every config load.
@@ -798,48 +805,45 @@ credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
 while parked, its requests stay retryable (429), and both return without
 a config change once a free leg is usable again.
 
-A free leg that states no allowance SHALL be excluded from a free-only
-request's context limit by the same rule that keeps it out of admission, so
-it never widens the limit. A free-only request too long for every eligible
-free leg SHALL fail as `context_length_exceeded` at the eligible legs'
-largest context (so a client that allows middle-out truncation can shrink
-and retry), never as all-candidates-exhausted merely because an ineligible
-wider leg would have fit it.
+A free leg that states no allowance SHALL count for a free-only request's
+context limit because free-only routing can use it. A free leg whose missing
+or stale trusted credit input makes admission impossible until the operator
+corrects that input SHALL NOT count for the context limit. A free-only
+request too long for every eligible free leg SHALL still fail as
+`context_length_exceeded` at the eligible legs' largest context (so a
+client that allows middle-out truncation can shrink and retry), never as
+all-candidates-exhausted merely because a wider leg would have fit it.
 
-#### Scenario: Wider free leg without an allowance does not hide the limit
+#### Scenario: Wider free leg without an allowance can serve
 
 WHEN a free-only key requests 2000 tokens, one free leg with a stated
 allowance has a 1000-token context and another free leg with no stated
 allowance has a 10000-token context
-THEN the request fails as `context_length_exceeded` with limit 1000 and no
-upstream is called, and the same request with middle-out allowed reports
-the limit as truncatable.
+THEN the request fails over to the wider unknown-allowance leg instead of
+failing at the narrower stated leg, with or without middle-out allowed.
 
 The same rule SHALL cover the retry hint. A free leg with no stated
-allowance contributes no recovery instant, whether it is idle or a budget
-guard has parked it: the admission test refuses it for free-only traffic
-before, during and after the park, so a retry at the park's end is
-refused the same way and the hint would be false. An idle ineligible leg
-SHALL NOT shorten the hint below the reset of an eligible leg whose
-allowance is spent, and a parked ineligible leg SHALL NOT lend its park's
-end. A free leg that states an allowance and is parked contributes its
-park's end as usual.
+allowance is a recovery candidate by the same runtime rules as any other
+eligible leg. When a stated free leg's allowance is spent and an
+unknown-allowance sibling is idle, the request SHALL fail over to that
+sibling rather than wait for the stated leg's reset. A parked
+unknown-allowance free leg SHALL lend its park's end to the retry hint
+because a retry at that instant can use it.
 
-#### Scenario: Idle free leg without an allowance does not shorten the hint
+#### Scenario: Idle free leg without an allowance serves after the stated leg is spent
 
-WHEN a free-only key's eligible free leg has spent its fixed token
-allowance and a free sibling with no stated allowance is idle
-THEN the exhausted request's `retry_after` is the eligible leg's reset, not
-zero, and no request is sent to the sibling.
+WHEN a free-only key's stated free leg has spent its fixed token allowance
+and a free sibling with no stated allowance is idle
+THEN the follow-up request is sent to the sibling instead of waiting for
+the stated leg's reset.
 
-#### Scenario: Parked free leg without an allowance gives no retry hint
+#### Scenario: Parked free leg without an allowance waits for the park
 
 WHEN a free-only key's only fitting free leg states no allowance and a
 budget guard has parked it
-THEN the request is exhausted with `attempts = 0` and no `retry_after`,
-during the park and after it, and never as `context_length_exceeded`
-because the billed legs are narrower. A retry after the park ends is
-refused as the same 429 without `Retry-After`.
+THEN the request is exhausted with `attempts = 0` and a `retry_after` that
+waits for the park's end, never as `context_length_exceeded` because the
+billed legs are narrower, and a retry after the park ends can use the leg.
 
 #### Scenario: Parked free leg with an allowance waits for the park
 
@@ -880,13 +884,19 @@ credit pool that sets `budget_micros`
 THEN it stays off the load-time unknown-allowance list, appears in a
 free-only key's `/v1/models` list, and its requests reach the upstream.
 
-#### Scenario: Free leg on an unbudgeted credit pool states no allowance
+#### Scenario: Free leg on an unbudgeted credit pool fails closed without becoming unknown
 
 WHEN a model's only free deployment states no cap of its own and draws on a
 credit pool with no `budget_micros`
-THEN it is on the load-time unknown-allowance list, omitted from a
-free-only key's `/v1/models` list, and its requests get 404
-`model_not_found` without an upstream call.
+THEN it is on the load-time unknown-allowance list and ranks below free legs
+with a stated allowance, but the missing credit input still fails closed: it
+does not appear in a free-only key's `/v1/models` list while unusable, and a
+request gets the retryable credit refusal before any upstream call rather
+than the unknown-model 404. That refusal carries no `Retry-After` hint from
+the missing input itself, because time alone cannot correct it. A missing or
+stale credit leg skipped before credit admission, for example by an ordinary
+route cooldown, SHALL NOT lend that unrelated recovery instant as
+`Retry-After` either.
 
 #### Scenario: Exhausted free leg stops counting
 

@@ -5,7 +5,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use http::{header, Request, StatusCode};
+use http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_config::RuntimeConfig;
@@ -98,12 +98,12 @@ async fn fixture() -> (
     (dir, remote, gateway, seen)
 }
 
-async fn chat_with_content(
+async fn chat_with_content_response(
     gateway: &str,
     key: &str,
     model: &str,
     content: &str,
-) -> (StatusCode, Value) {
+) -> (StatusCode, HeaderMap, Value) {
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let response = client
         .request(
@@ -119,8 +119,19 @@ async fn chat_with_content(
         .await
         .unwrap();
     let status = response.status();
+    let headers = response.headers().clone();
     let body =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    (status, headers, body)
+}
+
+async fn chat_with_content(
+    gateway: &str,
+    key: &str,
+    model: &str,
+    content: &str,
+) -> (StatusCode, Value) {
+    let (status, _headers, body) = chat_with_content_response(gateway, key, model, content).await;
     (status, body)
 }
 
@@ -385,6 +396,41 @@ async fn free_only_key_sees_no_billed_only_models() {
     assert_eq!(seen_models(&seen), ["up-mixed-free"]);
 }
 
+/// The plain unknown-allowance case at the HTTP boundary: the free leg is
+/// lower priority, not hidden, so the model stays in the free-only catalog
+/// and a request naming it reaches the upstream.
+#[tokio::test]
+async fn free_only_key_reaches_a_free_leg_without_a_stated_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let config = free_only_config(&remote.url(), dir.path()).replacen(
+        r#"quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#,
+        "",
+        1,
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(listed(&gateway, "ci-key").await, ["free-servable", "mixed"]);
+
+    let (status, body) = chat(&gateway, "ci-key", "free-servable").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(seen_models(&seen), ["up-free"]);
+}
+
 #[tokio::test]
 async fn free_only_key_billed_allow_is_scoped_to_exact_configured_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -513,7 +559,7 @@ base_url = "{url}/v1"
 upstream_model = "up-free-quota"
 billing = "free"
 # The per-minute window is what the test drains; the fixed token window
-# states the allowance free-only advertising requires.
+# keeps the leg in the stated-allowance tier.
 quota = {{ rpm = 1, fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 "#
     )
@@ -1006,11 +1052,14 @@ async fn free_only_key_reaches_a_free_leg_bound_to_a_pool_with_a_budget() {
     assert_eq!(seen_models(&seen), ["up-pool-backed-free"]);
 }
 
-/// Without a budget the pool states no allowance: the leg is hidden from
-/// the free-only catalog and a request naming it is unknown, with no
-/// upstream call. This is the control for the test above.
+/// Without a budget the pool states no allowance, but that now lowers the
+/// leg instead of hiding it as an unknown model. The missing credit input
+/// still fails closed before any upstream call, so the catalog omits the
+/// unusable leg while the request is a retryable credit refusal rather than
+/// a 404. The load-time unknown-allowance list remains the operator's cue
+/// to add the missing budget.
 #[tokio::test]
-async fn free_only_key_cannot_reach_a_free_leg_bound_to_a_pool_without_a_budget() {
+async fn free_only_key_gets_a_credit_refusal_from_a_pool_without_a_budget() {
     let dir = tempfile::tempdir().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let remote = TestServer::start(
@@ -1032,11 +1081,125 @@ async fn free_only_key_cannot_reach_a_free_leg_bound_to_a_pool_without_a_budget(
     let gateway = gateway.url();
 
     let empty: Vec<String> = Vec::new();
-    assert_eq!(listed(&gateway, "ci-key").await, empty);
+    assert_eq!(
+        listed(&gateway, "ci-key").await,
+        empty,
+        "missing credit input is not usable free capacity"
+    );
 
-    let (status, _body) = chat(&gateway, "ci-key", "pool-backed-free").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, headers, body) =
+        chat_with_content_response(&gateway, "ci-key", "pool-backed-free", "hi").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        headers.get(header::RETRY_AFTER).is_none(),
+        "missing credit input cannot recover by itself: {headers:?}"
+    );
     assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+}
+
+/// A wider free leg whose credit input is missing must not suppress
+/// middle-out truncation to a narrower usable free leg: it cannot admit any
+/// request until an operator corrects the trusted input, so it does not count
+/// for the context limit.
+fn free_only_middleout_unbudgeted_config(url: &str, dir: &std::path::Path) -> String {
+    for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let dir = dir.display();
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+free_only = true
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "middleout-free"
+[[models.deployments]]
+id = "narrow-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-narrow-free"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+max_context = 30
+
+[[models.deployments]]
+id = "wide-unbudgeted"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-wide-unbudgeted"
+billing = "free"
+shared_quota = "coding"
+max_context = 100000
+"#
+    )
+}
+
+#[tokio::test]
+async fn middleout_ignores_a_wider_free_leg_whose_credit_input_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&free_only_middleout_unbudgeted_config(
+                &remote.url(),
+                dir.path(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer ci-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-llmux-context-overflow", "middle-out")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "model":"middleout-free",
+                        "max_tokens":5,
+                        "messages":[
+                            {"role":"system","content":"Hello"},
+                            {"role":"user","content":"x".repeat(200)},
+                            {"role":"assistant","content":"y".repeat(200)},
+                            {"role":"user","content":"latest"}
+                        ]
+                    })
+                    .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(seen_models(&seen), ["up-narrow-free"]);
 }
 
 fn free_only_token_window_config(url: &str, dir: &std::path::Path) -> String {
