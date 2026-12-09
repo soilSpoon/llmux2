@@ -806,8 +806,10 @@ while parked, its requests stay retryable (429), and both return without
 a config change once a free leg is usable again.
 
 A free leg that states no allowance SHALL count for a free-only request's
-context limit because free-only routing can use it. A free-only request too
-long for every eligible free leg SHALL still fail as
+context limit because free-only routing can use it. A free leg whose missing
+or stale trusted credit input makes admission impossible until the operator
+corrects that input SHALL NOT count for the context limit. A free-only
+request too long for every eligible free leg SHALL still fail as
 `context_length_exceeded` at the eligible legs' largest context (so a
 client that allows middle-out truncation can shrink and retry), never as
 all-candidates-exhausted merely because a wider leg would have fit it.
@@ -890,7 +892,8 @@ THEN it is on the load-time unknown-allowance list and ranks below free legs
 with a stated allowance, but the missing credit input still fails closed: it
 does not appear in a free-only key's `/v1/models` list while unusable, and a
 request gets the retryable credit refusal before any upstream call rather
-than the unknown-model 404.
+than the unknown-model 404. That refusal carries no `Retry-After` hint from
+the missing input itself, because time alone cannot correct it.
 
 #### Scenario: Exhausted free leg stops counting
 

@@ -15,7 +15,7 @@ use super::{
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
     FREE_5XX_PARK_AFTER,
 };
-use crate::limits::{CreditLedger, Permit};
+use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
 use crate::request_log;
 use crate::stats::SkipReason;
@@ -229,6 +229,7 @@ impl Executor {
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+                || credit_needs_operator_input(binding)
             {
                 continue;
             }
@@ -1040,6 +1041,18 @@ impl Executor {
     }
 }
 
+/// Missing or stale trusted credit input cannot recover as time passes; only
+/// corrected operator input can admit the leg. Such a leg therefore neither
+/// lends a retry instant nor widens a free-only request's context limit.
+fn credit_needs_operator_input(binding: &Binding) -> bool {
+    binding.credit.as_ref().is_some_and(|credit| {
+        matches!(
+            credit.denial(),
+            Some(AdmissionDenial::CreditMissing | AdmissionDenial::CreditStale)
+        )
+    })
+}
+
 /// What a sent attempt's result means to the machine.
 fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
     match &attempt.result {
@@ -1287,15 +1300,15 @@ impl Executor {
                 .as_ref()
                 .is_some_and(|credit| Arc::ptr_eq(credit, ledger))
         }) {
-            return binding
-                .credit
-                .as_ref()
-                .and_then(|credit| {
-                    credit
-                        .retry_at()
-                        .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
-                })
-                .map(|wait| now + wait);
+            return binding.credit.as_ref().and_then(|credit| {
+                if !matches!(credit.denial(), Some(AdmissionDenial::CreditExhausted)) {
+                    return None;
+                }
+                credit
+                    .retry_at()
+                    .and_then(|reset| reset.duration_since(SystemTime::now()).ok())
+                    .map(|wait| now + wait)
+            });
         }
         let ready = binding.available_at(now, plan.needed);
         Some(if blocked_by_terminal_quota(dep) {
