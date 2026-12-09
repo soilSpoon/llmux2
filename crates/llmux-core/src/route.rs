@@ -796,6 +796,11 @@ impl Executor {
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
         state.last_transient = None;
+        // A refresh decision is made after the upstream answer arrives,
+        // not with the expiry snapshot the attempt had when it was
+        // selected: a leg-state reload between those instants must win.
+        let live_expiry = self.leg_expiry(attempt.dep);
+        attempt.expiry = live_expiry;
         Event::Result(outcome_of(&self.cfg.routing.fallback_on, attempt))
     }
 

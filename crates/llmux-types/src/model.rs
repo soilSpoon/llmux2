@@ -297,16 +297,31 @@ pub fn leg_free_until<'a>(
     dep: &'a Deployment,
     state_row: Option<&'a crate::LegRow>,
 ) -> Option<SystemTime> {
-    if dep.free_until.is_some() {
-        return dep.free_until;
-    }
+    leg_free_until_parts(
+        dep.billing,
+        dep.free_until,
+        state_row.and_then(|row| row.free_until),
+    )
+}
+
+/// [`leg_free_until`] from the three facts it reads, for a caller that
+/// holds them apart from the deployment (a committed stream keeps its own
+/// copy and re-reads the state file at the instant the error arrives).
+pub fn leg_free_until_parts(
+    billing: Billing,
+    configured: Option<SystemTime>,
+    state_free_until: Option<SystemTime>,
+) -> Option<SystemTime> {
     // A state row's end is the end of a free offer the scan saw. It is no
     // expiry for a leg the operator routes as billed or included capacity:
     // that leg was never the free offer the row describes.
-    if dep.billing != Billing::Free {
+    if configured.is_some() {
+        return configured;
+    }
+    if billing != Billing::Free {
         return None;
     }
-    state_row.and_then(|row| row.free_until)
+    state_free_until
 }
 
 /// Whether a leg of a model can be called at no cost. `Billed` covers paid

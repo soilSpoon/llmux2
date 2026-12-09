@@ -344,7 +344,7 @@ pub struct Executor {
     /// The runtime leg state file as last loaded or reloaded. `[[ledger]]`
     /// rows are read by G6/F4 at build; `[[leg]]` rows' free ends are read
     /// here so a reload changes expiry without a rebuild.
-    leg_state_file: ArcSwap<LegStateFile>,
+    leg_state_file: Arc<ArcSwap<LegStateFile>>,
     /// Where the gateway writes a park row it produces at runtime (a spent
     /// balance): the resolved leg state file, or `None` when the build was
     /// given the state directly and names no path, so nothing is written.
@@ -1300,7 +1300,7 @@ impl Executor {
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
-            leg_state_file: ArcSwap::from_pointee(leg_state_file),
+            leg_state_file: Arc::new(ArcSwap::from_pointee(leg_state_file)),
             leg_state_path,
             ledgers,
             ledger_index: ledger_of,
@@ -2240,10 +2240,17 @@ impl Executor {
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
-                        binding
-                            .trip
-                            .clone()
-                            .map(|trip| (trip, binding.disabled.clone(), self.leg_expiry(dep))),
+                        binding.trip.clone().map(|trip| {
+                            (
+                                trip,
+                                binding.disabled.clone(),
+                                self.leg_state_file.clone(),
+                                dep.id.clone(),
+                                dep.free_until,
+                                dep.expires_at,
+                                dep.billing,
+                            )
+                        }),
                         self.balance_spent_writer(),
                         // The model of the attempt, not the configured one:
                         // a catch-all deployment names `*`, the adapter
@@ -2339,12 +2346,34 @@ impl Executor {
                             }
                             _ => {}
                         }
-                        // A committed stream's failure still speaks about an
-                        // owned subscription's account.
-                        if let Some((trip, disabled, expires_at)) = &trip {
+                        // A committed stream can outlive a leg-state
+                        // reload. Judge its fatal error with the expiry
+                        // visible now, not the snapshot from stream start.
+                        if let Some((
+                            trip,
+                            disabled,
+                            state_file,
+                            id,
+                            free_until,
+                            expires_at,
+                            billing,
+                        )) = &trip
+                        {
+                            let live_file = state_file.load();
+                            let free = llmux_types::leg_free_until_parts(
+                                *billing,
+                                *free_until,
+                                live_file.leg(id.as_ref()).and_then(|row| row.free_until),
+                            );
+                            let live_expiry = match (*expires_at, free) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
                             let auth_fatal =
                                 matches!(error, UpstreamError::Auth { refreshable: false });
-                            if trip.observe(disabled, Some(&error), auth_fatal, *expires_at) {
+                            if trip.observe(disabled, Some(&error), auth_fatal, live_expiry) {
                                 park_account(&limits, &key_peers);
                             }
                         }

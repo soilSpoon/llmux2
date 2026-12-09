@@ -32,6 +32,10 @@ pub struct ConfiguredLeg {
     /// input for expiry decisions only; a scan row's provider-stated end is
     /// still stored as the offer evidence.
     pub free_until: Option<SystemTime>,
+    /// Whether this scan's probe evidence is about this leg's credential.
+    /// Catalog metadata is shared by every account; a probe's 402, denial
+    /// or price observation is about the one credential it was sent with.
+    pub probe_scope: bool,
 }
 
 /// One change the scan made.
@@ -253,8 +257,9 @@ fn decide(
         });
         return parked_over(&leg.id, ParkReason::Gone, None, &next, now);
     };
-    let Some(verdict) = row.verdict.clone() else {
-        // No evidence (no key): keep the prior state, refresh `free_until`.
+    let Some(verdict) = row.verdict.clone().filter(|_| leg.probe_scope) else {
+        // No evidence for this credential (no key, or a probe sent with
+        // another account): keep the prior state, refresh catalog metadata.
         return next;
     };
 
@@ -264,6 +269,11 @@ fn decide(
     //    kept for the record, is not this scan's verdict. A billed leg is
     //    priced as the operator routes it, and a park only the operator
     //    lifts is theirs to replace (see 1 and 4).
+    //
+    //    A config-only end is enforced by the runtime's expiry reader
+    //    (`leg_free_until` + `leg_expiry`); the scan must not persist a
+    //    second, independent park for it. That park would outlive the
+    //    override and no later undated scan could lift it.
     let scan_free_until = row.free_until;
     // Expiry follows the same precedence as the runtime: the operator's
     // reviewed config end wins over the provider-stated scan end. The row
@@ -273,7 +283,8 @@ fn decide(
     let states_free_until = expiry_free_until.is_some();
     let operator_park =
         parked_reason.is_some_and(|reason| reason.recovery_signal() == RecoverySignal::Operator);
-    if expiry_free_until.is_some_and(|end| end <= now)
+    if scan_free_until.is_some_and(|end| end <= now)
+        && expiry_free_until.is_some_and(|end| end <= now)
         && leg.billing == Billing::Free
         && !operator_park
     {
@@ -288,7 +299,13 @@ fn decide(
         expired.free_until_source = next.free_until_source.clone();
         return expired;
     }
-    if parked_reason == Some(ParkReason::Expired) && states_free_until {
+    // An expired park lifts on a later end. A legacy park with no recorded
+    // provider end came from a config-only expiry; once the override is
+    // gone, an undated free row is the only fact left and clears it.
+    // A park that does carry an end stays until a later end revives it.
+    let legacy_config_only =
+        parked_reason == Some(ParkReason::Expired) && prior_free_until.is_none();
+    if parked_reason == Some(ParkReason::Expired) && (states_free_until || legacy_config_only) {
         diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
         next.state = LegState::Active;
         next.reason = None;
@@ -326,7 +343,21 @@ fn decide(
         ProbeVerdict::Free => {
             let correction_listed = next.state == LegState::Candidate
                 && next.reason == Some(ParkReason::CorrectionToFree);
-            if leg.billing != Billing::Free && !operator_park && !correction_listed {
+            // A zero price corrects only a leg the operator routes as
+            // billed: included capacity already serves at a flat rate, so
+            // the observation is not a billing correction. And an
+            // unexpired operational park (a 5xx cooldown) is not review
+            // input the catalog can erase; it lifts by its own signal.
+            let live_cooldown = was_parked
+                && prior
+                    .as_ref()
+                    .and_then(|p| p.parked_until)
+                    .is_some_and(|until| until > now);
+            if leg.billing == Billing::Billed
+                && !operator_park
+                && !correction_listed
+                && !live_cooldown
+            {
                 diff.push(OverlayDiff::Candidate {
                     id: leg.id.clone(),
                     reason: ParkReason::CorrectionToFree,
@@ -347,9 +378,19 @@ fn decide(
         }
         // 5. The price is no longer zero. Only a leg the operator routes
         //    as free can start billing: a leg routed as billed, or as
-        //    included capacity, is priced as the operator expects.
+        //    included capacity, is priced as the operator expects. A
+        //    correction candidate written while the price was zero is
+        //    stale review input now; the row returns to active.
         ProbeVerdict::Billed => {
+            let correction_listed = next.state == LegState::Candidate
+                && next.reason == Some(ParkReason::CorrectionToFree);
             if leg.billing != Billing::Free {
+                if correction_listed {
+                    diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
+                    next.state = LegState::Active;
+                    next.reason = None;
+                    next.parked_until = None;
+                }
                 return next;
             }
             if parked_reason != Some(ParkReason::PaidNow) {

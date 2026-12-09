@@ -54,6 +54,7 @@ fn configured(id: &str, upstream_model: &str, billing: Billing) -> ConfiguredLeg
         upstream_model: upstream_model.into(),
         billing,
         free_until: None,
+        probe_scope: true,
     }
 }
 
@@ -1512,7 +1513,11 @@ fn a_config_only_free_end_does_not_write_an_expired_park() {
         observed(),
     );
     let row = file.leg("kilo-gpt-5").expect("row");
-    assert_ne!(row.state, LegState::Parked, "config expiry is not a scan park");
+    assert_ne!(
+        row.state,
+        LegState::Parked,
+        "config expiry is not a scan park"
+    );
     assert_ne!(row.reason, Some(ParkReason::Expired));
     assert!(
         !diff.iter().any(|change| matches!(
@@ -1589,7 +1594,11 @@ fn a_free_row_neither_corrects_included_capacity_nor_erases_a_live_5xx_cooldown(
         observed(),
     );
     let row = file.leg("included").expect("row");
-    assert_eq!(row.state, LegState::Active, "included capacity needs no correction");
+    assert_eq!(
+        row.state,
+        LegState::Active,
+        "included capacity needs no correction"
+    );
     assert_ne!(row.reason, Some(ParkReason::CorrectionToFree));
     assert!(
         !diff.iter().any(|change| matches!(
@@ -1809,6 +1818,10 @@ billing = "free"
     assert_eq!(probed.state, LegState::Parked);
     assert_eq!(probed.reason, Some(ParkReason::SubscriptionOnly));
     let other = after.leg("xp-two").expect("the other credential's row");
-    assert_ne!(other.state, LegState::Parked, "one key's 402 is not the other key's");
+    assert_ne!(
+        other.state,
+        LegState::Parked,
+        "one key's 402 is not the other key's"
+    );
     assert_ne!(other.reason, Some(ParkReason::SubscriptionOnly));
 }

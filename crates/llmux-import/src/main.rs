@@ -30,6 +30,7 @@ fn run() -> Result<(), String> {
     let mut scan_page_url = None;
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
+    let mut scan_credential = None;
     let mut scan_configured = None;
     let mut scan_leg_state = None;
     let mut scan_config = None;
@@ -121,6 +122,7 @@ fn run() -> Result<(), String> {
             Some("--scan-page-url") => &mut scan_page_url,
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
+            Some("--scan-credential") => &mut scan_credential,
             Some("--scan-configured") => &mut scan_configured,
             Some("--leg-state") => &mut scan_leg_state,
             Some("--scan-config") => &mut scan_config,
@@ -128,7 +130,7 @@ fn run() -> Result<(), String> {
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -144,6 +146,7 @@ fn run() -> Result<(), String> {
                 page_url: scan_page_url,
                 probe_base: scan_probe_base,
                 key_file: scan_key_file,
+                credential: scan_credential,
                 configured_file: scan_configured,
                 leg_state_file: scan_leg_state,
                 config_file: scan_config,
@@ -222,6 +225,9 @@ struct ScanFreeOptions {
     page_url: Option<PathBuf>,
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    /// The configured credential the one scan key belongs to. Probe
+    /// verdicts are about that account only; catalog metadata is shared.
+    credential: Option<PathBuf>,
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
     config_file: Option<PathBuf>,
@@ -237,11 +243,20 @@ fn scan_free_candidates(
         page_url,
         probe_base,
         key_file,
+        credential,
         configured_file,
         leg_state_file,
         config_file,
         interval,
     } = options;
+    let credential = credential
+        .as_deref()
+        .map(|path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "--scan-credential must be UTF-8".to_string())
+        })
+        .transpose()?;
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
@@ -429,8 +444,11 @@ fn scan_free_candidates(
         (leg_state_file.as_deref(), config_file.as_deref())
     {
         // Only the scanned provider's legs: the scan says nothing about
-        // any other provider, so their rows stay as they are.
-        let configured = configured_legs(config_path, scan_service_host(scan)?)?;
+        // any other provider, so their rows stay as they are. A reviewed
+        // service can serve deployments on a host other than its catalog
+        // URL (Kenari, 100milionseek): match those too.
+        let hosts = scan_service_hosts(scan)?;
+        let configured = configured_legs(config_path, &hosts, credential.as_deref())?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
                 .map(|(file, _)| file)
@@ -480,11 +498,36 @@ fn scan_service_host(scan: &llmux_import::discovery::ScanPlan) -> Result<&'stati
         .ok_or_else(|| "scan provider url must have a host".to_string())
 }
 
+/// Every host whose deployments this scan speaks for: the catalog host and
+/// the reviewed serving hosts the config validator already treats as the
+/// same service.
+fn scan_service_hosts(
+    scan: &llmux_import::discovery::ScanPlan,
+) -> Result<Vec<&'static str>, String> {
+    let mut hosts = vec![scan_service_host(scan)?];
+    if let llmux_import::discovery::ScanPlan::Catalog { provider, .. } = scan {
+        hosts.extend_from_slice(reviewed_serving_hosts(provider));
+    }
+    Ok(hosts)
+}
+
+/// A provider's deployments can serve from a host that differs from the
+/// catalog URL. `FREE_MARKED_HOSTS` in `llmux-config` pins both pairs; the
+/// scan must match them or an empty catalog can never park the deployment.
+fn reviewed_serving_hosts(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "kenari" => &["api.kenari.dev"],
+        "100milionseek" => &["100milionseek.com"],
+        _ => &[],
+    }
+}
+
 /// The configured legs of the gateway's config that belong to the scanned
 /// service, as the overlay sees them.
 fn configured_legs(
     config_path: &std::path::Path,
-    service_host: &str,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
 ) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
     let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
         format!(
@@ -495,12 +538,18 @@ fn configured_legs(
     Ok(config
         .deployments
         .iter()
-        .filter(|dep| dep.base_url.host() == Some(service_host))
+        .filter(|dep| {
+            dep.base_url
+                .host()
+                .is_some_and(|host| service_hosts.contains(&host))
+        })
         .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
             id: dep.id.to_string(),
             upstream_model: dep.upstream_model.to_string(),
             billing: dep.billing,
             free_until: dep.free_until,
+            probe_scope: scan_credential
+                .is_none_or(|credential| dep.credential.as_ref() == credential),
         })
         .collect())
 }

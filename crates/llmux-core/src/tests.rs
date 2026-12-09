@@ -8901,9 +8901,7 @@ async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
         trip_file: None,
     };
     let trip = Arc::new(super::trip::AccountTrip::new("first".into(), &guard));
-    executor
-        .trips
-        .insert("first".into(), Arc::clone(&trip));
+    executor.trips.insert("first".into(), Arc::clone(&trip));
     executor.bindings[0].trip = Some(Arc::clone(&trip));
     executor.bindings[1].trip = Some(Arc::clone(&trip));
     adapter
