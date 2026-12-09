@@ -428,33 +428,46 @@ async fn tool_calls_inside_a_stream_are_relayed() {
 // resulting defect so a fix has a red test to turn green.
 
 /// A plain leg: a 403 is classified as a non-reusable auth error and reaches
-/// the buyer as a 502, not as the upstream's 403.
+/// the buyer as a 502, not as the upstream's 403. The credential is not
+/// disabled: only an owned subscription trips on an auth failure.
+async fn assert_denial_on_a_plain_leg(wire: Wire) {
+    let (_dir, server, _) = gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, false).await;
+    let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    assert!(!credential_disabled(&server.url()).await);
+}
+
 #[tokio::test]
-async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer() {
-    for wire in Wire::BOTH {
-        let (_dir, server, _) =
-            gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, false).await;
-        let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
-        assert!(!credential_disabled(&server.url()).await);
-    }
+async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer_on_responses() {
+    assert_denial_on_a_plain_leg(Wire::Responses).await;
+}
+
+#[tokio::test]
+async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer_on_chat() {
+    assert_denial_on_a_plain_leg(Wire::Chat).await;
 }
 
 /// A leg billed as an owned subscription: one such 403 disables the
 /// credential, reading a refused request as a dead account.
+async fn assert_denial_trips_an_owned_subscription(wire: Wire) {
+    let (_dir, server, _) = gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
+    let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    let disabled = credential_disabled(&server.url()).await;
+    assert!(
+        disabled,
+        "{wire:?}: one bridge 403 did not disable the owned-subscription credential ({text})"
+    );
+}
+
 #[tokio::test]
-async fn bridge_denial_before_stream_disables_an_owned_subscription_credential() {
-    for wire in Wire::BOTH {
-        let (_dir, server, _) =
-            gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
-        let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "denied {wire:?}: {text}");
-        let disabled = credential_disabled(&server.url()).await;
-        assert!(
-            disabled,
-            "{wire:?}: one bridge 403 did not disable the owned-subscription credential ({text})"
-        );
-    }
+async fn bridge_denial_before_stream_disables_an_owned_subscription_credential_on_responses() {
+    assert_denial_trips_an_owned_subscription(Wire::Responses).await;
+}
+
+#[tokio::test]
+async fn bridge_denial_before_stream_disables_an_owned_subscription_credential_on_chat() {
+    assert_denial_trips_an_owned_subscription(Wire::Chat).await;
 }
 
 /// A 429 is a plain rate limit with no reset time: the buyer sees a 429 and
@@ -510,19 +523,25 @@ async fn bridge_failure_inside_a_responses_stream_leaves_the_buyer_with_a_200() 
 /// The chat connection: the bridge's role-only first chunk is held back, so
 /// the error frame that follows is still caught before anything is sent. It
 /// comes out as a generic 502 that hides the upstream's 403 or 429.
+async fn assert_chat_in_stream_failure_is_a_502(body: &'static str, label: &str) {
+    let (_dir, server, _) = gateway(ok_sse(body), Wire::Chat, false).await;
+    let (status, text) = send(&server.url(), Wire::Chat.path(), &Wire::Chat.request(true)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: {text}");
+    assert!(!credential_disabled(&server.url()).await);
+}
+
 #[tokio::test]
-async fn bridge_failure_inside_a_chat_stream_becomes_a_transient_server_error() {
-    for (bodies, label) in [
-        (DENIED_IN_STREAM, "denied"),
-        (RATE_LIMITED_IN_STREAM, "rate limited"),
-    ] {
-        let (_dir, server, _) =
-            gateway(ok_sse(bodies[Wire::Chat.index()]), Wire::Chat, false).await;
-        let (status, text) =
-            send(&server.url(), Wire::Chat.path(), &Wire::Chat.request(true)).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: {text}");
-        assert!(!credential_disabled(&server.url()).await);
-    }
+async fn bridge_denial_inside_a_chat_stream_becomes_a_transient_server_error() {
+    assert_chat_in_stream_failure_is_a_502(DENIED_IN_STREAM[Wire::Chat.index()], "denied").await;
+}
+
+#[tokio::test]
+async fn bridge_rate_limit_inside_a_chat_stream_becomes_a_transient_server_error() {
+    assert_chat_in_stream_failure_is_a_502(
+        RATE_LIMITED_IN_STREAM[Wire::Chat.index()],
+        "rate limited",
+    )
+    .await;
 }
 
 /// An expired login is a refreshable auth error: the buyer gets a 502 and an
