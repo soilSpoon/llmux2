@@ -226,7 +226,9 @@ async fn gateway(
         .await
         .unwrap();
     let server = TestServer::start(app).await.unwrap();
-    (dir, server, calls)
+    // The upstream is returned too: its task is aborted on drop, so a test
+    // must keep it alive for as long as it talks to llmux2.
+    (dir, server, upstream, calls)
 }
 
 async fn send(url: &str, path: &str, body: &Value) -> (StatusCode, String) {
@@ -275,7 +277,7 @@ async fn credential_disabled(url: &str) -> bool {
 /// non-stream request, and assembles the answer from `response.completed`.
 #[tokio::test]
 async fn responses_json_answer_is_assembled_from_the_bridge_stream() {
-    let (_dir, server, calls) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         ok_sse(include_str!("fixtures/dot_bridge/responses_sse.txt")),
         Wire::Responses,
         false,
@@ -287,6 +289,8 @@ async fn responses_json_answer_is_assembled_from_the_bridge_stream() {
         &Wire::Responses.request(false),
     )
     .await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::OK, "{text}");
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["status"], "completed");
@@ -297,7 +301,7 @@ async fn responses_json_answer_is_assembled_from_the_bridge_stream() {
 
 #[tokio::test]
 async fn responses_sse_body_is_relayed() {
-    let (_dir, server, _) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         ok_sse(include_str!("fixtures/dot_bridge/responses_sse.txt")),
         Wire::Responses,
         false,
@@ -309,6 +313,8 @@ async fn responses_sse_body_is_relayed() {
         &Wire::Responses.request(true),
     )
     .await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("PONG"), "{text}");
     assert!(text.contains("response.completed"), "{text}");
@@ -316,13 +322,15 @@ async fn responses_sse_body_is_relayed() {
 
 #[tokio::test]
 async fn chat_json_answer_is_relayed() {
-    let (_dir, server, _) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         ok_json(include_str!("fixtures/dot_bridge/chat_nonstream.json")),
         Wire::Chat,
         false,
     )
     .await;
     let (status, text) = send(&server.url(), Wire::Chat.path(), &Wire::Chat.request(false)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::OK, "{text}");
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["object"], "chat.completion");
@@ -331,13 +339,15 @@ async fn chat_json_answer_is_relayed() {
 
 #[tokio::test]
 async fn chat_sse_body_is_relayed() {
-    let (_dir, server, _) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         ok_sse(include_str!("fixtures/dot_bridge/chat_sse.txt")),
         Wire::Chat,
         false,
     )
     .await;
     let (status, text) = send(&server.url(), Wire::Chat.path(), &Wire::Chat.request(true)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("PONG"), "{text}");
     assert!(text.contains("[DONE]"), "{text}");
@@ -347,7 +357,7 @@ async fn chat_sse_body_is_relayed() {
 /// receives it as one.
 #[tokio::test]
 async fn chat_tool_call_is_relayed() {
-    let (_dir, server, _) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         ok_json(include_str!("fixtures/dot_bridge/tool_chat.json")),
         Wire::Chat,
         false,
@@ -356,6 +366,8 @@ async fn chat_tool_call_is_relayed() {
     let mut body = Wire::Chat.request(false);
     body["tools"] = json!([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]);
     let (status, text) = send(&server.url(), Wire::Chat.path(), &body).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::OK, "{text}");
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
@@ -374,7 +386,7 @@ async fn chat_tool_call_is_relayed() {
 /// `function_call` item with its call id and arguments.
 #[tokio::test]
 async fn responses_tool_call_is_assembled_from_the_bridge_stream() {
-    let (_dir, server, _) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         ok_sse(TOOL_CALL_IN_STREAM[Wire::Responses.index()]),
         Wire::Responses,
         false,
@@ -384,6 +396,8 @@ async fn responses_tool_call_is_assembled_from_the_bridge_stream() {
     body["tools"] =
         json!([{"type":"function","name":"get_weather","parameters":{"type":"object"}}]);
     let (status, text) = send(&server.url(), Wire::Responses.path(), &body).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::OK, "{text}");
     let value: Value = serde_json::from_str(&text).unwrap();
     let call = value["output"]
@@ -402,7 +416,7 @@ async fn responses_tool_call_is_assembled_from_the_bridge_stream() {
 #[tokio::test]
 async fn tool_calls_inside_a_stream_are_relayed() {
     for wire in Wire::BOTH {
-        let (_dir, server, _) =
+        let (_dir, server, _upstream, calls) =
             gateway(ok_sse(TOOL_CALL_IN_STREAM[wire.index()]), wire, false).await;
         let mut body = wire.request(true);
         body["tools"] = match wire {
@@ -414,6 +428,8 @@ async fn tool_calls_inside_a_stream_are_relayed() {
             }
         };
         let (status, text) = send(&server.url(), wire.path(), &body).await;
+        // The stub answered: a 502 here is a classified answer, not a dead stub.
+        assert_eq!(*calls.lock().unwrap(), 1, "{text}");
         assert_eq!(status, StatusCode::OK, "{wire:?}: {text}");
         assert!(text.contains("get_weather"), "{wire:?}: {text}");
         assert!(text.contains("call-1"), "{wire:?}: {text}");
@@ -431,8 +447,11 @@ async fn tool_calls_inside_a_stream_are_relayed() {
 /// the buyer as a 502, not as the upstream's 403. The credential is not
 /// disabled: only an owned subscription trips on an auth failure.
 async fn assert_denial_on_a_plain_leg(wire: Wire) {
-    let (_dir, server, _) = gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, false).await;
+    let (_dir, server, _upstream, calls) =
+        gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, false).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
     assert!(!credential_disabled(&server.url()).await);
 }
@@ -452,8 +471,11 @@ async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer_on_chat() {
 /// subscription only on an auth failure it cannot attribute to one request,
 /// and a 403 that the bridge labels `server_error` does not qualify.
 async fn assert_denial_does_not_trip_an_owned_subscription(wire: Wire) {
-    let (_dir, server, _) = gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
+    let (_dir, server, _upstream, calls) =
+        gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
     let disabled = credential_disabled(&server.url()).await;
     assert!(
@@ -477,13 +499,15 @@ async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_chat
 /// route reports its last error, and the buyer gets a 502 instead of the
 /// upstream's 429: a spent plan window is neither surfaced nor parked.
 async fn assert_rate_limit_before_stream(wire: Wire) {
-    let (_dir, server, _) = gateway(
+    let (_dir, server, _upstream, calls) = gateway(
         failure(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED_429),
         wire,
         false,
     )
     .await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["error"]["code"], "upstream_error", "{wire:?}: {text}");
@@ -504,8 +528,10 @@ async fn bridge_rate_limit_before_stream_is_reported_as_a_502_on_chat() {
 /// On either connection the buyer never gets that 200: the failure surfaces
 /// as a generic 502, and the upstream's 403 or 429 is lost.
 async fn assert_failure_inside_stream_is_a_502(wire: Wire, body: &'static str, label: &str) {
-    let (_dir, server, _) = gateway(ok_sse(body), wire, false).await;
+    let (_dir, server, _upstream, calls) = gateway(ok_sse(body), wire, false).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(true)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?} {label}: {text}");
     assert!(!text.contains("PONG"), "{wire:?} {label}: {text}");
     assert!(!credential_disabled(&server.url()).await);
@@ -554,9 +580,11 @@ async fn bridge_rate_limit_inside_a_stream_becomes_a_transient_server_error_on_c
 /// An expired login is a refreshable auth error. The buyer gets a 502, and
 /// an api_key leg has nothing to refresh, so the credential stays enabled.
 async fn assert_expired_login_keeps_the_credential(wire: Wire) {
-    let (_dir, server, _) =
+    let (_dir, server, _upstream, calls) =
         gateway(failure(StatusCode::UNAUTHORIZED, EXPIRED_401), wire, false).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    // The stub answered: a 502 here is a classified answer, not a dead stub.
+    assert_eq!(*calls.lock().unwrap(), 1, "{text}");
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
     assert!(!credential_disabled(&server.url()).await);
 }
