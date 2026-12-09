@@ -810,7 +810,8 @@ mod tests {
     /// 검사해 즉시 처리한다. 목록 대조에 실패한 뒤 이어지는 다음 금지
     /// 글자도 일반 문장으로 전송되지 않아야 한다.
     #[test]
-    fn after_a_failed_look_ahead_no_following_banned_character_leaks_and_the_korean_text_behind_it_is_complete() {
+    fn after_a_failed_look_ahead_no_following_banned_character_leaks_and_the_korean_text_behind_it_is_complete(
+    ) {
         assert_eq!(stream(&["闲鱼"], &["闲好中", "한글"]), "한글");
         assert_eq!(
             stream(&["闲中鱼", "中", "中文"], &["闲", "中", "한글"]),
