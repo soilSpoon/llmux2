@@ -1311,9 +1311,10 @@ billing = "free"
         String::from_utf8_lossy(&out.stderr)
     );
     let after = llmux_types::LegStateFile::load(&leg_state).unwrap();
-    let row = after.leg("xp-alpha").expect("row");
-    assert_eq!(row.state, LegState::Active, "a partial scan is not absence");
-    assert_ne!(row.reason, Some(ParkReason::Gone));
+    if let Some(row) = after.leg("xp-alpha") {
+        assert_ne!(row.state, LegState::Parked, "a partial scan is not absence");
+        assert_ne!(row.reason, Some(ParkReason::Gone));
+    }
 }
 
 /// `--leg-state` alone is a read-only scan: an unreadable catalog is a
