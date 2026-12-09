@@ -47,7 +47,15 @@ async fn upstream(State(mock): State<Mock>, body: Bytes) -> Response {
         )
             .into_response();
     }
-    let events = CHUNKS
+    let json_mode = request["response_format"]["type"] == "json_object";
+    let owned_chunks;
+    let chunks: &[&str] = if json_mode {
+        owned_chunks = ["{\"quote\":\"He said \\\"中文\\\"\",\"value\":\"中\"}"];
+        &owned_chunks
+    } else {
+        &CHUNKS
+    };
+    let events = chunks
         .iter()
         .map(|chunk| {
             format!(
@@ -256,6 +264,53 @@ async fn on_for_one_key_other_keys_are_untouched() {
     assert_eq!(
         content(&ci),
         "안녕하세요. 중국어 국 어제 이름은  입니다. 코드:\n```python\n중문 = 1\n```\n끝 😀"
+    );
+}
+
+#[tokio::test]
+async fn rejected_unknown_models_do_not_create_metric_rows() {
+    let (_dir, _remote, gateway, _calls) = fixture(BY_KEY).await;
+    let (status_code, _body) = stream_chat(&gateway.url(), "ci-key", "unknown-model").await;
+    assert_ne!(status_code, StatusCode::OK);
+    assert_eq!(status(&gateway.url()).await["char_filter"], json!([]));
+}
+
+#[tokio::test]
+async fn an_explicitly_empty_models_list_is_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = config("http://127.0.0.1:9", dir.path(), OFF);
+    let text = base + "[[server.char_filters]]\nmodels = []\n";
+    assert!(RuntimeConfig::parse(&text).is_ok());
+}
+
+#[tokio::test]
+async fn json_mode_content_is_not_filtered() {
+    let (_dir, _remote, gateway, _calls) = fixture(BY_MODEL).await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer owner-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "model":"filtered-model",
+                        "stream":true,
+                        "response_format":{"type":"json_object"},
+                        "messages":[{"role":"user","content":"Return JSON"}]
+                    })
+                    .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(
+        content(&body),
+        "{\"quote\":\"He said \\\"中文\\\"\",\"value\":\"中\"}"
     );
 }
 

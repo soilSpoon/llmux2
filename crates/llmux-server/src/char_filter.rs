@@ -981,6 +981,94 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_complete_content_array_is_prose() {
+        let mut f = CharFilter::new(&[], Arc::default());
+        let body = r#"{"type":"message","content":[{"type":"text","text":"안 中"}]}"#;
+        assert_eq!(
+            f.filter_complete(body).unwrap(),
+            r#"{"type":"message","content":[{"type":"text","text":"안 "}]}"#
+        );
+    }
+
+    #[test]
+    fn responses_completion_part_and_item_copies_are_filtered_but_not_counted() {
+        let counts = Arc::default();
+        let mut f = CharFilter::new(&[], Arc::clone(&counts));
+        f.filter_event(r#"{"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"中"}"#);
+        let part = r#"{"type":"response.content_part.done","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","text":"中!"}}"#;
+        assert_eq!(
+            f.filter_event(part).unwrap(),
+            r#"{"type":"response.content_part.done","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","text":"!"}}"#
+        );
+        let item = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"中!"}]}}"#;
+        assert_eq!(
+            f.filter_event(item).unwrap(),
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"!"}]}}"#
+        );
+        f.finish();
+        assert_eq!(counts.removed_chars.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn responses_items_keep_separate_state() {
+        let mut f = CharFilter::new(&[], Arc::default());
+        f.filter_event(
+            r#"{"type":"response.output_text.delta","item_id":"a","output_index":0,"content_index":0,"delta":"\""}"#,
+        );
+        let second = r#"{"type":"response.output_text.delta","item_id":"b","output_index":1,"content_index":0,"delta":"中"}"#;
+        assert_eq!(
+            f.filter_event(second).unwrap(),
+            r#"{"type":"response.output_text.delta","item_id":"b","output_index":1,"content_index":0,"delta":""}"#
+        );
+    }
+
+    #[test]
+    fn anthropic_blocks_keep_separate_state() {
+        let mut f = CharFilter::new(&[], Arc::default());
+        f.filter_event(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\""}}"#,
+        );
+        let second =
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"中"}}"#;
+        assert_eq!(
+            f.filter_event(second).unwrap(),
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":""}}"#
+        );
+    }
+
+    #[test]
+    fn chat_choices_use_the_protocol_index_not_the_array_position() {
+        let mut f = CharFilter::new(&[], Arc::default());
+        f.filter_event(r#"{"choices":[{"index":1,"delta":{"content":"\""}}]}"#);
+        let second = r#"{"choices":[{"index":2,"delta":{"content":"中"}}]}"#;
+        assert_eq!(
+            f.filter_event(second).unwrap(),
+            r#"{"choices":[{"index":2,"delta":{"content":""}}]}"#
+        );
+    }
+
+    #[test]
+    fn katakana_middle_dot_is_punctuation_and_is_kept() {
+        assert_eq!(stream(&[], &["가・中"]), "가・");
+    }
+
+    #[test]
+    fn only_the_matching_quote_closes_a_quote() {
+        assert_eq!(
+            stream(&[], &["「앞 “인용” 중 문」 뒤 中"]),
+            "「앞 “인용” 중 문」 뒤 "
+        );
+    }
+
+    #[test]
+    fn an_indented_closing_fence_still_closes_the_code_block() {
+        assert_eq!(
+            stream(&[], &["```\n중\n  ```\n뒤 中"]),
+            "```\n중\n  ```\n뒤 "
+        );
+    }
+
+    #[test]
     fn metrics_snapshot_holds_fingerprints_not_keys() {
         let metrics = Metrics::default();
         let model: Arc<str> = Arc::from("glm-4");
