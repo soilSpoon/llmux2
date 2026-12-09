@@ -17,6 +17,7 @@ use llmux_types::{
     UpstreamError,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -107,6 +108,35 @@ fn text_of(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn user_parts(value: &Value) -> Result<Vec<Value>, BuildError> {
+    if let Some(text) = value.as_str() {
+        return Ok(vec![json!({"text":text})]);
+    }
+    let mut converted = Vec::new();
+    for part in value.as_array().ok_or(BuildError::InvalidBody)? {
+        if let Some(text) = part["text"].as_str() {
+            converted.push(json!({"text":text}));
+            continue;
+        }
+        if part["type"] == "image_url" {
+            let image = &part["image_url"];
+            let url = image
+                .as_str()
+                .or_else(|| image["url"].as_str())
+                .ok_or(BuildError::InvalidBody)?;
+            let inline = url
+                .strip_prefix("data:")
+                .and_then(|value| value.split_once(";base64,"))
+                .filter(|data| !data.0.is_empty() && !data.1.is_empty())
+                .ok_or(BuildError::UnsupportedConversion)?;
+            converted.push(json!({"inlineData":{"mimeType":inline.0,"data":inline.1}}));
+            continue;
+        }
+        return Err(BuildError::UnsupportedConversion);
+    }
+    Ok(converted)
+}
+
 fn chat_value(body: &[u8], format: InboundFormat, model: &str) -> Result<Value, BuildError> {
     match format {
         InboundFormat::OpenAiChat => {
@@ -146,12 +176,17 @@ fn envelope(
     let mut system = Vec::new();
     let mut contents = Vec::new();
     let mut names = Vec::new();
+    let mut call_names = HashMap::new();
     for message in messages {
         let role = message["role"].as_str().ok_or(BuildError::InvalidBody)?;
         match role {
             "system" | "developer" => system.push(text_of(&message["content"])),
-            "user" => contents
-                .push(json!({"role":"user","parts":[{"text":text_of(&message["content"])}]})),
+            "user" => {
+                let parts = user_parts(&message["content"])?;
+                if !parts.is_empty() {
+                    contents.push(json!({"role":"user","parts":parts}));
+                }
+            }
             "assistant" => {
                 let mut parts = Vec::new();
                 let text = text_of(&message["content"]);
@@ -164,6 +199,9 @@ fn envelope(
                             .as_str()
                             .ok_or(BuildError::InvalidBody)?;
                         names.push(name.to_owned());
+                        if let Some(id) = call["id"].as_str() {
+                            call_names.insert(id.to_owned(), name.to_owned());
+                        }
                         let args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let args: Value =
                             serde_json::from_str(args).unwrap_or_else(|_| json!({"input":args}));
@@ -175,7 +213,12 @@ fn envelope(
                 }
             }
             "tool" => {
-                let name = names.last().map(String::as_str).unwrap_or("tool");
+                let name = message["tool_call_id"]
+                    .as_str()
+                    .and_then(|id| call_names.get(id))
+                    .or_else(|| names.last())
+                    .map(String::as_str)
+                    .unwrap_or("tool");
                 contents.push(json!({"role":"user","parts":[{"functionResponse":{"name":name,"response":{"result":text_of(&message["content"])}}}]}));
             }
             _ => return Err(BuildError::InvalidBody),
@@ -253,15 +296,27 @@ fn envelope(
             }
             declarations.push(declaration);
         }
-        if !declarations.is_empty() {
+        let disabled = chat["tool_choice"] == "none";
+        if !declarations.is_empty() && !disabled {
             request.insert(
                 "tools".into(),
                 json!([{"functionDeclarations":declarations}]),
             );
-            request.insert(
-                "toolConfig".into(),
-                json!({"functionCallingConfig":{"mode":"VALIDATED"}}),
-            );
+            let mut config = json!({"mode":"VALIDATED"});
+            if let Some(choice) = chat.get("tool_choice").filter(|choice| !choice.is_null()) {
+                if choice.as_str() == Some("required") {
+                    config["mode"] = json!("ANY");
+                } else if choice["type"].as_str() == Some("function") {
+                    let name = choice["function"]["name"]
+                        .as_str()
+                        .ok_or(BuildError::InvalidBody)?;
+                    config["mode"] = json!("ANY");
+                    config["allowedFunctionNames"] = json!([name]);
+                } else if choice.as_str() != Some("auto") {
+                    return Err(BuildError::UnsupportedConversion);
+                }
+            }
+            request.insert("toolConfig".into(), json!({"functionCallingConfig":config}));
         }
     }
     let mut outer = Map::new();
@@ -427,7 +482,9 @@ fn chat_stream(
                 let delta = &collected.text[before..];
                 yield chunk(&model, json!({"content":delta}), None);
             }
-            for call in &collected.tool_calls[tools..] {
+            for (offset, call) in collected.tool_calls[tools..].iter().enumerate() {
+                let mut call = call.clone();
+                call["index"] = json!(tools + offset);
                 yield chunk(&model, json!({"tool_calls":[call]}), None);
             }
         }
@@ -450,9 +507,8 @@ impl ProviderAdapter for Antigravity {
 
     fn supports(&self, inbound: InboundFormat) -> Support {
         match inbound {
-            InboundFormat::OpenAiChat
-            | InboundFormat::OpenAiResponses
-            | InboundFormat::AnthropicMessages => Support::Convert,
+            InboundFormat::OpenAiChat | InboundFormat::AnthropicMessages => Support::Convert,
+            InboundFormat::OpenAiResponses => Support::No,
         }
     }
 

@@ -641,6 +641,30 @@ WHEN a `gemini-cli` deployment builds a streaming request
 THEN the body carries `user_prompt_id` and `request.session_id`, and omits the
 Antigravity-only `requestId`, `userAgent`, and `requestType` fields.
 
+### Requirement: Cloud Code chat conversion fidelity
+
+Antigravity and Gemini CLI conversion SHALL preserve ordered user text and
+base64 data-url image parts as Cloud Code `inlineData` parts, reject image
+references it cannot represent rather than dropping them, resolve each tool
+result through its `tool_call_id`, honor explicit `none`, `required`, and named
+`tool_choice` selections, and give every streaming tool-call delta its ordinal
+`index`. The adapters SHALL NOT advertise OpenAI Responses conversion until
+Responses output translation exists.
+
+#### Scenario: Tool and image history keeps its meaning
+
+WHEN a chat history carries a data-url image and out-of-order results for
+parallel tool calls
+THEN the Cloud Code request keeps the image as `inlineData` and labels each
+`functionResponse` with the function named by that result's `tool_call_id`.
+
+#### Scenario: Responses input is not falsely accepted
+
+WHEN a client uses the OpenAI Responses inbound format with a Cloud Code
+deployment
+THEN the adapter reports no conversion support rather than returning Chat
+Completions payloads to a Responses client.
+
 ### Requirement: Keyless deployments
 
 The gateway SHALL support explicit keyless upstreams via `auth = "none"` with
