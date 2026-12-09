@@ -593,9 +593,9 @@ async fn build(
     leg_state_write_path: Option<std::path::PathBuf>,
 ) -> Result<(Arc<RuntimeConfig>, Executor, GuardAuth), Box<dyn Error + Send + Sync>> {
     let registry = provider_registry(devin, &config.acp_agents, tracker);
-    // Free legs without a stated allowance are not advertised to free-only
-    // traffic; the list is logged at every load and reload so the operator
-    // can see which legs need a cap or lose the `free` mark.
+    // Free legs without a stated allowance rank below stated free legs for
+    // free-only traffic; the list is logged at every load and reload so the
+    // operator can see which legs need a cap or lose the `free` mark.
     if !config.free_allowance_unknown.is_empty() {
         let legs: Vec<&str> = config
             .free_allowance_unknown
@@ -603,7 +603,7 @@ async fn build(
             .map(|id| id.as_ref())
             .collect();
         eprintln!(
-            "llmux-server: {} free leg(s) without a known allowance are not advertised to free-only traffic: {}",
+            "llmux-server: {} free leg(s) without a known allowance rank below stated free legs for free-only traffic: {}",
             legs.len(),
             legs.join(", ")
         );
@@ -834,8 +834,6 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
                 && dep.billing.eligible(true, owned_subscription)
-                && (dep.billing != Billing::Free
-                    || active.executor.free_allowance_known(idx, SystemTime::now()))
                 && active.executor.deployment_available(
                     idx,
                     InboundFormat::OpenAiChat,

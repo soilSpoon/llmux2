@@ -538,7 +538,11 @@ fn parse_morph_allowance(body: &[u8], date: &str) -> Result<DailyUsage, String> 
 mod tests {
     use super::*;
     use crate::app_with_state;
-    use axum::{extract::Query, routing::get, Router};
+    use axum::{
+        extract::{Query, State},
+        routing::{get, post},
+        Json, Router,
+    };
     use llmux_config::RuntimeConfig;
     use llmux_providers::DevinAcpConfig;
     use llmux_testkit::TestServer;
@@ -1145,7 +1149,9 @@ priority = 2
             format: llmux_types::InboundFormat::OpenAiChat,
             model: "kimi".into(),
             stream: false,
-            body: Bytes::from_static(b"{}"),
+            body: Bytes::from_static(
+                br#"{"model":"kimi","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
             anthropic_headers: http::HeaderMap::new(),
             est_input_tokens: 5000,
             max_output_tokens: None,
@@ -1229,6 +1235,37 @@ priority = 2
             .unwrap();
         });
         RunningServer { address, task }
+    }
+
+    async fn upstream_ok(
+        State(seen): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        seen.lock().unwrap().push(body);
+        Json(serde_json::json!({
+            "id":"ok","object":"chat.completion",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+    }
+
+    async fn loopback_upstream() -> (TestServer, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = TestServer::start(
+            Router::new()
+                .route("/v1/chat/completions", post(upstream_ok))
+                .with_state(seen.clone()),
+        )
+        .await
+        .unwrap();
+        (server, seen)
+    }
+
+    fn config_with_loopback(usage_url: &str, upstream: &TestServer) -> String {
+        config_for(usage_url, None).replace(
+            "https://morph.example/v1",
+            &format!("{}/v1", upstream.url()),
+        )
     }
 
     async fn state(usage_url: &str) -> Arc<AppState> {
@@ -1570,17 +1607,16 @@ priority = 2
     }
 
     #[tokio::test]
-    async fn free_only_request_on_a_parked_free_leg_without_an_allowance_has_no_retry_hint() {
+    async fn free_only_request_on_a_parked_free_leg_without_an_allowance_waits_then_uses_it() {
         // The free leg fits but is parked; the only other legs are billed
-        // and smaller. Free-only routing can never use them, so the park
-        // must not turn into a context error. The free leg also states no
-        // allowance, so free-only traffic cannot use it either, before,
-        // during or after the park: the admission test (`prefilter`)
-        // refuses it whatever the park says. A hint naming the park's
-        // reset would send the client into a retry refused the same way,
-        // so no leg recovers on its own and the exhaustion carries no
-        // retry hint at either point.
-        let config = config_for("https://usage.example/api/v1/account/usage", None).replace(
+        // and smaller. Its unstated allowance lowers its rank but does not
+        // hide it, so the park is the honest wait and the leg serves after
+        // the park ends.
+        let (upstream, seen) = loopback_upstream().await;
+        let config = config_with_loopback(
+            "https://usage.example/api/v1/account/usage",
+            &upstream,
+        ).replace(
             "upstream_model = \"morph-kimik31\"\npriority = 0",
             "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000",
         ).replace(
@@ -1590,11 +1626,10 @@ priority = 2
             "upstream_model = \"other\"\npriority = 2",
             "upstream_model = \"other\"\npriority = 2\nmax_context = 1000",
         );
-        let (router, state) =
+        let (_router, state) =
             app_with_state(RuntimeConfig::parse(&config).unwrap(), None, devin(), None)
                 .await
                 .unwrap();
-        let server = serve(router).await;
         let active = state.active.load_full();
         let guard = BudgetGuard {
             id: "g".into(),
@@ -1607,55 +1642,49 @@ priority = 2
             prices: HashMap::new(),
             poll_interval: Duration::from_secs(600),
         };
-        // A real park ends only when the wall clock passes it: a guard's
-        // successful read never shortens one. Park the leg briefly and let
-        // the park lapse between the two requests.
         let park_ends = SystemTime::now() + Duration::from_millis(1_100);
         active.executor.park_budget_guard(&guard, park_ends);
-        let parked = |now| active.executor.budget_parked_until("morph-kimi", now);
-        assert!(parked(SystemTime::now()).is_some(), "the leg is parked");
-        for label in ["parked", "after the park"] {
-            if label == "after the park" {
-                std::thread::sleep(
-                    (park_ends + Duration::from_millis(100))
-                        .duration_since(SystemTime::now())
-                        .unwrap_or_default(),
-                );
-                assert_eq!(parked(SystemTime::now()), None, "the park is over");
-            }
-            let result = active.executor.execute(free_only_request()).await;
-            match result {
-                Err(llmux_core::GatewayError::AllCandidatesExhausted {
-                    attempts: 0,
-                    retry_after: None,
-                }) => {}
-                Err(other) => {
-                    panic!("{label}: expected exhaustion without a retry hint, got {other:?}")
-                }
-                Ok(_) => panic!("{label}: expected exhaustion, got a response"),
-            }
+        let result = active.executor.execute(free_only_request()).await;
+        match result {
+            Err(llmux_core::GatewayError::AllCandidatesExhausted {
+                attempts: 0,
+                retry_after: Some(wait),
+            }) => assert!(!wait.is_zero(), "the wait is the park's remaining time"),
+            Err(other) => panic!("expected exhaustion with the park wait, got {other:?}"),
+            Ok(_) => panic!("expected exhaustion with the park wait, got a response"),
         }
-        // The same two requests through the HTTP handler a client sees: the
-        // same 429, and no `Retry-After` at either point.
-        for label in ["parked", "after the park"] {
-            let (status, retry_after, _) = http_free_only(&server).await;
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{label}");
-            assert_eq!(
-                retry_after, None,
-                "{label}: a hint would name a retry refused the same way"
-            );
-        }
+        std::thread::sleep(
+            (park_ends + Duration::from_millis(100))
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            active
+                .executor
+                .budget_parked_until("morph-kimi", SystemTime::now()),
+            None,
+            "the park is over"
+        );
+        let response = active
+            .executor
+            .execute(free_only_request())
+            .await
+            .expect("the unknown-allowance free leg serves after the park");
+        assert_eq!(response.deployment.as_ref(), "morph-kimi");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
-    /// After a budget-guard park on a free leg that states no allowance has
-    /// ended, a retry on that same leg is refused exactly as it was during
-    /// the park: the admission test does not consult the park, so the leg
-    /// stays out of free-only traffic for good. The response is the same
-    /// 429 with no `Retry-After`, which is why the parked request must not
-    /// advertise the park's end as a retry time.
+    /// The client-visible form of the same contract: a park on an
+    /// unknown-allowance free leg carries `Retry-After`, and the retry after
+    /// the park reaches the loopback upstream instead of being refused as
+    /// ineligible.
     #[tokio::test]
-    async fn a_retry_after_a_park_on_a_free_leg_without_an_allowance_is_refused_the_same_way() {
-        let config = config_for("https://usage.example/api/v1/account/usage", None).replace(
+    async fn a_retry_after_a_park_on_a_free_leg_without_an_allowance_reaches_the_upstream() {
+        let (upstream, seen) = loopback_upstream().await;
+        let config = config_with_loopback(
+            "https://usage.example/api/v1/account/usage",
+            &upstream,
+        ).replace(
             "upstream_model = \"morph-kimik31\"\npriority = 0",
             "upstream_model = \"morph-kimik31\"\npriority = 0\nbilling = \"free\"\nmax_context = 100000",
         ).replace(
@@ -1699,16 +1728,13 @@ priority = 2
         );
         let (after_status, after_retry_after, after_body) = http_free_only(&server).await;
         assert_eq!(during_status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(after_status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            during_retry_after, None,
-            "the parked request must not advertise the park's end"
+        assert!(
+            during_retry_after.is_some(),
+            "the parked usable free leg lends the park's end"
         );
-        assert_eq!(
-            after_retry_after, None,
-            "the retry after the park is refused the same way, with no hint"
-        );
-        assert_eq!(after_body["error"]["type"], "rate_limit_error");
+        assert_eq!(after_status, StatusCode::OK, "{after_body}");
+        assert_eq!(after_retry_after, None);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// The counterpart for a free leg that states an allowance: free-only
@@ -1752,7 +1778,9 @@ priority = 2
             format: llmux_types::InboundFormat::OpenAiChat,
             model: "kimi".into(),
             stream: false,
-            body: Bytes::from_static(b"{}"),
+            body: Bytes::from_static(
+                br#"{"model":"kimi","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
             anthropic_headers: http::HeaderMap::new(),
             est_input_tokens: 5000,
             max_output_tokens: None,

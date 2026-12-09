@@ -247,8 +247,9 @@ pub struct RuntimeConfig {
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
-    /// Free legs whose allowance the config does not state, so free-only
-    /// traffic skips them. The server logs the list at load and reload.
+    /// Free legs whose allowance the config does not state. Free-only
+    /// traffic ranks them below stated free legs; the server logs the list
+    /// at load and reload.
     pub free_allowance_unknown: Box<[Arc<str>]>,
 }
 
@@ -493,7 +494,6 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
-                    && (dep.billing != Billing::Free || self.free_allowance_stated(dep, now))
             })
         })
     }
@@ -2579,9 +2579,9 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
 
 /// The free legs whose allowance the config does not state: no token cap,
 /// no priced spend cap, no budgeted credit pool, or an expiry already
-/// passed. Free-only traffic skips them (`free_allowance_unknown`); the
-/// list is the operator's cue to add the cap or drop the `free` mark.
-/// Nothing is changed or refused.
+/// passed. Free-only traffic ranks them below free legs with a stated
+/// allowance; the list is the operator's cue to add the cap or drop the
+/// `free` mark. Nothing is changed or refused.
 fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
     let now = SystemTime::now();
     config
@@ -4753,16 +4753,14 @@ quota = {quota}
     }
 
     /// freemodel.in's reviewed row (F2: 30 RPM / 400K TPM / 33,333 tokens a
-    /// day, all sliding) is the shape the 2026-12-04 reading found three
-    /// paid leaks on. Two of them reach the ledger and are held by one rule,
-    /// not a per-leak rule: a free leg with no window at all and a free leg
-    /// with only the row's sliding windows are both unknown, therefore never
-    /// advertised to free-only traffic; the row's windows keep working as
-    /// rate limits. The third, a leg whose upstream model is a different
-    /// model than the one requested, never reaches the ledger: the loader
-    /// refuses it (#228), so it cannot be configured at all.
+    /// day, all sliding) states a token allowance even though it has no
+    /// anchored fixed window. A free leg with no window at all is still
+    /// unknown and lower priority for free-only traffic; the row's sliding
+    /// windows keep working as rate limits. A leg whose upstream model is a
+    /// different model than the one requested never reaches the ledger: the
+    /// loader refuses it (#228), so it cannot be configured at all.
     #[test]
-    fn freemodel_legs_with_sliding_or_missing_windows_are_not_advertised_as_free() {
+    fn freemodel_sliding_token_windows_state_the_free_allowance() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
         let held = free_leg_config("{}").replace(
@@ -4788,8 +4786,8 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
             .collect();
         assert_eq!(
             listed,
-            ["dashscope-kimi-k27", "freemodel-sliding-only"],
-            "a free leg with no window and one with only sliding windows are both unknown; the row's rate limits stay in the config"
+            ["dashscope-kimi-k27"],
+            "a free leg with no window is unknown; sliding tpm/tpd windows state the row's token allowance"
         );
         assert_eq!(
             config.models.len(),
@@ -4972,7 +4970,7 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
     /// logs the list. A free leg with a token cap, or a priced spend cap,
     /// is not on it; one with no cap or an expired offer is.
     #[test]
-    fn free_legs_without_a_stated_allowance_are_listed_not_advertised() {
+    fn free_legs_without_a_stated_allowance_are_listed_but_still_offered() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
         let mut config = free_leg_config("{}");
@@ -5025,6 +5023,23 @@ billing = "billed"
             config.models.len(),
             4,
             "listing changes nothing: every model is still loaded"
+        );
+        let now = SystemTime::now();
+        assert!(
+            config.has_structural_offered_leg("kimi-k2.7-code", now, |_| false, false),
+            "an uncapped free leg is lower priority for free-only traffic, not unoffered"
+        );
+        assert!(
+            config.has_structural_offered_leg("qwen3.8-27b", now, |_| false, false),
+            "a capped free leg stays offered"
+        );
+        assert!(
+            !config.has_structural_offered_leg("glm-5.3", now, |_| false, false),
+            "an expired free leg stays unoffered"
+        );
+        assert!(
+            !config.has_structural_offered_leg("paid-model", now, |_| false, false),
+            "a billed leg still makes no free offer"
         );
     }
 }
