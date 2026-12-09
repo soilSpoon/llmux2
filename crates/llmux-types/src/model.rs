@@ -483,7 +483,11 @@ mod tests {
             ..QuotaSpec::default()
         };
         assert_eq!(spec.park_at(500), 1, "the park point is never zero");
-        assert_eq!(spec.park_at(100), 1, "zero percent of a positive cap is one unit, not none");
+        assert_eq!(
+            spec.park_at(100),
+            1,
+            "zero percent of a positive cap is one unit, not none"
+        );
         assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
     }
 
