@@ -1284,7 +1284,6 @@ name = "alpha"
 [[models.deployments]]
 id = "xp-alpha"
 credential = "xp-key"
-provider = "experlabs"
 base_url = "http://127.0.0.1:1/v1"
 upstream_model = "configured-alpha:free"
 billing = "free"
