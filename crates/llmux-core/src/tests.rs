@@ -7675,6 +7675,28 @@ async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
 }
 
 #[tokio::test]
+async fn sync_leg_state_skips_rows_for_unregistered_ids() {
+    let (executor, _adapter, _server) = fixture_with_leg_state(Default::default(), &[]).await;
+    let mut file = llmux_types::LegStateFile::default();
+    file.upsert_leg(llmux_types::LegRow::parked(
+        "not-configured",
+        ParkReason::Gone,
+        None,
+        SystemTime::now(),
+    ));
+    file.upsert_leg(llmux_types::LegRow::parked(
+        "dep0",
+        ParkReason::Gone,
+        None,
+        SystemTime::now(),
+    ));
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("not-configured"), None);
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+}
+
+#[tokio::test]
 async fn a_candidate_marker_never_parks_in_any_build() {
     let (executor, _adapter, _server) = fixture_with_leg_state(Default::default(), &[]).await;
     // A candidate marker is not a park reason: the call refuses in every
