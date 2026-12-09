@@ -913,6 +913,38 @@ mod tests {
     /// A spec whose hour ceiling is off, for the tests about the day's
     /// park alone: with the default eighth, a small cap parks on the hour
     /// first and the day's reason never shows.
+    /// The end of an hour releases the hour's own park, not a longer park
+    /// another cause set on the same leg since: an operator park for two
+    /// days must survive the next clock hour exactly as it survives a
+    /// ledger reset.
+    #[test]
+    fn an_hour_that_ends_keeps_a_longer_park_from_another_cause() {
+        let tokens = Ledger::at(
+            "t",
+            &spec_with_hourly(100, Some(12)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        let a = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&a), "dep0");
+        let now = dec(10);
+        assert!(tokens.charge_and_park(100, now));
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::HourlyCap));
+        // Another cause parks the leg for two days, past this hour.
+        let two_days = epoch_nanos(dec(58));
+        a.store(two_days, Ordering::Relaxed);
+        // The clock passes into the next hour.
+        assert!(tokens.tick(dec(11) + Duration::from_secs(1)));
+        assert_eq!(
+            a.load(Ordering::Relaxed),
+            two_days,
+            "the hour's end must clear only the hour's park"
+        );
+    }
+
     fn spec_without_hourly(
         cap: u64,
         unit: LedgerUnit,
@@ -1334,12 +1366,14 @@ mod tests {
     }
 
     /// A ledger reset clears the ledger's own park, not a longer park
-    /// another cause set on the same leg in the meantime.
+    /// another cause set on the same leg in the meantime. The hour's
+    /// ceiling is off here: this test is about the day's park alone (with
+    /// the default hour ceiling the charge below parks for the hour).
     #[test]
     fn a_reset_keeps_a_longer_park_from_another_cause() {
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
             None,
