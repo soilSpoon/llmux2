@@ -30,4 +30,5 @@ webbrowser.workspace = true
 
 [dev-dependencies]
 llmux-config.workspace = true
+llmux-providers.workspace = true
 llmux-testkit.workspace = true

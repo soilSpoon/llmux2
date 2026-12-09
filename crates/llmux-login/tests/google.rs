@@ -11,7 +11,9 @@ use http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_login::{GoogleEndpoints, GoogleFlow, PendingGoogleLogin};
+use llmux_providers::oauth::{OAuthConfig, OAuthCredentialSource};
 use llmux_testkit::TestServer;
+use llmux_types::{AuthMaterial, CredentialSource};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, sync::Arc};
@@ -37,26 +39,21 @@ struct Fake {
     challenge: String,
     redirect: String,
     exchanges: usize,
+    refresh_exchanges: usize,
     userinfo_calls: usize,
     token_mode: &'static str,
 }
 
 async fn token(State(state): State<Arc<Mutex<Fake>>>, body: String) -> (StatusCode, Json<Value>) {
     let mut fake = state.lock().await;
-    fake.exchanges += 1;
     let fields: HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
-    assert_eq!(fields["grant_type"], "authorization_code");
-    assert_eq!(fields["code"], "code +&");
-    assert_eq!(fields["redirect_uri"], fake.redirect);
-    let verifier = &fields["code_verifier"];
-    assert_eq!(verifier.len(), 43, "Google uses a 32-byte PKCE verifier");
-    assert_eq!(
-        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)),
-        fake.challenge
-    );
     let gemini = fields["client_id"] == GEMINI_CLIENT;
+    assert!(
+        gemini || fields["client_id"] == ANTIGRAVITY_CLIENT,
+        "unexpected client id"
+    );
     assert_eq!(
         fields["client_secret"],
         if gemini {
@@ -65,29 +62,56 @@ async fn token(State(state): State<Arc<Mutex<Fake>>>, body: String) -> (StatusCo
             ANTIGRAVITY_SECRET
         }
     );
-    if fake.token_mode == "invalid_grant" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({"error":"invalid_grant","error_description":"access token secret refresh token must never appear"}),
-            ),
-        );
-    }
     let scopes = if gemini {
         format!("{CLOUD_PLATFORM} {EMAIL} {PROFILE}")
     } else {
         format!("{CLOUD_PLATFORM} {EMAIL} {PROFILE} https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs")
     };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "access_token":"synthetic-access-token",
-            "refresh_token":"synthetic-refresh-token",
-            "token_type":"Bearer",
-            "expires_in":3599,
-            "scope":scopes,
-        })),
-    )
+    match fields["grant_type"].as_str() {
+        "authorization_code" => {
+            fake.exchanges += 1;
+            assert_eq!(fields["code"], "code +&");
+            assert_eq!(fields["redirect_uri"], fake.redirect);
+            let verifier = &fields["code_verifier"];
+            assert_eq!(verifier.len(), 43, "Google uses a 32-byte PKCE verifier");
+            assert_eq!(
+                URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)),
+                fake.challenge
+            );
+            if fake.token_mode == "invalid_grant" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        json!({"error":"invalid_grant","error_description":"access token secret refresh token must never appear"}),
+                    ),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token":"synthetic-access-token",
+                    "refresh_token":"synthetic-refresh-token",
+                    "token_type":"Bearer",
+                    "expires_in":3599,
+                    "scope":scopes,
+                })),
+            )
+        }
+        "refresh_token" => {
+            fake.refresh_exchanges += 1;
+            assert_eq!(fields["refresh_token"], "synthetic-refresh-token");
+            assert_eq!(fields["scope"], scopes);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token":"provider-refreshed-access-token",
+                    "token_type":"Bearer",
+                    "expires_in":3599,
+                })),
+            )
+        }
+        grant => panic!("unexpected grant type {grant}"),
+    }
 }
 
 async fn userinfo(
@@ -241,6 +265,25 @@ async fn gemini_cli_login_saves_private_files_and_config_parse_roundtrips() {
     assert_eq!(oauth.client_secret.as_deref(), Some(GEMINI_SECRET));
     assert_eq!(oauth.refresh_token.as_ref(), "synthetic-refresh-token");
     assert_eq!(oauth.scopes.as_ref().unwrap().len(), 3);
+
+    let mut provider_config = OAuthConfig::new(
+        oauth.token_url.clone(),
+        oauth.client_id.clone(),
+        oauth.refresh_token.to_string(),
+    );
+    provider_config.client_secret = oauth.client_secret.as_ref().map(ToString::to_string);
+    provider_config.scopes = oauth.scopes.clone();
+    provider_config.refresh_token_path = oauth.refresh_token_path.clone();
+    provider_config.refresh_skew = oauth.refresh_skew;
+    provider_config.request_timeout = oauth.request_timeout;
+    let source = OAuthCredentialSource::start(provider_config).await.unwrap();
+    match source.current().unwrap() {
+        AuthMaterial::Bearer(token) => {
+            assert_eq!(token.as_ref(), "provider-refreshed-access-token")
+        }
+        _ => panic!("OAuth credentials must produce a bearer token"),
+    }
+    assert_eq!(fake.lock().await.refresh_exchanges, 1);
 }
 
 #[tokio::test]

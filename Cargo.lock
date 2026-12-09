@@ -1041,6 +1041,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "llmux-config",
+ "llmux-providers",
  "llmux-testkit",
  "llmux-types",
  "rand",
