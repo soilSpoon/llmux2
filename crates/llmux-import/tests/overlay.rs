@@ -852,11 +852,11 @@ async fn a_scan_of_one_provider_leaves_the_legs_of_another_provider_as_they_were
     );
 }
 
-/// A scan-parked leg until a later end, with its upstream model in the
-/// row, that the scan parks for its own reason: the row keeps the upstream
-/// model and the later end.
+/// A scan-parked leg, with its upstream model in the row, that the scan
+/// parks for its own reason keeps the model; an event-driven park does not
+/// inherit a prior timed park's end.
 #[test]
-fn a_park_from_the_scan_keeps_the_rows_upstream_model_and_a_later_end() {
+fn a_scan_park_keeps_upstream_model_without_inheriting_a_timed_end() {
     let mut prior = LegRow::parked("kilo-glm", ParkReason::Gone, Some(at(86_400)), observed());
     prior.upstream_model = Some("z-ai/glm-4.5".into());
     let mut previous = LegStateFile::default();
@@ -876,11 +876,7 @@ fn a_park_from_the_scan_keeps_the_rows_upstream_model_and_a_later_end() {
         Some("z-ai/glm-4.5"),
         "the upstream model in the row is kept"
     );
-    assert_eq!(
-        row.parked_until,
-        Some(at(86_400)),
-        "the operator's later end is kept"
-    );
+    assert_eq!(row.parked_until, None);
     assert!(
         diff.iter().any(|change| matches!(
             change,

@@ -185,8 +185,13 @@ fn parked_over(
     row.upstream_model = prior.upstream_model.clone();
     // A park until the recovery signal has no end of its own. Over a park
     // the operator ended, it must not drop that end: the leg stays parked
-    // until then, and the reason says why it is parked now.
-    if row.parked_until.is_none() && prior.state == LegState::Parked {
+    // until then, and the reason says why it is parked now. But `gone`
+    // and `paid_now` recover only on a recovery signal, so a prior
+    // timed park cannot lend them a finite end.
+    if row.parked_until.is_none()
+        && prior.state == LegState::Parked
+        && !matches!(reason, ParkReason::Gone | ParkReason::PaidNow)
+    {
         row.parked_until = prior.parked_until;
     }
     LegStateFile::merge_park(&mut file, row);
