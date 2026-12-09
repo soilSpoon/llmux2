@@ -493,13 +493,39 @@ impl Ledger {
         *start = hour;
         let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
         let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let mut parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut parked_until = self
+            .parked_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let mut released = false;
-        for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
-            if *stored == Some(ParkReason::HourlyCap) {
-                slot.store(0, Ordering::Relaxed);
-                *stored = None;
-                released = true;
+        for ((((slot, _), stored), set_in), self_until) in covered
+            .iter()
+            .zip(reasons.iter_mut())
+            .zip(parked_window.iter_mut())
+            .zip(parked_until.iter_mut())
+        {
+            if *stored != Some(ParkReason::HourlyCap) {
+                continue;
             }
+            // Another cause has parked the leg for longer since: not the
+            // hour's park any more, and not the hour's to end. The ledger
+            // forgets its own word on the leg, as a reset does.
+            let until = slot.load(Ordering::Relaxed);
+            if self_until.is_some_and(|own| own != until) {
+                *stored = None;
+                *set_in = None;
+                *self_until = None;
+                continue;
+            }
+            slot.store(0, Ordering::Relaxed);
+            *stored = None;
+            *set_in = None;
+            *self_until = None;
+            released = true;
         }
         released
     }
