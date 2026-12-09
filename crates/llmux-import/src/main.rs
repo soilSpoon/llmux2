@@ -368,8 +368,18 @@ fn scan_free_candidates(
                 return Err(err);
             }
         };
+    // The catalog read completed when `run_reported` did, whether its rows
+    // were usable or the overlay below later fails. Start the interval now;
+    // otherwise a maintenance-shaped catalog or a failed state write makes
+    // the timer retry the provider on every tick.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval.as_ref()
+    {
+        discovery::record_scan_read(path, provider, SystemTime::now())?;
+    }
     if let Some(note) = unreadable {
-        if leg_state_file.is_some() {
+        if leg_state_file.is_some() && config_file.is_some() {
             return Err(note);
         }
         eprintln!("llmux-import: {note}");
@@ -428,12 +438,12 @@ fn scan_free_candidates(
             // A missing file is an empty state: the first scan writes it.
             Err(_) => llmux_types::LegStateFile::default(),
         };
-        let (next, diff) = discovery::overlay::reconcile_with_diff(
-            &configured,
-            &rows,
-            &previous,
-            std::time::SystemTime::now(),
-        );
+        let now = std::time::SystemTime::now();
+        let (next, diff) = if scan.is_partial_catalog() {
+            discovery::overlay::reconcile_partial_with_diff(&configured, &rows, &previous, now)
+        } else {
+            discovery::overlay::reconcile_with_diff(&configured, &rows, &previous, now)
+        };
         // Write through a sibling temporary file, so a crash mid-write
         // leaves the previous state whole and the server never reads a
         // half-written file.
@@ -444,14 +454,6 @@ fn scan_free_candidates(
         for change in &diff {
             eprintln!("leg state: {change:?}");
         }
-    }
-    // The read happened, so the interval starts now. A failed write is
-    // reported: a timer that runs without the file would read every tick.
-    if let Some(ScanInterval {
-        last_read: path, ..
-    }) = interval
-    {
-        discovery::record_scan_read(&path, provider, SystemTime::now())?;
     }
     Ok(())
 }

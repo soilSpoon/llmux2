@@ -78,11 +78,36 @@ pub fn reconcile_with_diff(
     previous: &LegStateFile,
     now: SystemTime,
 ) -> (LegStateFile, Vec<OverlayDiff>) {
+    reconcile_with_diff_kind(configured, scan, previous, now, false)
+}
+
+/// [`reconcile_with_diff`] for a partial scan, such as a promotion page
+/// that names only promoted ids. A configured leg missing from such a scan
+/// is unknown, not gone: its row stays exactly as it was.
+pub fn reconcile_partial_with_diff(
+    configured: &[ConfiguredLeg],
+    scan: &[ScanRow],
+    previous: &LegStateFile,
+    now: SystemTime,
+) -> (LegStateFile, Vec<OverlayDiff>) {
+    reconcile_with_diff_kind(configured, scan, previous, now, true)
+}
+
+fn reconcile_with_diff_kind(
+    configured: &[ConfiguredLeg],
+    scan: &[ScanRow],
+    previous: &LegStateFile,
+    now: SystemTime,
+    partial_scan: bool,
+) -> (LegStateFile, Vec<OverlayDiff>) {
     let mut file = previous.clone();
     let mut diff = Vec::new();
     for leg in configured {
         let prior = previous.leg(&leg.id).cloned();
         let row = leg_scan_row(scan, leg);
+        if partial_scan && row.is_none() {
+            continue;
+        }
         let next = decide(leg, row, prior.as_ref(), now, &mut diff);
         upsert(&mut file, next);
     }
@@ -94,11 +119,13 @@ pub fn reconcile_with_diff(
         }
         if configured
             .iter()
-            .any(|leg| same_model(&row.id, &leg.upstream_model))
+            .any(|leg| leg_scan_row(scan, leg).is_some_and(|matched| std::ptr::eq(matched, row)))
         {
             continue;
         }
-        upsert(&mut file, candidate_for(row, configured, now, &mut diff));
+        if let Some(candidate) = candidate_for(row, configured, now, &mut diff) {
+            upsert(&mut file, candidate);
+        }
     }
     file.leg.sort_by(|a, b| a.id.cmp(&b.id));
     file.leg.dedup_by(|a, b| a.id == b.id);
@@ -294,7 +321,9 @@ fn decide(
                 next.reason = None;
                 next.parked_until = None;
             }
-            if leg.billing != Billing::Free && prior.is_none() {
+            let correction_listed = next.state == LegState::Candidate
+                && next.reason == Some(ParkReason::CorrectionToFree);
+            if leg.billing != Billing::Free && !operator_park && !correction_listed {
                 diff.push(OverlayDiff::Candidate {
                     id: leg.id.clone(),
                     reason: ParkReason::CorrectionToFree,
@@ -399,7 +428,7 @@ fn candidate_for(
     configured: &[ConfiguredLeg],
     now: SystemTime,
     diff: &mut Vec<OverlayDiff>,
-) -> LegRow {
+) -> Option<LegRow> {
     // A configured leg whose canonical model this id may stand in for:
     // same version after the grade suffixes are removed (#248 rule).
     let substitute = configured.iter().find(|leg| {
@@ -415,16 +444,16 @@ fn candidate_for(
                 id: row.id.clone(),
                 for_leg: leg.id.clone(),
             });
-            // An adoption candidate is a marker, not a park: it changes no
-            // routing until the reviewed adoption lands.
-            candidate
+            // The adoption is the diff: no state row calls the same id out
+            // of the substitution range the judgment just allowed.
+            None
         }
         None => {
             diff.push(OverlayDiff::Candidate {
                 id: row.id.clone(),
                 reason: ParkReason::OutOfSubstitutionRange,
             });
-            candidate
+            Some(candidate)
         }
     }
 }

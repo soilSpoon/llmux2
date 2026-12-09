@@ -1189,6 +1189,13 @@ impl ScanPlan {
         self
     }
 
+    /// Whether the scan reads only a selection of the provider's catalog
+    /// (Experlabs' promotion page). A missing id in such a scan is unknown,
+    /// never evidence that the provider removed it.
+    pub fn is_partial_catalog(&self) -> bool {
+        matches!(self, Self::Experlabs { .. })
+    }
+
     pub async fn run(
         &self,
         client: &HttpClient,
