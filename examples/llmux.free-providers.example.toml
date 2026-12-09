@@ -332,6 +332,10 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
+# NVIDIA announces deprecation on 2026-12-14 and shutdown at 2026-12-15
+# 09:00 UTC; stop one hour before the shutdown instead of risking a paid or
+# failed route at the boundary.
+expires_at = 2026-12-15T08:00:00Z
 
 [[models]]
 name = "nvidia-nemotron-3.5-bolt-e4b"

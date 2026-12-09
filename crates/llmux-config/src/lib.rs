@@ -3056,6 +3056,15 @@ billing = "billed"
             "morph-dsv41flash-1017",
         ];
         assert_eq!(parsed.deployments.len(), expected.len());
+        assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| !dep.id.starts_with("morph-"))
+                .count(),
+            31,
+            "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
+        );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
         // is metered and must not appear as a free leg.
@@ -3082,6 +3091,11 @@ billing = "billed"
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // NVIDIA announced deprecation on 2026-12-14 and shutdown at
+                // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
+                "nvidia-mistral-large-4" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
+                }
                 // Parked 2026-12-09: the build.nvidia.com pages for these two
                 // no longer resolve to model pages with Free Endpoint markers.
                 "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
