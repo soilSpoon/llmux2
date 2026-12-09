@@ -41,6 +41,10 @@ pub fn select<'a>(
 /// Whether the filter removes `c` from prose. Korean hangul, digits,
 /// punctuation, emoji and Latin letters are kept.
 fn is_banned(c: char) -> bool {
+    if c == '\u{30FB}' {
+        // Katakana middle dot is punctuation, not a kana letter.
+        return false;
+    }
     matches!(
         c as u32,
         0x0400..=0x052F            // Cyrillic and its supplement
@@ -108,8 +112,6 @@ impl Metrics {
 pub struct CharFilter {
     names: Vec<String>,
     states: BTreeMap<String, ProseFilter>,
-    /// State for events that repeat text already delivered as deltas.
-    cumulative_states: BTreeMap<String, ProseFilter>,
     counts: Arc<Counts>,
     removed: u64,
     finished: bool,
@@ -120,7 +122,6 @@ impl CharFilter {
         Self {
             names: names.iter().map(|name| name.to_string()).collect(),
             states: BTreeMap::new(),
-            cumulative_states: BTreeMap::new(),
             counts,
             removed: 0,
             finished: false,
@@ -159,17 +160,19 @@ impl CharFilter {
             return None;
         }
         let mut removed = 0;
-        let out = rewrite(data, &targets, &mut |path, text, cumulative| {
-            let cumulative = cumulative && !complete;
-            let states = if cumulative {
-                &mut self.cumulative_states
+        let out = rewrite(data, &targets, &mut |target, text| {
+            let cumulative = target.cumulative && !complete;
+            let (kept, dropped) = if cumulative {
+                // A cumulative event carries the whole accumulated string, so
+                // it is filtered from a fresh state and never counted again.
+                ProseFilter::new(self.names.clone()).push(text)
             } else {
-                &mut self.states
+                let state = self
+                    .states
+                    .entry(target.state.clone())
+                    .or_insert_with(|| ProseFilter::new(self.names.clone()));
+                state.push(text)
             };
-            let state = states
-                .entry(path.to_string())
-                .or_insert_with(|| ProseFilter::new(self.names.clone()));
-            let (kept, dropped) = state.push(text);
             if !cumulative {
                 removed += dropped;
             }
@@ -219,20 +222,49 @@ enum Seg {
 /// already delivered (cumulative). Only strings holding a banned character
 /// are listed: the others need no rewrite. Tool names, tool arguments,
 /// `partial_json` and structured output never match.
-fn content_paths(value: &Value) -> Vec<(String, bool)> {
+fn content_paths(value: &Value) -> Vec<Target> {
     let mut out = Vec::new();
-    go(value, &mut Vec::new(), &mut out);
+    go(value, &mut Vec::new(), &mut out, &StateCtx::default());
     out
+}
+
+/// One prose literal: where it sits in this JSON event, which stream part
+/// owns its state, and whether it repeats text already delivered.
+struct Target {
+    path: String,
+    state: String,
+    cumulative: bool,
+}
+
+/// Protocol identity gathered while descending into one event.
+#[derive(Clone, Default)]
+struct StateCtx {
+    choice: Option<String>,
+    block: Option<String>,
 }
 
 /// Keys the walker descends into; any other key's subtree is not prose.
 const KEYS: &[&str] = &[
-    "choices", "delta", "message", "content", "text", "refusal", "output", "response",
+    "choices", "delta", "message", "content", "text", "refusal", "output", "response", "part",
+    "item",
 ];
 
-fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<(String, bool)>) {
+fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<Target>, ctx: &StateCtx) {
     match value {
         Value::Object(map) => {
+            let mut ctx = ctx.clone();
+            if let Some(position) = choice_position(path) {
+                let index = map
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(position as u64);
+                ctx.choice = Some(index.to_string());
+            }
+            if map.get("type").and_then(Value::as_str) == Some("content_block_delta") {
+                if let Some(index) = map.get("index").and_then(Value::as_u64) {
+                    ctx.block = Some(index.to_string());
+                }
+            }
             let kind = map.get("type").and_then(Value::as_str);
             // OpenAI Responses: the event `type` names its prose string.
             let named = match kind {
@@ -248,7 +280,11 @@ fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<(String, bool)>) {
                     if !text.is_empty() {
                         let mut p = path.clone();
                         p.push(Seg::Key(key));
-                        out.push((encode(&p), cumulative));
+                        out.push(Target {
+                            path: encode(&p),
+                            state: responses_state(map, key),
+                            cumulative,
+                        });
                     }
                 }
             }
@@ -264,12 +300,16 @@ fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<(String, bool)>) {
                         if !text.is_empty() {
                             let mut p = path.clone();
                             p.push(Seg::Key(name));
-                            out.push((encode(&p), is_cumulative(&p)));
+                            out.push(Target {
+                                path: encode(&p),
+                                state: state_key(path, name, &ctx),
+                                cumulative: is_cumulative(&p),
+                            });
                         }
                     }
                 } else {
                     path.push(Seg::Key(name));
-                    go(child, path, out);
+                    go(child, path, out, &ctx);
                     path.pop();
                 }
             }
@@ -277,7 +317,7 @@ fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<(String, bool)>) {
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
                 path.push(Seg::Idx(index));
-                go(child, path, out);
+                go(child, path, out, &ctx);
                 path.pop();
             }
         }
@@ -285,17 +325,70 @@ fn go(value: &Value, path: &mut Vec<Seg>, out: &mut Vec<(String, bool)>) {
     }
 }
 
+/// Position of an object inside the `choices` array, used only when the
+/// protocol index is absent.
+fn choice_position(path: &[Seg]) -> Option<usize> {
+    let len = path.len();
+    if len < 2 || path[len - 2] != Seg::Key("choices") {
+        return None;
+    }
+    match path[len - 1] {
+        Seg::Idx(index) => Some(index),
+        _ => None,
+    }
+}
+
+/// State identity of a Responses incremental string. `item_id` is stable;
+/// the two indices keep refusal and text parts apart when an id is absent.
+fn responses_state(map: &serde_json::Map<String, Value>, key: &str) -> String {
+    let scalar = |name: &str| {
+        map.get(name)
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| value.as_u64().map(|n| n.to_string()))
+                    .unwrap_or_else(|| "-".to_string())
+            })
+            .unwrap_or_else(|| "-".to_string())
+    };
+    format!(
+        "responses/{}/{}/{}/{key}",
+        scalar("item_id"),
+        scalar("output_index"),
+        scalar("content_index")
+    )
+}
+
+/// State identity of a prose string. Rewrite paths use this event's array
+/// positions; state keys use the protocol's own choice or block identity.
+fn state_key(path: &[Seg], name: &str, ctx: &StateCtx) -> String {
+    if matches!(path.last(), Some(Seg::Key("delta"))) {
+        if matches!(name, "content" | "refusal") {
+            let choice = ctx.choice.as_deref().unwrap_or("-");
+            return format!("chat/{choice}/{name}");
+        }
+        if name == "text" {
+            let block = ctx.block.as_deref().unwrap_or("-");
+            return format!("anthropic/{block}/text");
+        }
+    }
+    format!("path/{}/{}", encode(path), name)
+}
+
 /// Whether `path` + `name` is a prose string rather than a container.
 fn prose_child(path: &[Seg], name: &str, map: &serde_json::Map<String, Value>) -> bool {
     let second = path.len().checked_sub(2).and_then(|i| path.get(i));
     match (path.last(), name) {
-        // Non-streamed Anthropic message body: `content[i].text`.
-        (None, "content") => true,
+        // A root string named `content` is prose; an Anthropic content array
+        // is a container and must be descended into.
+        (None, "content") => map.get("content").is_some_and(Value::is_string),
         (Some(Seg::Key("delta")), "text") => {
             map.get("type").and_then(Value::as_str) == Some("text_delta")
         }
         (Some(Seg::Key("delta")), "content" | "refusal") => true,
         (Some(Seg::Key("message")), "content" | "refusal") => true,
+        (Some(Seg::Key("part")), "text" | "refusal") => true,
         (Some(Seg::Idx(_)), "text" | "refusal") => {
             matches!(second, Some(Seg::Key("content")))
         }
@@ -304,7 +397,12 @@ fn prose_child(path: &[Seg], name: &str, map: &serde_json::Map<String, Value>) -
 }
 
 fn is_cumulative(path: &[Seg]) -> bool {
-    path.iter().any(|s| matches!(s, Seg::Key("response")))
+    path.iter().any(|s| {
+        matches!(
+            s,
+            Seg::Key("response") | Seg::Key("part") | Seg::Key("item")
+        )
+    })
 }
 
 fn encode(path: &[Seg]) -> String {
@@ -322,20 +420,20 @@ fn encode(path: &[Seg]) -> String {
 /// order, is preserved.
 fn rewrite(
     data: &str,
-    targets: &[(String, bool)],
-    f: &mut dyn FnMut(&str, &str, bool) -> Option<String>,
+    targets: &[Target],
+    f: &mut dyn FnMut(&Target, &str) -> Option<String>,
 ) -> Option<String> {
     let mut out = String::with_capacity(data.len());
     let mut copied = 0;
     let mut changed = false;
     let mut visit = |start: usize, end: usize, path: &str| {
-        let Some(&(_, cumulative)) = targets.iter().find(|(p, _)| p == path) else {
+        let Some(target) = targets.iter().find(|target| target.path == path) else {
             return;
         };
         let Ok(text) = serde_json::from_str::<String>(&data[start..end]) else {
             return;
         };
-        if let Some(new) = f(path, &text, cumulative) {
+        if let Some(new) = f(target, &text) {
             out.push_str(&data[copied..start]);
             out.push_str(&serde_json::to_string(&new).unwrap_or_default());
             copied = end;
@@ -486,8 +584,9 @@ struct ProseFilter {
     mode: Mode,
     /// Banned characters held back because they may start an allowed name.
     pending: String,
-    /// The previous character ended a line, where a fence opens or closes.
-    line_start: bool,
+    /// Spaces since the latest line start; `usize::MAX` means not a line
+    /// prefix. CommonMark allows up to three spaces before a fence.
+    line_indent: usize,
     /// Length of the mark run being counted (`` ` `` or `~`).
     run: usize,
     /// Whether the run being counted started at a line start, where three
@@ -499,7 +598,9 @@ struct ProseFilter {
 enum Mode {
     Prose,
     /// Inside `"`/`“”`/`‘’`/`「」`/`『』`: nothing is removed or held.
-    Quote,
+    Quote {
+        close: char,
+    },
     /// A run of `ch` is growing; whether it opens code is decided when it ends.
     MarkRun {
         ch: char,
@@ -516,8 +617,17 @@ enum Mode {
 }
 
 const OPEN_QUOTES: &[char] = &['"', '“', '‘', '「', '『'];
-const CLOSE_QUOTES: &[char] = &['"', '”', '’', '」', '』'];
 const FENCE_MIN: usize = 3;
+
+fn matching_close_quote(open: char) -> char {
+    match open {
+        '“' => '”',
+        '‘' => '’',
+        '「' => '」',
+        '『' => '』',
+        _ => '"',
+    }
+}
 
 impl ProseFilter {
     fn new(names: Vec<String>) -> Self {
@@ -525,7 +635,7 @@ impl ProseFilter {
             names,
             mode: Mode::Prose,
             pending: String::new(),
-            line_start: true,
+            line_indent: 0,
             run: 0,
             at_line_start: false,
         }
@@ -549,7 +659,13 @@ impl ProseFilter {
             };
             out.push_str(&kept.0);
             dropped += kept.1;
-            self.line_start = c == '\n';
+            self.line_indent = if c == '\n' {
+                0
+            } else if c == ' ' && self.line_indent < usize::MAX {
+                self.line_indent.saturating_add(1)
+            } else {
+                usize::MAX
+            };
         }
         (out, dropped)
     }
@@ -560,8 +676,8 @@ impl ProseFilter {
     fn forwarded(&mut self, c: char) -> bool {
         match self.mode {
             Mode::Prose => false,
-            Mode::Quote => {
-                if CLOSE_QUOTES.contains(&c) {
+            Mode::Quote { close } => {
+                if c == close {
                     self.mode = Mode::Prose;
                 }
                 true
@@ -589,7 +705,7 @@ impl ProseFilter {
                 true
             }
             Mode::Fence { ch, len } => {
-                if c == ch && (self.line_start || self.run > 0) {
+                if c == ch && (self.line_indent <= 3 || self.run > 0) {
                     self.run += 1;
                     if self.run >= len {
                         self.mode = Mode::Prose;
@@ -622,12 +738,14 @@ impl ProseFilter {
             let (kept, removed) = self.settle_all();
             self.mode = Mode::MarkRun { ch: c };
             self.run = 1;
-            self.at_line_start = self.line_start;
+            self.at_line_start = self.line_indent <= 3;
             return (kept + &c.to_string(), removed);
         }
         if OPEN_QUOTES.contains(&c) {
             let (kept, removed) = self.settle_all();
-            self.mode = Mode::Quote;
+            self.mode = Mode::Quote {
+                close: matching_close_quote(c),
+            };
             return (kept + &c.to_string(), removed);
         }
         if !is_banned(c) {

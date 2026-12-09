@@ -1131,17 +1131,14 @@ async fn route_request(
     let free_only = header_free_only || key_free_only;
     let billed_allowed = billed_allowed(&active.config, key_policy, &model, header_free_only);
     let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
-    let mut char_filter =
-        char_filter::select(&active.config.server.char_filters, &model, client_key.index).map(
-            |names| {
-                char_filter::CharFilter::new(
-                    &names,
-                    active
-                        .char_filter_metrics
-                        .row(&model, &client_key.fingerprint),
-                )
-            },
-        );
+    // Select the rule before routing, but do not create its metrics row yet:
+    // a rejected or unknown model must not leave a permanent row. Structured
+    // JSON output is data, not prose, so it bypasses the filter entirely.
+    let char_filter_names = if metadata.structured_output {
+        None
+    } else {
+        char_filter::select(&active.config.server.char_filters, &model, client_key.index)
+    };
     if key_policy.is_some_and(|key_policy| !policy::allows_model(key_policy, &model)) {
         return error(
             StatusCode::FORBIDDEN,
@@ -1340,6 +1337,14 @@ async fn route_request(
             return response;
         }
     };
+    let mut char_filter = char_filter_names.map(|names| {
+        char_filter::CharFilter::new(
+            &names,
+            active
+                .char_filter_metrics
+                .row(&model, &client_key.fingerprint),
+        )
+    });
     let mut response = match routed.response {
         GatewayResponse::Complete { status, body, .. } => match char_filter.as_mut() {
             // Dropping the filter counts what the body lost. Off: the body

@@ -2352,6 +2352,7 @@ fn resolve_char_filters(
 ) -> Result<Box<[CharFilterRule]>, ConfigError> {
     let mut rules = Vec::with_capacity(raw.len());
     for entry in raw {
+        let models_present = entry.models.is_some();
         let models = entry.models.unwrap_or_default();
         if models.iter().any(|pattern| pattern.is_empty()) {
             return Err(invalid("server.char_filters patterns must be nonempty"));
@@ -2380,7 +2381,7 @@ fn resolve_char_filters(
                 "server.char_filters names must be 1 to 8 characters long",
             ));
         }
-        if models.is_empty() && keys.is_empty() {
+        if !models_present && keys.is_empty() {
             return Err(invalid(
                 "server.char_filters entries need a models list or a key",
             ));
