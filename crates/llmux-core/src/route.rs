@@ -289,40 +289,51 @@ impl Executor {
                 let exact = &model.deployments;
                 let rank = |idx: DeploymentIdx| {
                     let dep = &self.cfg.deployments[index(idx)];
-                    // A leg whose offer lapses within a day is drained first,
-                    // ahead of every class below: an allowance that expires
-                    // unused is wasted. It never reaches a class it could not
-                    // serve (a closed or expired leg is filtered before this
-                    // ordering), it only goes first inside the eligible set.
-                    // `false` sorts first, so a draining leg's key starts
-                    // with `!draining`.
+                    // A leg whose offer lapses within a day is drained first:
+                    // an allowance that expires unused is wasted. It never
+                    // reaches a class it could not serve (a closed or expired
+                    // leg is filtered before this ordering).
+                    // `false` sorts first, so a draining leg's key carries
+                    // `!draining`.
                     let draining = draining_before_expiry(dep, now);
                     // `spends_money` is the one question the order asks of
                     // billing, so a class added to `Billing` is placed by its
                     // answer and not by a comparison left behind.
                     let spends = dep.billing.spends_money();
-                    // An ordinary upgrade pair ranks the four candidate classes
-                    // as free exact, free upgrade, billed exact, billed upgrade.
-                    // An explicitly configured approved-shape exception instead
-                    // keeps every exact candidate ahead of upgrade supply, with
-                    // the same free/owned/billed order inside each exactness.
+                    // An upgrade pair ranks same-version supply ahead of
+                    // upgrade supply (2026-11-30 decision, as the Chief of
+                    // Staff quoted it; this comment's author did not read
+                    // MODEL-IDENTITY-RULES.md: "같은 버전 공급이 있으면 그쪽이
+                    // 먼저이고, 상위 버전은 그다음 순서다."). Draining orders
+                    // only candidates of the same exactness: an upgrade leg
+                    // that lapses within a day still waits behind a usable
+                    // same-version leg.
+                    // The ordinary pair keeps its class order free exact,
+                    // free upgrade, billed exact, billed upgrade, so there
+                    // draining orders only candidates with the same
+                    // eligibility too, as it did before exactness moved ahead
+                    // of it.
+                    // An explicitly configured approved-shape exception
+                    // instead lets draining order every candidate of the same
+                    // exactness, free or billed. Both branches are kept
+                    // because their orders differ.
                     // Without an upgrade pair the previous ordering is kept
                     // exactly: billed is the free-only `billed_allow`
                     // exception and the exact flag is constant.
                     if has_upgrades {
                         if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                             (
-                                !draining,
                                 !exact.contains(&idx),
+                                !draining,
                                 !dep.billing.eligible(true, false),
                                 spends,
                                 effective_priority(dep, now),
                             )
                         } else {
                             (
-                                !draining,
                                 !dep.billing.eligible(true, false),
                                 !exact.contains(&idx),
+                                !draining,
                                 spends,
                                 effective_priority(dep, now),
                             )
