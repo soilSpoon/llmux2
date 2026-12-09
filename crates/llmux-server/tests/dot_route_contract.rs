@@ -448,40 +448,45 @@ async fn tool_calls_inside_a_stream_are_relayed() {
 // alone. These tests assert what the code does now; they are named for the
 // resulting defect so a fix has a red test to turn green.
 
-/// A plain leg: a 403 is classified as a non-reusable auth error and reaches
-/// the buyer as a 502, not as the upstream's 403. The credential is not
-/// disabled: only an owned subscription trips on an auth failure.
+/// A plain leg: a 403 from the bridge reaches the buyer as a 429
+/// `rate_limit_exceeded`, the answer llmux2 gives when no candidate is left.
+/// The upstream's 403 is lost, and so is the difference between a refused
+/// request and a busy one. The credential is not disabled.
 async fn assert_denial_on_a_plain_leg(wire: Wire) {
     let (_dir, server, _upstream, calls) =
         gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, false).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-    // The stub answered: a 502 here is a classified answer, not a dead stub.
     assert_eq!(*calls.lock().unwrap(), 1, "{text}");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{wire:?}: {text}");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value["error"]["code"], "rate_limit_exceeded",
+        "{wire:?}: {text}"
+    );
     assert!(!credential_disabled(&server.url()).await);
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer_on_responses() {
+async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_on_responses() {
     assert_denial_on_a_plain_leg(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer_on_chat() {
+async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_on_chat() {
     assert_denial_on_a_plain_leg(Wire::Chat).await;
 }
 
-/// A leg billed as an owned subscription: the 403 still reaches the buyer
-/// as a 502, and it does not trip the account. llmux2 trips an owned
-/// subscription only on an auth failure it cannot attribute to one request,
-/// and a 403 that the bridge labels `server_error` does not qualify.
+/// A leg billed as an owned subscription: the 403 is reported as a rate
+/// limit like on a plain leg, and it does not trip the account. llmux2
+/// trips an owned subscription only on an auth failure it cannot attribute
+/// to one request, and a 403 the bridge labels `server_error` does not
+/// qualify.
 async fn assert_denial_does_not_trip_an_owned_subscription(wire: Wire) {
     let (_dir, server, _upstream, calls) =
         gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-    // The stub answered: a 502 here is a classified answer, not a dead stub.
     assert_eq!(*calls.lock().unwrap(), 1, "{text}");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{wire:?}: {text}");
     let disabled = credential_disabled(&server.url()).await;
     assert!(
         !disabled,
@@ -500,9 +505,9 @@ async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_chat
 }
 
 /// A 429 before the stream carries no retry hint and no quota code, so it is
-/// a plain rate limit for the attempt. Once the only candidate is spent the
-/// route reports its last error, and the buyer gets a 502 instead of the
-/// upstream's 429: a spent plan window is neither surfaced nor parked.
+/// a plain rate limit for the attempt: the leg cools down, and the buyer
+/// gets llmux2's own 429. That answer states no reset instant, so a spent
+/// plan window is neither surfaced nor parked.
 async fn assert_rate_limit_before_stream(wire: Wire) {
     let (_dir, server, _upstream, calls) = gateway(
         failure(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED_429),
@@ -511,21 +516,23 @@ async fn assert_rate_limit_before_stream(wire: Wire) {
     )
     .await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
-    // The stub answered: a 502 here is a classified answer, not a dead stub.
     assert_eq!(*calls.lock().unwrap(), 1, "{text}");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{wire:?}: {text}");
     let value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["error"]["code"], "upstream_error", "{wire:?}: {text}");
+    assert_eq!(
+        value["error"]["code"], "rate_limit_exceeded",
+        "{wire:?}: {text}"
+    );
     assert!(!credential_disabled(&server.url()).await);
 }
 
 #[tokio::test]
-async fn bridge_rate_limit_before_stream_is_reported_as_a_502_on_responses() {
+async fn bridge_rate_limit_before_stream_is_reported_as_a_rate_limit_on_responses() {
     assert_rate_limit_before_stream(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn bridge_rate_limit_before_stream_is_reported_as_a_502_on_chat() {
+async fn bridge_rate_limit_before_stream_is_reported_as_a_rate_limit_on_chat() {
     assert_rate_limit_before_stream(Wire::Chat).await;
 }
 
