@@ -293,7 +293,7 @@ fn scan_free_candidates(
                 .ok_or_else(|| discovery::unsupported_provider_error(other))?;
             let url = url_of(page_url, adapter.url)?;
             (
-                discovery::ScanPlan::Catalog {
+                llmux_import::discovery::ScanPlan::Catalog {
                     provider: name,
                     adapter,
                     url,
@@ -430,7 +430,7 @@ fn scan_free_candidates(
     {
         // Only the scanned provider's legs: the scan says nothing about
         // any other provider, so their rows stay as they are.
-        let configured = configured_legs(config_path, provider)?;
+        let configured = configured_legs(config_path, scan_service_host(&scan)?)?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
                 .map(|(file, _)| file)
@@ -458,11 +458,33 @@ fn scan_free_candidates(
     Ok(())
 }
 
-/// The configured legs of the gateway's config that share the scanned
-/// provider, as the overlay sees them.
+/// The canonical service host a scan reads. `provider` in a runtime config
+/// is the wire protocol (`openai_compatible` for several free services), not
+/// the service; the base URL host is the only service identity the config
+/// carries.
+fn scan_service_host(scan: &llmux_import::discovery::ScanPlan) -> Result<&'static str, String> {
+    let url = match scan {
+        llmux_import::discovery::ScanPlan::Experlabs { .. } => {
+            llmux_import::discovery::EXPERLABS_API
+        }
+        llmux_import::discovery::ScanPlan::Catalog { adapter, .. } => adapter.url,
+    };
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "scan provider url must be absolute".to_string())?;
+    rest.split('/')
+        .next()
+        .and_then(|authority| authority.split(':').next())
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "scan provider url must have a host".to_string())
+}
+
+/// The configured legs of the gateway's config that belong to the scanned
+/// service, as the overlay sees them.
 fn configured_legs(
     config_path: &std::path::Path,
-    provider: &str,
+    service_host: &str,
 ) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
     let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
         format!(
@@ -473,7 +495,7 @@ fn configured_legs(
     Ok(config
         .deployments
         .iter()
-        .filter(|dep| &*dep.provider.0 == provider)
+        .filter(|dep| dep.base_url.host() == Some(service_host))
         .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
             id: dep.id.to_string(),
             upstream_model: dep.upstream_model.to_string(),
