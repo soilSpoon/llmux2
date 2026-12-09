@@ -866,8 +866,8 @@ pub fn rfc3339(stamp: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus, Observation,
-        ObservationKind, PassiveEvidence,
+        capacity_ref, probe_policy, row, Classification, Evidence, EvidenceSource, FreeStatus,
+        Observation, ObservationKind, PassiveEvidence,
     };
     use llmux_types::{Billing, Deployment, DeploymentIdx, ProviderKind};
     use std::{
@@ -919,6 +919,36 @@ mod tests {
             probed_at: Some(now()),
             reason: None,
         }
+    }
+
+    /// The audit names the exact Kilo gateway host. This pure construction
+    /// never probes it; it only pins what the capacity ref extracts from the
+    /// production-shaped leg.
+    #[test]
+    fn kilo_404_capacity_ref_uses_the_exact_gateway_host_and_auth_scope() {
+        let mut anonymous = leg(None, None);
+        anonymous.base_url = "https://ai-gateway.kilo.ai/api/v1".parse().unwrap();
+        anonymous.upstream_model = "recursive/flint-v1.0:free".into();
+        anonymous.credential = "".into();
+        let anonymous_ref = capacity_ref(&anonymous);
+        assert_eq!(anonymous_ref.base_url_host, "ai-gateway.kilo.ai");
+        assert_eq!(anonymous_ref.upstream_model, "recursive/flint-v1.0:free");
+        assert_eq!(anonymous_ref.credential_scope, "anonymous");
+
+        let mut keyed = leg(None, None);
+        keyed.base_url = "https://ai-gateway.kilo.ai/api/v1".parse().unwrap();
+        keyed.upstream_model = "inclusionai/ling-3.2-flash:free".into();
+        keyed.credential = "kilo-external".into();
+        let keyed_ref = capacity_ref(&keyed);
+        assert_eq!(keyed_ref.base_url_host, "ai-gateway.kilo.ai");
+        assert_eq!(keyed_ref.credential_scope, "kilo-external");
+        assert_ne!(keyed_ref, anonymous_ref);
+
+        let mut other_host = leg(None, None);
+        other_host.base_url = "http://127.0.0.1:9/api/v1".parse().unwrap();
+        other_host.upstream_model = keyed.upstream_model.clone();
+        other_host.credential = keyed.credential.clone();
+        assert_ne!(capacity_ref(&other_host), keyed_ref);
     }
 
     /// The gateway closes a leg at `now >= end`. The verifier judges the

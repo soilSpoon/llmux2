@@ -495,37 +495,54 @@ fn a_retired_v1_0_is_not_automatically_reassigned_to_v1_1() {
     assert_eq!(candidate.reason, Some(ParkReason::OutOfSubstitutionRange));
 }
 
-/// The 2026-12-09 404 audit: nine exposed free legs on Kilo pointed at
-/// `recursive/flint-v1.0:free` or `inclusionai/ling-3.2-flash:free` under
-/// duplicate aliases and credential scopes. (The four `north-mini-code`
-/// rows from that audit already had no configured legs, so there is nothing
-/// here to park.) When the scan lists neither upstream id, every configured
-/// leg is parked `gone` in place — including duplicate aliases — and no row
-/// or recovery source is deleted. `flint-v1.1:free` remains an out-of-range
-/// candidate; it is never adopted as v1.0 by name.
+/// The 2026-12-09 404 audit, using the deployment ids in the regenerated
+/// production-shaped config. Four exposed model ids carried nine free legs;
+/// every one of those legs points at `ai-gateway.kilo.ai`, even when the
+/// public model id starts with `openrouter/`. `kilo-anonymous` is the shared
+/// quota pool of the keyless legs, not a credential id. The four
+/// `north-mini-code` rows from the same sweep already have no configured
+/// legs, so their previous recovery rows must simply survive the scan.
 #[test]
 fn the_exposed_kilo_404_legs_park_gone_without_losing_their_recovery_source() {
     let flint = "recursive/flint-v1.0:free";
     let ling = "inclusionai/ling-3.2-flash:free";
     let ids = [
-        ("openrouter-recursive-flint-v1.0-free-anon", flint),
-        ("openrouter-recursive-flint-v1.0-free-external", flint),
-        ("kilo-inclusionai-ling-3.2-flash-free-anon", ling),
-        ("kilo-inclusionai-ling-3.2-flash-free-external", ling),
-        ("compat-inclusionai-ling-3.2-flash-free-key", ling),
-        ("compat-inclusionai-ling-3.2-flash-free-anon", ling),
-        ("compat-inclusionai-ling-3.2-flash-free-external", ling),
-        ("openrouter-inclusionai-ling-3.2-flash-free-anon", ling),
-        ("openrouter-inclusionai-ling-3.2-flash-free-external", ling),
+        ("openrouter-recursive-flint-v1.0-free-0", flint),
+        ("openrouter-recursive-flint-v1.0-free-1", flint),
+        ("kilo-inclusionai-ling-3.2-flash-free-0", ling),
+        ("kilo-inclusionai-ling-3.2-flash-free-1", ling),
+        ("kilo-inclusionai-ling-3-2-flash-free", ling),
+        (
+            "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-0",
+            ling,
+        ),
+        (
+            "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-1",
+            ling,
+        ),
+        ("openrouter-inclusionai-ling-3.2-flash-free-0", ling),
+        ("openrouter-inclusionai-ling-3.2-flash-free-1", ling),
     ];
     let configured: Vec<_> = ids
         .iter()
         .map(|(id, upstream)| kilo_leg(id, upstream))
         .collect();
     let scan = vec![free("recursive/flint-v1.1:free")];
+    let north_keys = [
+        "kilo-north-mini-code:free",
+        "kilo/cohere/north-mini-code:free",
+        "north-mini-code",
+        "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c/cohere/north-mini-code:free",
+    ];
+    let previous = LegStateFile {
+        leg: north_keys
+            .iter()
+            .map(|id| LegRow::parked(id, ParkReason::Gone, None, observed()))
+            .collect(),
+        ..Default::default()
+    };
 
-    let (file, diff) =
-        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
+    let (file, diff) = reconcile_with_diff(&configured, &scan, &previous, observed());
 
     for (id, _) in ids {
         let row = file.leg(id).unwrap_or_else(|| panic!("{id} row deleted"));
@@ -546,6 +563,13 @@ fn the_exposed_kilo_404_legs_park_gone_without_losing_their_recovery_source() {
         9,
         "{diff:?}"
     );
+    for id in north_keys {
+        let row = file
+            .leg(id)
+            .unwrap_or_else(|| panic!("{id} recovery row deleted"));
+        assert_eq!(row.state, LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(ParkReason::Gone), "{id}");
+    }
     assert!(
         !diff
             .iter()
