@@ -93,7 +93,27 @@ pub struct ServerConfig {
     /// without a reload or a redeploy. `None` turns the re-read off: the
     /// file is then read at start and on `/admin/reload` only.
     pub leg_state_poll_interval: Option<Duration>,
+    /// Character filters that strip CJK ideographs, kana and Cyrillic from
+    /// ordinary prose of a streamed or completed response. Empty (the
+    /// default) keeps every response byte-identical to the unfiltered path.
+    pub char_filters: Box<[CharFilterRule]>,
 }
+
+/// One `[[server.char_filters]]` entry: which requests it applies to and
+/// which unmarked proper nouns survive it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CharFilterRule {
+    /// Glob patterns on the requested model name. Empty matches every model.
+    pub models: Box<[String]>,
+    /// Indices into `server.client_keys`. Empty matches every key.
+    pub keys: Box<[usize]>,
+    /// Names, up to [`CHAR_FILTER_NAME_MAX_CHARS`] characters each, kept
+    /// verbatim when they appear without quotes or code marks.
+    pub names: Box<[String]>,
+}
+
+/// Longest name the look-ahead compares, in characters.
+pub const CHAR_FILTER_NAME_MAX_CHARS: usize = 8;
 
 /// Whether chat requests may carry an http(s) image URL.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -254,8 +274,9 @@ pub struct RuntimeConfig {
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
-    /// Free legs whose allowance the config does not state, so free-only
-    /// traffic skips them. The server logs the list at load and reload.
+    /// Free legs whose allowance the config does not state. Free-only
+    /// traffic ranks them below stated free legs; the server logs the list
+    /// at load and reload.
     pub free_allowance_unknown: Box<[Arc<str>]>,
 }
 
@@ -731,7 +752,6 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
-                    && (dep.billing != Billing::Free || self.free_allowance_stated(dep, now))
             })
         })
     }
@@ -862,6 +882,7 @@ struct RawServer {
     leg_state_poll_interval_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
+    char_filters: Vec<RawCharFilter>,
 }
 
 fn default_request_body_spool_dir() -> PathBuf {
@@ -898,8 +919,17 @@ impl Default for RawServer {
             leg_state_poll_interval_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
+            char_filters: Vec::new(),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCharFilter {
+    models: Option<Vec<String>>,
+    key: Option<String>,
+    names: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1392,6 +1422,7 @@ impl RawConfig {
         }
         let end_user = end_user_settings(&server)?;
         let key_policies = resolve_key_policies(server.key_policies, &client_keys)?;
+        let char_filters = resolve_char_filters(server.char_filters, &client_keys)?;
         if server.deny.iter().any(|pattern| pattern.is_empty()) {
             return Err(invalid("server.deny patterns must be nonempty"));
         }
@@ -2291,6 +2322,7 @@ impl RawConfig {
                 request_body_spool_dir: server.request_body_spool_dir,
                 leg_state_path: server.leg_state_path,
                 client_version_state_dir: server.client_version_state_dir,
+                char_filters,
                 ledger_recheck: Duration::from_secs(
                     server
                         .ledger_recheck_secs
@@ -2567,6 +2599,59 @@ fn resolve_key_policies(
     Ok(policies.into_boxed_slice())
 }
 
+/// Resolve `[[server.char_filters]]` entries. A `key` must be one configured
+/// client key; a name must be a nonempty string of at most
+/// [`CHAR_FILTER_NAME_MAX_CHARS`] characters. A name whose first character
+/// the filter would not remove is accepted and simply never consulted.
+fn resolve_char_filters(
+    raw: Vec<RawCharFilter>,
+    client_keys: &[Arc<str>],
+) -> Result<Box<[CharFilterRule]>, ConfigError> {
+    let mut rules = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let models_present = entry.models.is_some();
+        let models = entry.models.unwrap_or_default();
+        if models.iter().any(|pattern| pattern.is_empty()) {
+            return Err(invalid("server.char_filters patterns must be nonempty"));
+        }
+        let keys = match entry.key {
+            Some(reference) => {
+                let resolved = resolve_secret(&reference)?;
+                let Some(index) = client_keys
+                    .iter()
+                    .position(|key| key.as_ref() == resolved.as_ref())
+                else {
+                    return Err(invalid(
+                        "server.char_filters keys must be entries of server.client_keys",
+                    ));
+                };
+                vec![index].into_boxed_slice()
+            }
+            None => Box::new([]),
+        };
+        let names = entry.names.unwrap_or_default();
+        if names
+            .iter()
+            .any(|name| name.is_empty() || name.chars().count() > CHAR_FILTER_NAME_MAX_CHARS)
+        {
+            return Err(invalid(
+                "server.char_filters names must be 1 to 8 characters long",
+            ));
+        }
+        if !models_present && keys.is_empty() {
+            return Err(invalid(
+                "server.char_filters entries need a models list or a key",
+            ));
+        }
+        rules.push(CharFilterRule {
+            models: models.into(),
+            keys,
+            names: names.into(),
+        });
+    }
+    Ok(rules.into_boxed_slice())
+}
+
 struct EndUserSettings {
     header: Option<HeaderName>,
     salt: Option<Arc<str>>,
@@ -2836,9 +2921,9 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
 
 /// The free legs whose allowance the config does not state: no token cap,
 /// no priced spend cap, no budgeted credit pool, or an expiry already
-/// passed. Free-only traffic skips them (`free_allowance_unknown`); the
-/// list is the operator's cue to add the cap or drop the `free` mark.
-/// Nothing is changed or refused.
+/// passed. Free-only traffic ranks them below free legs with a stated
+/// allowance; the list is the operator's cue to add the cap or drop the
+/// `free` mark. Nothing is changed or refused.
 fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
     let now = SystemTime::now();
     config
@@ -5010,16 +5095,14 @@ quota = {quota}
     }
 
     /// freemodel.in's reviewed row (F2: 30 RPM / 400K TPM / 33,333 tokens a
-    /// day, all sliding) is the shape the 2026-12-04 reading found three
-    /// paid leaks on. Two of them reach the ledger and are held by one rule,
-    /// not a per-leak rule: a free leg with no window at all and a free leg
-    /// with only the row's sliding windows are both unknown, therefore never
-    /// advertised to free-only traffic; the row's windows keep working as
-    /// rate limits. The third, a leg whose upstream model is a different
-    /// model than the one requested, never reaches the ledger: the loader
-    /// refuses it (#228), so it cannot be configured at all.
+    /// day, all sliding) states a token allowance even though it has no
+    /// anchored fixed window. A free leg with no window at all is still
+    /// unknown and lower priority for free-only traffic; the row's sliding
+    /// windows keep working as rate limits. A leg whose upstream model is a
+    /// different model than the one requested never reaches the ledger: the
+    /// loader refuses it (#228), so it cannot be configured at all.
     #[test]
-    fn freemodel_legs_with_sliding_or_missing_windows_are_not_advertised_as_free() {
+    fn freemodel_sliding_token_windows_state_the_free_allowance() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
         let held = free_leg_config("{}").replace(
@@ -5045,8 +5128,8 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
             .collect();
         assert_eq!(
             listed,
-            ["dashscope-kimi-k27", "freemodel-sliding-only"],
-            "a free leg with no window and one with only sliding windows are both unknown; the row's rate limits stay in the config"
+            ["dashscope-kimi-k27"],
+            "a free leg with no window is unknown; sliding tpm/tpd windows state the row's token allowance"
         );
         assert_eq!(
             config.models.len(),
@@ -5229,7 +5312,7 @@ quota = { rpm = 30, tpm = 400000, tpd = 33333 }
     /// logs the list. A free leg with a token cap, or a priced spend cap,
     /// is not on it; one with no cap or an expired offer is.
     #[test]
-    fn free_legs_without_a_stated_allowance_are_listed_not_advertised() {
+    fn free_legs_without_a_stated_allowance_are_listed_but_still_offered() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
         let mut config = free_leg_config("{}");
@@ -5282,6 +5365,23 @@ billing = "billed"
             config.models.len(),
             4,
             "listing changes nothing: every model is still loaded"
+        );
+        let now = SystemTime::now();
+        assert!(
+            config.has_structural_offered_leg("kimi-k2.7-code", now, |_| false, false),
+            "an uncapped free leg is lower priority for free-only traffic, not unoffered"
+        );
+        assert!(
+            config.has_structural_offered_leg("qwen3.8-27b", now, |_| false, false),
+            "a capped free leg stays offered"
+        );
+        assert!(
+            !config.has_structural_offered_leg("glm-5.3", now, |_| false, false),
+            "an expired free leg stays unoffered"
+        );
+        assert!(
+            !config.has_structural_offered_leg("paid-model", now, |_| false, false),
+            "a billed leg still makes no free offer"
         );
     }
 

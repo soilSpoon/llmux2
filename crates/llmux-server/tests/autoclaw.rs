@@ -203,8 +203,8 @@ base_url = "{base}/autoclaw-proxy/proxy/autoclaw"
 upstream_model = "{model}"
 headers = {{ x-version = "2.6.1", x-tm = "mac", x-product = "autoclaw", x-auth-appid = "{app_id}", x-lang = "zh-CN", x-channel = "official", x-client-type = "pc", x_trace_id = "autoclaw-desktop" }}
 billing = "free"
-# Free-only traffic is advertised a free leg only with a stated allowance;
-# the fixture states one so the tests exercise AutoClaw's error table.
+# The fixture states an allowance so the free leg stays in the higher-priority
+# stated tier while the tests exercise AutoClaw's error table.
 quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 {billed}
 "#,
