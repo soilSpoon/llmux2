@@ -53,6 +53,7 @@ fn configured(id: &str, upstream_model: &str, billing: Billing) -> ConfiguredLeg
         id: id.into(),
         upstream_model: upstream_model.into(),
         billing,
+        free_until: None,
     }
 }
 
@@ -180,6 +181,33 @@ fn a_later_free_until_revives_an_expired_leg() {
     assert_eq!(gpt.state, LegState::Active);
     assert_eq!(gpt.reason, None);
     assert_eq!(gpt.free_until, Some(at(86_400)));
+    assert!(
+        diff.contains(&OverlayDiff::Recovered {
+            id: "kilo-gpt-5".into()
+        }),
+        "{diff:?}"
+    );
+}
+
+/// A hand-reviewed configured free end wins over the stale provider end
+/// that parked the leg. When the next scan still states no end, the scan
+/// has no new expiry fact; the configured future end is the recovery fact.
+#[test]
+fn a_future_configured_free_end_revives_an_expired_leg_when_the_scan_states_none() {
+    let mut leg = kilo_leg("kilo-gpt-5", "openai/gpt-5");
+    leg.free_until = Some(at(86_400));
+    let mut before = parked("kilo-gpt-5", ParkReason::Expired);
+    before.leg[0].free_until = Some(observed() - Duration::from_secs(1));
+    before.leg[0].free_until_source = Some("expiration_date".into());
+    let (file, diff) = reconcile_with_diff(&[leg], &[free("openai/gpt-5")], &before, observed());
+    let row = file.leg("kilo-gpt-5").expect("row");
+    assert_eq!(row.state, LegState::Active, "the configured end wins");
+    assert_eq!(row.reason, None);
+    assert_eq!(
+        row.free_until,
+        Some(observed() - Duration::from_secs(1)),
+        "the provider-stated end remains stored as evidence"
+    );
     assert!(
         diff.contains(&OverlayDiff::Recovered {
             id: "kilo-gpt-5".into()
@@ -693,6 +721,7 @@ id = "or-gemma"
 credential = "or-key"
 base_url = "http://127.0.0.1:1/v1"
 upstream_model = "google/gemma-4-31b-it:free"
+billing = "free"
 
 [[models]]
 name = "kimi"

@@ -478,6 +478,7 @@ fn configured_legs(
             id: dep.id.to_string(),
             upstream_model: dep.upstream_model.to_string(),
             billing: dep.billing,
+            free_until: dep.free_until,
         })
         .collect())
 }

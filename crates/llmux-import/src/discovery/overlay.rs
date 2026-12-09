@@ -28,6 +28,10 @@ pub struct ConfiguredLeg {
     pub id: String,
     pub upstream_model: String,
     pub billing: Billing,
+    /// The operator-reviewed free end from the config. It is precedence
+    /// input for expiry decisions only; a scan row's provider-stated end is
+    /// still stored as the offer evidence.
+    pub free_until: Option<SystemTime>,
 }
 
 /// One change the scan made.
