@@ -353,15 +353,20 @@ impl ConfigInventory {
             .collect()
     }
 
-    /// Whether a leg is free supply a free-only request could use, as far
-    /// as the config can tell: marked free, not fallback, not a catch-all,
-    /// on a credential the config does not disable, not expired, and
-    /// stating an allowance (free-only traffic skips a free leg whose
-    /// allowance is unknown). A runtime park or cooldown is not visible
-    /// here; the server's catalog applies it.
-    fn is_free_leg(&self, dep: &DeploymentInventory, now: SystemTime) -> bool {
-        // Included supply serves a free-only request as a free leg does.
-        dep.billing.eligible(true, false)
+    /// Whether a leg is supply a free-only request could use, as far as
+    /// the config can tell: eligible for the key, not fallback, not a
+    /// catch-all, on a credential the config does not disable, not expired,
+    /// and — when marked `free` — stating an allowance (free-only traffic
+    /// skips a free leg whose allowance is unknown). Included and owned
+    /// subscription capacity has its own plan or guard ceiling. A runtime
+    /// park or cooldown is not visible here; the server's catalog applies it.
+    fn is_free_leg(
+        &self,
+        dep: &DeploymentInventory,
+        now: SystemTime,
+        owned_subscription: bool,
+    ) -> bool {
+        dep.billing.eligible(true, owned_subscription)
             && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
@@ -369,7 +374,7 @@ impl ConfigInventory {
                 .get(dep.credential.as_deref().unwrap_or_default())
                 .is_none_or(|credential| !credential.disabled)
             && dep.effective_expiry().is_none_or(|end| now < end)
-            && self.free_leg_states_an_allowance(dep)
+            && (dep.billing != Billing::Free || self.free_leg_states_an_allowance(dep))
     }
 
     /// Every model name a free-only key's list advertises that has no leg
@@ -396,21 +401,16 @@ impl ConfigInventory {
                 if self.denied(&model.name) {
                     return false;
                 }
-                let has_free_leg = self.has_free_supply(&model.name, now);
-                let has_usable_billed_leg = model.deployments.iter().any(|dep| {
-                    dep.billing == Billing::Billed
-                        && dep.effective_expiry().is_none_or(|end| now < end)
-                });
-                !has_free_leg
-                    && self.free_only_policies.iter().any(|policy| {
-                        policy.allows(&model.name)
-                            && !policy.models.is_empty()
-                            && !(has_usable_billed_leg
-                                && policy
-                                    .billed_allow
-                                    .iter()
-                                    .any(|id| id.as_str() == &*model.name))
-                    })
+                self.free_only_policies.iter().any(|policy| {
+                    policy.allows(&model.name)
+                        && !policy.models.is_empty()
+                        && !self.has_free_supply(&model.name, now, policy.owned_subscription)
+                        && !(policy
+                            .billed_allow
+                            .iter()
+                            .any(|id| id.as_str() == &*model.name)
+                            && self.has_usable_billed_supply(&model.name, now))
+                })
             })
             .map(|model| AdvertisedWithoutFreeLeg {
                 name: Arc::clone(&model.name),
@@ -430,8 +430,9 @@ impl ConfigInventory {
 
     /// Whether a free-only request for `name` has free supply at `now`: a
     /// free leg of the name, or of a name an approved upgrade pair routes
-    /// it to, that is usable as far as the config can tell.
-    fn has_free_supply(&self, name: &str, now: SystemTime) -> bool {
+    /// it to, that is usable as far as the config can tell. Owned
+    /// subscription legs count only for a key that opted into them.
+    fn has_free_supply(&self, name: &str, now: SystemTime, owned_subscription: bool) -> bool {
         let free_leg = self
             .models
             .iter()
@@ -440,7 +441,7 @@ impl ConfigInventory {
                 model
                     .deployments
                     .iter()
-                    .any(|dep| self.is_free_leg(dep, now))
+                    .any(|dep| self.is_free_leg(dep, now, owned_subscription))
             });
         free_leg
             || self
@@ -456,8 +457,33 @@ impl ConfigInventory {
                             model
                                 .deployments
                                 .iter()
-                                .any(|dep| self.is_free_leg(dep, now))
+                                .any(|dep| self.is_free_leg(dep, now, owned_subscription))
                         })
+                })
+    }
+
+    /// Whether `name` or the one-hop upgrade supply it routes to has an
+    /// unexpired billed leg, matching the server's candidate set for a
+    /// `billed_allow` exception.
+    fn has_usable_billed_supply(&self, name: &str, now: SystemTime) -> bool {
+        let usable = |model: &ModelInventory| {
+            model.deployments.iter().any(|dep| {
+                dep.billing == Billing::Billed && dep.effective_expiry().is_none_or(|end| now < end)
+            })
+        };
+        self.models
+            .iter()
+            .find(|model| model.name.as_ref() == name)
+            .is_some_and(usable)
+            || self
+                .model_upgrades
+                .iter()
+                .filter(|(request, _)| request == name)
+                .any(|(_, supply)| {
+                    self.models
+                        .iter()
+                        .find(|model| model.name.as_ref() == supply.as_str())
+                        .is_some_and(usable)
                 })
     }
 }
@@ -471,6 +497,8 @@ pub struct FreeOnlyListPolicy {
     /// Exact names the key may serve on a billed leg (`billed_allow`): the
     /// one way a free-only key uses a billed leg on purpose.
     pub billed_allow: Vec<String>,
+    /// Whether this free-only key opted into `owned_subscription` legs.
+    pub owned_subscription: bool,
 }
 
 impl KeyPolicy {
@@ -1357,6 +1385,7 @@ impl RawConfig {
                     models: policy.models.clone().unwrap_or_default(),
                     blocked: policy.blocked.clone().unwrap_or_default(),
                     billed_allow: policy.billed_allow.clone().unwrap_or_default(),
+                    owned_subscription: policy.owned_subscription.unwrap_or(false),
                 })
                 .collect(),
         })
@@ -5644,6 +5673,93 @@ expires_at = 2020-01-01T00:00:00Z
             names,
             ["paid-only"],
             "a name whose every allowed billed leg has expired is advertised without usable supply"
+        );
+    }
+
+    /// A free-only key that opted into owned subscriptions can use an owned
+    /// leg, so the inventory's catalog check must count that leg as supply
+    /// just as the server's catalog does.
+    #[test]
+    fn an_opted_in_owned_subscription_counts_as_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["owned-only"]
+free_only = true
+owned_subscription = true
+
+[[credentials]]
+id = "sub"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_KEY"
+
+[[models]]
+name = "owned-only"
+[[models.deployments]]
+id = "owned-leg"
+credential = "sub"
+base_url = "https://example.com/v1"
+upstream_model = "owned-upstream"
+billing = "owned_subscription"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "an opted-in owned subscription is supply: {advertised:?}"
+        );
+    }
+
+    /// When a free-only key deliberately allows a billed name, an unexpired
+    /// billed leg of the approved upgrade supply is just as much supply as an
+    /// exact billed leg. An expired exact leg must not hide it.
+    #[test]
+    fn an_expired_exact_billed_leg_does_not_mask_an_unexpired_billed_upgrade() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid"]
+billed_allow = ["paid"]
+free_only = true
+
+[[models]]
+name = "paid"
+[[models.deployments]]
+id = "paid-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+
+[[models]]
+name = "paid-plus"
+[[models.deployments]]
+id = "paid-plus-live"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-plus-upstream"
+billing = "billed"
+expires_at = 2099-01-01T00:00:00Z
+
+[[model_upgrades]]
+request = "paid"
+supply = "paid-plus"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "the live upgrade is allowed billed supply: {advertised:?}"
         );
     }
 }
