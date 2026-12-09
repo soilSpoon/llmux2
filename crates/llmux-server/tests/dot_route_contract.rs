@@ -234,7 +234,7 @@ async fn send(url: &str, path: &str, body: &Value) -> (StatusCode, String) {
     let response = client
         .request(
             Request::post(format!("{url}/v1/{path}"))
-                .header(header::AUTHORIZATION, "owner-key")
+                .header(header::AUTHORIZATION, "Bearer owner-key")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(body.to_string())))
                 .unwrap(),
