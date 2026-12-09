@@ -782,10 +782,9 @@ impl CreditLedgers {
 /// An owned subscription's shared request windows and concurrency gate.
 type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
-/// The named shared constraint tables deployments can bind with `shared_quota`.
-#[derive(Clone, Copy)]
 /// Config-wide lookups every binding's limits are built against: the
 /// shared quota groups.
+#[derive(Clone, Copy)]
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
