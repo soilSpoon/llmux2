@@ -448,7 +448,9 @@ fn scan_free_candidates(
         // service can serve deployments on a host other than its catalog
         // URL (Kenari, 100milionseek): match those too.
         let hosts = scan_service_hosts(scan)?;
-        let configured = configured_legs(config_path, &hosts, credential.as_deref())?;
+        let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
+        let configured =
+            configured_legs(config_path, &hosts, credential.as_deref(), shared_verdicts)?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
                 .map(|(file, _)| file)
@@ -528,6 +530,7 @@ fn configured_legs(
     config_path: &std::path::Path,
     service_hosts: &[&str],
     scan_credential: Option<&str>,
+    shared_verdicts: bool,
 ) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
     let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
         format!(
@@ -550,6 +553,7 @@ fn configured_legs(
             free_until: dep.free_until,
             probe_scope: scan_credential
                 .is_none_or(|credential| dep.credential.as_ref() == credential),
+            shared_verdicts,
         })
         .collect())
 }

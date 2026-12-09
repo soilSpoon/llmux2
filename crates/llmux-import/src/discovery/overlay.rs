@@ -36,6 +36,9 @@ pub struct ConfiguredLeg {
     /// Catalog metadata is shared by every account; a probe's 402, denial
     /// or price observation is about the one credential it was sent with.
     pub probe_scope: bool,
+    /// Whether verdicts from a shared (public catalog) read apply to this
+    /// leg. `probe_scope` additionally admits account-probe evidence.
+    pub shared_verdicts: bool,
 }
 
 /// One change the scan made.
@@ -116,7 +119,7 @@ fn reconcile_with_diff_kind(
         if partial_scan && row.is_none() {
             continue;
         }
-        let next = decide(leg, row, prior.as_ref(), now, &mut diff);
+        let next = decide(leg, row, prior.as_ref(), now, &mut diff, !partial_scan);
         upsert(&mut file, next);
     }
     // Free ids no configured leg uses: adoption candidates or review
@@ -203,6 +206,7 @@ fn decide(
     prior: Option<&LegRow>,
     now: SystemTime,
     diff: &mut Vec<OverlayDiff>,
+    complete_scan: bool,
 ) -> LegRow {
     let prior = prior.cloned();
     let was_parked = prior.as_ref().is_some_and(|p| p.state == LegState::Parked);
@@ -257,7 +261,11 @@ fn decide(
         });
         return parked_over(&leg.id, ParkReason::Gone, None, &next, now);
     };
-    let Some(verdict) = row.verdict.clone().filter(|_| leg.probe_scope) else {
+    let Some(verdict) = row
+        .verdict
+        .clone()
+        .filter(|_| leg.probe_scope || leg.shared_verdicts)
+    else {
         // No evidence for this credential (no key, or a probe sent with
         // another account): keep the prior state, refresh catalog metadata.
         return next;
@@ -314,7 +322,7 @@ fn decide(
 
     // 3. A billing park from the scan (a 402): park with a lapse, never
     //    delete. The park lifts by itself at `parked_until`.
-    if let Some(reason) = row.park_reason {
+    if let Some(reason) = row.park_reason.filter(|_| leg.probe_scope) {
         let map = |r: super::ParkReason| match r {
             super::ParkReason::SubscriptionOnly => ParkReason::SubscriptionOnly,
             super::ParkReason::Balance402 => ParkReason::Balance402,
@@ -418,8 +426,20 @@ fn decide(
             parked.free_until_source = next.free_until_source.clone();
             parked
         }
-        // 7. Unknown: no evidence either way; keep the prior state.
-        ProbeVerdict::Unknown(_) => next,
+        // 7. Unknown: no price or expiry fact; keep the prior state. A
+        //    complete scan still proves the id is relisted, which clears a
+        //    `gone` park for catalogs without a price signal; other parks
+        //    stay until their own recovery.
+        ProbeVerdict::Unknown(_) => {
+            if complete_scan && parked_reason == Some(ParkReason::Gone) && row.park_reason.is_none()
+            {
+                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
+                next.state = LegState::Active;
+                next.reason = None;
+                next.parked_until = None;
+            }
+            next
+        }
     }
 }
 

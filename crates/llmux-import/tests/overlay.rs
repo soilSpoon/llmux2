@@ -55,6 +55,7 @@ fn configured(id: &str, upstream_model: &str, billing: Billing) -> ConfiguredLeg
         billing,
         free_until: None,
         probe_scope: true,
+        shared_verdicts: true,
     }
 }
 
