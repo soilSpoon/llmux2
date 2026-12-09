@@ -362,10 +362,14 @@ transport SHALL NOT count as content quotes. Tool names, tool-call arguments,
 
 A banned character that can begin an entry of `names` SHALL be held until the
 next character, whitespace, punctuation, or the end of the stream decides it:
-a held run that equals a listed name SHALL be delivered whole, and otherwise
-only its first character SHALL be removed and the rest processed by the same
-rule without a second held run. At most 8 characters SHALL be held. A banned
-character that begins no name SHALL be removed at once.
+a held run that equals a listed name SHALL be delivered whole. On a look-ahead
+mismatch, only the first banned character SHALL be removed, and the remaining
+characters SHALL be re-checked by the same rule and forwarded immediately. The
+next banned character that follows a failed name look-ahead SHALL NOT be
+forwarded as ordinary prose either. Korean text immediately after a run of
+banned characters that only shares its first character with a listed name SHALL
+be delivered complete. At most 8 characters SHALL be held. A banned character
+that begins no name SHALL be removed at once.
 
 Each filtered request SHALL be counted per model and key fingerprint: the
 number of requests from which at least one character was removed and the
