@@ -13,7 +13,7 @@ use axum::{
     Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use llmux_types::private_tempfile;
+use llmux_types::{private_tempfile, provider};
 use rand::{rngs::SysRng, TryRng};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -92,7 +92,7 @@ impl GoogleFlow {
             redirect_host: "localhost",
             port: 51121,
             credential_id: "antigravity",
-            provider: "antigravity",
+            provider: provider::ANTIGRAVITY,
         }
     }
 
@@ -111,7 +111,7 @@ impl GoogleFlow {
             redirect_host: "127.0.0.1",
             port: 8085,
             credential_id: "gemini-cli",
-            provider: "gemini-cli",
+            provider: provider::GEMINI_CLI,
         }
     }
 }
@@ -248,9 +248,7 @@ impl PendingGoogleLogin {
         let scopes: Vec<String> = tokens.scope.split_whitespace().map(str::to_owned).collect();
         for required in [CLOUD_PLATFORM, USERINFO_EMAIL, USERINFO_PROFILE] {
             if !scopes.iter().any(|scope| scope == required) {
-                return Err(Error::MissingScope(
-                    "https://www.googleapis.com/auth/cloud-platform",
-                ));
+                return Err(Error::MissingScope(required));
             }
         }
         let identity: GoogleIdentity = http
@@ -340,6 +338,12 @@ async fn handle_google_callback(
     } else {
         ::http::StatusCode::BAD_REQUEST
     };
+    if matches!(result, Err(Error::Callback)) {
+        return (
+            status,
+            "Invalid sign-in callback. Return to the terminal and finish the sign-in.",
+        );
+    }
     if let Some(sender) = state.sender.lock().await.take() {
         let _ = sender.send(result);
     }
@@ -350,16 +354,16 @@ async fn handle_google_callback(
 }
 
 fn parse_google_callback(fields: &HashMap<String, String>, expected_state: &str) -> Result<String> {
+    let state = fields.get("state").ok_or(Error::Callback)?;
+    if !bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
+        return Err(Error::Callback);
+    }
     if let Some(error) = fields.get("error") {
         return Err(if error == "access_denied" {
             Error::AccessDenied
         } else {
             Error::Authorization
         });
-    }
-    let state = fields.get("state").ok_or(Error::Callback)?;
-    if !bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
-        return Err(Error::Callback);
     }
     let code = fields
         .get("code")

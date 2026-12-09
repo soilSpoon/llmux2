@@ -24,7 +24,7 @@ mod xai;
 
 pub use acp_agent::{AcpAgent, NoAuthSource};
 pub use anthropic::Anthropic;
-pub use antigravity::Antigravity;
+pub use antigravity::{Antigravity, GeminiCli};
 pub use autoclaw_portal::{AutoClawPortalConfig, AutoClawPortalSource};
 pub use aws_quick::{model_for as aws_quick_model_for, AwsQuick};
 pub use dahl::{DahlConfig, DahlCredentialSource};
@@ -60,6 +60,7 @@ pub fn register_static_adapters(registry: &mut ProviderRegistry) {
     registry.register(Arc::new(Freebuff::new()));
     registry.register(Arc::new(Xai::new()));
     registry.register(Arc::new(Antigravity::new()));
+    registry.register(Arc::new(GeminiCli::new()));
     registry.register(Arc::new(AwsQuick::new()));
 }
 

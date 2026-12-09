@@ -27,17 +27,47 @@ const PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
 // the UA the IDE-profile connections send (verified 200 on 2026-11-25); bump it
 // when the real client line moves.
 const USER_AGENT: &str = "antigravity/2.5.5 linux/x64 google-api-nodejs-client/10.3.0";
+const GEMINI_CLI_VERSION: &str = "0.72.1";
 const SYSTEM: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.";
 
-pub struct Antigravity(ProviderKind);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloudCodeProfile {
+    Antigravity,
+    GeminiCli,
+}
+
+pub struct Antigravity {
+    kind: ProviderKind,
+    profile: CloudCodeProfile,
+}
 
 impl Antigravity {
     pub fn new() -> Self {
-        Self(ProviderKind(provider::ANTIGRAVITY.into()))
+        Self {
+            kind: ProviderKind(provider::ANTIGRAVITY.into()),
+            profile: CloudCodeProfile::Antigravity,
+        }
     }
 }
 
 impl Default for Antigravity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct GeminiCli(Antigravity);
+
+impl GeminiCli {
+    pub fn new() -> Self {
+        Self(Antigravity {
+            kind: ProviderKind(provider::GEMINI_CLI.into()),
+            profile: CloudCodeProfile::GeminiCli,
+        })
+    }
+}
+
+impl Default for GeminiCli {
     fn default() -> Self {
         Self::new()
     }
@@ -110,6 +140,7 @@ fn envelope(
     model: &str,
     project: &str,
     request_id: &str,
+    profile: CloudCodeProfile,
 ) -> Result<Value, BuildError> {
     let messages = chat["messages"].as_array().ok_or(BuildError::InvalidBody)?;
     let mut system = Vec::new();
@@ -162,7 +193,7 @@ fn envelope(
     {
         contents.pop();
     }
-    if !system.is_empty() {
+    if profile == CloudCodeProfile::Antigravity && !system.is_empty() {
         let prefix = system.join("\n\n");
         if let Some(first) = contents.first_mut() {
             if let Some(parts) = first["parts"].as_array_mut() {
@@ -176,12 +207,23 @@ fn envelope(
         return Err(BuildError::InvalidBody);
     }
     let mut request = Map::new();
-    request.insert("sessionId".into(), json!(format!("sess-{request_id}")));
+    let session_key = match profile {
+        CloudCodeProfile::Antigravity => "sessionId",
+        CloudCodeProfile::GeminiCli => "session_id",
+    };
+    request.insert(session_key.into(), json!(format!("sess-{request_id}")));
     request.insert("contents".into(), json!(contents));
-    request.insert(
-        "systemInstruction".into(),
-        json!({"role":"system","parts":[{"text":SYSTEM}]}),
-    );
+    let system_instruction = match profile {
+        CloudCodeProfile::Antigravity => Some(("system", SYSTEM.to_owned())),
+        CloudCodeProfile::GeminiCli if !system.is_empty() => Some(("user", system.join("\n\n"))),
+        CloudCodeProfile::GeminiCli => None,
+    };
+    if let Some((role, text)) = system_instruction {
+        request.insert(
+            "systemInstruction".into(),
+            json!({"role":role,"parts":[{"text":text}]}),
+        );
+    }
     let mut generation = Map::new();
     if let Some(max) = chat["max_completion_tokens"]
         .as_u64()
@@ -222,14 +264,37 @@ fn envelope(
             );
         }
     }
-    Ok(json!({
-        "project": project,
-        "requestId": format!("agent-{request_id}"),
-        "request": request,
-        "model": model,
-        "userAgent": "antigravity",
-        "requestType": "agent",
-    }))
+    let mut outer = Map::new();
+    outer.insert("project".into(), json!(project));
+    match profile {
+        CloudCodeProfile::Antigravity => {
+            outer.insert("requestId".into(), json!(format!("agent-{request_id}")));
+        }
+        CloudCodeProfile::GeminiCli => {
+            outer.insert("user_prompt_id".into(), json!(request_id));
+        }
+    }
+    outer.insert("request".into(), Value::Object(request));
+    outer.insert("model".into(), json!(model));
+    if profile == CloudCodeProfile::Antigravity {
+        outer.insert("userAgent".into(), json!("antigravity"));
+        outer.insert("requestType".into(), json!("agent"));
+    }
+    Ok(Value::Object(outer))
+}
+
+fn gemini_user_agent(model: &str) -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!("GeminiCLI/{GEMINI_CLI_VERSION}/{model} ({os}; {arch}; terminal)")
 }
 
 fn apply_payload(collected: &mut Collected, payload: &str) {
@@ -374,7 +439,7 @@ fn chat_stream(
 #[async_trait]
 impl ProviderAdapter for Antigravity {
     fn kind(&self) -> &ProviderKind {
-        &self.0
+        &self.kind
     }
 
     /// The complete body is synthesized with a fixed placeholder id; only
@@ -405,11 +470,15 @@ impl ProviderAdapter for Antigravity {
             .ok_or(BuildError::UnsupportedConversion)?;
         let model = crate::upstream_model(req, dep);
         let chat = chat_value(&req.body, req.format, model)?;
-        let body = envelope(&chat, model, project, &req.request_id.0)?;
+        let body = envelope(&chat, model, project, &req.request_id.0, self.profile)?;
+        let user_agent = match self.profile {
+            CloudCodeProfile::Antigravity => USER_AGENT.to_owned(),
+            CloudCodeProfile::GeminiCli => gemini_user_agent(model),
+        };
         let mut request = Request::post(endpoint_uri(&dep.base_url, PATH)?)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
-            .header(header::USER_AGENT, USER_AGENT)
+            .header(header::USER_AGENT, user_agent)
             .body(Bytes::from(body.to_string()))?;
         for (name, value) in &dep.headers {
             if name == PROJECT {
@@ -475,6 +544,39 @@ impl ProviderAdapter for Antigravity {
             headers: HeaderMap::new(),
             body: Bytes::from(body.to_string()),
         })
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for GeminiCli {
+    fn kind(&self) -> &ProviderKind {
+        self.0.kind()
+    }
+
+    fn upstream_request_id(&self, headers: &HeaderMap, body: Option<&Bytes>) -> Option<Arc<str>> {
+        self.0.upstream_request_id(headers, body)
+    }
+
+    fn supports(&self, inbound: InboundFormat) -> Support {
+        self.0.supports(inbound)
+    }
+
+    async fn build_request(
+        &self,
+        req: &GatewayRequest,
+        dep: &Deployment,
+        auth: &AuthMaterial,
+    ) -> Result<Request<Bytes>, BuildError> {
+        self.0.build_request(req, dep, auth).await
+    }
+
+    async fn parse_response(
+        &self,
+        req: &GatewayRequest,
+        dep: &Deployment,
+        resp: Response<Incoming>,
+    ) -> Result<GatewayResponse, UpstreamError> {
+        self.0.parse_response(req, dep, resp).await
     }
 }
 
@@ -551,6 +653,55 @@ mod tests {
         assert_eq!(body["project"], "synthetic-project");
         assert_eq!(body["userAgent"], "antigravity");
         assert_eq!(body["request"]["contents"][0]["parts"][0]["text"], "hello");
+    }
+
+    #[tokio::test]
+    async fn gemini_cli_request_uses_the_gemini_code_assist_envelope() {
+        let adapter = GeminiCli::new();
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "gemini-cli/gemini-3-flash".into(),
+            stream: true,
+            body: Bytes::from(
+                json!({"messages":[{"role":"system","content":"caller system"},{"role":"user","content":"hello"}]})
+                    .to_string(),
+            ),
+            anthropic_headers: HeaderMap::new(),
+            est_input_tokens: 1,
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("req".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let built = adapter
+            .build_request(
+                &req,
+                &dep(),
+                &AuthMaterial::Bearer("synthetic-token".into()),
+            )
+            .await
+            .unwrap();
+        let user_agent = built.headers()["user-agent"].to_str().unwrap();
+        assert!(user_agent.starts_with("GeminiCLI/0.72.1/gemini-3-flash ("));
+        assert!(user_agent.ends_with("; terminal)"));
+        let body: Value = serde_json::from_slice(built.body()).unwrap();
+        assert_eq!(body["user_prompt_id"], "req");
+        assert_eq!(body["request"]["session_id"], "sess-req");
+        assert!(body.get("requestId").is_none());
+        assert!(body.get("userAgent").is_none());
+        assert!(body.get("requestType").is_none());
+        assert_eq!(
+            body["request"]["systemInstruction"]["parts"][0]["text"],
+            "caller system"
+        );
+        assert_eq!(
+            body["request"]["contents"][0]["parts"][0]["text"], "hello",
+            "a Gemini CLI caller system message is not folded into the user turn"
+        );
     }
 
     #[test]
