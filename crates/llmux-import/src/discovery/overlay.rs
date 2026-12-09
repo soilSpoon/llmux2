@@ -228,8 +228,19 @@ fn decide(
     };
 
     // 2. Expired: the free offer's end has passed. Nothing but a later
-    //    `free_until` revives it.
-    if free_until.is_some_and(|end| end <= now) {
+    //    `free_until` revives it. Only an end this scan states can park:
+    //    a row without one says nothing about the end, so the prior end,
+    //    kept for the record, is not this scan's verdict. A billed leg is
+    //    priced as the operator routes it, and a park only the operator
+    //    lifts is theirs to replace (see 1 and 4).
+    let scan_free_until = row.free_until;
+    let scan_states_free_until = scan_free_until.is_some();
+    let operator_park =
+        parked_reason.is_some_and(|reason| reason.recovery_signal() == RecoverySignal::Operator);
+    if scan_free_until.is_some_and(|end| end <= now)
+        && leg.billing == Billing::Free
+        && !operator_park
+    {
         if parked_reason != Some(ParkReason::Expired) {
             diff.push(OverlayDiff::Parked {
                 id: leg.id.clone(),
@@ -241,7 +252,7 @@ fn decide(
         expired.free_until_source = next.free_until_source.clone();
         return expired;
     }
-    if parked_reason == Some(ParkReason::Expired) {
+    if parked_reason == Some(ParkReason::Expired) && scan_states_free_until {
         diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
         next.state = LegState::Active;
         next.reason = None;

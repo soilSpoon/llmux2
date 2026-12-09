@@ -462,6 +462,39 @@ fn a_gone_leg_and_its_free_replacement_are_both_reported() {
     );
 }
 
+/// The retired flint v1.0 is never renamed into the listed v1.1. A version
+/// change is outside the substitution range even inside one model family:
+/// the configured leg parks `gone`, and v1.1 remains a candidate for the
+/// operator rather than an automatic replacement.
+#[test]
+fn a_retired_v1_0_is_not_automatically_reassigned_to_v1_1() {
+    let configured = vec![kilo_leg("kilo-flint-1-0", "recursive/flint-v1.0")];
+    let scan = vec![free("recursive/flint-v1.1:free")];
+    let (file, diff) =
+        reconcile_with_diff(&configured, &scan, &LegStateFile::default(), observed());
+    assert_eq!(
+        diff,
+        vec![
+            OverlayDiff::Parked {
+                id: "kilo-flint-1-0".into(),
+                reason: ParkReason::Gone,
+            },
+            OverlayDiff::Candidate {
+                id: "recursive/flint-v1.1:free".into(),
+                reason: ParkReason::OutOfSubstitutionRange,
+            },
+        ]
+    );
+    let gone = file.leg("kilo-flint-1-0").expect("gone row");
+    assert_eq!(gone.state, LegState::Parked);
+    assert_eq!(gone.reason, Some(ParkReason::Gone));
+    let candidate = file
+        .leg("recursive/flint-v1.1:free")
+        .expect("candidate row");
+    assert_eq!(candidate.state, LegState::Candidate);
+    assert_eq!(candidate.reason, Some(ParkReason::OutOfSubstitutionRange));
+}
+
 /// A scan with no key gives rows without a verdict: that is no evidence,
 /// so a parked leg stays parked and an active leg stays active.
 #[test]
