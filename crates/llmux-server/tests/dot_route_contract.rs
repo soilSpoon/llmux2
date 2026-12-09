@@ -447,27 +447,29 @@ async fn bridge_denial_before_stream_becomes_a_502_for_the_buyer_on_chat() {
     assert_denial_on_a_plain_leg(Wire::Chat).await;
 }
 
-/// A leg billed as an owned subscription: one such 403 disables the
-/// credential, reading a refused request as a dead account.
-async fn assert_denial_trips_an_owned_subscription(wire: Wire) {
+/// A leg billed as an owned subscription: the 403 still reaches the buyer
+/// as a 502, and it does not trip the account. llmux2 trips an owned
+/// subscription only on an auth failure it cannot attribute to one request,
+/// and a 403 that the bridge labels `server_error` does not qualify.
+async fn assert_denial_does_not_trip_an_owned_subscription(wire: Wire) {
     let (_dir, server, _) = gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, true).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{wire:?}: {text}");
     let disabled = credential_disabled(&server.url()).await;
     assert!(
-        disabled,
-        "{wire:?}: one bridge 403 did not disable the owned-subscription credential ({text})"
+        !disabled,
+        "{wire:?}: one bridge 403 disabled the owned-subscription credential ({text})"
     );
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_disables_an_owned_subscription_credential_on_responses() {
-    assert_denial_trips_an_owned_subscription(Wire::Responses).await;
+async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_responses() {
+    assert_denial_does_not_trip_an_owned_subscription(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_disables_an_owned_subscription_credential_on_chat() {
-    assert_denial_trips_an_owned_subscription(Wire::Chat).await;
+async fn bridge_denial_before_stream_does_not_trip_an_owned_subscription_on_chat() {
+    assert_denial_does_not_trip_an_owned_subscription(Wire::Chat).await;
 }
 
 /// A 429 is a plain rate limit with no reset time: the buyer sees a 429 and
