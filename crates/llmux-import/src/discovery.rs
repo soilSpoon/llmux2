@@ -21,6 +21,9 @@ pub mod overlay;
 
 pub const EXPERLABS_PAGE: &str = "https://platform.experientiallabs.ai/models";
 pub const EXPERLABS_API: &str = "https://api.experientiallabs.ai/v1";
+/// `ProbeVerdict::Unknown` payload a catalog scan emits when it found the
+/// id but its adapter has no price or expiry signal to read.
+pub const NO_FREE_SIGNAL_IN_CATALOG: &str = "no free signal in catalog";
 
 /// A stalled page or probe endpoint must not wedge the whole scan.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1355,7 +1358,7 @@ pub async fn scan_catalog(
                         CatalogVerdict::Free => ProbeVerdict::Free,
                         CatalogVerdict::Billed => ProbeVerdict::Billed,
                         CatalogVerdict::Unknown => {
-                            ProbeVerdict::Unknown("no free signal in catalog".to_string())
+                            ProbeVerdict::Unknown(NO_FREE_SIGNAL_IN_CATALOG.to_string())
                         }
                     }),
                 }

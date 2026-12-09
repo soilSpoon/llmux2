@@ -10,7 +10,7 @@
 //! Rows the scan gives no evidence about (a `None` verdict: no key was
 //! given) are left exactly as they were.
 
-use super::{ProbeVerdict, ScanRow};
+use super::{ProbeVerdict, ScanRow, NO_FREE_SIGNAL_IN_CATALOG};
 use llmux_types::{
     judge_substitution, Billing, LegRow, LegState, LegStateFile, ParkReason, RecoverySignal,
     SubstitutionVerdict,
@@ -430,8 +430,11 @@ fn decide(
         //    complete scan still proves the id is relisted, which clears a
         //    `gone` park for catalogs without a price signal; other parks
         //    stay until their own recovery.
-        ProbeVerdict::Unknown(_) => {
-            if complete_scan && parked_reason == Some(ParkReason::Gone) && row.park_reason.is_none()
+        ProbeVerdict::Unknown(reason) => {
+            if complete_scan
+                && parked_reason == Some(ParkReason::Gone)
+                && row.park_reason.is_none()
+                && reason == NO_FREE_SIGNAL_IN_CATALOG
             {
                 diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
                 next.state = LegState::Active;
