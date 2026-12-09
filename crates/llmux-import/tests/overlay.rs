@@ -537,7 +537,7 @@ fn the_exposed_kilo_404_legs_park_gone_without_losing_their_recovery_source() {
     let previous = LegStateFile {
         leg: north_keys
             .iter()
-            .map(|id| LegRow::parked(id, ParkReason::Gone, None, observed()))
+            .map(|id| LegRow::parked(*id, ParkReason::Gone, None, observed()))
             .collect(),
         ..Default::default()
     };
