@@ -195,7 +195,12 @@ async fn gateway(
     answer: Answer,
     wire: Wire,
     owned: bool,
-) -> (tempfile::TempDir, TestServer, Arc<std::sync::Mutex<usize>>) {
+) -> (
+    tempfile::TempDir,
+    TestServer,
+    TestServer,
+    Arc<std::sync::Mutex<usize>>,
+) {
     let calls = Arc::new(std::sync::Mutex::new(0));
     let seen = calls.clone();
     let upstream = TestServer::start(Router::new().route(
