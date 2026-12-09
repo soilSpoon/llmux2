@@ -108,8 +108,8 @@ const TABLE: &[Conditions] = &[
     // billing switches to pay-as-you-go once it is used [A1]. The cap and
     // its reset are not yet reviewed, so the row states none: the importer
     // keeps these legs billed (`policy::billed`) until a reviewed cap is
-    // added here, and the gateway does not advertise a free leg without
-    // a stated allowance.
+    // added here; if one were marked free without a cap, the gateway would
+    // rank it below stated free legs.
     Conditions {
         host: "dashscope-intl.aliyuncs.com",
         model_prefix: None,
