@@ -381,7 +381,7 @@ impl Ledger {
                 .reset
                 .next_reset(now)
                 .or_else(|| now.checked_add(self.recheck));
-            if quota_until >= hour_until {
+            if quota_until > hour_until {
                 self.park_all(ParkReason::Quota90, quota_until, set_in);
             } else {
                 self.park_all(ParkReason::HourlyCap, hour_until, set_in);
