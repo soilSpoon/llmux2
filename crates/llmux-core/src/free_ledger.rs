@@ -367,16 +367,31 @@ impl Ledger {
         if !matches!(self.charge(self.unit, amount), Charge::Charged) {
             return false;
         }
-        // The hour's ceiling is checked before the window's: a busy hour
-        // parks until the next clock hour, and the day's remainder is kept.
-        if self.charge_hour(amount, now) {
-            let until = next_hour(now).or_else(|| now.checked_add(self.recheck));
-            let set_in = self.window_of(now, *window);
-            self.park_all(ParkReason::HourlyCap, until, set_in);
+        // Both ceilings are checked on every charge: one charge can cross
+        // both. When both cross, park with the later end's reason.
+        let hourly = self.charge_hour(amount, now);
+        let quota = self.at_park();
+        if !hourly && !quota {
+            return false;
+        }
+        let set_in = self.window_of(now, *window);
+        if hourly && quota {
+            let hour_until = next_hour(now).or_else(|| now.checked_add(self.recheck));
+            let quota_until = self
+                .reset
+                .next_reset(now)
+                .or_else(|| now.checked_add(self.recheck));
+            if quota_until >= hour_until {
+                self.park_all(ParkReason::Quota90, quota_until, set_in);
+            } else {
+                self.park_all(ParkReason::HourlyCap, hour_until, set_in);
+            }
             return true;
         }
-        if !self.at_park() {
-            return false;
+        if hourly {
+            let until = next_hour(now).or_else(|| now.checked_add(self.recheck));
+            self.park_all(ParkReason::HourlyCap, until, set_in);
+            return true;
         }
         // With a reset the park lasts until it. A ledger without one has
         // no instant to wait for, so the park lasts one re-check interval,
@@ -981,6 +996,34 @@ mod tests {
             two_days,
             "the hour's end must clear only the hour's park"
         );
+    }
+
+    /// One charge crosses the hour ceiling and the day's 90% line at
+    /// once: the day park (until the reset) survives the hour's end.
+    #[test]
+    fn a_charge_crossing_both_ceilings_parks_until_the_reset() {
+        let tokens = Ledger::at(
+            "t",
+            &spec_with_hourly(800, Some(40)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
+        assert!(tokens.charge_and_park(720, dec(10)));
+        assert_eq!(
+            tokens.reason_on("dep", dec(10)),
+            Some(ParkReason::Quota90),
+            "both crossed: the later end's reason stands"
+        );
+        assert!(tokens.tick(dec(11)));
+        assert_ne!(slot.load(Ordering::Relaxed), 0, "the hour's end keeps the day park");
+        assert_eq!(tokens.reason_on("dep", dec(11)), Some(ParkReason::Quota90));
+        assert!(tokens.tick(dec(10) + Duration::from_secs(14 * 3600)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0, "the reset releases it");
     }
 
     /// A spec whose hour ceiling is off, for the tests about the day's

@@ -9361,15 +9361,11 @@ async fn a_leg_expiring_in_more_than_a_day_keeps_its_order() {
     );
 }
 
-/// Two legs both inside the drain window keep their `priority` order:
-/// the window promotes both ahead of every leg outside it, and inside it
-/// the ordinary order stands. (The test was first called
-/// `nearer_expiry_is_drained_before_a_farther_one`. That name promised an
-/// order by expiry that the sort key never had: inside the window a leg
-/// with a nearer expiry lost to one with a higher `priority`. The name is
-/// corrected here; the order itself is not changed by this test.)
+/// Two legs both inside the drain window go by nearest effective
+/// expiry, not by `priority`: the allowance that lapses soonest is
+/// used first, so it is not wasted. Priority only breaks an expiry tie.
 #[tokio::test]
-async fn legs_inside_the_drain_window_keep_their_priority_order() {
+async fn legs_inside_the_drain_window_go_by_nearest_expiry() {
     let (mut executor, adapter, _credential, _server) = fixture(vec![], false).await;
     {
         let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
@@ -9385,12 +9381,12 @@ async fn legs_inside_the_drain_window_keep_their_priority_order() {
     let response = executor.execute(request()).await.unwrap();
     assert_eq!(
         response.deployment.as_ref(),
-        "dep2",
-        "inside the window the ordinary priority order stands: the higher-priority leg goes first"
+        "dep1",
+        "inside the window the nearest expiry goes first, ahead of priority"
     );
     assert_eq!(
         *adapter.calls.lock().unwrap(),
-        vec![("dep2".into(), "0".into())]
+        vec![("dep1".into(), "0".into())]
     );
 }
 

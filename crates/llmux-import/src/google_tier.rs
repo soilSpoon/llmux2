@@ -68,15 +68,30 @@ pub fn judge(status: u16, body: &str) -> Option<GoogleTier> {
             // the measured message text ("..._token_count, limit: 0,
             // model: ..."); a bare "limit" elsewhere in the body does not
             // count.
-            let zero_limit = [
-                "\"limit\": 0",
-                "\"limit\":\"0\"",
-                "\"limit\": \"0\"",
-                " limit: 0",
-                " limit:0",
+            // `limit: 0` as the metric's quota: a structured field
+            // anywhere in the body, or inside the measured message
+            // text. A nonzero limit never counts.
+            fn zero_limit_field(value: &Value) -> bool {
+                match value {
+                    Value::Object(map) => map.iter().any(|(key, val)| {
+                        (key == "limit"
+                            && (matches!(val, Value::Number(n) if n.as_f64() == Some(0.0))
+                                || matches!(val, Value::String(s) if s.trim() == "0")))
+                            || zero_limit_field(val)
+                    }),
+                    Value::Array(items) => items.iter().any(zero_limit_field),
+                    _ => false,
+                }
+            }
+            let bare_zero = [
+                " limit: 0,",
+                " limit: 0\"",
+                " limit:0,",
+                " limit:0\"",
             ]
             .iter()
             .any(|shape| text.contains(shape));
+            let zero_limit = zero_limit_field(&root) || bare_zero;
             (names_metric && zero_limit).then_some(GoogleTier::NotFree)
         }
         // 503 high demand, 401, 404, 400: the probe decided nothing.
@@ -208,6 +223,18 @@ mod tests {
         let rate = r#"{"error":{"code":429,"message":"Rate limit exceeded. Please try again later.","status":"RESOURCE_EXHAUSTED"}}"#;
         assert_eq!(judge(429, rate), None);
         assert_eq!(judge(429, "not json"), None);
+    }
+
+    #[test]
+    fn a_compact_json_zero_limit_is_not_free() {
+        // Compact JSON has no space after the colon; a nonzero limit
+        // never counts, spaced or compact.
+        let compact = r#"{"error":{"code":429,"message":"Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"metric":"generativelanguage.googleapis.com/generate_content_free_tier_input_token_count","limit":0}]}]}"#;
+        assert_eq!(judge(429, compact), Some(GoogleTier::NotFree));
+        let nonzero = compact.replace("\"limit\":0", "\"limit\":5");
+        assert_eq!(judge(429, &nonzero), None);
+        let spaced_nonzero = compact.replace("\"limit\":0", "\"limit\": 5");
+        assert_eq!(judge(429, &spaced_nonzero), None);
     }
 
     #[test]

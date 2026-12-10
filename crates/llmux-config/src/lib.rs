@@ -2125,7 +2125,7 @@ impl RawConfig {
                     .is_some_and(|base_url| free_marked(base_url, &dep.upstream_model));
                 // A free-marked upstream model is free for everyone, so a
                 // plan marker on it would hide the cheaper classification.
-                if dep.billing.spends_money() && free_marked {
+                if dep.billing != Billing::Free && free_marked {
                     return Err(invalid(&format!(
                         "deployment {id} upstream_model '{}' is a free-marked upstream model; register it with billing = \"free\" or drop the marker",
                         dep.upstream_model
@@ -3777,6 +3777,20 @@ upstream_model = "{upstream}"
             assert!(
                 err.to_string().contains("free-marked upstream model"),
                 "{upstream}: {err}"
+            );
+        }
+        // Included and owned-subscription legs do not spend money per
+        // request, but a free-marked upstream model is free capacity:
+        // only `billing = "free"` may carry the marker.
+        for billing in ["included", "owned_subscription"] {
+            let marked = leg("kenari", "https://api.kenari.dev/v1", "hy4-flash:free")
+                .replace("upstream_model =", &format!("billing = \"{billing}\"\nupstream_model ="));
+            let err = RuntimeConfig::parse(&marked)
+                .err()
+                .expect("a free-marked upstream model must not load as included");
+            assert!(
+                err.to_string().contains("free-marked upstream model"),
+                "{billing}: {err}"
             );
         }
         // A `:free` name on a host whose marker is unreviewed (an import
