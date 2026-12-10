@@ -9624,6 +9624,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             free_until: Some(now - Duration::from_secs(1)),
             free_until_source: Some("expiration_date".into()),
             upstream_model: None,
+            credential: None,
             observed_at: now,
         }],
         ledger: Vec::new(),
