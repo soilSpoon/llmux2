@@ -921,11 +921,8 @@ impl BalanceSpentWriter {
                         {
                             continue;
                         }
-                        let mut row = llmux_types::leg_state::AuthRow::parked(
-                            id,
-                            *until,
-                            SystemTime::now(),
-                        );
+                        let mut row =
+                            llmux_types::leg_state::AuthRow::parked(id, *until, SystemTime::now());
                         row.credential = credential.clone();
                         row.upstream_model = Some(upstream_model.clone());
                         auth_rows.push(row);
@@ -1905,7 +1902,8 @@ impl Executor {
             let id = self.cfg.deployments[idx].id.as_ref();
             let row = file.leg.iter().find(|row| row.id == id);
             let parked = row.is_some_and(|row| row.state == LegState::Parked);
-            let legacy_auth_row = parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
+            let legacy_auth_row =
+                parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
             let dep = &self.cfg.deployments[idx];
             let credential = dep.credential.as_ref();
             // An auth row belongs to the credential it names: one that
@@ -1924,7 +1922,11 @@ impl Executor {
                 .auth
                 .iter()
                 .find(|auth| auth.id == id)
-                .filter(|auth| auth.credential.as_deref().is_none_or(|row| row == credential))
+                .filter(|auth| {
+                    auth.credential
+                        .as_deref()
+                        .is_none_or(|row| row == credential)
+                })
                 .map_or(legacy_auth_until, |auth| {
                     legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
                 });
