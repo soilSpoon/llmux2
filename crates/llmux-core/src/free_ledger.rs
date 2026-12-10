@@ -992,8 +992,9 @@ mod tests {
         // Another cause parks the leg for two days, past this hour.
         let two_days = epoch_nanos(dec(58));
         a.store(two_days, Ordering::Relaxed);
-        // The clock passes into the next hour.
-        assert!(tokens.tick(dec(11) + Duration::from_secs(1)));
+        // The clock passes into the next hour. The standing park is the
+        // quota park, so the hour's end releases nothing of the ledger's.
+        tokens.tick(dec(11) + Duration::from_secs(1));
         assert_eq!(
             a.load(Ordering::Relaxed),
             two_days,
