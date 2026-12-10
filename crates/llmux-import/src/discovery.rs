@@ -1410,9 +1410,9 @@ pub async fn scan_catalog(
                         CatalogVerdict::Billed => ProbeVerdict::Billed,
                         // Not a free advertisement and not a park: reported as
                         // unknown to the scan, with the class in the evidence.
-                        CatalogVerdict::SubscriptionOnly => {
-                            ProbeVerdict::Unknown("subscription only (provider metadata)".to_string())
-                        }
+                        CatalogVerdict::SubscriptionOnly => ProbeVerdict::Unknown(
+                            "subscription only (provider metadata)".to_string(),
+                        ),
                         CatalogVerdict::Unknown => {
                             ProbeVerdict::Unknown(NO_FREE_SIGNAL_IN_CATALOG.to_string())
                         }
