@@ -1413,8 +1413,12 @@ provider's legs into the shared runtime leg state file, leaving the
 other providers' rows as they are, and SHALL honour
 `--scan-min-interval` with `--scan-last-read` so a provider is read at
 most once per interval. The running server applies the fresh state by
-polling the leg state file (`leg_state_poll_interval_secs`), so a scan
-applies without a redeploy and without a reload step. A provider scan
+polling the leg state file (`leg_state_poll_interval_secs`, 60-300
+seconds recommended; without it polling is off and the file is read
+only at startup and on `POST /admin/reload`), so a scan applies
+without a redeploy and without a reload step. The leg state path is
+`server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
+the config file. A provider scan
 that fails SHALL fail the unit after the remaining providers ran, so
 stale state is never served silently.
 

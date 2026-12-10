@@ -500,7 +500,13 @@ $HOME/llmux2/scan-read.toml`, so a provider is read at most once per
 the fresh state by polling the leg state file
 (`server.leg_state_poll_interval_secs`), so parks, billing corrections
 and new free variants apply without a redeploy and without a reload
-step. A provider whose scan fails fails the unit after the remaining
+step. That polling is opt-in: set `leg_state_poll_interval_secs`
+(60-300 seconds recommended) under `[server]` in the site TOML, or the
+server reads the leg state file only at startup and on `POST
+/admin/reload` and a discovery write applies no earlier than the next
+restart. `server.leg_state_path` may be omitted: its default is
+`llmux-leg-state.toml` beside the config file, which is where the unit
+writes. A provider whose scan fails fails the unit after the remaining
 providers ran, so the failure is visible in the journal instead of
 silently serving stale state. A site whose catalogue needs a key for a
 non-public provider adds that provider's `--scan-key-file` through an
