@@ -3660,7 +3660,7 @@ fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
     if dep.billing.spends_money() || dep.balance_consuming {
         return false;
     }
-    match effective_expiry(dep) {
+    match llmux_types::effective_expiry(dep) {
         Some(at) => {
             now < at
                 && at

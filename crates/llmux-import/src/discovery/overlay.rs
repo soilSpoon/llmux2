@@ -218,6 +218,7 @@ fn active_row(id: &str, observed_at: SystemTime) -> LegRow {
         id: id.into(),
         state: LegState::Active,
         reason: None,
+        park_cause: None,
         parked_until: None,
         free_until: None,
         free_until_source: None,

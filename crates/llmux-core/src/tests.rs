@@ -9985,6 +9985,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             id: id.into(),
             state: LegState::Active,
             reason: None,
+            park_cause: None,
             parked_until: None,
             free_until: Some(now - Duration::from_secs(1)),
             free_until_source: Some("expiration_date".into()),
