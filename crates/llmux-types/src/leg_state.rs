@@ -381,11 +381,54 @@ impl LegRow {
     }
 }
 
+/// One `[[auth]]` row: a credential-auth park, stored apart from the
+/// leg's own park row so auth recovery cannot erase a cooldown or another
+/// park of the same leg.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AuthRow {
+    /// Deployment id the row closes while its credential is on that leg.
+    pub id: String,
+    /// The credential whose key was refused. Omitted for a nameless leg
+    /// and by older writers; a row naming another credential is not this
+    /// leg's park after a redeploy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// The upstream model id the deployment sends under, when it differs
+    /// from `id`. Kept for the same readers as the leg rows' field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    /// When the auth park ends by itself; omitted means until its
+    /// recovery signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "rfc3339_opt")]
+    pub parked_until: Option<SystemTime>,
+    #[serde(with = "rfc3339")]
+    pub observed_at: SystemTime,
+}
+
+impl AuthRow {
+    pub fn parked(
+        id: impl Into<String>,
+        until: Option<SystemTime>,
+        observed_at: SystemTime,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            credential: None,
+            upstream_model: None,
+            parked_until: until,
+            observed_at,
+        }
+    }
+}
+
 /// The whole file.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LegStateFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leg: Vec<LegRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<AuthRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ledger: Vec<LedgerRow>,
 }
@@ -434,6 +477,16 @@ impl LegStateFile {
             if !seen.insert(row.id.as_str()) {
                 return Err(<toml::de::Error as serde::de::Error>::custom(format!(
                     "leg row {} repeats the deployment id `{}`",
+                    index + 1,
+                    row.id
+                )));
+            }
+        }
+        let mut seen_auth = std::collections::HashSet::new();
+        for (index, row) in file.auth.iter().enumerate() {
+            if !seen_auth.insert(row.id.as_str()) {
+                return Err(<toml::de::Error as serde::de::Error>::custom(format!(
+                    "auth row {} repeats the deployment id `{}`",
                     index + 1,
                     row.id
                 )));
@@ -517,6 +570,19 @@ impl LegStateFile {
         self.leg.iter().find(|row| row.id == id)
     }
 
+    /// The auth park row for `id`, if the file has one.
+    pub fn auth(&self, id: &str) -> Option<&AuthRow> {
+        self.auth.iter().find(|row| row.id == id)
+    }
+
+    /// Replace the `[[auth]]` row whose id is `row.id`, or append `row`.
+    pub fn upsert_auth(&mut self, row: AuthRow) {
+        match self.auth.iter_mut().find(|existing| existing.id == row.id) {
+            Some(existing) => *existing = row,
+            None => self.auth.push(row),
+        }
+    }
+
     /// Replace the `[[leg]]` row whose id is `row.id`, or append `row`.
     /// Other rows and every `[[ledger]]` row are kept. Rows are compared
     /// whole, so writing an unchanged row changes nothing.
@@ -574,17 +640,52 @@ impl LegStateFile {
     pub fn drop_auth_rows_of(path: &std::path::Path, credential: &str) -> std::io::Result<usize> {
         let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
-        let before = file.leg.len();
+        let before = file.leg.len() + file.auth.len();
+        file.auth
+            .retain(|row| row.credential.as_deref() != Some(credential));
         file.leg.retain(|row| {
             !(row.state == LegState::Parked
                 && row.park_reason() == Some(ParkReason::Auth)
                 && row.credential.as_deref() == Some(credential))
         });
-        let dropped = before - file.leg.len();
+        let dropped = before - (file.leg.len() + file.auth.len());
         if dropped > 0 {
             crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
         }
         Ok(dropped)
+    }
+
+    /// Record credential-auth park rows in the file at `path`, apart from
+    /// the legs' own rows. One lock, one read and one write; a new row
+    /// never shortens the auth park already in the file.
+    pub fn extend_auth_park_all(path: &std::path::Path, rows: Vec<AuthRow>) -> std::io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let mut changed = false;
+        for row in rows {
+            changed |= Self::merge_auth_park(&mut file, row);
+        }
+        if changed {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The merge `extend_auth_park_all` performs. The latest failure names
+    /// the credential and model, while the park end itself only moves later.
+    fn merge_auth_park(file: &mut LegStateFile, mut row: AuthRow) -> bool {
+        if let Some(existing) = file.auth(&row.id) {
+            row.parked_until = later_end(existing.parked_until, row.parked_until);
+            row.observed_at = existing.observed_at.max(row.observed_at);
+            if existing == &row {
+                return false;
+            }
+        }
+        file.upsert_auth(row);
+        true
     }
 
     /// [`extend_park`](Self::extend_park) for several rows at once: one
@@ -947,6 +1048,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "free_until",
     "free_until_source",
     "upstream_model",
+    "credential",
     "observed_at",
 ];
 /// The keys of a `[[ledger]]` row this version reads.
@@ -959,8 +1061,16 @@ const LEDGER_ROW_KEYS: &[&str] = &[
     "used",
     "window_start",
 ];
+/// The keys of an `[[auth]]` row this version reads.
+const AUTH_ROW_KEYS: &[&str] = &[
+    "id",
+    "credential",
+    "upstream_model",
+    "parked_until",
+    "observed_at",
+];
 /// The top-level keys of the file this version reads.
-const FILE_KEYS: &[&str] = &["leg", "ledger"];
+const FILE_KEYS: &[&str] = &["leg", "auth", "ledger"];
 
 /// One warning per row that carries keys this version does not read. Keys
 /// are named in alphabetical order (a `toml::Table` is a map, not the
@@ -979,7 +1089,11 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
             "leg state file: unknown top-level key {key} (ignored)"
         ));
     }
-    for (kind, known) in [("leg", LEG_ROW_KEYS), ("ledger", LEDGER_ROW_KEYS)] {
+    for (kind, known) in [
+        ("leg", LEG_ROW_KEYS),
+        ("auth", AUTH_ROW_KEYS),
+        ("ledger", LEDGER_ROW_KEYS),
+    ] {
         let Some(rows) = table.get(kind).and_then(toml::Value::as_array) else {
             continue;
         };
@@ -1182,6 +1296,7 @@ mod tests {
                 LegRow::parked("morph-kimi", ParkReason::Quota90, Some(until), observed),
                 LegRow::candidate("runcrate-gpt-oss", ParkReason::CorrectionToFree, observed),
             ],
+            auth: Vec::new(),
             ledger: vec![LedgerRow {
                 id: "100milionseek".into(),
                 ledger: FreeQuotaLedger {
@@ -1351,6 +1466,7 @@ observed_at = 2026-12-04T00:00:00Z
         };
         let file = LegStateFile {
             leg: vec![leg],
+            auth: Vec::new(),
             ledger: vec![ledger],
         };
         let (_, warnings) = LegStateFile::parse(&file.to_toml()).unwrap();
@@ -1410,6 +1526,7 @@ observed_at = 2026-12-04T00:00:00Z
                 None,
                 observed,
             )],
+            auth: Vec::new(),
             ledger: Vec::new(),
         }
     }
@@ -1470,6 +1587,7 @@ observed_at = 2026-12-04T00:00:00Z
         row.upstream_model = Some("tencent/hy3".into());
         let file = LegStateFile {
             leg: vec![row],
+            auth: Vec::new(),
             ledger: Vec::new(),
         };
         let text = file.to_toml();
@@ -1508,6 +1626,7 @@ observed_at = 2026-12-04T00:00:00Z
                 None,
                 observed,
             )],
+            auth: Vec::new(),
             ledger: Vec::new(),
         };
         assert!(!plain.to_toml().contains("upstream_model"));
@@ -1575,6 +1694,7 @@ observed_at = 2026-12-04T00:00:00Z
         active.free_until_source = Some("expiration_date".into());
         let file = LegStateFile {
             leg: vec![active],
+            auth: Vec::new(),
             ledger: Vec::new(),
         };
         std::fs::write(&path, file.to_toml()).unwrap();
@@ -2049,6 +2169,7 @@ observed_at = 2026-12-04T00:00:00Z
         row.free_until_source = Some("free_allowance.paused".into());
         let file = LegStateFile {
             leg: vec![row],
+            auth: Vec::new(),
             ledger: vec![LedgerRow {
                 id: "runcrate".into(),
                 ledger: FreeQuotaLedger {

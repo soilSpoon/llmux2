@@ -1,5 +1,7 @@
 //! OpenAI Sign in with ChatGPT authorization-code flow.
 
+mod google;
+pub use google::{GoogleEndpoints, GoogleFlow, GoogleLoginResult, PendingGoogleLogin};
 mod http;
 pub mod nous;
 mod storage;
@@ -629,7 +631,7 @@ fn snippet(credentials: &Credentials, dir: &Path, flow: &Flow) -> String {
     format!("[[credentials]]\nid = {}\nkind = \"oauth\"\nprovider = {}\ntoken_url = {}\nclient_id = {}\nrefresh_token = {}\n{}", quote(flow.credential_id), quote(flow.provider), quote(flow.endpoints.token.as_str()), quote(&credentials.client_id), quote(&format!("file:{}", dir.join("refresh_token").display())), resource)
 }
 
-fn saved_at_timestamp(seconds: i64) -> String {
+pub(crate) fn saved_at_timestamp(seconds: i64) -> String {
     OffsetDateTime::from_unix_timestamp(seconds)
         .unwrap()
         .format(format_description!(

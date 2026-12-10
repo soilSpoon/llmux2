@@ -118,17 +118,19 @@ pub struct FixedWindowSpec {
 /// token cap or a priced spend cap, counted on the leg, its credential or
 /// its shared group.
 pub fn quota_states_an_allowance(quota: &QuotaSpec) -> bool {
-    quota.fixed.iter().any(|window| match window.unit {
-        FixedUnit::Requests => false,
-        FixedUnit::Tokens => true,
-        FixedUnit::UsdCents => window.price.is_some(),
-    })
+    quota.tpm.is_some()
+        || quota.tpd.is_some()
+        || quota.fixed.iter().any(|window| match window.unit {
+            FixedUnit::Requests => false,
+            FixedUnit::Tokens => true,
+            FixedUnit::UsdCents => window.price.is_some(),
+        })
 }
 
 /// Where a leg's free allowance can be stated, in lookup order. One
-/// predicate for every caller — the router, the request prefilter, the
-/// load-time unknown list and the doctor's inventory — so the catalog, the
-/// request path and the operator reports cannot disagree.
+/// predicate for every caller — the router's free-only rank, the load-time
+/// unknown list and the doctor's inventory — so the request path and the
+/// operator reports cannot disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllowanceSources<'a> {
     /// The leg's own quota.
@@ -515,11 +517,11 @@ mod tests {
         assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
     }
 
-    /// A free leg is advertised to free-only traffic only when its
-    /// allowance is stated: a token cap, a priced spend cap, or the budget
-    /// of the credit pool it draws on, counted on the leg, its credential
-    /// or its shared group. A free leg with none of them is an offer whose
-    /// end is unknown.
+    /// A free leg's allowance is stated by a token cap, a priced spend
+    /// cap, or the budget of the credit pool it draws on, counted on the
+    /// leg, its credential or its shared group. A free leg with none of
+    /// them is an offer whose end is unknown, so free-only traffic ranks
+    /// it below stated free legs.
     #[test]
     fn free_allowance_is_stated_by_a_cap_or_a_pool_budget() {
         let anchor = SystemTime::UNIX_EPOCH;
@@ -551,6 +553,29 @@ mod tests {
         assert!(
             !leg_states_an_allowance(sources(&request_cap, None, None, None)),
             "a request cap says nothing about tokens or spend"
+        );
+        let sliding_tpm = QuotaSpec {
+            tpm: Some(400_000),
+            ..QuotaSpec::default()
+        };
+        let sliding_tpd = QuotaSpec {
+            tpd: Some(100_000_000),
+            ..QuotaSpec::default()
+        };
+        for (sliding, field) in [(&sliding_tpm, "tpm"), (&sliding_tpd, "tpd")] {
+            assert!(
+                leg_states_an_allowance(sources(sliding, None, None, None)),
+                "a sliding {field} cap states a token allowance"
+            );
+        }
+        let sliding_requests = QuotaSpec {
+            rpm: Some(30),
+            rpd: Some(1_000),
+            ..QuotaSpec::default()
+        };
+        assert!(
+            !leg_states_an_allowance(sources(&sliding_requests, None, None, None)),
+            "sliding request caps still say nothing about tokens or spend"
         );
         let priced = PricePerMtok {
             input: 1,

@@ -17,6 +17,7 @@ use llmux_types::{
     UpstreamError,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -27,17 +28,47 @@ const PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
 // the UA the IDE-profile connections send (verified 200 on 2026-11-25); bump it
 // when the real client line moves.
 const USER_AGENT: &str = "antigravity/2.5.5 linux/x64 google-api-nodejs-client/10.3.0";
+const GEMINI_CLI_VERSION: &str = "0.73.0";
 const SYSTEM: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.";
 
-pub struct Antigravity(ProviderKind);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloudCodeProfile {
+    Antigravity,
+    GeminiCli,
+}
+
+pub struct Antigravity {
+    kind: ProviderKind,
+    profile: CloudCodeProfile,
+}
 
 impl Antigravity {
     pub fn new() -> Self {
-        Self(ProviderKind(provider::ANTIGRAVITY.into()))
+        Self {
+            kind: ProviderKind(provider::ANTIGRAVITY.into()),
+            profile: CloudCodeProfile::Antigravity,
+        }
     }
 }
 
 impl Default for Antigravity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct GeminiCli(Antigravity);
+
+impl GeminiCli {
+    pub fn new() -> Self {
+        Self(Antigravity {
+            kind: ProviderKind(provider::GEMINI_CLI.into()),
+            profile: CloudCodeProfile::GeminiCli,
+        })
+    }
+}
+
+impl Default for GeminiCli {
     fn default() -> Self {
         Self::new()
     }
@@ -77,6 +108,35 @@ fn text_of(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn user_parts(value: &Value) -> Result<Vec<Value>, BuildError> {
+    if let Some(text) = value.as_str() {
+        return Ok(vec![json!({"text":text})]);
+    }
+    let mut converted = Vec::new();
+    for part in value.as_array().ok_or(BuildError::InvalidBody)? {
+        if let Some(text) = part["text"].as_str() {
+            converted.push(json!({"text":text}));
+            continue;
+        }
+        if part["type"] == "image_url" {
+            let image = &part["image_url"];
+            let url = image
+                .as_str()
+                .or_else(|| image["url"].as_str())
+                .ok_or(BuildError::InvalidBody)?;
+            let inline = url
+                .strip_prefix("data:")
+                .and_then(|value| value.split_once(";base64,"))
+                .filter(|data| !data.0.is_empty() && !data.1.is_empty())
+                .ok_or(BuildError::UnsupportedConversion)?;
+            converted.push(json!({"inlineData":{"mimeType":inline.0,"data":inline.1}}));
+            continue;
+        }
+        return Err(BuildError::UnsupportedConversion);
+    }
+    Ok(converted)
+}
+
 fn chat_value(body: &[u8], format: InboundFormat, model: &str) -> Result<Value, BuildError> {
     match format {
         InboundFormat::OpenAiChat => {
@@ -110,17 +170,23 @@ fn envelope(
     model: &str,
     project: &str,
     request_id: &str,
+    profile: CloudCodeProfile,
 ) -> Result<Value, BuildError> {
     let messages = chat["messages"].as_array().ok_or(BuildError::InvalidBody)?;
     let mut system = Vec::new();
     let mut contents = Vec::new();
     let mut names = Vec::new();
+    let mut call_names = HashMap::new();
     for message in messages {
         let role = message["role"].as_str().ok_or(BuildError::InvalidBody)?;
         match role {
             "system" | "developer" => system.push(text_of(&message["content"])),
-            "user" => contents
-                .push(json!({"role":"user","parts":[{"text":text_of(&message["content"])}]})),
+            "user" => {
+                let parts = user_parts(&message["content"])?;
+                if !parts.is_empty() {
+                    contents.push(json!({"role":"user","parts":parts}));
+                }
+            }
             "assistant" => {
                 let mut parts = Vec::new();
                 let text = text_of(&message["content"]);
@@ -133,6 +199,9 @@ fn envelope(
                             .as_str()
                             .ok_or(BuildError::InvalidBody)?;
                         names.push(name.to_owned());
+                        if let Some(id) = call["id"].as_str() {
+                            call_names.insert(id.to_owned(), name.to_owned());
+                        }
                         let args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let args: Value =
                             serde_json::from_str(args).unwrap_or_else(|_| json!({"input":args}));
@@ -144,7 +213,12 @@ fn envelope(
                 }
             }
             "tool" => {
-                let name = names.last().map(String::as_str).unwrap_or("tool");
+                let name = message["tool_call_id"]
+                    .as_str()
+                    .and_then(|id| call_names.get(id))
+                    .or_else(|| names.last())
+                    .map(String::as_str)
+                    .unwrap_or("tool");
                 contents.push(json!({"role":"user","parts":[{"functionResponse":{"name":name,"response":{"result":text_of(&message["content"])}}}]}));
             }
             _ => return Err(BuildError::InvalidBody),
@@ -162,7 +236,7 @@ fn envelope(
     {
         contents.pop();
     }
-    if !system.is_empty() {
+    if profile == CloudCodeProfile::Antigravity && !system.is_empty() {
         let prefix = system.join("\n\n");
         if let Some(first) = contents.first_mut() {
             if let Some(parts) = first["parts"].as_array_mut() {
@@ -176,12 +250,23 @@ fn envelope(
         return Err(BuildError::InvalidBody);
     }
     let mut request = Map::new();
-    request.insert("sessionId".into(), json!(format!("sess-{request_id}")));
+    let session_key = match profile {
+        CloudCodeProfile::Antigravity => "sessionId",
+        CloudCodeProfile::GeminiCli => "session_id",
+    };
+    request.insert(session_key.into(), json!(format!("sess-{request_id}")));
     request.insert("contents".into(), json!(contents));
-    request.insert(
-        "systemInstruction".into(),
-        json!({"role":"system","parts":[{"text":SYSTEM}]}),
-    );
+    let system_instruction = match profile {
+        CloudCodeProfile::Antigravity => Some(("system", SYSTEM.to_owned())),
+        CloudCodeProfile::GeminiCli if !system.is_empty() => Some(("user", system.join("\n\n"))),
+        CloudCodeProfile::GeminiCli => None,
+    };
+    if let Some((role, text)) = system_instruction {
+        request.insert(
+            "systemInstruction".into(),
+            json!({"role":role,"parts":[{"text":text}]}),
+        );
+    }
     let mut generation = Map::new();
     if let Some(max) = chat["max_completion_tokens"]
         .as_u64()
@@ -211,25 +296,60 @@ fn envelope(
             }
             declarations.push(declaration);
         }
-        if !declarations.is_empty() {
+        let disabled = chat["tool_choice"] == "none";
+        if !declarations.is_empty() && !disabled {
             request.insert(
                 "tools".into(),
                 json!([{"functionDeclarations":declarations}]),
             );
-            request.insert(
-                "toolConfig".into(),
-                json!({"functionCallingConfig":{"mode":"VALIDATED"}}),
-            );
+            let mut config = json!({"mode":"VALIDATED"});
+            if let Some(choice) = chat.get("tool_choice").filter(|choice| !choice.is_null()) {
+                if choice.as_str() == Some("required") {
+                    config["mode"] = json!("ANY");
+                } else if choice["type"].as_str() == Some("function") {
+                    let name = choice["function"]["name"]
+                        .as_str()
+                        .ok_or(BuildError::InvalidBody)?;
+                    config["mode"] = json!("ANY");
+                    config["allowedFunctionNames"] = json!([name]);
+                } else if choice.as_str() != Some("auto") {
+                    return Err(BuildError::UnsupportedConversion);
+                }
+            }
+            request.insert("toolConfig".into(), json!({"functionCallingConfig":config}));
         }
     }
-    Ok(json!({
-        "project": project,
-        "requestId": format!("agent-{request_id}"),
-        "request": request,
-        "model": model,
-        "userAgent": "antigravity",
-        "requestType": "agent",
-    }))
+    let mut outer = Map::new();
+    outer.insert("project".into(), json!(project));
+    match profile {
+        CloudCodeProfile::Antigravity => {
+            outer.insert("requestId".into(), json!(format!("agent-{request_id}")));
+        }
+        CloudCodeProfile::GeminiCli => {
+            outer.insert("user_prompt_id".into(), json!(request_id));
+        }
+    }
+    outer.insert("request".into(), Value::Object(request));
+    outer.insert("model".into(), json!(model));
+    if profile == CloudCodeProfile::Antigravity {
+        outer.insert("userAgent".into(), json!("antigravity"));
+        outer.insert("requestType".into(), json!("agent"));
+    }
+    Ok(Value::Object(outer))
+}
+
+fn gemini_user_agent(model: &str) -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!("GeminiCLI/{GEMINI_CLI_VERSION}/{model} ({os}; {arch}; terminal)")
 }
 
 fn apply_payload(collected: &mut Collected, payload: &str) {
@@ -362,7 +482,9 @@ fn chat_stream(
                 let delta = &collected.text[before..];
                 yield chunk(&model, json!({"content":delta}), None);
             }
-            for call in &collected.tool_calls[tools..] {
+            for (offset, call) in collected.tool_calls[tools..].iter().enumerate() {
+                let mut call = call.clone();
+                call["index"] = json!(tools + offset);
                 yield chunk(&model, json!({"tool_calls":[call]}), None);
             }
         }
@@ -374,7 +496,7 @@ fn chat_stream(
 #[async_trait]
 impl ProviderAdapter for Antigravity {
     fn kind(&self) -> &ProviderKind {
-        &self.0
+        &self.kind
     }
 
     /// The complete body is synthesized with a fixed placeholder id; only
@@ -385,9 +507,8 @@ impl ProviderAdapter for Antigravity {
 
     fn supports(&self, inbound: InboundFormat) -> Support {
         match inbound {
-            InboundFormat::OpenAiChat
-            | InboundFormat::OpenAiResponses
-            | InboundFormat::AnthropicMessages => Support::Convert,
+            InboundFormat::OpenAiChat | InboundFormat::AnthropicMessages => Support::Convert,
+            InboundFormat::OpenAiResponses => Support::No,
         }
     }
 
@@ -405,11 +526,15 @@ impl ProviderAdapter for Antigravity {
             .ok_or(BuildError::UnsupportedConversion)?;
         let model = crate::upstream_model(req, dep);
         let chat = chat_value(&req.body, req.format, model)?;
-        let body = envelope(&chat, model, project, &req.request_id.0)?;
+        let body = envelope(&chat, model, project, &req.request_id.0, self.profile)?;
+        let user_agent = match self.profile {
+            CloudCodeProfile::Antigravity => USER_AGENT.to_owned(),
+            CloudCodeProfile::GeminiCli => gemini_user_agent(model),
+        };
         let mut request = Request::post(endpoint_uri(&dep.base_url, PATH)?)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
-            .header(header::USER_AGENT, USER_AGENT)
+            .header(header::USER_AGENT, user_agent)
             .body(Bytes::from(body.to_string()))?;
         for (name, value) in &dep.headers {
             if name == PROJECT {
@@ -475,6 +600,39 @@ impl ProviderAdapter for Antigravity {
             headers: HeaderMap::new(),
             body: Bytes::from(body.to_string()),
         })
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for GeminiCli {
+    fn kind(&self) -> &ProviderKind {
+        self.0.kind()
+    }
+
+    fn upstream_request_id(&self, headers: &HeaderMap, body: Option<&Bytes>) -> Option<Arc<str>> {
+        self.0.upstream_request_id(headers, body)
+    }
+
+    fn supports(&self, inbound: InboundFormat) -> Support {
+        self.0.supports(inbound)
+    }
+
+    async fn build_request(
+        &self,
+        req: &GatewayRequest,
+        dep: &Deployment,
+        auth: &AuthMaterial,
+    ) -> Result<Request<Bytes>, BuildError> {
+        self.0.build_request(req, dep, auth).await
+    }
+
+    async fn parse_response(
+        &self,
+        req: &GatewayRequest,
+        dep: &Deployment,
+        resp: Response<Incoming>,
+    ) -> Result<GatewayResponse, UpstreamError> {
+        self.0.parse_response(req, dep, resp).await
     }
 }
 
@@ -552,6 +710,55 @@ mod tests {
         assert_eq!(body["project"], "synthetic-project");
         assert_eq!(body["userAgent"], "antigravity");
         assert_eq!(body["request"]["contents"][0]["parts"][0]["text"], "hello");
+    }
+
+    #[tokio::test]
+    async fn gemini_cli_request_uses_the_gemini_code_assist_envelope() {
+        let adapter = GeminiCli::new();
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "gemini-cli/gemini-3-flash".into(),
+            stream: true,
+            body: Bytes::from(
+                json!({"messages":[{"role":"system","content":"caller system"},{"role":"user","content":"hello"}]})
+                    .to_string(),
+            ),
+            anthropic_headers: HeaderMap::new(),
+            est_input_tokens: 1,
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("req".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let built = adapter
+            .build_request(
+                &req,
+                &dep(),
+                &AuthMaterial::Bearer("synthetic-token".into()),
+            )
+            .await
+            .unwrap();
+        let user_agent = built.headers()["user-agent"].to_str().unwrap();
+        assert!(user_agent.starts_with("GeminiCLI/0.73.0/gemini-3-flash ("));
+        assert!(user_agent.ends_with("; terminal)"));
+        let body: Value = serde_json::from_slice(built.body()).unwrap();
+        assert_eq!(body["user_prompt_id"], "req");
+        assert_eq!(body["request"]["session_id"], "sess-req");
+        assert!(body.get("requestId").is_none());
+        assert!(body.get("userAgent").is_none());
+        assert!(body.get("requestType").is_none());
+        assert_eq!(
+            body["request"]["systemInstruction"]["parts"][0]["text"],
+            "caller system"
+        );
+        assert_eq!(
+            body["request"]["contents"][0]["parts"][0]["text"], "hello",
+            "a Gemini CLI caller system message is not folded into the user turn"
+        );
     }
 
     #[test]
@@ -659,8 +866,122 @@ mod tests {
             .collect();
         assert_eq!(names, ["first", "second"]);
         assert_eq!(calls[0]["id"], "first-0");
+        assert_eq!(calls[0]["index"], 0);
         assert_eq!(calls[1]["id"], "second-1");
+        assert_eq!(calls[1]["index"], 1);
         let last: Value = serde_json::from_str(&events[events.len() - 2].data).unwrap();
         assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn cloud_code_does_not_advertise_responses_until_translated() {
+        assert_eq!(
+            Antigravity::new().supports(InboundFormat::OpenAiResponses),
+            Support::No
+        );
+        assert_eq!(
+            GeminiCli::new().supports(InboundFormat::OpenAiResponses),
+            Support::No
+        );
+    }
+
+    #[test]
+    fn parallel_tool_results_follow_their_call_ids() {
+        let chat = json!({"messages":[
+            {"role":"user","content":"check both"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"weather-1","type":"function","function":{"name":"weather","arguments":"{}"}},
+                {"id":"calendar-2","type":"function","function":{"name":"calendar","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"calendar-2","content":"calendar result"},
+            {"role":"tool","tool_call_id":"weather-1","content":"weather result"},
+            {"role":"user","content":"summarize"}
+        ]});
+        let body = envelope(
+            &chat,
+            "gemini-3-flash",
+            "project",
+            "req",
+            CloudCodeProfile::GeminiCli,
+        )
+        .unwrap();
+        assert_eq!(
+            body["request"]["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "calendar"
+        );
+        assert_eq!(
+            body["request"]["contents"][3]["parts"][0]["functionResponse"]["name"],
+            "weather"
+        );
+    }
+
+    #[test]
+    fn user_images_become_inline_cloud_code_parts_in_order() {
+        let chat = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"what total?"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}},
+            {"type":"text","text":"answer briefly"}
+        ]}]});
+        let body = envelope(
+            &chat,
+            "gemini-3-flash",
+            "project",
+            "req",
+            CloudCodeProfile::GeminiCli,
+        )
+        .unwrap();
+        let parts = body["request"]["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "what total?");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "aGVsbG8=");
+        assert_eq!(parts[2]["text"], "answer briefly");
+
+        let remote = json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.com/receipt.png"}}
+        ]}]});
+        assert!(matches!(
+            envelope(
+                &remote,
+                "gemini-3-flash",
+                "project",
+                "req",
+                CloudCodeProfile::GeminiCli,
+            ),
+            Err(BuildError::UnsupportedConversion)
+        ));
+    }
+
+    #[test]
+    fn explicit_tool_choices_change_the_cloud_code_tool_config() {
+        let messages = json!([{"role":"user","content":"hello"}]);
+        let tools = json!([
+            {"type":"function","function":{"name":"weather","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"calendar","parameters":{"type":"object"}}}
+        ]);
+        let build = |tool_choice: Value| {
+            let chat = json!({"messages":messages.clone(),"tools":tools.clone(),"tool_choice":tool_choice});
+            envelope(
+                &chat,
+                "gemini-3-flash",
+                "project",
+                "req",
+                CloudCodeProfile::GeminiCli,
+            )
+            .unwrap()
+        };
+        let disabled = build(json!("none"));
+        assert!(disabled["request"].get("tools").is_none());
+        assert!(disabled["request"].get("toolConfig").is_none());
+
+        let required = build(json!("required"));
+        assert_eq!(
+            required["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+
+        let named = build(json!({"type":"function","function":{"name":"weather"}}));
+        let config = &named["request"]["toolConfig"]["functionCallingConfig"];
+        assert_eq!(config["mode"], "ANY");
+        assert_eq!(config["allowedFunctionNames"], json!(["weather"]));
     }
 }

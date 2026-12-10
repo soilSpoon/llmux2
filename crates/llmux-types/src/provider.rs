@@ -39,6 +39,8 @@ pub const AUTOCLAW: &str = "autoclaw";
 pub const XAI: &str = "xai";
 /// Antigravity Cloud Code `streamGenerateContent` with Google OAuth.
 pub const ANTIGRAVITY: &str = "antigravity";
+/// Gemini CLI Cloud Code `streamGenerateContent` with Google OAuth.
+pub const GEMINI_CLI: &str = "gemini-cli";
 /// Devin CLI bridge: one `devin acp` child per request, spoken to over stdio.
 pub const DEVIN_ACP: &str = "devin_acp";
 /// Placeholder endpoint for deployments that have no network upstream.
@@ -79,6 +81,7 @@ mod tests {
                 FREEBUFF,
                 XAI,
                 ANTIGRAVITY,
+                GEMINI_CLI,
                 DEVIN_ACP,
                 ACP_AGENT,
                 AWS_QUICK,
@@ -87,7 +90,7 @@ mod tests {
             .into_iter()
             .collect::<HashSet<_>>()
             .len(),
-            14
+            15
         );
         assert_eq!(ANTHROPIC_KEY_HEADER, "x-api-key");
     }

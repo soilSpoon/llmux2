@@ -58,6 +58,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "version": env!("CARGO_PKG_VERSION"),
             "commit": crate::BUILD_SHA,
             "responses": dashboard.counters(),
+            "char_filter": state.active.load().char_filter_metrics.snapshot(),
         }))
         .into_response(),
     )
@@ -252,6 +253,11 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                     previous.config.server.request_body_spool_dir
                         != config.server.request_body_spool_dir,
                 ),
+                (
+                    "client_version_state_dir",
+                    previous.config.server.client_version_state_dir
+                        != config.server.client_version_state_dir,
+                ),
             ];
             let mut warnings: Vec<String> = restart_only
                 .into_iter()
@@ -268,6 +274,7 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 config,
                 executor: Arc::new(executor),
                 guard_auth,
+                char_filter_metrics: Arc::clone(&previous.char_filter_metrics),
             }));
             state.budget_wake.notify_one();
             state.leg_state_wake.notify_one();

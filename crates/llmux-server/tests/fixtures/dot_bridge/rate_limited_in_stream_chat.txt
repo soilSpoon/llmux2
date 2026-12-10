@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-8c8dcb338067e42e7c2ef22d","object":"chat.completion.chunk","created":1796801310,"model":"gpt-5.6-luna","service_tier":"default","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+data: {"error":{"message":"fixture rate limited","type":"server_error","code":"server_error"}}
+
+data: [DONE]
+

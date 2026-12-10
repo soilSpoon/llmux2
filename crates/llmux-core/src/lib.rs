@@ -368,6 +368,9 @@ struct ModelOrder {
     groups: Box<[Range<usize>]>,
     /// Smallest deployment context window; requests within it skip per-deployment checks.
     min_context: u32,
+    /// Whether any candidate is a free leg whose allowance the config does
+    /// not state. Only those models pay for free-only reordering.
+    has_unknown_free: bool,
 }
 
 /// Upstream ids from the last successful Devin CLI catalog. `None` means no catalog has loaded.
@@ -462,10 +465,49 @@ type ParkRow = (
 /// loses its first write is queued once more; the second loss is final.
 const PARK_WRITE_ATTEMPTS: u8 = 2;
 
+/// One persistence operation for the leg state file. Auth clears share
+/// this queue with the rows they clear, so an older queued write cannot
+/// commit after the clear and recreate the park.
+#[derive(Clone)]
+enum ParkOperation {
+    Row(ParkRow),
+    ClearAuth(String),
+}
+
+impl ParkOperation {
+    fn loss_id(&self) -> &str {
+        match self {
+            Self::Row(row) => &row.0,
+            Self::ClearAuth(credential) => credential,
+        }
+    }
+}
+
+/// The key a pending auth row is tracked under: its credential when it
+/// has one, else the leg itself (a nameless credential is leg-scoped).
+fn auth_pending_key(id: &str, credential: Option<&str>) -> String {
+    match credential {
+        Some(credential) if !credential.is_empty() => format!("credential:{credential}"),
+        _ => format!("leg:{id}"),
+    }
+}
+
+fn auth_pending_key_for_row(row: &ParkRow) -> Option<String> {
+    (row.2 == ParkReason::Auth).then(|| auth_pending_key(&row.0, row.4.as_deref()))
+}
+
+/// Whether an auth row for this leg state file is waiting to be written.
+fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
+    park_lanes().lane(path).auth_write_pending(key)
+}
+
 /// A queued park row with the number of writes it has lost. A row gets
 /// one retry: the second loss is reported.
 struct QueuedPark {
-    row: ParkRow,
+    operation: ParkOperation,
+    /// The lane sequence at submit time. A clear fences older auth rows,
+    /// so a retry requeued behind it cannot recreate a cleared park.
+    seq: u64,
     attempts: u8,
 }
 
@@ -502,6 +544,15 @@ struct ParkLane {
     /// Set under the same lock as the final empty check, so a row queued
     /// just before the task exits is never left for a task that never comes.
     draining: Mutex<bool>,
+    /// Auth rows queued or being written, by credential or leg key. A poll
+    /// uses this to tell "not committed yet" apart from "committed, then
+    /// removed".
+    auth_pending: Mutex<HashMap<String, usize>>,
+    /// The next queue sequence number. Numbers are lane-wide, not per
+    /// credential, so a clear can fence every row submitted before it.
+    next_seq: AtomicU64,
+    /// The sequence of the latest successful auth clear, by credential key.
+    auth_cleared: Mutex<HashMap<String, u64>>,
     /// Every row this lane reported lost, for tests: stderr cannot be
     /// read back under the test harness.
     #[cfg(test)]
@@ -517,6 +568,9 @@ impl ParkLanes {
                 sender,
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
+                auth_pending: Mutex::new(HashMap::new()),
+                next_seq: AtomicU64::new(1),
+                auth_cleared: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 lost: Mutex::new(Vec::new()),
             })
@@ -529,17 +583,34 @@ impl ParkLane {
     /// a full queue drops the row and says so on stderr, since the request
     /// already has its answer and the next 402 for that leg records the
     /// park again. Returns whether the row was queued.
-    fn submit(self: &Arc<Self>, path: &std::path::Path, row: ParkRow) -> bool {
+    fn submit(self: &Arc<Self>, path: &std::path::Path, operation: ParkOperation) -> bool {
+        let pending_key = match &operation {
+            ParkOperation::Row(row) => auth_pending_key_for_row(row),
+            ParkOperation::ClearAuth(_) => None,
+        };
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(queued)) =
-            self.sender.try_send(QueuedPark { row, attempts: 0 })
+            self.sender.try_send(QueuedPark {
+                operation,
+                seq,
+                attempts: 0,
+            })
         {
             self.report_loss(
                 path,
-                &queued.row.0,
+                queued.operation.loss_id(),
                 &format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
                 None,
             );
             return false;
+        }
+        if let Some(key) = pending_key {
+            *self
+                .auth_pending
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .entry(key)
+                .or_insert(0) += 1;
         }
         let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
         if *draining {
@@ -558,6 +629,51 @@ impl ParkLane {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || lane.drain(path, receiver));
         true
+    }
+
+    fn untrack_auth_row(&self, operation: &ParkOperation) {
+        let ParkOperation::Row(row) = operation else {
+            return;
+        };
+        let Some(key) = auth_pending_key_for_row(row) else {
+            return;
+        };
+        let mut pending = self
+            .auth_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = pending.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(&key);
+            }
+        }
+    }
+
+    fn auth_cleared_at(&self, key: &str) -> Option<u64> {
+        self.auth_cleared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn mark_auth_cleared(&self, credential: &str, seq: u64) {
+        let key = auth_pending_key("", Some(credential));
+        let mut cleared = self
+            .auth_cleared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let previous = cleared.get(&key).copied().unwrap_or(0);
+        cleared.insert(key, seq.max(previous));
+    }
+
+    fn auth_write_pending(&self, key: &str) -> bool {
+        self.auth_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .is_some_and(|count| *count > 0)
     }
 
     /// Name one park row that will not reach the leg state file: one
@@ -599,13 +715,16 @@ impl ParkLane {
         err: &std::io::Error,
     ) {
         for queued in batch {
-            let id = queued.row.0.clone();
+            let id = queued.operation.loss_id().to_owned();
             if queued.attempts + 1 < PARK_WRITE_ATTEMPTS {
+                let operation = queued.operation.clone();
                 let retry = QueuedPark {
+                    operation,
+                    seq: queued.seq,
                     attempts: queued.attempts + 1,
-                    ..queued
                 };
                 if self.sender.try_send(retry).is_err() {
+                    self.untrack_auth_row(&queued.operation);
                     self.report_loss(
                         path,
                         &id,
@@ -614,6 +733,7 @@ impl ParkLane {
                     );
                 }
             } else {
+                self.untrack_auth_row(&queued.operation);
                 self.report_loss(
                     path,
                     &id,
@@ -647,9 +767,13 @@ impl ParkLane {
             while let Ok(row) = receiver.try_recv() {
                 batch.push(row);
             }
-            let rows: Vec<ParkRow> = batch.iter().map(|queued| queued.row.clone()).collect();
-            if let Err(err) = writer.write_batch(&rows) {
-                self.requeue_or_report(&path, batch, &err);
+            match writer.write_batch(&batch) {
+                Ok(()) => {
+                    for queued in &batch {
+                        self.untrack_auth_row(&queued.operation);
+                    }
+                }
+                Err(err) => self.requeue_or_report(&path, batch, &err),
             }
             let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
             if receiver.is_empty() {
@@ -745,43 +869,92 @@ impl BalanceSpentWriter {
     ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            (
+            ParkOperation::Row((
                 id.to_owned(),
                 upstream_model.to_owned(),
                 reason,
                 until,
                 credential,
-            ),
+            )),
         );
     }
 
+    /// Queue the removal of a credential's auth rows behind every park
+    /// row already queued for the same file.
+    fn clear_auth(&self, credential: &str) {
+        self.lanes
+            .lane(&self.path)
+            .submit(&self.path, ParkOperation::ClearAuth(credential.to_owned()));
+    }
+
     /// The file work of [`record`](Self::record), on a blocking thread:
-    /// every row of the batch under one lock, one read and one write.
-    /// On a failure nothing was written; the caller retries the batch
-    /// once and reports each row it gives up.
-    fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
-        let rows: Vec<_> = batch
-            .iter()
-            .map(|(id, upstream_model, reason, until, credential)| {
-                let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
-                row.credential = credential.clone();
-                // A 5xx park is written without a reason. The row's
-                // `state` and `parked_until` alone park the leg until the
-                // same instant in every build: an older binary, whose
-                // `ParkReason` has no `server_5xx`, would refuse the whole
-                // file on a value it cannot parse and fail to start after
-                // a rollback. An absent reason is a park that ends by
-                // itself; nothing else revives it. (The reasons this
-                // stack adds are moved to `park_cause`, a key an older
-                // build ignores, by `LegStateFile::to_toml`.)
-                if *reason == ParkReason::Server5xx {
-                    row.reason = None;
+    /// every operation of the batch in queue order. Contiguous rows share
+    /// one write when possible; a clear is flushed after the rows before
+    /// it and before the rows after it. On a failure the caller retries
+    /// the batch once; every operation is idempotent.
+    fn write_batch(&self, batch: &[QueuedPark]) -> std::io::Result<()> {
+        fn flush(
+            path: &std::path::Path,
+            leg_rows: &mut Vec<llmux_types::LegRow>,
+            auth_rows: &mut Vec<llmux_types::leg_state::AuthRow>,
+        ) -> std::io::Result<()> {
+            if !leg_rows.is_empty() {
+                llmux_types::LegStateFile::extend_park_all(path, std::mem::take(leg_rows))?;
+            }
+            if !auth_rows.is_empty() {
+                llmux_types::LegStateFile::extend_auth_park_all(path, std::mem::take(auth_rows))?;
+            }
+            Ok(())
+        }
+
+        let lane = self.lanes.lane(&self.path);
+        let mut leg_rows = Vec::new();
+        let mut auth_rows = Vec::new();
+        for queued in batch {
+            match &queued.operation {
+                ParkOperation::Row((id, upstream_model, reason, until, credential)) => {
+                    if *reason == ParkReason::Auth {
+                        let key = auth_pending_key(id, credential.as_deref());
+                        if lane
+                            .auth_cleared_at(&key)
+                            .is_some_and(|cleared| queued.seq < cleared)
+                        {
+                            continue;
+                        }
+                        let mut row = llmux_types::leg_state::AuthRow::parked(
+                            id,
+                            *until,
+                            SystemTime::now(),
+                        );
+                        row.credential = credential.clone();
+                        row.upstream_model = Some(upstream_model.clone());
+                        auth_rows.push(row);
+                    } else {
+                        let mut row =
+                            llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
+                        row.credential = credential.clone();
+                        // A 5xx park is written without a reason. The row's
+                        // `state` and `parked_until` alone park the leg until the
+                        // same instant in every build: an older binary, whose
+                        // `ParkReason` has no `server_5xx`, would refuse the whole
+                        // file on a value it cannot parse and fail to start after
+                        // a rollback. An absent reason is a park that ends by
+                        // itself; nothing else revives it.
+                        if *reason == ParkReason::Server5xx {
+                            row.reason = None;
+                        }
+                        row.upstream_model = Some(upstream_model.clone());
+                        leg_rows.push(row);
+                    }
                 }
-                row.upstream_model = Some(upstream_model.clone());
-                row
-            })
-            .collect();
-        llmux_types::LegStateFile::extend_park_all(&self.path, rows)
+                ParkOperation::ClearAuth(credential) => {
+                    flush(&self.path, &mut leg_rows, &mut auth_rows)?;
+                    llmux_types::LegStateFile::drop_auth_rows_of(&self.path, credential)?;
+                    lane.mark_auth_cleared(credential, queued.seq);
+                }
+            }
+        }
+        flush(&self.path, &mut leg_rows, &mut auth_rows)
     }
 }
 
@@ -1374,6 +1547,10 @@ impl Executor {
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)
                         .min()
                         .unwrap_or(u32::MAX),
+                    has_unknown_free: cfg.deployment_candidates(model_idx).any(|idx| {
+                        let dep = &cfg.deployments[idx.0 as usize];
+                        dep.billing == Billing::Free && !free_allowance_stated_for(&cfg, dep)
+                    }),
                 }
             })
             .collect();
@@ -1483,11 +1660,11 @@ impl Executor {
 
     /// Whether a deployment can admit a request costing `needed` in `format`
     /// right now, applying the same disabled, parked, expired,
-    /// Whether a free leg's allowance is stated well enough to advertise it
-    /// to free-only traffic: a token or priced spend cap counted on the leg,
-    /// its credential, or its shared group, or a credit pool with a budget
-    /// the leg draws on, no expiry already passed, and, on a leg a ledger
-    /// meters, an account confirmed to qualify for the offer.
+    /// Whether a free leg's allowance is stated well enough to rank it in
+    /// the stated tier for free-only traffic: a token or priced spend cap
+    /// counted on the leg, its credential, or its shared group, or a credit
+    /// pool with a budget the leg draws on, no expiry already passed, and,
+    /// on a leg a ledger meters, an account confirmed to qualify for the offer.
     pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
@@ -1505,6 +1682,17 @@ impl Executor {
 
     fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
         free_allowance_stated_for(&self.cfg, dep)
+    }
+
+    /// Whether a free leg's ledger confirms that its account qualifies for
+    /// the offer. A leg without a ledger has no account requirement to
+    /// confirm; a non-free leg does not use the free-offer check.
+    pub fn free_account_qualifies(&self, idx: DeploymentIdx) -> bool {
+        let dep = &self.cfg.deployments[index(idx)];
+        dep.billing != Billing::Free
+            || self
+                .ledger_of(dep.id.as_ref())
+                .is_none_or(|ledger| ledger.account_qualifies())
     }
 
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
@@ -1683,6 +1871,18 @@ impl Executor {
             }
             Self::set_file_park(binding, until);
         }
+        for row in &file.auth {
+            let Some(idx) = deployments.iter().position(|dep| dep.id.as_ref() == row.id) else {
+                continue;
+            };
+            let credential = deployments[idx].credential.as_ref();
+            let other = row.credential.as_deref().is_some_and(|id| id != credential);
+            if !other {
+                bindings[idx]
+                    .auth_parked_until
+                    .fetch_max(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+            }
+        }
     }
 
     fn set_file_park(binding: &Binding, until: u64) {
@@ -1705,35 +1905,53 @@ impl Executor {
             let id = self.cfg.deployments[idx].id.as_ref();
             let row = file.leg.iter().find(|row| row.id == id);
             let parked = row.is_some_and(|row| row.state == LegState::Parked);
-            let auth_row =
-                parked && row.is_some_and(|row| row.park_reason() == Some(ParkReason::Auth));
-            let credential = self.cfg.deployments[idx].credential.as_ref();
+            let legacy_auth_row = parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
+            let dep = &self.cfg.deployments[idx];
+            let credential = dep.credential.as_ref();
             // An auth row belongs to the credential it names: one that
-            // names another credential parks nothing on this leg.
-            let own_auth_row = auth_row
+            // names another credential parks nothing on this leg. Current
+            // files keep it in `[[auth]]`; rows in `[[leg]]` are the older
+            // spelling and are read for rollback compatibility.
+            let own_legacy_auth_row = legacy_auth_row
                 && row
                     .is_none_or(|row| row.credential.as_deref().is_none_or(|id| id == credential));
-            let auth_until = if own_auth_row {
+            let legacy_auth_until = if own_legacy_auth_row {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
             };
+            let auth_until = file
+                .auth
+                .iter()
+                .find(|auth| auth.id == id)
+                .filter(|auth| auth.credential.as_deref().is_none_or(|row| row == credential))
+                .map_or(legacy_auth_until, |auth| {
+                    legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
+                });
             // The file's auth park and the runtime's share the auth slot:
             // an auth row that left the file, or that names another
             // credential now, releases the leg. Dropping the row is the
-            // recovery.
+            // recovery. A runtime row still waiting in this process's
+            // writer is not a removal: the poll merely ran before the
+            // writer committed it.
             let live = binding.auth_parked_until.load(Ordering::Relaxed);
-            if live > 0 && (live != auth_until || !own_auth_row) {
-                binding
-                    .auth_parked_until
-                    .store(auth_until, Ordering::Relaxed);
+            let pending = self.leg_state_path.as_ref().is_some_and(|path| {
+                auth_write_pending(path, &auth_pending_key(&dep.id, Some(credential)))
+            });
+            let target = if pending && live > auth_until {
+                live
+            } else {
+                auth_until
+            };
+            if live != target {
+                binding.auth_parked_until.store(target, Ordering::Relaxed);
                 changed += 1;
             }
             // An auth row's park is in the auth slot, never the file's. A
             // leg the file no longer names, or names without a park, is
             // released from the file's park: dropping the row is the
             // recovery.
-            let until = if parked && !auth_row {
+            let until = if parked && !legacy_auth_row {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
@@ -1911,8 +2129,8 @@ impl Executor {
                 released += 1;
             }
         }
-        if let Some(path) = &self.leg_state_path {
-            let _ = llmux_types::LegStateFile::drop_auth_rows_of(path, credential);
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.clear_auth(credential);
         }
         released
     }
@@ -1981,9 +2199,10 @@ impl Executor {
     }
 
     /// Whether the credential is closed in routing: by config, by the
-    /// admin API, by an auth failure or by an account trip. `None` for
-    /// unknown ids. This is one answer about routing and does not say which
-    /// of those closed it; `credential_config_disabled` and
+    /// admin API or by an account trip. `None` for unknown ids. An auth
+    /// failure closes the credential's legs through their auth park, not
+    /// through this flag. This is one answer about routing and does not say
+    /// which of those closed it; `credential_config_disabled` and
     /// `credential_admin_enabled` do.
     pub fn credential_disabled(&self, id: &str) -> Option<bool> {
         let flag = self.credentials.get(id)?;
@@ -3400,6 +3619,8 @@ fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
 mod balance_spent_writer_tests {
     use super::park_lanes;
     use super::BalanceSpentWriter;
+    use super::ParkOperation;
+    use super::QueuedPark;
     use llmux_types::leg_state::PARK_LOCK_WAIT;
     use llmux_types::{LegStateFile, ParkReason};
     use std::os::unix::io::AsRawFd;
@@ -3439,13 +3660,17 @@ mod balance_spent_writer_tests {
         let (writer, path) = writer(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         writer
-            .write_batch(&[(
-                "cantrust-tencent-hy3".into(),
-                "tencent/hy3".into(),
-                ParkReason::Balance402,
-                Some(until),
-                None,
-            )])
+            .write_batch(&[QueuedPark {
+                operation: ParkOperation::Row((
+                    "cantrust-tencent-hy3".into(),
+                    "tencent/hy3".into(),
+                    ParkReason::Balance402,
+                    Some(until),
+                    None,
+                )),
+                seq: 1,
+                attempts: 0,
+            }])
             .unwrap();
         let file = LegStateFile::load(&path).unwrap();
         let row = file.leg("cantrust-tencent-hy3").unwrap();
@@ -3464,13 +3689,17 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let started = Instant::now();
         writer
-            .write_batch(&[(
-                "cantrust-tencent-hy3".into(),
-                "tencent/hy3".into(),
-                ParkReason::Balance402,
-                None,
-                None,
-            )])
+            .write_batch(&[QueuedPark {
+                operation: ParkOperation::Row((
+                    "cantrust-tencent-hy3".into(),
+                    "tencent/hy3".into(),
+                    ParkReason::Balance402,
+                    None,
+                    None,
+                )),
+                seq: 1,
+                attempts: 0,
+            }])
             .expect_err("a write under a lock another writer holds fails");
         let waited = started.elapsed();
         drop(lock);
@@ -3521,13 +3750,13 @@ mod balance_spent_writer_tests {
             let id = format!("leg-{i}");
             if lane.submit(
                 &path,
-                (
+                ParkOperation::Row((
                     id,
                     "model".into(),
                     ParkReason::Balance402,
                     Some(until),
                     None,
-                ),
+                )),
             ) {
                 queued += 1;
             } else {

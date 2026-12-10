@@ -10,13 +10,24 @@
 //! next request without a reload.
 
 use async_trait::async_trait;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{connect::HttpConnector, Client},
+    rt::TokioExecutor,
+};
 use llmux_types::{ClientVersionTracker, TrackerError};
 use serde::{Deserialize, Serialize};
 use std::{
+    error::Error,
+    future::Future,
+    net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, RwLock},
+    task::{Context, Poll},
 };
+use tower_service::Service;
 
 /// The public sources a tracked value can be read from. Never a model
 /// endpoint, never an authenticated call.
@@ -91,15 +102,74 @@ pub struct TrackedVersion {
     pub observed_at_ms: u64,
 }
 
+/// The bundle client uses a resolver whose answers are the addresses the
+/// connector then dials. A name that resolves to any non-public address is
+/// refused there, so the check cannot be bypassed by a second DNS answer.
+type BundleHttpClient =
+    Client<HttpsConnector<HttpConnector<PublicInternetResolver>>, Full<bytes::Bytes>>;
+
 pub struct FileClientVersionTracker {
     header: &'static str,
     pub(crate) state_path: PathBuf,
     source: VersionSource,
     client: llmux_types::HttpClient,
+    bundle_client: BundleHttpClient,
     /// The value to send now; mirrors the state file after every load.
     pub(crate) current: RwLock<Option<Arc<str>>>,
     /// Serialises refreshes so two 426s never read the source at once.
     refreshing: tokio::sync::Mutex<()>,
+}
+
+/// DNS resolution for a release bundle. Every answer must be public: one
+/// private answer is enough for the connect picker to choose it, so mixed
+/// answers are refused as well.
+#[derive(Clone, Copy)]
+struct PublicInternetResolver;
+
+impl Service<hyper_util::client::legacy::connect::dns::Name> for PublicInternetResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = Box<dyn Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: hyper_util::client::legacy::connect::dns::Name) -> Self::Future {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let resolved =
+                tokio::task::spawn_blocking(move || (host.as_str(), 0).to_socket_addrs())
+                    .await
+                    .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)?
+                    .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)?;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty()
+                || addrs
+                    .iter()
+                    .any(|addr| llmux_types::ip_addr_is_non_public(addr.ip()))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "release bundle host resolves to a non-public address",
+                )) as Box<dyn Error + Send + Sync>);
+            }
+            Ok(addrs.into_iter())
+        })
+    }
+}
+
+fn bundle_http_client() -> BundleHttpClient {
+    let http = HttpConnector::new_with_resolver(PublicInternetResolver);
+    let https = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http);
+    Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(https)
 }
 
 /// The name an earlier release wrote the tracker's state under:
@@ -128,6 +198,7 @@ impl FileClientVersionTracker {
             state_path,
             source,
             client: llmux_types::http_client(),
+            bundle_client: bundle_http_client(),
             current: RwLock::new(current),
             refreshing: tokio::sync::Mutex::new(()),
         }
@@ -298,6 +369,32 @@ impl FileClientVersionTracker {
             .map_err(|_| TrackerError::Unavailable)?;
         let response = self
             .client
+            .request(request)
+            .await
+            .map_err(|_| TrackerError::Unavailable)?;
+        Ok(response)
+    }
+
+    /// The release-bundle request. It is separate from the feed client so
+    /// a loopback feed fixture remains possible while an off-origin bundle
+    /// name is never dialed when DNS resolves it to a non-public address.
+    pub(crate) async fn request_bundle(
+        &self,
+        url: &str,
+        method: http::Method,
+    ) -> Result<http::Response<hyper::body::Incoming>, TrackerError> {
+        let request = http::Request::builder()
+            .method(method)
+            .uri(url)
+            .header(http::header::ACCEPT, "application/json")
+            .header(
+                http::header::USER_AGENT,
+                concat!("llmux/", env!("CARGO_PKG_VERSION")),
+            )
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .map_err(|_| TrackerError::Unavailable)?;
+        let response = self
+            .bundle_client
             .request(request)
             .await
             .map_err(|_| TrackerError::Unavailable)?;

@@ -484,3 +484,52 @@ key = "env:LLMUX_ADMIN_TEST_PROVIDER"
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["disabled"], true);
 }
+
+#[tokio::test]
+async fn reloading_a_new_client_version_state_dir_warns_or_switches_the_tracker() {
+    env();
+    let upstream = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let first = dir.path().join("first-tracker");
+    let second = dir.path().join("second-tracker");
+    let with_state_dir = |state_dir: &std::path::Path, listen: &str| {
+        config(&upstream.url()).replace(
+            "[server]",
+            &format!(
+                "[server]\nlisten = \"{listen}\"\nclient_version_state_dir = \"{}\"",
+                state_dir.display()
+            ),
+        )
+    };
+    std::fs::write(&path, with_state_dir(&first, "127.0.0.1:8080")).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    std::fs::write(&path, with_state_dir(&second, "127.0.0.1:9")).unwrap();
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/admin/reload", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let warnings: Vec<&str> = body["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("client_version_state_dir")),
+        "the stale tracker path must be switched or warned about: {warnings:?}"
+    );
+}

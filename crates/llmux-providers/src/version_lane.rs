@@ -60,7 +60,11 @@ impl FileClientVersionTracker {
         if bundle_url_leaves_feed_for_private_address(feed, &bundle_url) {
             return Err(TrackerError::Unavailable);
         }
-        let response = self.request(&bundle_url, http::Method::GET).await?;
+        // Redirects are not followed by this client: a redirect status is
+        // not success and ends the refresh. The bundle request itself uses
+        // the guarding resolver, so a name that resolves to a private
+        // address is never connected to.
+        let response = self.request_bundle(&bundle_url, http::Method::GET).await?;
         if !response.status().is_success() {
             return Err(TrackerError::Unavailable);
         }
@@ -372,6 +376,55 @@ mod tests {
             "no request may reach a private bundle address"
         );
         assert_eq!(tracker.current(), None);
+    }
+
+    /// A hostname can resolve to a private address even when the URL text
+    /// is not an IP literal. `localhost.` is such a name: no literal or
+    /// name check reads it as loopback, but the operating system resolves it
+    /// to `127.0.0.1`. The raw listener counts TCP connections because TLS
+    /// is never expected to complete.
+    #[tokio::test]
+    async fn a_bundle_host_resolving_to_a_private_address_is_refused() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits_in_listener = Arc::clone(&hits);
+        let accept = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                hits_in_listener.fetch_add(1, Ordering::Relaxed);
+                drop(socket);
+            }
+        });
+
+        let feed_body =
+            format!("version: 0.3.56\nfiles:\n  - url: https://localhost.:{port}/x.dmg\n");
+        let server = TestServer::start(Router::new().route(
+            "/latest-mac.yml",
+            get(move || {
+                let body = feed_body.clone();
+                async move { body }
+            }),
+        ))
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            dir.path().join("deepai_code.json"),
+            VersionSource::Lane {
+                feed: format!("{}/latest-mac.yml", server.url()),
+            },
+        );
+        assert_eq!(tracker.refresh().await, Err(TrackerError::Unavailable));
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "no connection may be attempted after resolution to a private address"
+        );
+        assert_eq!(tracker.current(), None);
+        accept.abort();
     }
 
     /// electron-updater writes `files[].url` relative to the feed; a
