@@ -7434,22 +7434,6 @@ async fn fixture_with_leg_state_full_billing(
     .await
 }
 
-async fn fixture_with_leg_state_full_recheck(
-    leg_state: llmux_types::LegStateFile,
-    credential_disabled: &[&str],
-    expiry: [Option<SystemTime>; 3],
-    ledger_recheck: Duration,
-) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
-    fixture_with_leg_state_full_billing_recheck(
-        leg_state,
-        credential_disabled,
-        expiry,
-        [Billing::Billed; 3],
-        ledger_recheck,
-    )
-    .await
-}
-
 async fn fixture_with_leg_state_full_billing_recheck(
     leg_state: llmux_types::LegStateFile,
     credential_disabled: &[&str],
