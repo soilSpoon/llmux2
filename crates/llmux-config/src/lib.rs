@@ -3154,7 +3154,6 @@ billing = "billed"
             "opencode-seaglass-alpha-free",
             "opencode-iceman-free",
             "opencode-deepseek-v4.1-flash-free",
-            "opencode-flint-40b-free",
             "opencode-hy4-flash-free",
             "opencode-mimo-v2.6-flash-free",
             "opencode-nemotron-3.5-lightning-free",
@@ -3187,7 +3186,7 @@ billing = "billed"
                 .iter()
                 .filter(|dep| !dep.id.starts_with("morph-"))
                 .count(),
-            31,
+            30,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3221,9 +3220,9 @@ billing = "billed"
                 "nvidia-mistral-large-4" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
                 }
-                // Parked 2026-12-09: the build.nvidia.com pages for these two
-                // no longer resolve to model pages with Free Endpoint markers.
-                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                // Parked 2026-12-09: the build.nvidia.com page no longer resolves
+                // to a model page with a Free Endpoint marker.
+                "nvidia-glm-5.3-flash" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
                 }
                 "packet-deepseek-v4.1-flash"
