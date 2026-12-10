@@ -136,6 +136,12 @@ pub fn check(body: &str, files: &[&str], diff: &str) -> Vec<String> {
     if !sources.is_empty() && !files.iter().any(|f| test_file(f)) && !added_test(diff) && !exempt {
         errors.push(format!("Rust source changed without a test change: {}. Add or update a test that fails without the change, or add a 'Test exemption: <reason>' line to the PR description.", sources.join(", ")));
     }
+    if crate::merge_gate::authors(&text).len() != 1 {
+        errors.push(
+            "PR body must contain exactly one 'Author-Session: <id>' line (letters, digits, '.', '_', ':', '-'; no leading space, no trailing carriage return)."
+                .into(),
+        );
+    }
     errors
 }
 

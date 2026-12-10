@@ -510,6 +510,7 @@ async fn fixture_full_billing_cooldown(
         deployments,
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
+        exact_first_matching_deployments: Default::default(),
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
@@ -2537,6 +2538,7 @@ async fn fixture_shared_group_credit(
         deployments,
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
+        exact_first_matching_deployments: Default::default(),
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
@@ -3422,6 +3424,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
         deployments: Box::new([]),
         model_upgrade_deployments: HashMap::new(),
         exact_first_upgrade_requests: Default::default(),
+        exact_first_matching_deployments: Default::default(),
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
@@ -7304,13 +7307,36 @@ async fn fixture_with_leg_state_billing(
     (executor, adapter, server)
 }
 
+/// The leg-state fixture with every leg marked free: row `free_until` is
+/// a free offer's end, so the expiry gate applies only to these legs.
+async fn fixture_with_free_leg_state(
+    leg_state: llmux_types::LegStateFile,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    fixture_with_leg_state_full_billing(leg_state, &[], [None; 3], [Billing::Free; 3]).await
+}
+
 /// The same fixture with the three legs' config `expires_at` set to `expiry`.
 async fn fixture_with_leg_state_full(
     leg_state: llmux_types::LegStateFile,
     credential_disabled: &[&str],
     expiry: [Option<SystemTime>; 3],
 ) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
-    let (mut executor, adapter, _credential, server) = fixture_full(
+    fixture_with_leg_state_full_billing(
+        leg_state,
+        credential_disabled,
+        expiry,
+        [Billing::Billed; 3],
+    )
+    .await
+}
+
+async fn fixture_with_leg_state_full_billing(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    expiry: [Option<SystemTime>; 3],
+    billing: [Billing; 3],
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full_billing(
         Vec::new(),
         false,
         [None; 3],
@@ -7320,6 +7346,8 @@ async fn fixture_with_leg_state_full(
         false,
         None,
         expiry,
+        [None; 3],
+        billing,
         [None; 3],
     )
     .await;
@@ -7357,6 +7385,75 @@ async fn fixture_with_leg_state_full(
         Executor::with_leg_state(cfg, &registry, &credentials, None, None, Some(leg_state))
             .unwrap();
     (executor, adapter, server)
+}
+
+/// A `free_until` on the leg state row is the offer's end when the config
+/// states none (the discovery overlay writes it from the provider's
+/// `expiration_date`). Past it, the leg is not selected: the row is the
+/// same gate the config's `free_until` is.
+#[tokio::test]
+async fn a_leg_state_free_until_that_has_passed_is_not_selected() {
+    let mut file = leg_state_cfg();
+    // dep2 is the active leg; give it a lapsed free offer.
+    file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+    let (executor, adapter, _server) = fixture_with_free_leg_state(file).await;
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "a lapsed free offer parks the leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(2), InboundFormat::OpenAiChat, 0));
+    // dep0 is parked `gone`, dep1 is an eligible candidate: the request
+    // lands on dep1 alone.
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(&*routed.deployment, "dep1");
+    assert_eq!(
+        adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        vec!["dep1".into()]
+    );
+}
+
+/// A future `free_until` on the row keeps the leg eligible; the config's
+/// own `free_until`, when it states one, is still the earlier gate.
+#[tokio::test]
+async fn a_leg_state_free_until_in_the_future_keeps_the_leg_eligible() {
+    let mut file = leg_state_cfg();
+    file.leg[2].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+    let (executor, _adapter, _server) = fixture_with_free_leg_state(file).await;
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
+/// Reloading the state file changes the `free_until` input to expiry even
+/// when no park bit changed: a lapsed offer can be extended back open, and
+/// a newly lapsed offer closes the leg on the next reload.
+#[tokio::test]
+async fn sync_leg_state_replaces_the_free_until_used_by_leg_expiry() {
+    let mut file = leg_state_cfg();
+    file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(60));
+    let (executor, _adapter, _server) = fixture_with_free_leg_state(file.clone()).await;
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Parked));
+
+    file.leg[2].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Active),
+        "the reloaded later free end reopens the leg"
+    );
+
+    file.leg[2].free_until = Some(SystemTime::now() - Duration::from_secs(1));
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep2"),
+        Some(LegState::Parked),
+        "the reloaded lapsed free end closes the leg"
+    );
 }
 
 /// A park set by another cause outlives the file's park. The budget guard
@@ -7413,7 +7510,7 @@ async fn leg_state_file_parks_a_leg_until_recovery_and_revives_it() {
     // can assert it. A candidate leg is a config leg that discovery has not
     // adopted: it stays eligible exactly as the config says.
     assert_eq!(
-        executor.leg_state_file.leg("dep1").unwrap().state,
+        executor.leg_state_file.load().leg("dep1").unwrap().state,
         LegState::Candidate
     );
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
@@ -7642,6 +7739,28 @@ async fn building_from_a_malformed_leg_state_file_is_an_error_not_no_park() {
     .unwrap();
     let executor = executor_from_leg_state_path(path).await.unwrap();
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn sync_leg_state_skips_rows_for_unregistered_ids() {
+    let (executor, _adapter, _server) = fixture_with_leg_state(Default::default(), &[]).await;
+    let mut file = llmux_types::LegStateFile::default();
+    file.upsert_leg(llmux_types::LegRow::parked(
+        "not-configured",
+        ParkReason::Gone,
+        None,
+        SystemTime::now(),
+    ));
+    file.upsert_leg(llmux_types::LegRow::parked(
+        "dep0",
+        ParkReason::Gone,
+        None,
+        SystemTime::now(),
+    ));
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("not-configured"), None);
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
 }
 
@@ -8935,5 +9054,126 @@ async fn a_request_after_midnight_before_the_first_tick_still_requires_todays_ch
     assert!(
         executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
         "today's check-in releases the leg"
+    );
+}
+
+/// The leg-state expiry row the auth-retry tests sync into the executor.
+fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
+    let now = SystemTime::now();
+    llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow {
+            id: id.into(),
+            state: LegState::Active,
+            reason: None,
+            parked_until: None,
+            free_until: Some(now - Duration::from_secs(1)),
+            free_until_source: Some("expiration_date".into()),
+            upstream_model: None,
+            observed_at: now,
+        }],
+        ledger: Vec::new(),
+    }
+}
+
+/// A refresh decision is made after the upstream answer arrives, not with
+/// the expiry snapshot the attempt had when it was selected. If the state
+/// file expires the free leg between those two instants, the expired leg is
+/// not retried; the next candidate serves instead.
+#[tokio::test]
+async fn auth_retry_rereads_expiry_changed_after_the_upstream_answer() {
+    let (executor, adapter, credential, _server) = fixture_full_billing(
+        vec![UpstreamError::Auth { refreshable: true }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    let executor = Arc::new(executor);
+    let hook_executor = Arc::clone(&executor);
+    *adapter.on_parse.lock().unwrap() = Some(Box::new(move || {
+        hook_executor.sync_leg_state(&expired_free_state_row("dep0"));
+    }));
+
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(credential.refreshes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into()), ("dep1".into(), "0".into())],
+        "the expired free leg is not retried"
+    );
+}
+
+/// A committed stream can outlive a leg-state reload. Its fatal auth error
+/// must be judged with the expiry visible when the error is observed, not
+/// with the snapshot captured when the stream started.
+#[tokio::test]
+async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
+    let (mut executor, adapter, _, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    let guard = llmux_types::SubscriptionGuard {
+        concurrent: 2,
+        rpm: 1_000,
+        rph: 1_000,
+        rpd: 1_000,
+        trip_429s: 3,
+        trip_file: None,
+    };
+    let trip = Arc::new(super::trip::AccountTrip::new("first".into(), &guard));
+    executor.trips.insert("first".into(), Arc::clone(&trip));
+    executor.bindings[0].trip = Some(Arc::clone(&trip));
+    executor.bindings[1].trip = Some(Arc::clone(&trip));
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Auth { refreshable: false });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected stream")
+    };
+    tokio::pin!(events);
+    assert!(matches!(events.next().await, Some(Ok(_))));
+
+    executor.sync_leg_state(&expired_free_state_row("dep0"));
+    assert!(matches!(
+        events.next().await,
+        Some(Err(UpstreamError::Auth { refreshable: false }))
+    ));
+    assert!(
+        !trip.is_tripped(),
+        "an auth error after the free leg expired is not account evidence"
+    );
+    assert!(
+        !executor.bindings[0].disabled.load(Ordering::Relaxed),
+        "the shared credential stays enabled"
     );
 }
