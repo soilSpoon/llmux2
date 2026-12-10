@@ -703,7 +703,10 @@ impl LegStateFile {
         crate::persist::atomic_write(path, file.to_toml().as_bytes())
     }
 
-    /// The merge `extend_park` performs, once the file is locked and read.
+    /// The merge `extend_park` performs, once the file is loaded, for a
+    /// caller that holds the whole next state in memory. The discovery
+    /// overlay in `llmux-import` writes the file from one provider's scan
+    /// and applies this same rule to the park it records.
     ///
     /// A new park never shortens the one in the file and never forgets the
     /// leg's free window. The end is compared under [`later_end`]: no end
@@ -718,7 +721,7 @@ impl LegStateFile {
     /// may carry it in `park_cause` (see [`LegStateFile::to_toml`]), and it
     /// is kept whole, in whichever field it is in.
     /// | any, with a free window | the same, without one | unchanged | unchanged |
-    fn merge_park(file: &mut LegStateFile, mut row: LegRow) {
+    pub fn merge_park(file: &mut LegStateFile, mut row: LegRow) {
         if let Some(existing) = file.leg(&row.id) {
             // Compared as this build names the park: a row read back
             // carries an auth park in `park_cause`, the new row in

@@ -12,6 +12,7 @@ mod trip;
 #[cfg(test)]
 mod tests;
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, Request, StatusCode};
@@ -23,7 +24,6 @@ use hyper_util::{
 use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
-    effective_expiry,
     leg_state::{park_until, LegStateFile, ParkReason},
     provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
     FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
@@ -408,9 +408,10 @@ pub struct Executor {
     devin_catalog: Arc<LiveModels>,
     http: HttpClient,
     request_log: Option<Arc<RequestLog>>,
-    /// The runtime leg state file as last loaded; `[[leg]]` rows seeded the
-    /// park slots of this build and `[[ledger]]` rows are read by G6/F4.
-    leg_state_file: Arc<LegStateFile>,
+    /// The runtime leg state file as last loaded or reloaded. `[[ledger]]`
+    /// rows are read by G6/F4 at build; `[[leg]]` rows' free ends are read
+    /// here so a reload changes expiry without a rebuild.
+    leg_state_file: Arc<ArcSwap<LegStateFile>>,
     /// Where the gateway writes a park row it produces at runtime (a spent
     /// balance): the resolved leg state file, or `None` when the build was
     /// given the state directly and names no path, so nothing is written.
@@ -1572,7 +1573,7 @@ impl Executor {
             devin_catalog: Arc::new(LiveModels::default()),
             http: builder.build(connector),
             request_log: request_log.map(Arc::new),
-            leg_state_file: Arc::new(leg_state_file),
+            leg_state_file: Arc::new(ArcSwap::from_pointee(leg_state_file)),
             leg_state_path,
             ledgers,
             ledger_index: ledger_of,
@@ -1712,7 +1713,9 @@ impl Executor {
             || binding.budget_parked_until(SystemTime::now()).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
-            || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+            || self
+                .leg_expiry(dep)
+                .is_some_and(|end| SystemTime::now() >= end)
             || self.devin_upstream_missing(dep)
             || !fits_context(dep, needed)
         {
@@ -1830,6 +1833,23 @@ impl Executor {
             }
             None => false,
         }
+    }
+
+    /// When this leg's free offer ends: the config's `free_until` or
+    /// `expires_at` (the earlier), else the `free_until` of its leg state
+    /// row, which the discovery overlay writes from the provider's own
+    /// `expiration_date`. `None` when neither is known.
+    ///
+    /// One reader for routing, `deployment_available`, `leg_state` and the
+    /// trip observer, so they all close the leg at the same instant.
+    pub fn leg_expiry(&self, dep: &Deployment) -> Option<SystemTime> {
+        let state_file = self.leg_state_file.load();
+        llmux_types::leg_free_until(dep, state_file.leg(&dep.id))
+            .map(|free_until| match dep.expires_at {
+                Some(expires_at) => expires_at.min(free_until),
+                None => free_until,
+            })
+            .or(dep.expires_at)
     }
 
     /// Park every leg the file marks `parked`, and clear the file's park on
@@ -1963,6 +1983,10 @@ impl Executor {
                 changed += 1;
             }
         }
+        // Park slots are only half of the file's routing input: its
+        // `free_until` rows gate expiry too. Keep the rows the expiry
+        // reader sees at this reload, even when no park bit changed.
+        self.leg_state_file.store(Arc::new(file.clone()));
         changed
     }
 
@@ -1977,7 +2001,9 @@ impl Executor {
                 // selected either way, the same three checks
                 // `deployment_available` and `skip_reason` apply.
                 let dep = &self.cfg.deployments[idx];
-                let expired = effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end);
+                let expired = self
+                    .leg_expiry(dep)
+                    .is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || binding.auth_parked_until() > 0
@@ -2001,12 +2027,13 @@ impl Executor {
     }
 
     /// Whether the state file's `[[ledger]]` rows name this deployment.
-    pub fn leg_ledger(&self, id: &str) -> Option<&FreeQuotaLedger> {
+    pub fn leg_ledger(&self, id: &str) -> Option<FreeQuotaLedger> {
         self.leg_state_file
+            .load()
             .ledger
             .iter()
             .find(|row| row.id == id)
-            .map(|row| &row.ledger)
+            .map(|row| row.ledger.clone())
     }
 
     /// The ledger that meters `id`, if any: its scope, used and cap.
@@ -2246,7 +2273,7 @@ impl Executor {
         };
         // An expired deployment's auth failure says nothing about the account.
         let auth_fatal = outcome == Outcome::AuthFatal;
-        if trip.observe(&binding.disabled, error, auth_fatal, effective_expiry(dep)) {
+        if trip.observe(&binding.disabled, error, auth_fatal, self.leg_expiry(dep)) {
             park_account(&binding.limits, &binding.key_peers);
         }
     }
@@ -2734,10 +2761,17 @@ impl Executor {
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
-                        binding
-                            .trip
-                            .clone()
-                            .map(|trip| (trip, binding.disabled.clone(), effective_expiry(dep))),
+                        binding.trip.clone().map(|trip| {
+                            (
+                                trip,
+                                binding.disabled.clone(),
+                                self.leg_state_file.clone(),
+                                dep.id.clone(),
+                                dep.free_until,
+                                dep.expires_at,
+                                dep.billing,
+                            )
+                        }),
                         self.balance_spent_writer(),
                         // The model of the attempt, not the configured one:
                         // a catch-all deployment names `*`, the adapter
@@ -2835,12 +2869,34 @@ impl Executor {
                             }
                             _ => {}
                         }
-                        // A committed stream's failure still speaks about an
-                        // owned subscription's account.
-                        if let Some((trip, disabled, expires_at)) = &trip {
+                        // A committed stream can outlive a leg-state
+                        // reload. Judge its fatal error with the expiry
+                        // visible now, not the snapshot from stream start.
+                        if let Some((
+                            trip,
+                            disabled,
+                            state_file,
+                            id,
+                            free_until,
+                            expires_at,
+                            billing,
+                        )) = &trip
+                        {
+                            let live_file = state_file.load();
+                            let free = llmux_types::leg_free_until_parts(
+                                *billing,
+                                *free_until,
+                                live_file.leg(id.as_ref()).and_then(|row| row.free_until),
+                            );
+                            let live_expiry = match (*expires_at, free) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
                             let auth_fatal =
                                 matches!(error, UpstreamError::Auth { refreshable: false });
-                            if trip.observe(disabled, Some(&error), auth_fatal, *expires_at) {
+                            if trip.observe(disabled, Some(&error), auth_fatal, live_expiry) {
                                 park_account(&limits, &key_peers);
                             }
                         }

@@ -1149,3 +1149,121 @@ async fn an_upgrade_leg_serves_when_the_same_version_leg_is_closed() {
     assert_eq!(rows[0]["legs"][0]["upstream_model"], "muse-spark-1.3");
     assert_eq!(rows[0]["legs"][0]["outcome"], "routed");
 }
+#[tokio::test]
+async fn variant_direct_base_upstream_is_a_substitute_not_exact() {
+    use axum::extract::OriginalUri;
+    async fn exact_limited_or_substitute_ok(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        OriginalUri(uri): OriginalUri,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        if uri.path().starts_with("/exact-billed") {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{"message":"synthetic exact capacity"}})),
+            )
+                .into_response();
+        }
+        Json(
+            json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+        )
+        .into_response()
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = TestServer::start(
+        Router::new()
+            .fallback(post(exact_limited_or_substitute_ok))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/client"]
+[[models]]
+name = "acme-4.1-fast"
+[[models.deployments]]
+id = "direct-base-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/direct-base"
+upstream_model = "acme-4.1"
+billing = "free"
+priority = -10
+[[models.deployments]]
+id = "exact-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/exact-billed"
+upstream_model = "acme-4.1-fast"
+billing = "billed"
+priority = 0
+[[models]]
+name = "acme-4.1"
+[[models.deployments]]
+id = "upgrade-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/upgrade"
+upstream_model = "acme-4.1"
+billing = "free"
+priority = 0
+[[model_upgrades]]
+request = "acme-4.1-fast"
+supply = "acme-4.1"
+supply_deployments = ["upgrade-free"]
+"#,
+        dir = dir.path().display(),
+        url = upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_chat(&gateway, "acme-4.1-fast").await, StatusCode::OK);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "/exact-billed/chat/completions".to_owned(),
+            "/direct-base/chat/completions".to_owned(),
+        ],
+        "a known base-variant direct upstream must wait behind the matching fast deployment"
+    );
+}
+
+// 2026-12-04 user decision ("속도+추론 변형 모두 허용"): a variant pair routes
+// to the same-variant supply first and to the substitute only afterwards,
+// with the free/billed order kept inside each class.
+#[tokio::test]
+async fn variant_substitution_tries_the_same_variant_supply_before_the_substitute() {
+    for (request, supply) in [
+        ("acme-4.1-fast", "acme-4.1"),
+        ("acme-4.1-ultrafast", "acme-4.1"),
+        ("acme-4.1-low", "acme-4.1-high"),
+        (
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017-ultrafast",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deepseek_order_config(dir.path(), "{UPSTREAM}", request, supply, false);
+        let (gateway, seen, _upstream) = deepseek_order_gateway(&config).await;
+        assert_eq!(post_chat(&gateway, request).await, StatusCode::OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/exact-free/chat/completions".to_owned(),
+                "/exact-billed/chat/completions".to_owned(),
+                "/upgrade/chat/completions".to_owned(),
+            ],
+            "{request} <- {supply} must try the same-variant supply first"
+        );
+    }
+}

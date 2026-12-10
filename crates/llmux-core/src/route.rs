@@ -10,10 +10,10 @@
 use bytes::Bytes;
 
 use super::{
-    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
-    effective_expiry, effective_priority, fits_context, fits_output, hold_permit, index,
-    materialize_attempt_request, rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace,
-    RoutedResponse, FREE_5XX_PARK_AFTER,
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason,
+    draining_before_expiry, effective_expiry, effective_priority, fits_context, fits_output,
+    hold_permit, index, materialize_attempt_request, rate_limited, skip_reason_log_key, Binding,
+    Executor, RouteTrace, RoutedResponse, FREE_5XX_PARK_AFTER,
 };
 use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -169,6 +169,9 @@ struct Attempt<'a> {
     sent: SentSecrets,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
+    /// When this leg's free offer ends, config or leg state row (see
+    /// `Executor::leg_expiry`); an expired leg never retries.
+    expiry: Option<SystemTime>,
 }
 
 /// Why a candidate ended. `Next` lets the route move on; the other two
@@ -225,7 +228,9 @@ impl Executor {
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
-                || effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
+                || self
+                    .leg_expiry(dep)
+                    .is_some_and(|end| SystemTime::now() >= end)
                 || self.unqualified_free_account(plan, dep, index(idx))
                 || credit_needs_operator_input(binding)
             {
@@ -250,7 +255,7 @@ impl Executor {
                 support,
                 plan.fits(dep),
                 plan.output_fits(dep),
-                effective_expiry(dep),
+                self.leg_expiry(dep),
             ) {
                 binding.record_skip(reason);
             }
@@ -288,7 +293,12 @@ impl Executor {
         {
             let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
             legs.extend(upgrade_deployments.iter().copied());
-            let exact = &model.deployments;
+            let exact: &[DeploymentIdx] = self
+                .cfg
+                .exact_first_matching_deployments
+                .get(&model_idx)
+                .map(|deployments| &deployments[..])
+                .unwrap_or(&model.deployments);
             let rank = |idx: DeploymentIdx| {
                 let dep = &self.cfg.deployments[index(idx)];
                 // A leg whose offer lapses within a day is drained first:
@@ -525,6 +535,7 @@ impl Executor {
             sent: SentSecrets::default(),
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
+            expiry: self.leg_expiry(dep),
         };
         loop {
             event = match state.machine.step(event) {
@@ -601,7 +612,7 @@ impl Executor {
             support,
             plan.fits(dep),
             plan.output_fits(dep),
-            effective_expiry(dep),
+            self.leg_expiry(dep),
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
@@ -833,6 +844,11 @@ impl Executor {
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
         state.last_transient = None;
+        // A refresh decision is made after the upstream answer arrives,
+        // not with the expiry snapshot the attempt had when it was
+        // selected: a leg-state reload between those instants must win.
+        let live_expiry = self.leg_expiry(attempt.dep);
+        attempt.expiry = live_expiry;
         Event::Result(outcome_of(&self.cfg.routing.fallback_on, attempt))
     }
 
@@ -916,7 +932,10 @@ impl Executor {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
                 // shared disabled flag.
-                if effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end) {
+                if self
+                    .leg_expiry(attempt.dep)
+                    .is_none_or(|end| SystemTime::now() < end)
+                {
                     // The credential is closed by a park recorded in the leg
                     // state file, not by the in-memory flag alone: a redeploy
                     // starts with it still parked, and a re-check ends the
@@ -1143,7 +1162,7 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             Outcome::Refreshable {
                 can_refresh: attempt.binding.auth.is_some()
                     && *refreshable
-                    && effective_expiry(attempt.dep).is_none_or(|end| SystemTime::now() < end),
+                    && attempt.expiry.is_none_or(|end| SystemTime::now() < end),
             }
         }
         Err(GatewayError::Client(UpstreamError::RateLimited { .. })) => Outcome::Limited {
@@ -1328,7 +1347,9 @@ impl Executor {
                 let dep = &self.cfg.deployments[*idx];
                 plan.billing_eligible(dep.billing)
                     && plan.fits(dep)
-                    && effective_expiry(dep).is_none_or(|end| SystemTime::now() < end)
+                    && self
+                        .leg_expiry(dep)
+                        .is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
                     && !self.unqualified_free_account(plan, dep, *idx)
             })

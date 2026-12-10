@@ -23,6 +23,12 @@
 //! A name without a version token yields no comparable evidence (opaque or
 //! incomplete) and is not judged, except that differing Claude tier tokens
 //! always conflict.
+//!
+//! An explicit `[[model_upgrades]]` pair has its own lane. A strictly higher
+//! same-line version is one valid shape ([`upgrade_substitution_conflict`]).
+//! A serving-variant pair is the other: one or both names carry a serving
+//! variant and, without the variants, both name the same exact two-part-version
+//! model without packaging or extra numeric tokens. Any other pair is rejected.
 
 use std::collections::BTreeSet;
 
@@ -116,6 +122,30 @@ pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<Identi
     family_conflict(&canonical, &upstream).then_some(IdentityConflict::Family)
 }
 
+/// Whether comparable identity evidence proves that `upstream` is not the
+/// canonical model's own serving variant. Opaque upstream IDs return false:
+/// a direct deployment's operator-chosen alias must not be demoted merely
+/// because the gateway cannot compare it.
+pub fn known_variant_upstream_mismatch(canonical: &str, upstream: &str) -> bool {
+    let canonical_tokens = normalized_tokens(canonical);
+    let upstream_tokens = normalized_tokens(upstream);
+    if claude_tier_conflict(&canonical_tokens, &upstream_tokens) {
+        return true;
+    }
+    let (Some(canonical_identity), Some(upstream_identity)) =
+        (parse(&canonical_tokens), parse(&upstream_tokens))
+    else {
+        return false;
+    };
+    if canonical_identity.version != upstream_identity.version
+        || canonical_identity.snapshots != upstream_identity.snapshots
+        || family_conflict(&canonical_identity, &upstream_identity)
+    {
+        return true;
+    }
+    serving_variant_tokens(&canonical_tokens) != serving_variant_tokens(&upstream_tokens)
+}
+
 /// Family evidence lives before the version run and is compared per position:
 /// a vendor prefix on one side (`nvidia-`) does not conflict with post-version
 /// packaging tokens (`-1t-a52b`) on the other.
@@ -199,7 +229,9 @@ impl UpgradeSubstitutionConflict {
             Self::Family => "different model families or SKUs",
             Self::Snapshot => "date snapshot selectors are never substituted",
             Self::ClaudeTier => "Claude tier substitutions are not approved",
-            Self::ServingVariant => "serving variants are not upgrade substitutions",
+            Self::ServingVariant => {
+                "serving variants substitute only within one version and snapshot"
+            }
             Self::Packaging => "packaging tokens are not upgrade substitutions",
             Self::AmbiguousShape => "model shape is not an exact same-line version upgrade",
         }
@@ -207,8 +239,10 @@ impl UpgradeSubstitutionConflict {
 }
 
 /// Returns why `supply` may not explicitly serve requests for `request`, or
-/// `None` for one narrow shape: the same model line, same two-part version
-/// shape, no snapshot or serving variant, and a strictly higher version. This
+/// `None` for one of two shapes: the same model line, same two-part version
+/// shape, no snapshot or serving variant, and a strictly higher version; or a
+/// [`variant_substitution_pair`] whose stripped names keep an exact two-part
+/// version, matching snapshots, and no packaging or extra numeric tokens. This
 /// deliberately does not infer quality or compatibility from ordering; it only
 /// validates an operator-approved pair.
 pub fn upgrade_substitution_conflict(
@@ -233,7 +267,23 @@ pub fn upgrade_substitution_conflict(
         .chain(&supply_tokens)
         .any(|token| SERVING_VARIANTS.contains(&token.as_str()))
     {
-        return Some(UpgradeSubstitutionConflict::ServingVariant);
+        if !variant_pair_tokens(&request_tokens, &supply_tokens) {
+            return Some(UpgradeSubstitutionConflict::ServingVariant);
+        }
+        if unstripped_version_or_snapshot_differs(&request_tokens, &supply_tokens) {
+            return Some(UpgradeSubstitutionConflict::ServingVariant);
+        }
+        if request_tokens
+            .iter()
+            .chain(&supply_tokens)
+            .any(|token| is_packaging_token(token))
+        {
+            return Some(UpgradeSubstitutionConflict::Packaging);
+        }
+        if !valid_variant_shape(&strip_serving_variants(&request_tokens)) {
+            return Some(UpgradeSubstitutionConflict::AmbiguousShape);
+        }
+        return None;
     }
     if request_tokens
         .iter()
@@ -301,6 +351,82 @@ pub fn upgrade_substitution_conflict(
     None
 }
 
+/// Whether an explicit `[[model_upgrades]]` pair is a serving-variant
+/// substitution: at least one side carries a [`SERVING_VARIANTS`] token and,
+/// with every serving-variant token removed, the two names are the identical
+/// model: same tokens in the same order, so the same family, SKU, numeric
+/// version and date-snapshot selectors. A pair whose stripped names differ
+/// (another version, snapshot, family or SKU) is not a pair.
+pub fn variant_substitution_pair(request: &str, supply: &str) -> bool {
+    variant_pair_tokens(&normalized_tokens(request), &normalized_tokens(supply))
+}
+
+fn variant_pair_tokens(request: &[String], supply: &[String]) -> bool {
+    if !has_serving_variant(request) && !has_serving_variant(supply) {
+        return false;
+    }
+    strip_serving_variants(request) == strip_serving_variants(supply)
+}
+
+fn has_serving_variant(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| is_serving_variant(token))
+}
+
+/// The name without its serving-variant tokens, as owned strings so the two
+/// sides compare without borrowing from either input.
+fn strip_serving_variants(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|token| !is_serving_variant(token))
+        .cloned()
+        .collect()
+}
+
+fn unstripped_version_or_snapshot_differs(request: &[String], supply: &[String]) -> bool {
+    let (Some(request_identity), Some(supply_identity)) = (parse(request), parse(supply)) else {
+        return false;
+    };
+    request_identity.version != supply_identity.version
+        || request_identity.snapshots != supply_identity.snapshots
+}
+
+fn valid_variant_shape(tokens: &[String]) -> bool {
+    let Some((version_start, _)) = two_part_version_allowing_snapshots(tokens) else {
+        return false;
+    };
+    let snapshot_positions = snapshot_positions_after(tokens, version_start + 2);
+    !tokens.iter().enumerate().any(|(index, token)| {
+        index != version_start
+            && index != version_start + 1
+            && token.bytes().all(|byte| byte.is_ascii_digit())
+            && !snapshot_positions.contains(&index)
+    })
+}
+
+fn snapshot_positions_after(tokens: &[String], start: usize) -> BTreeSet<usize> {
+    let mut positions = BTreeSet::new();
+    let mut index = start;
+    while index < tokens.len() {
+        if compact_snapshot(&tokens[index]) {
+            positions.insert(index);
+            index += 1;
+            continue;
+        }
+        if index + 1 < tokens.len() && valid_month_day(&tokens[index], &tokens[index + 1]) {
+            positions.insert(index);
+            positions.insert(index + 1);
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    positions
+}
+
+fn is_serving_variant(token: &str) -> bool {
+    SERVING_VARIANTS.contains(&token)
+}
+
 /// Packaging word, including one attached to the version (`beta1`, `rc2`),
 /// which marks a different offering even inside one model line.
 fn is_packaging_token(token: &str) -> bool {
@@ -327,6 +453,17 @@ fn version_prefix(token: &str) -> &str {
 /// minor, and `v4.1` keeps its prefixed major. Exactly two components are
 /// accepted, and the component after them must not be numeric.
 fn two_part_version(tokens: &[String]) -> Option<(usize, (u64, u64))> {
+    two_part_version_shape(tokens, false)
+}
+
+fn two_part_version_allowing_snapshots(tokens: &[String]) -> Option<(usize, (u64, u64))> {
+    two_part_version_shape(tokens, true)
+}
+
+fn two_part_version_shape(
+    tokens: &[String],
+    allow_snapshot_trailer: bool,
+) -> Option<(usize, (u64, u64))> {
     let start = tokens
         .iter()
         .position(|token| version_start(token).is_some())?;
@@ -338,10 +475,21 @@ fn two_part_version(tokens: &[String]) -> Option<(usize, (u64, u64))> {
     if tokens
         .get(start + 2)
         .is_some_and(|next| next.bytes().all(|byte| byte.is_ascii_digit()))
+        && !(allow_snapshot_trailer && starts_snapshot_at(tokens, start + 2))
     {
         return None;
     }
     Some((start, (major, minor.parse().ok()?)))
+}
+
+fn starts_snapshot_at(tokens: &[String], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    compact_snapshot(token)
+        || tokens
+            .get(index + 1)
+            .is_some_and(|day| valid_month_day(token, day))
 }
 
 /// Returns the canonical spelling a deployment leg belongs to when the only
@@ -428,6 +576,14 @@ fn without_snapshot(canonical: &str, snapshot: &str) -> Option<String> {
             .strip_prefix('-')
             .is_some_and(|variant| SERVING_VARIANTS.contains(&variant));
     keep_tail.then(|| join_tag(format!("{base}{tail}"), tag))
+}
+
+fn serving_variant_tokens(tokens: &[String]) -> BTreeSet<&str> {
+    tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|token| SERVING_VARIANTS.contains(token))
+        .collect()
 }
 
 fn has_excess(own: &BTreeSet<String>, other: &BTreeSet<String>) -> bool {
@@ -634,6 +790,124 @@ mod tests {
             IdentityConflict::Version.reason(),
             IdentityConflict::Family.reason()
         );
+    }
+
+    #[test]
+    fn variant_upstream_mismatch_requires_comparable_evidence() {
+        for (canonical, upstream, expected) in [
+            ("acme-4.1-fast", "acme-4.1", true),
+            ("acme-4.1-fast", "acme-4.1-high", true),
+            ("acme-4.1-fast", "acme-4.2-fast", true),
+            ("acme-4.1-fast", "acme-4.1-fast", false),
+            ("acme-4.1-fast", "provider-native-fast-alias", false),
+            ("acme-4.1-fast", "acme-4.1-fast-experimental", false),
+        ] {
+            assert_eq!(
+                known_variant_upstream_mismatch(canonical, upstream),
+                expected,
+                "{canonical} vs {upstream}"
+            );
+        }
+    }
+
+    #[test]
+    fn variant_substitution_keeps_strict_version_packaging_and_numeric_shape_guards() {
+        for (request, supply, expected) in [
+            (
+                "acme-fast",
+                "acme",
+                UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+            (
+                "acme-4-fast",
+                "acme-4",
+                UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+            (
+                "acme-4.1-preview-fast",
+                "acme-4.1-preview",
+                UpgradeSubstitutionConflict::Packaging,
+            ),
+            (
+                "acme-4.1-128-fast",
+                "acme-4.1-128",
+                UpgradeSubstitutionConflict::AmbiguousShape,
+            ),
+            (
+                "acme-4-fast-1",
+                "acme-4.1",
+                UpgradeSubstitutionConflict::ServingVariant,
+            ),
+            (
+                "acme-4.1-10-fast-17",
+                "acme-4.1-10-17",
+                UpgradeSubstitutionConflict::ServingVariant,
+            ),
+        ] {
+            assert_eq!(
+                upgrade_substitution_conflict(request, supply),
+                Some(expected),
+                "{request} -> {supply}"
+            );
+        }
+        for (request, supply) in [
+            ("acme-4.1-fast", "acme-4.1"),
+            ("acme-4.1-low", "acme-4.1-high"),
+            ("deepseek-v4.1-flash-1017-fast", "deepseek-v4.1-flash-1017"),
+            (
+                "deepseek-v4.1-flash-10-17-fast",
+                "deepseek-v4.1-flash-10-17",
+            ),
+        ] {
+            assert_eq!(
+                upgrade_substitution_conflict(request, supply),
+                None,
+                "{request} -> {supply}"
+            );
+        }
+    }
+
+    #[test]
+    fn variant_pair_strips_only_serving_variants() {
+        for (request, supply, expected) in [
+            ("acme-4.1", "acme-4.1", false),
+            ("acme-4.1", "acme-4.2", false),
+            ("acme-4.1-fast", "acme-4.1", true),
+            ("acme-4.1-fast", "acme-4.1-fast", true),
+            ("acme-4.1-fast", "acme-4.1-ultrafast", true),
+            ("acme-4.1-fast", "acme-4.2-ultrafast", false),
+            ("acme-4.1-fast", "acme-4.1-low-preview-ultrafast", false),
+            ("acme-4.1-fast", "acme-4.1-pro", false),
+            ("acme-4.1-low", "acme-4.1-high", true),
+            ("acme-4.1-thinking", "acme-4.1-fast", true),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-1017",
+                true,
+            ),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-1017-ultrafast",
+                true,
+            ),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-1028-ultrafast",
+                false,
+            ),
+            (
+                "deepseek-v4.1-flash-1017-fast",
+                "deepseek-v4.1-flash-fast",
+                false,
+            ),
+            ("claude-sonnet-4.5-low", "claude-opus-4.5-high", false),
+        ] {
+            assert_eq!(
+                variant_substitution_pair(request, supply),
+                expected,
+                "{request} <-> {supply}"
+            );
+        }
     }
 
     #[test]
