@@ -204,8 +204,17 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
     assert_eq!(exec_start.len(), 1, "exactly one ExecStart: {exec_start:?}");
     let command = exec_start[0];
     for provider in [
-        "openrouter", "numes", "orcarouter", "kilo", "iteracompute", "runcrate",
-        "kenari", "respan", "cantrust", "apinex", "100milionseek",
+        "openrouter",
+        "numes",
+        "orcarouter",
+        "kilo",
+        "iteracompute",
+        "runcrate",
+        "kenari",
+        "respan",
+        "cantrust",
+        "apinex",
+        "100milionseek",
     ] {
         assert!(
             command.contains(provider),
@@ -226,8 +235,16 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
         !command.contains("${IMPORT_FLAGS"),
         "no systemd-expanded importer array may reach the scan: {command}"
     );
-    for flag in ["--scan-free", "--leg-state", "--scan-min-interval", "--scan-last-read"] {
-        assert!(command.contains(flag), "discovery must pass {flag}: {command}");
+    for flag in [
+        "--scan-free",
+        "--leg-state",
+        "--scan-min-interval",
+        "--scan-last-read",
+    ] {
+        assert!(
+            command.contains(flag),
+            "discovery must pass {flag}: {command}"
+        );
     }
     assert!(
         command.contains("--leg-state %h/llmux2/llmux-leg-state.toml"),
