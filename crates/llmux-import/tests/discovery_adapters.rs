@@ -278,7 +278,7 @@ fn account_daily_quota_rows_are_free_and_keep_the_deduction_multiplier() {
 fn account_daily_quota_tiny_multiplier_states_no_rate() {
     let rows = discovery::classify_catalog(
         &json!({"data": [{"id": "tiny", "quota_multiplier": 0.0004}]}),
-        adapter("100milionseek"),
+        &adapter("100milionseek"),
     );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].verdict, CatalogVerdict::Free);
