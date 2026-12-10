@@ -985,7 +985,10 @@ mod tests {
         tokens.cover(Arc::clone(&a), "dep0");
         let now = dec(10);
         assert!(tokens.charge_and_park(100, now));
-        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::HourlyCap));
+        // This charge crosses both ceilings (100 of 100 daily, 100 over the
+        // 12/hour cap): checked together, the later-ending quota park
+        // (until the reset) stands over the hour's.
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
         // Another cause parks the leg for two days, past this hour.
         let two_days = epoch_nanos(dec(58));
         a.store(two_days, Ordering::Relaxed);
