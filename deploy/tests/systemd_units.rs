@@ -52,15 +52,6 @@ fn exec_start_binary(name: &str) -> String {
         .unwrap_or_else(|| words[index].to_string())
 }
 
-/// Every `ExecStart` flag of the form `--flag` that the binary must accept.
-fn exec_start_flags(name: &str) -> Vec<String> {
-    exec_start_command(name)
-        .split_whitespace()
-        .filter(|word| word.starts_with("--"))
-        .map(str::to_string)
-        .collect()
-}
-
 fn section<'a>(text: &'a str, header: &str) -> &'a str {
     let start = text
         .find(header)
