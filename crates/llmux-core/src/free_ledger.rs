@@ -1019,7 +1019,7 @@ mod tests {
             Some(ParkReason::Quota90),
             "both crossed: the later end's reason stands"
         );
-        assert!(tokens.tick(dec(11)));
+        assert!(!tokens.tick(dec(11)), "the hour's end releases no day park");
         assert_ne!(
             slot.load(Ordering::Relaxed),
             0,

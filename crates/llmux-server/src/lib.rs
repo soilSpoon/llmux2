@@ -36,7 +36,7 @@ use llmux_providers::{
 };
 use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
-    provider, AcpAgentSpec, Billing, ContextOverflow, CredentialSource, GatewayRequest,
+    provider, AcpAgentSpec, ContextOverflow, CredentialSource, GatewayRequest,
     GatewayResponse, InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore,
     SseEvent, TrafficClass, UpstreamError, MINIMAL_OPENAI_CHAT_COST,
 };

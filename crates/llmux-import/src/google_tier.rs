@@ -224,7 +224,7 @@ mod tests {
     fn a_compact_json_zero_limit_is_not_free() {
         // Compact JSON has no space after the colon; a nonzero limit
         // never counts, spaced or compact.
-        let compact = r#"{"error":{"code":429,"message":"Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"metric":"generativelanguage.googleapis.com/generate_content_free_tier_input_token_count","limit":0}]}]}"#;
+        let compact = r#"{"error":{"code":429,"message":"Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"metric":"generativelanguage.googleapis.com/generate_content_free_tier_input_token_count","limit":0}]}]}}"#;
         assert_eq!(judge(429, compact), Some(GoogleTier::NotFree));
         let nonzero = compact.replace("\"limit\":0", "\"limit\":5");
         assert_eq!(judge(429, &nonzero), None);
