@@ -1,23 +1,30 @@
 [Unit]
 Description=Discover free-model changes across every connected llmux2 provider
-# Requires ~/llmux2/import.env carrying the site's supplemental importer
-# arguments (IMPORT_FLAGS bash array), the same flags llmux2-prune.service
-# passes, so discovery reads each provider's /models, pricing and plan
-# metadata with the keys the importer already holds (file: references
-# only). The scan makes zero model calls (--no-probe): it never sends a
-# chat completion, so a run cannot spend quota or bill an account.
-# The result is the runtime leg state file the running gateway reads
-# (llmux-leg-state.toml), so a park, a correction or a new free variant
-# applies on the ExecStartPost /admin/reload without a redeploy.
+# Runtime leg state overlay: re-reads each catalogue provider's model
+# catalog and writes parks, recoveries, billing corrections and adoption
+# candidates into the leg state file the running server re-reads on its
+# own timer (server.leg_state_poll_interval_secs), so no reload step is
+# needed and a refused reload can never leave stale state serving
+# silently. A change that needs the config itself (a new credential or
+# model) still goes through llmux2-deploy or POST /admin/reload.
+#
+# The importer scans one provider per run (`--scan-free PROVIDER`), so
+# the loop below runs it once per catalogue provider. Each run merges
+# only its own provider's legs into the shared leg state file, leaving
+# the other providers' rows as they are. Catalogue scans are metadata
+# GETs only: zero model calls, so a run cannot spend quota or bill an
+# account. Provider read times live in scan-read.toml: the timer may
+# fire every few minutes, but a provider is read at most once per
+# --scan-min-interval. A provider whose scan fails fails the unit (the
+# remaining providers still run), so the failure is visible in the
+# journal instead of silently serving stale state. A site whose
+# catalogue needs a key for a non-public provider overrides ExecStart
+# with a drop-in adding that provider's --scan-key-file.
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/llmux2
-ExecStart=/bin/bash -c 'set -a; source %h/llmux2/import.env; set +a; exec %h/llmux2/bin/llmux-import --scan-free --all --no-probe --leg-state %h/llmux2/llmux-leg-state.toml "${IMPORT_FLAGS[@]}"'
-# Apply the fresh leg state without a redeploy. The reload is skipped only
-# when the gateway is not running; a refused reload fails the unit so the
-# failure is visible instead of silently serving stale leg state.
-ExecStartPost=-/bin/bash -c 'systemctl --user is-active --quiet llmux2@a.service llmux2@b.service 2>/dev/null || exit 0; exec %h/llmux2/bin/llmux2-reload --listen "$(grep -o "\"listen": *\"[^\"]*\"" %h/llmux2/active.json | head -1 | sed "s/.*\"\([^\"]*\)\"$/\1/")" --key-file %h/llmux2/dashboard.key'
+ExecStart=/bin/bash -c 'failed=0; for provider in openrouter numes orcarouter kilo iteracompute runcrate kenari respan cantrust apinex 100milionseek; do %h/llmux2/bin/llmux-import --scan-free $$provider --leg-state %h/llmux2/llmux-leg-state.toml --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml || failed=1; done; exit $$failed'
 TimeoutStartSec=1800
 MemoryMax=256M
 UMask=0077

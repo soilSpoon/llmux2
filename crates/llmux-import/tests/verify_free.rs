@@ -637,6 +637,403 @@ key = "file:{}"
     assert_eq!(chats, 2, "one probe per exact capacity ref, not per row");
 }
 
+/// Regression linkage for the 2026-12-09 production 404 audit. The fixture
+/// uses the four exposed canonical model ids and the nine deployment ids from
+/// the regenerated config. Every production leg points at
+/// `ai-gateway.kilo.ai`; active probes still use loopback because real hosts
+/// are not probe-safe. `kilo-anonymous` appears here the way production
+/// represents it: `auth = "none"` plus the shared quota pool, not a credential
+/// id. A 404 tombstones only the exact host/upstream-model/credential-scope
+/// capacity for publication while leaving the config rows — the recovery
+/// source — in place; 429, 5xx and no traffic never become tombstones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_links_the_kilo_404_regression_to_exact_capacity_refs() {
+    let flint = "recursive/flint-v1.0:free";
+    let ling = "inclusionai/ling-3.2-flash:free";
+    let split = "credential-split";
+    let flint_model = "openrouter/recursive/flint-v1.0:free";
+    let kilo_ling_model = "kilo/inclusionai/ling-3.2-flash:free";
+    let compat_ling_model = "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c/inclusionai/ling-3.2-flash:free";
+    let openrouter_ling_model = "openrouter/inclusionai/ling-3.2-flash:free";
+    let seen: Seen = Default::default();
+    let chat_seen = seen.clone();
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: axum::http::HeaderMap, body: Json<Value>| {
+                let seen = chat_seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    let model = model.as_str();
+                    let authorization = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("");
+                    match model {
+                        m if m == flint || m == ling => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error": {"message": "model does not exist"}})),
+                        ),
+                        m if m == split && authorization == "Bearer second-upstream-key" => {
+                            (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}})))
+                        }
+                        m if m == split => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error": {"message": "credential cannot use model"}})),
+                        ),
+                        "quota-parked" => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"error": {"message": "quota exhausted"}})),
+                        ),
+                        "server-parked" => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"message": "billing service unavailable"}})),
+                        ),
+                        _ => (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}}))),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data": [
+                    {"id": "recursive/flint-v1.0:free"},
+                    {"id": "inclusionai/ling-3.2-flash:free"},
+                    {"id": "credential-split"},
+                    {"id": "quota-parked"},
+                    {"id": "server-parked"},
+                    {"id": "no-traffic"}
+                ]}))
+            }),
+        );
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+
+    // The same upstream model and credential on another host is another
+    // capacity: a 404 on the first host must not tombstone this control.
+    let alive_seen: Seen = Default::default();
+    let alive_chat_seen = alive_seen.clone();
+    let alive_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Json<Value>| {
+            let seen = alive_chat_seen.clone();
+            async move {
+                let model = body["model"].as_str().unwrap().to_string();
+                seen.lock().unwrap().push(model);
+                (StatusCode::OK, Json(json!({"usage": {"cost": 0.0}})))
+            }
+        }),
+    );
+    let alive_server = TestServer::start(alive_router).await.unwrap();
+    let alive_base = format!("{}/v1", alive_server.url());
+
+    let dir = tempfile::tempdir().unwrap();
+    let client_key = dir.path().join("client.key");
+    let upstream_key = dir.path().join("upstream.key");
+    let second_key = dir.path().join("second.key");
+    fs::write(&client_key, "synthetic-client-key").unwrap();
+    fs::write(&upstream_key, "synthetic-upstream-key").unwrap();
+    fs::write(&second_key, "second-upstream-key").unwrap();
+
+    let deployment = |base: &str, id: &str, upstream: &str, auth: &str, priority: u8| {
+        if auth == "none" {
+            format!(
+                "[[models.deployments]]\nauth = \"none\"\nprovider = \"openai_compat\"\nbase_url = \"{base}\"\nupstream_model = \"{upstream}\"\nbilling = \"free\"\nid = \"{id}\"\npriority = {priority}\nshared_quota = \"kilo-anonymous\"\n\n"
+            )
+        } else {
+            format!(
+                "[[models.deployments]]\ncredential = \"{auth}\"\nbase_url = \"{base}\"\nupstream_model = \"{upstream}\"\nbilling = \"free\"\nid = \"{id}\"\npriority = {priority}\n\n"
+            )
+        }
+    };
+    let mut models = String::new();
+    let mut model = |name: &str, deployments: String| {
+        models.push_str(&format!("[[models]]\nname = \"{name}\"\n\n{deployments}"));
+    };
+
+    model(
+        flint_model,
+        [
+            deployment(
+                &base,
+                "openrouter-recursive-flint-v1.0-free-0",
+                flint,
+                "none",
+                0,
+            ),
+            deployment(
+                &base,
+                "openrouter-recursive-flint-v1.0-free-1",
+                flint,
+                "kilo-external",
+                1,
+            ),
+        ]
+        .concat(),
+    );
+    model(
+        kilo_ling_model,
+        [
+            deployment(
+                &base,
+                "kilo-inclusionai-ling-3.2-flash-free-0",
+                ling,
+                "none",
+                0,
+            ),
+            deployment(
+                &base,
+                "kilo-inclusionai-ling-3.2-flash-free-1",
+                ling,
+                "kilo-external",
+                1,
+            ),
+        ]
+        .concat(),
+    );
+    model(
+        compat_ling_model,
+        [
+            deployment(&base, "kilo-inclusionai-ling-3-2-flash-free", ling, "kilo-key", 0),
+            deployment(
+                &base,
+                "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-0",
+                ling,
+                "none",
+                0,
+            ),
+            deployment(
+                &base,
+                "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-1",
+                ling,
+                "kilo-external",
+                1,
+            ),
+        ]
+        .concat(),
+    );
+    model(
+        openrouter_ling_model,
+        [
+            deployment(
+                &base,
+                "openrouter-inclusionai-ling-3.2-flash-free-0",
+                ling,
+                "none",
+                0,
+            ),
+            deployment(
+                &base,
+                "openrouter-inclusionai-ling-3.2-flash-free-1",
+                ling,
+                "kilo-external",
+                1,
+            ),
+        ]
+        .concat(),
+    );
+    model(
+        "capacity-controls",
+        [
+            deployment(&base, "quota-parked", "quota-parked", "upstream", 0),
+            deployment(&base, "server-parked", "server-parked", "upstream", 0),
+            deployment(&base, "no-traffic", "no-traffic", "upstream", 0),
+            deployment(
+                &alive_base,
+                "other-host-same-capacity-shape",
+                ling,
+                "kilo-external",
+                0,
+            ),
+            deployment(&base, "split-anonymous", split, "none", 0),
+            deployment(&base, "split-external", split, "kilo-external", 1),
+            deployment(&base, "split-key", split, "kilo-key", 2),
+        ]
+        .concat(),
+    );
+
+    let config = dir.path().join("llmux.toml");
+    fs::write(
+        &config,
+        format!(
+            "[server]\nclient_keys = [\"file:{}\"]\n\n[[credentials]]\nid = \"upstream\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n\n[[credentials]]\nid = \"kilo-external\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n\n[[credentials]]\nid = \"kilo-key\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n\n[[shared_quotas]]\nname = \"kilo-anonymous\"\nrpm = 3\n\n{}",
+            client_key.display(),
+            upstream_key.display(),
+            upstream_key.display(),
+            second_key.display(),
+            models
+        ),
+    )
+    .unwrap();
+    let config_before = fs::read(&config).unwrap();
+
+    let report = report_of(run_verify(&config, &["--verify-free-probe-budget", "16"]));
+
+    let nine = [
+        "openrouter-recursive-flint-v1.0-free-0",
+        "openrouter-recursive-flint-v1.0-free-1",
+        "kilo-inclusionai-ling-3.2-flash-free-0",
+        "kilo-inclusionai-ling-3.2-flash-free-1",
+        "kilo-inclusionai-ling-3-2-flash-free",
+        "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-0",
+        "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-1",
+        "openrouter-inclusionai-ling-3.2-flash-free-0",
+        "openrouter-inclusionai-ling-3.2-flash-free-1",
+    ];
+    for id in nine {
+        let row = row(&report, id);
+        assert_eq!(row["classification"], "promo_ended", "{row}");
+        assert_eq!(row["tombstone_candidate"], true, "{row}");
+    }
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-0")["canonical_model"],
+        flint_model
+    );
+    assert_eq!(
+        row(&report, "kilo-inclusionai-ling-3.2-flash-free-0")["canonical_model"],
+        kilo_ling_model
+    );
+    assert_eq!(
+        row(&report, "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-0")["canonical_model"],
+        compat_ling_model
+    );
+    assert_eq!(
+        row(&report, "openrouter-inclusionai-ling-3.2-flash-free-0")["canonical_model"],
+        openrouter_ling_model
+    );
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-0")["capacity_ref"]["upstream_model"],
+        flint
+    );
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-0")["capacity_ref"]["credential_scope"],
+        "anonymous"
+    );
+    assert_eq!(
+        row(&report, "openrouter-recursive-flint-v1.0-free-1")["capacity_ref"]["credential_scope"],
+        "kilo-external"
+    );
+
+    let ling_external =
+        row(&report, "kilo-inclusionai-ling-3.2-flash-free-1")["capacity_ref"].clone();
+    assert_eq!(
+        row(&report, "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-1")["capacity_ref"],
+        ling_external
+    );
+    assert_eq!(
+        row(&report, "openrouter-inclusionai-ling-3.2-flash-free-1")["capacity_ref"],
+        ling_external
+    );
+    let ling_anonymous =
+        row(&report, "kilo-inclusionai-ling-3.2-flash-free-0")["capacity_ref"].clone();
+    assert_eq!(
+        row(&report, "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c-inclusionai-ling-3.2-flash-free-0")["capacity_ref"],
+        ling_anonymous
+    );
+    assert_eq!(
+        row(&report, "openrouter-inclusionai-ling-3.2-flash-free-0")["capacity_ref"],
+        ling_anonymous
+    );
+    let ling_key = row(&report, "kilo-inclusionai-ling-3-2-flash-free")["capacity_ref"].clone();
+    assert_ne!(ling_key, ling_external);
+    assert_ne!(ling_key, ling_anonymous);
+    assert_ne!(ling_external, ling_anonymous);
+
+    // Host is part of the exact capacity. The second loopback still serves
+    // the same upstream model to the same credential id, so it remains free
+    // and unpublished-removal evidence never crosses the host boundary.
+    let other_host = row(&report, "other-host-same-capacity-shape");
+    assert_eq!(other_host["classification"], "still_free", "{other_host}");
+    assert_eq!(other_host["tombstone_candidate"], false, "{other_host}");
+    assert_ne!(other_host["capacity_ref"], ling_external);
+    assert_ne!(
+        other_host["capacity_ref"]["base_url_host"],
+        row(&report, "kilo-inclusionai-ling-3.2-flash-free-1")["capacity_ref"]["base_url_host"]
+    );
+
+    // Credential scope is part of the exact capacity too: on the control
+    // model the key remains free while the anonymous and external scopes 404.
+    assert_eq!(row(&report, "split-anonymous")["tombstone_candidate"], true);
+    assert_eq!(row(&report, "split-external")["tombstone_candidate"], true);
+    assert_eq!(row(&report, "split-key")["classification"], "still_free");
+    assert_eq!(row(&report, "split-key")["tombstone_candidate"], false);
+    assert_ne!(
+        row(&report, "split-anonymous")["capacity_ref"],
+        row(&report, "split-external")["capacity_ref"]
+    );
+    assert_ne!(
+        row(&report, "split-key")["capacity_ref"],
+        row(&report, "split-external")["capacity_ref"]
+    );
+
+    assert_eq!(
+        row(&report, "quota-parked")["classification"],
+        "quota_drained"
+    );
+    assert_eq!(row(&report, "quota-parked")["tombstone_candidate"], false);
+    assert_eq!(row(&report, "server-parked")["classification"], "unknown");
+    assert_eq!(row(&report, "server-parked")["error_class"], "server_error");
+    assert_eq!(row(&report, "server-parked")["tombstone_candidate"], false);
+
+    // Exact capacity refs are probed once, not once per publication alias:
+    // two flint scopes, three ling scopes on the dead host plus the live-host
+    // control, three credential-split scopes, and the two transient controls.
+    let chats = seen.lock().unwrap().clone();
+    assert_eq!(
+        chats.iter().filter(|model| model.as_str() == flint).count(),
+        2
+    );
+    assert_eq!(
+        chats.iter().filter(|model| model.as_str() == ling).count(),
+        3
+    );
+    assert_eq!(
+        chats.iter().filter(|model| model.as_str() == split).count(),
+        3
+    );
+    assert_eq!(
+        chats
+            .iter()
+            .filter(|model| model.as_str() == "quota-parked")
+            .count(),
+        1
+    );
+    assert_eq!(
+        chats
+            .iter()
+            .filter(|model| model.as_str() == "server-parked")
+            .count(),
+        1
+    );
+    assert_eq!(
+        alive_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|model| model.as_str() == ling)
+            .count(),
+        1
+    );
+
+    // A row with no buyer traffic and no probe budget is still only
+    // unknown/parked capacity, never removal evidence.
+    let chats_before_default = seen.lock().unwrap().len();
+    let default_report = report_of(verify(&config));
+    assert_eq!(seen.lock().unwrap().len(), chats_before_default);
+    let no_traffic = row(&default_report, "no-traffic");
+    assert_eq!(no_traffic["classification"], "unknown", "{no_traffic}");
+    assert_eq!(no_traffic["probed"], false, "{no_traffic}");
+    assert_eq!(no_traffic["tombstone_candidate"], false, "{no_traffic}");
+
+    assert_eq!(
+        fs::read(&config).unwrap(),
+        config_before,
+        "a tombstone suppresses publication; it does not delete the recovery source"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_free_probe_budget_caps_chat_requests_per_run() {
     let (router, seen) = counting_upstream(&["one", "two", "three"]);
@@ -1164,4 +1561,181 @@ async fn verify_free_classifies_every_probe_answer_without_tombstoning_transient
         .as_str()
         .unwrap()
         .contains("probe inconclusive"));
+}
+
+/// A free leg whose offer end is unknown must say so in the report rather
+/// than print a date; the run stays a success because nothing is wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_reports_unknown_free_until_when_metadata_has_no_date() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-unknown-end"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let report = report_of(verify_with_active_probe(&config));
+
+    let row = row(&report, "free-unknown-end");
+    assert_eq!(row["free_until"], Value::Null, "{row}");
+    assert_eq!(row["free_until_source"], Value::Null, "{row}");
+    assert_eq!(row["free_status"], "unknown", "{row}");
+}
+
+/// A free leg still enabled after the end its own metadata announced is a
+/// contradiction the operator must see: a named status and a non-zero exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_exits_non_zero_on_free_expired_still_active() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-lapsed"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+free_until = 2020-01-01T00:00:00Z
+free_until_source = "kilo:expiration_date"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+
+    let out = verify_with_active_probe(&config);
+
+    assert!(
+        !out.status.success(),
+        "a lapsed free offer that is still active must fail the run: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = row(&report, "free-lapsed");
+    assert_eq!(row["free_status"], "free_expired_still_active", "{row}");
+}
+
+/// The free-limit ledger table: `[[ledger]]` rows of the leg state file
+/// appear in the report with used/cap/reset, and a ledger past 90% whose
+/// leg is still active fails `--verify-free`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_fails_when_a_ledger_is_past_ninety_percent_with_an_active_leg() {
+    let (router, seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-leg"
+credential = "upstream"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+    // The default state file sits next to the config: 950 of 1,000 tokens.
+    let state = config.with_file_name("llmux-leg-state.toml");
+    fs::write(
+        &state,
+        "[[ledger]]\nid = \"upstream\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 950\n",
+    )
+    .unwrap();
+
+    let out = verify(&config);
+    assert!(
+        !out.status.success(),
+        "a ledger past 90% with an active leg must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("free-limit ledger past 90%") && stderr.contains("upstream"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("synthetic-upstream-key"));
+
+    // Park the leg in the state file: the overrun is resolved, exit 0, and
+    // the table shows the ledger with no active leg past the line.
+    fs::write(
+        &state,
+        concat!(
+            "[[ledger]]\nid = \"upstream\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 950\n",
+            "[[leg]]\nid = \"free-leg\"\nstate = \"parked\"\nreason = \"quota_90\"\nobserved_at = 2026-12-04T00:00:00Z\n",
+        ),
+    )
+    .unwrap();
+    let report = report_of(verify(&config));
+    let ledger = &report["ledgers"][0];
+    assert_eq!(ledger["scope"], "upstream");
+    assert_eq!(ledger["used"], 950);
+    assert_eq!(ledger["cap"], 1000);
+    assert_eq!(ledger["percent"], 95);
+    assert_eq!(ledger["past_threshold"], true);
+    assert_eq!(ledger["legs"], json!(["free-leg"]));
+    assert_eq!(ledger["active_past_threshold"], json!([]));
+    assert_eq!(report["ledger_overrun"], false);
+    assert_eq!(report["ledger_error"], json!(null));
+
+    // Under the line: no overrun either.
+    fs::write(
+        &state,
+        "[[ledger]]\nid = \"upstream\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 500\n",
+    )
+    .unwrap();
+    let report = report_of(verify(&config));
+    assert_eq!(report["ledgers"][0]["percent"], 50);
+    assert_eq!(report["ledgers"][0]["past_threshold"], false);
+    // The table itself came from the files: the only upstream calls are
+    // the doctor's usual `GET /v1/models` metadata lookups for the free
+    // leg, never a chat probe (the run has no probe budget).
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|call| call.starts_with("chat ")),
+        "the ledger table is read from files, never from a chat probe: {seen:?}"
+    );
+}
+
+/// A config-disabled leg on an over-run ledger is not an active leg: the
+/// config already keeps it out of routing, so the doctor does not fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_free_does_not_fail_for_a_config_disabled_leg_on_an_overrun_ledger() {
+    let (router, _seen) = counting_upstream(&["free-model"]);
+    let server = TestServer::start(router).await.unwrap();
+    let base = format!("{}/v1", server.url());
+    let deployments = format!(
+        r#"[[models.deployments]]
+id = "free-leg"
+credential = "off"
+base_url = "{base}"
+upstream_model = "free-model"
+billing = "free"
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &deployments);
+    // Append the disabled credential to the config the helper wrote.
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[[credentials]]\nid = \"off\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\ndisabled = true\n",
+        dir.path().join("upstream.key").display()
+    ));
+    fs::write(&config, text).unwrap();
+    let state = config.with_file_name("llmux-leg-state.toml");
+    fs::write(
+        &state,
+        "[[ledger]]\nid = \"off\"\ncap = 1000\nunit = \"tokens\"\nreset = \"daily_utc\"\nused = 950\n",
+    )
+    .unwrap();
+    let report = report_of(verify(&config));
+    assert_eq!(report["ledgers"][0]["legs"], json!(["free-leg"]));
+    assert_eq!(report["ledgers"][0]["active_past_threshold"], json!([]));
+    assert_eq!(report["ledger_overrun"], false);
 }

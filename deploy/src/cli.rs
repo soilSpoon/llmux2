@@ -40,11 +40,12 @@ enum Action {
         billing_acks: Vec<String>,
         probe_free_models: Vec<String>,
         probe_billed_model: Option<String>,
+        allow_free_model_drop: bool,
         expected_active: Option<ExpectedActive>,
     },
     Help(String),
 }
-const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]]";
+const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]] [--allow-free-model-drop]";
 
 #[derive(Debug, Clone, PartialEq)]
 struct ExpectedActive {
@@ -203,6 +204,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let mut billing_acks = Vec::new();
     let mut probe_free_models = Vec::new();
     let mut probe_billed_model = None;
+    let mut allow_free_model_drop = false;
     let mut expected_slot = None;
     let mut expected_binary_sha256 = None;
     let mut expected_config_sha256 = None;
@@ -217,6 +219,11 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
             )));
         }
         let bytes = args[index].as_bytes();
+        if bytes == b"--allow-free-model-drop" {
+            allow_free_model_drop = true;
+            index += 1;
+            continue;
+        }
         let (flag, inline) = flag_value(bytes, &args[index]);
         let target = match flag.to_str() {
             Some("--binary") => Some(&mut binary),
@@ -404,6 +411,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         billing_acks,
         probe_free_models,
         probe_billed_model,
+        allow_free_model_drop,
         expected_active,
     })
 }
@@ -463,6 +471,7 @@ fn execute(action: Action) -> Result<()> {
             billing_acks,
             probe_free_models,
             probe_billed_model,
+            allow_free_model_drop,
             expected_active,
         } => {
             if let Some(expected) = &expected_active {
@@ -476,6 +485,7 @@ fn execute(action: Action) -> Result<()> {
                 probe_billed_model
                     .as_deref()
                     .map_or(ProbeModels::Free(&probe_free_models), ProbeModels::Billed),
+                allow_free_model_drop,
             )?;
             println!("active slot: {slot}");
         }
@@ -679,6 +689,7 @@ mod tests {
             billing_acks: Vec::new(),
             probe_free_models: Vec::new(),
             probe_billed_model: None,
+            allow_free_model_drop: false,
             expected_active: Some(ExpectedActive {
                 slot: "a".into(),
                 binary_sha256: "a".repeat(64),

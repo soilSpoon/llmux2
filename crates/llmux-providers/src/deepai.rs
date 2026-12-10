@@ -80,6 +80,9 @@ impl ProviderAdapter for DeepAi {
         if name != DEEPAI_KEY_HEADER || value.is_empty() {
             return Err(BuildError::InvalidAuth);
         }
+        if let Ok(text) = value.to_str() {
+            crate::openai_compat::reject_unresolved_secret_reference(text)?;
+        }
         let mut value = value.clone();
         value.set_sensitive(true);
         headers.insert(name.clone(), value);
@@ -445,6 +448,8 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
         }
     }

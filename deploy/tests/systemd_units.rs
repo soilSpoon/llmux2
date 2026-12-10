@@ -137,7 +137,9 @@ fn every_oneshot_service_runs_a_shipped_binary_as_the_user() {
         if first == "/bin/bash" {
             let binary = exec_start_binary(name);
             assert!(
-                binary == "llmux-import" || name == "llmux2-prune.service",
+                binary == "llmux-import"
+                    || name == "llmux2-prune.service"
+                    || name == "llmux2-discovery.service",
                 "{name} bash wrapper must exec a shipped binary, found {binary}"
             );
         }
@@ -170,104 +172,78 @@ fn every_timer_targets_its_service_and_catches_up_after_downtime() {
             "{timer} is not installed under timers.target"
         );
     }
-    // The discovery timer fires at wall-clock times, so a machine that was
-    // off at the scheduled moment must run the missed job at boot. (The
-    // sweep and prune timers predate this and do not carry Persistent yet.)
-    let discovery_timer = unit("llmux2-discovery.timer");
-    let text = section(&discovery_timer, "[Timer]");
-    assert!(
-        text.contains("OnCalendar="),
-        "llmux2-discovery.timer must use a wall-clock schedule"
-    );
-    assert!(
-        text.lines().any(|line| line.trim() == "Persistent=true"),
-        "llmux2-discovery.timer must carry Persistent=true so a missed run catches up"
+}
+
+#[test]
+fn discovery_timer_runs_on_the_five_minute_cadence() {
+    // The #320 overlay timer: fires shortly after boot, then every five
+    // minutes; per-provider --scan-min-interval (see the service test)
+    // bounds how often each provider is actually read.
+    assert_eq!(timer_value("llmux2-discovery.timer", "OnBootSec"), "120");
+    assert_eq!(
+        timer_value("llmux2-discovery.timer", "OnUnitActiveSec"),
+        "300"
     );
 }
 
 #[test]
-fn discovery_timer_runs_every_six_hours_with_jitter() {
-    assert_eq!(
-        timer_value("llmux2-discovery.timer", "OnCalendar"),
-        "*-*-* 00/6:00"
-    );
-    assert_eq!(
-        timer_value("llmux2-discovery.timer", "RandomizedDelaySec"),
-        "15min"
-    );
-}
-
-#[test]
-fn discovery_service_scans_every_provider_without_a_model_call_and_reloads() {
+fn discovery_service_scans_every_provider_without_a_model_call() {
+    // Integrated design (#320 overlay + multi-provider loop): the
+    // importer scans one provider per run, so the unit loops the
+    // catalogue provider table. Each run is a metadata GET only (zero
+    // model calls), merges only its own provider's legs into the shared
+    // leg state file, and honours the per-provider read interval. The
+    // server applies the file by polling it, so there is deliberately
+    // no ExecStartPost reload to swallow a refusal.
     let text = unit("llmux2-discovery.service");
-    let flags = exec_start_flags("llmux2-discovery.service");
-    assert_eq!(
-        exec_start_binary("llmux2-discovery.service"),
-        "llmux-import"
-    );
-    assert!(
-        flags.iter().any(|flag| flag == "--scan-free"),
-        "discovery must run the free scan: {flags:?}"
-    );
-    assert!(
-        flags.iter().any(|flag| flag == "--all"),
-        "discovery must scan every connected provider: {flags:?}"
-    );
-    assert!(
-        flags.iter().any(|flag| flag == "--no-probe"),
-        "discovery must make zero model calls: {flags:?}"
-    );
-    assert!(
-        flags.iter().any(|flag| flag == "--leg-state"),
-        "discovery must write the runtime leg state file: {flags:?}"
-    );
     let exec_start: Vec<&str> = text
         .lines()
         .filter(|line| line.starts_with("ExecStart="))
         .map(|line| line["ExecStart=".len()..].trim())
         .collect();
     assert_eq!(exec_start.len(), 1, "exactly one ExecStart: {exec_start:?}");
+    let command = exec_start[0];
+    for provider in [
+        "openrouter", "numes", "orcarouter", "kilo", "iteracompute", "runcrate",
+        "kenari", "respan", "cantrust", "apinex", "100milionseek",
+    ] {
+        assert!(
+            command.contains(provider),
+            "discovery must scan {provider}: {command}"
+        );
+    }
     assert!(
-        exec_start[0].contains("--leg-state %h/llmux2/llmux-leg-state.toml"),
-        "leg state path must be ~/llmux2/llmux-leg-state.toml: {exec_start:?}"
+        command.contains("bin/llmux-import --scan-free"),
+        "discovery must run the shipped importer scan: {command}"
+    );
+    // systemd expands $$ to a literal $ for bash; an unescaped
+    // ${...} would be replaced by systemd before bash ever runs.
+    assert!(
+        command.contains("$$provider"),
+        "the provider loop variable must reach bash escaped: {command}"
     );
     assert!(
-        text.contains("%h/llmux2/import.env"),
-        "discovery must source the site's importer flags from import.env"
+        !command.contains("${IMPORT_FLAGS"),
+        "no systemd-expanded importer array may reach the scan: {command}"
+    );
+    for flag in ["--scan-free", "--leg-state", "--scan-min-interval", "--scan-last-read"] {
+        assert!(command.contains(flag), "discovery must pass {flag}: {command}");
+    }
+    assert!(
+        command.contains("--leg-state %h/llmux2/llmux-leg-state.toml"),
+        "leg state path must be ~/llmux2/llmux-leg-state.toml: {command}"
     );
     assert!(
-        !text.contains("--scan-key-file"),
-        "discovery reads keys only through the importer's file: references"
-    );
-    let service = section(&text, "[Service]");
-    let reload = service
-        .lines()
-        .find(|line| line.trim_start().starts_with("ExecStartPost="))
-        .unwrap_or_else(|| panic!("discovery has no ExecStartPost reload"));
-    // The reload goes through llmux2-reload, whose own tests pin the
-    // POST /admin/reload request and bearer header.
-    assert!(
-        reload.contains("llmux2/bin/llmux2-reload"),
-        "the reload step must run llmux2-reload: {reload}"
+        command.contains("--scan-min-interval 900"),
+        "the per-provider read interval must be bounded: {command}"
     );
     assert!(
-        reload.contains("--key-file %h/llmux2/dashboard.key"),
-        "the reload must read the dashboard key from a file: {reload}"
+        !text.contains("ExecStartPost"),
+        "the server polls the leg state file; a reload step would only add a failure mode: {text}"
     );
-    // The leg state file is applied by the running server, so a state
-    // written while the gateway is down must not be lost: write first,
-    // reload after, and fail the unit when the reload is refused.
-    let exec_start_index = text
-        .lines()
-        .position(|line| line.starts_with("ExecStart="))
-        .unwrap();
-    let reload_index = text
-        .lines()
-        .position(|line| line.trim_start().starts_with("ExecStartPost="))
-        .unwrap();
     assert!(
-        exec_start_index < reload_index,
-        "ExecStartPost must follow ExecStart"
+        !text.contains("--probe") && !text.contains("llmux2-reload"),
+        "discovery must not probe models or reload the gateway: {text}"
     );
 }
 

@@ -82,24 +82,12 @@ fn by_model(config: &RuntimeConfig) -> HashMap<String, &llmux_types::Deployment>
 }
 
 #[test]
-fn openrouter_free_variants_get_the_documented_caps_and_free_billing() {
+fn openrouter_free_and_paid_variants_are_not_imported() {
     let config = import(&[]);
     let deps = by_model(&config);
-    let free = deps["google/test-model:free"];
-    // Free-by-definition: the `:free` variant suffix is provider-documented
-    // evidence, no --free-providers flag needed.
-    assert_eq!(free.billing, Billing::Free);
-    // The documented caps are account-wide, so the leg binds the named
-    // `[[shared_quotas]]` family instead of a per-leg quota.
-    assert_eq!(free.shared_quota.as_deref(), Some("openrouter-free"));
-    assert_eq!(free.quota.rpm, None);
-    assert_eq!(config.shared_quotas["openrouter-free"].rpm, Some(20));
-    assert_eq!(config.shared_quotas["openrouter-free"].rpd, Some(50));
-    // A non-:free OpenRouter model stays billed and uncapped.
-    let paid = deps["openai/paid-model"];
-    assert_eq!(paid.billing, Billing::Billed);
-    assert_eq!(paid.shared_quota, None);
-    assert_eq!(paid.quota.rpm, None);
+    assert!(!deps.contains_key("google/test-model:free"));
+    assert!(!deps.contains_key("openai/paid-model"));
+    assert!(!config.shared_quotas.contains_key("openrouter-free"));
 }
 
 #[test]
@@ -237,35 +225,34 @@ fn any_custom_header_makes_a_credentialess_connection_authenticated() {
 
 #[test]
 fn free_legs_on_two_credentials_share_one_account_cap() {
-    // Two OpenRouter credentials each get :free legs; both bind the same
-    // family name but the scope is the credential, so each account keeps its
-    // own 50/day window — while same-credential legs now share it.
+    // Two Cohere credentials bind the same family name, but the quota is
+    // scoped to the credential, so each account keeps its own window.
     let mut dump = fixture();
     dump["provider_connections"]
         .as_array_mut()
         .unwrap()
         .push(json!(
-            {"id":"or2","provider":"openrouter","auth_type":"apikey","is_active":1,"api_key":"test-or2-secret","priority":0}
+            {"id":"cohc2","provider":"node-cohere","auth_type":"apikey","is_active":1,"api_key":"test-coh2-secret","priority":0}
         ));
     dump["combos"][0]["data"]["models"]
         .as_array_mut()
         .unwrap()
         .push(json!(
-            {"kind":"model","providerId":"openrouter","model":"meta/second-model:free","connectionId":"or2"}
+            {"kind":"model","providerId":"node-cohere","model":"command-a-second","connectionId":"cohc2"}
         ));
-    let config = import_fixture(&dump, &[]);
+    let config = import_fixture(&dump, &[("api.cohere.ai", "Cohere trial plan")]);
     // One family row for every bound leg, never one per deployment —
-    // openrouter-free + kilo-anonymous (the fixture's anonymous leg).
+    // cohere-trial + kilo-anonymous (the fixture's anonymous leg).
     assert_eq!(config.shared_quotas.len(), 2);
-    assert_eq!(config.shared_quotas["openrouter-free"].rpd, Some(50));
+    assert_eq!(config.shared_quotas["cohere-trial"].rpm, Some(20));
     let deps = by_model(&config);
     assert_eq!(
-        deps["google/test-model:free"].shared_quota.as_deref(),
-        Some("openrouter-free")
+        deps["command-a"].shared_quota.as_deref(),
+        Some("cohere-trial")
     );
     assert_eq!(
-        deps["meta/second-model:free"].shared_quota.as_deref(),
-        Some("openrouter-free")
+        deps["command-a-second"].shared_quota.as_deref(),
+        Some("cohere-trial")
     );
 }
 

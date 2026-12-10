@@ -1,0 +1,64 @@
+{
+ "models": [
+  {
+   "id": "deepseek/deepseek-v4.1-flash",
+   "name": "DeepSeek V4.1 Flash",
+   "listed": true,
+   "kind": "text",
+   "tier": "free",
+   "contextLength": 1048576,
+   "pricing": {
+    "inputPerMToken": 0.0505,
+    "outputPerMToken": 0.48
+   }
+  },
+  {
+   "id": "tencent/hy3",
+   "name": "Hy3",
+   "listed": true,
+   "kind": "text",
+   "tier": "free",
+   "contextLength": 262144,
+   "pricing": {
+    "inputPerMToken": 0.13199999999999998,
+    "outputPerMToken": 0.5279999999999999
+   }
+  },
+  {
+   "id": "bytedance-seed/seedream-5-0-flash",
+   "name": "Seedream 5.0 Flash",
+   "listed": true,
+   "kind": "image",
+   "tier": "free",
+   "contextLength": 0,
+   "pricing": {
+    "inputPerMToken": 0,
+    "outputPerMToken": 0
+   }
+  },
+  {
+   "id": "anthropic/claude-haiku-4.5",
+   "name": "Claude Haiku 4.5",
+   "listed": false,
+   "kind": "text",
+   "tier": "paid",
+   "contextLength": 200000,
+   "pricing": {
+    "inputPerMToken": 1,
+    "outputPerMToken": 5
+   }
+  },
+  {
+   "id": "anthropic/claude-fable-5.1",
+   "name": "Claude Fable 5.1",
+   "listed": true,
+   "kind": "text",
+   "tier": "paid",
+   "contextLength": 1000000,
+   "pricing": {
+    "inputPerMToken": 10,
+    "outputPerMToken": 50
+   }
+  }
+ ]
+}

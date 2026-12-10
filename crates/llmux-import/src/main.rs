@@ -1,4 +1,5 @@
-use std::{env, fs, path::PathBuf};
+use llmux_import::verify_free::{rfc3339, FreeStatus};
+use std::{env, fs, path::PathBuf, time::SystemTime};
 
 fn run() -> Result<(), String> {
     let mut input = None;
@@ -29,6 +30,12 @@ fn run() -> Result<(), String> {
     let mut scan_page_url = None;
     let mut scan_probe_base = None;
     let mut scan_key_file = None;
+    let mut scan_credential = None;
+    let mut scan_configured = None;
+    let mut scan_leg_state = None;
+    let mut scan_config = None;
+    let mut scan_min_interval: Option<u64> = None;
+    let mut scan_last_read: Option<PathBuf> = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -58,6 +65,20 @@ fn run() -> Result<(), String> {
                     .to_str()
                     .and_then(|v| v.parse::<u32>().ok())
                     .ok_or("--verify-free-probe-budget must be a non-negative integer")?,
+            );
+            continue;
+        }
+        if arg == "--scan-min-interval" {
+            if scan_min_interval.is_some() {
+                return Err("duplicate argument".into());
+            }
+            let value = args.next().ok_or("missing argument value")?;
+            scan_min_interval = Some(
+                value
+                    .to_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|secs| *secs > 0)
+                    .ok_or("--scan-min-interval must be a positive integer")?,
             );
             continue;
         }
@@ -101,10 +122,15 @@ fn run() -> Result<(), String> {
             Some("--scan-page-url") => &mut scan_page_url,
             Some("--scan-probe-base") => &mut scan_probe_base,
             Some("--scan-key-file") => &mut scan_key_file,
+            Some("--scan-credential") => &mut scan_credential,
+            Some("--scan-configured") => &mut scan_configured,
+            Some("--leg-state") => &mut scan_leg_state,
+            Some("--scan-config") => &mut scan_config,
+            Some("--scan-last-read") => &mut scan_last_read,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -114,7 +140,24 @@ fn run() -> Result<(), String> {
         *target = Some(PathBuf::from(args.next().ok_or("missing argument value")?));
     }
     if let Some(provider) = scan_free {
-        return scan_free_candidates(&provider, scan_page_url, scan_probe_base, scan_key_file);
+        return scan_free_candidates(
+            &provider,
+            ScanFreeOptions {
+                page_url: scan_page_url,
+                probe_base: scan_probe_base,
+                key_file: scan_key_file,
+                credential: scan_credential,
+                configured_file: scan_configured,
+                leg_state_file: scan_leg_state,
+                config_file: scan_config,
+                interval: scan_min_interval
+                    .zip(scan_last_read)
+                    .map(|(secs, path)| ScanInterval {
+                        min_interval: secs,
+                        last_read: path,
+                    }),
+            },
+        );
     }
     if let Some(config) = verify_free {
         return verify_free_legs(
@@ -170,16 +213,66 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn scan_free_candidates(
-    provider: &std::path::Path,
+/// `--scan-min-interval SECS` with `--scan-last-read PATH`: the timer may
+/// fire more often than the provider should be read.
+struct ScanInterval {
+    min_interval: u64,
+    last_read: PathBuf,
+}
+
+/// The file and interval inputs of one `--scan-free` run.
+struct ScanFreeOptions {
     page_url: Option<PathBuf>,
     probe_base: Option<PathBuf>,
     key_file: Option<PathBuf>,
+    /// The configured credential the one scan key belongs to. Probe
+    /// verdicts are about that account only; catalog metadata is shared.
+    credential: Option<PathBuf>,
+    configured_file: Option<PathBuf>,
+    leg_state_file: Option<PathBuf>,
+    config_file: Option<PathBuf>,
+    interval: Option<ScanInterval>,
+}
+
+fn scan_free_candidates(
+    provider: &std::path::Path,
+    options: ScanFreeOptions,
 ) -> Result<(), String> {
     use llmux_import::discovery;
+    let ScanFreeOptions {
+        page_url,
+        probe_base,
+        key_file,
+        credential,
+        configured_file,
+        leg_state_file,
+        config_file,
+        interval,
+    } = options;
+    let credential = credential
+        .as_deref()
+        .map(|path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "--scan-credential must be UTF-8".to_string())
+        })
+        .transpose()?;
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
+    // A timer that fires more often than the provider should be read: the
+    // last read time is kept per provider, and a run inside the minimum
+    // interval ends without contacting the provider.
+    if let Some(ScanInterval {
+        min_interval,
+        last_read: path,
+    }) = interval.as_ref()
+    {
+        if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
+            println!("scan-free {provider}: last read under {min_interval}s ago; not read");
+            return Ok(());
+        }
+    }
     let url_of = |value: Option<PathBuf>, default: &str| -> Result<String, String> {
         match value {
             Some(path) => path
@@ -196,7 +289,7 @@ fn scan_free_candidates(
                 .map(|key| key.trim().to_string())
         })
         .transpose()?;
-    let (scan, known) = match provider {
+    let (mut scan, known) = match provider {
         "experlabs" | "xplabs" => {
             let page = url_of(page_url, discovery::EXPERLABS_PAGE)?;
             let base = url_of(probe_base, discovery::EXPERLABS_API)?;
@@ -205,25 +298,281 @@ fn scan_free_candidates(
                 .collect();
             (discovery::ScanPlan::Experlabs { page, base }, known)
         }
-        other => return Err(format!("--scan-free has no adapter for provider {other:?}")),
+        // Every other provider is read from its model catalog by the
+        // provider's own free signal; `--scan-page-url` overrides the
+        // catalog URL for tests and for a moved endpoint.
+        other => {
+            let (name, adapter) = discovery::provider_table()
+                .into_iter()
+                .find(|(name, _)| *name == other)
+                .ok_or_else(|| discovery::unsupported_provider_error(other))?;
+            let url = url_of(page_url, adapter.url)?;
+            (
+                llmux_import::discovery::ScanPlan::Catalog {
+                    provider: name,
+                    adapter,
+                    url,
+                    leg_state: None,
+                },
+                configured_ids(configured_file.as_deref())?,
+            )
+        }
+    };
+    // The leg state file when it was read and parsed; kept so the unmatched
+    // park rows can be named after the scan.
+    let mut leg_state: Option<llmux_types::LegStateFile> = None;
+    let scan = match (&mut scan, leg_state_file.as_deref()) {
+        (plan @ discovery::ScanPlan::Catalog { .. }, Some(path)) => {
+            // A missing, unreadable or unparseable file is one warning line,
+            // not a failed scan: the operator asked for the scan, and the
+            // catalog alone still answers it.
+            match fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    llmux_types::LegStateFile::parse(&text)
+                        .map(|(_, warnings)| (text, warnings))
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok((text, warnings)) => {
+                    // An unknown key is ignored and named, the way the server
+                    // names it, so a file another version wrote still scans.
+                    for warning in &warnings {
+                        eprintln!("llmux-import: --leg-state {}: {warning}", path.display());
+                    }
+                    leg_state = llmux_types::LegStateFile::parse(&text)
+                        .ok()
+                        .map(|(file, _)| file);
+                    plan.with_leg_state(&text)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "llmux-import: --leg-state {}: {err}; scanning without 402 evidence",
+                        path.display()
+                    );
+                    plan
+                }
+            }
+        }
+        (_, _) => &mut scan,
     };
     let client = discovery::client()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let rows = runtime.block_on(scan.run(&client, key.as_deref(), &known))?;
-    for row in rows {
+    // A catalog the scan could not read comes back as no rows and a note
+    // of it. That is a failed read, not evidence that the provider lists
+    // nothing: a run that only lists candidates says so and ends, and a
+    // run that would write the leg state file fails instead of parking
+    // every leg of the provider as gone.
+    let (rows, unreadable) =
+        match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
+            Ok(reported) => reported,
+            Err(err) => {
+                // A 429 is a read the provider refused, not a read that never
+                // happened: record it, so the five-minute timer keeps to the
+                // fifteen-minute minimum instead of retrying every tick.
+                if let Some(ScanInterval {
+                    last_read: path, ..
+                }) = interval.as_ref()
+                {
+                    if discovery::is_rate_limited(&err) {
+                        discovery::record_scan_read(path, provider, SystemTime::now())?;
+                    }
+                }
+                return Err(err);
+            }
+        };
+    // The catalog read completed when `run_reported` did, whether its rows
+    // were usable or the overlay below later fails. Start the interval now;
+    // otherwise a maintenance-shaped catalog or a failed state write makes
+    // the timer retry the provider on every tick.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval.as_ref()
+    {
+        discovery::record_scan_read(path, provider, SystemTime::now())?;
+    }
+    if let Some(note) = unreadable {
+        if leg_state_file.is_some() && config_file.is_some() {
+            return Err(note);
+        }
+        eprintln!("llmux-import: {note}");
+        return Ok(());
+    }
+    // A park row keyed by a deployment id changes no verdict; say so, once
+    // per row, so the operator can map it to the model id.
+    if let Some(file) = &leg_state {
+        for id in discovery::unmatched_balance_402_ids(file, &rows, std::time::SystemTime::now()) {
+            eprintln!(
+                "leg state: balance_402 row {id} matches no catalog model id; park rows are keyed by deployment id, pass the model id"
+            );
+        }
+    }
+    for row in &rows {
         let verdict = row
             .verdict
+            .as_ref()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unverified".to_string());
+        // A 402 parks the leg; name which kind so the operator can tell a
+        // subscription-only model from an empty balance.
+        let park = row
+            .park_reason
+            .map(|reason| format!("\tpark={}", reason.code()))
+            .unwrap_or_default();
+        // FREE_UNTIL is the offer's end from provider metadata, or
+        // `unknown` when the provider gave none.
+        let free_until = row
+            .free_until
+            .map(|until| {
+                format!(
+                    "{} ({})",
+                    rfc3339(until),
+                    row.free_until_source.unwrap_or("?")
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
         println!(
-            "candidate {}\tlisted={}\tverdict={}\tevidence={}",
-            row.id, row.listed, verdict, row.evidence
+            "candidate {}\tlisted={}\tverdict={}{park}\tfree_until={}\tevidence={}",
+            row.id, row.listed, verdict, free_until, row.evidence
         );
     }
+    // Close the loop: with the gateway's config and the leg state file,
+    // this scan becomes the state the server re-reads on its next reload.
+    if let (Some(state_path), Some(config_path)) =
+        (leg_state_file.as_deref(), config_file.as_deref())
+    {
+        // Only the scanned provider's legs: the scan says nothing about
+        // any other provider, so their rows stay as they are. A reviewed
+        // service can serve deployments on a host other than its catalog
+        // URL (Kenari, 100milionseek): match those too.
+        let hosts = scan_service_hosts(scan)?;
+        let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
+        let configured =
+            configured_legs(config_path, &hosts, credential.as_deref(), shared_verdicts)?;
+        let previous = match fs::read_to_string(state_path) {
+            Ok(text) => llmux_types::LegStateFile::parse(&text)
+                .map(|(file, _)| file)
+                .map_err(|e| format!("--leg-state {}: {e}", state_path.display()))?,
+            // A missing file is an empty state: the first scan writes it.
+            Err(_) => llmux_types::LegStateFile::default(),
+        };
+        let now = std::time::SystemTime::now();
+        let (next, diff) = if scan.is_partial_catalog() {
+            discovery::overlay::reconcile_partial_with_diff(&configured, &rows, &previous, now)
+        } else {
+            discovery::overlay::reconcile_with_diff(&configured, &rows, &previous, now)
+        };
+        // Write through a sibling temporary file, so a crash mid-write
+        // leaves the previous state whole and the server never reads a
+        // half-written file.
+        let tmp = state_path.with_extension("toml.tmp");
+        fs::write(&tmp, next.to_toml()).map_err(|e| format!("could not write leg state: {e}"))?;
+        fs::rename(&tmp, state_path)
+            .map_err(|e| format!("could not replace leg state {}: {e}", state_path.display()))?;
+        for change in &diff {
+            eprintln!("leg state: {change:?}");
+        }
+    }
     Ok(())
+}
+
+/// The canonical service host a scan reads. `provider` in a runtime config
+/// is the wire protocol (`openai_compatible` for several free services), not
+/// the service; the base URL host is the only service identity the config
+/// carries.
+fn scan_service_host(scan: &llmux_import::discovery::ScanPlan) -> Result<&'static str, String> {
+    let url = match scan {
+        llmux_import::discovery::ScanPlan::Experlabs { .. } => {
+            llmux_import::discovery::EXPERLABS_API
+        }
+        llmux_import::discovery::ScanPlan::Catalog { adapter, .. } => adapter.url,
+    };
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "scan provider url must be absolute".to_string())?;
+    rest.split('/')
+        .next()
+        .and_then(|authority| authority.split(':').next())
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "scan provider url must have a host".to_string())
+}
+
+/// Every host whose deployments this scan speaks for: the catalog host and
+/// the reviewed serving hosts the config validator already treats as the
+/// same service.
+fn scan_service_hosts(
+    scan: &llmux_import::discovery::ScanPlan,
+) -> Result<Vec<&'static str>, String> {
+    let mut hosts = vec![scan_service_host(scan)?];
+    if let llmux_import::discovery::ScanPlan::Catalog { provider, .. } = scan {
+        hosts.extend_from_slice(reviewed_serving_hosts(provider));
+    }
+    Ok(hosts)
+}
+
+/// A provider's deployments can serve from a host that differs from the
+/// catalog URL. `FREE_MARKED_HOSTS` in `llmux-config` pins both pairs; the
+/// scan must match them or an empty catalog can never park the deployment.
+fn reviewed_serving_hosts(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "kenari" => &["api.kenari.dev"],
+        "100milionseek" => &["100milionseek.com"],
+        _ => &[],
+    }
+}
+
+/// The configured legs of the gateway's config that belong to the scanned
+/// service, as the overlay sees them.
+fn configured_legs(
+    config_path: &std::path::Path,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
+    shared_verdicts: bool,
+) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
+    let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
+        format!(
+            "could not load --scan-config {}: {e}",
+            config_path.display()
+        )
+    })?;
+    Ok(config
+        .deployments
+        .iter()
+        .filter(|dep| {
+            dep.base_url
+                .host()
+                .is_some_and(|host| service_hosts.contains(&host))
+        })
+        .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
+            id: dep.id.to_string(),
+            upstream_model: dep.upstream_model.to_string(),
+            billing: dep.billing,
+            free_until: dep.free_until,
+            probe_scope: scan_credential
+                .is_none_or(|credential| dep.credential.as_ref() == credential),
+            shared_verdicts,
+        })
+        .collect())
+}
+
+/// One upstream model id per line; blank lines and `#` comments are
+/// ignored. These are the ids the operator's config already routes, so a
+/// free id missing from the file is an adoption candidate, not an adoption.
+fn configured_ids(path: Option<&std::path::Path>) -> Result<Vec<String>, String> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let text =
+        fs::read_to_string(path).map_err(|_| "could not read --scan-configured".to_string())?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect())
 }
 
 fn verify_free_legs(
@@ -242,6 +591,42 @@ fn verify_free_legs(
     ))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
+    // The free-limit ledger table is part of the check: a ledger past 90%
+    // of its cap with a leg still active would send traffic into a spent
+    // free quota, so that is a failure even when every free leg verifies.
+    if let Some(error) = &report.ledger_error {
+        eprintln!("llmux-import: --verify-free: leg state file: {error}");
+        return Err("the free-limit ledger table could not be read".into());
+    }
+    if report.ledger_overrun {
+        let scopes: Vec<&str> = report
+            .ledgers
+            .iter()
+            .filter(|view| !view.active_past_threshold.is_empty())
+            .map(|view| view.scope.as_str())
+            .collect();
+        return Err(format!(
+            "free-limit ledger past 90% with an active leg: {}",
+            scopes.join(", ")
+        ));
+    }
+    // A free leg still enabled after the free offer's announced end is a
+    // contradiction the operator must resolve: the table is still printed,
+    // but the run fails so a timer or CI check notices.
+    let lapsed = report
+        .legs
+        .iter()
+        .filter(|row| row.free_status == FreeStatus::FreeExpiredStillActive)
+        .count();
+    if lapsed > 0 {
+        // `main` exits with `process::exit`, which does not flush a piped
+        // stdout; the table is the evidence, so flush it before the error.
+        use std::io::Write as _;
+        std::io::stdout().flush().ok();
+        return Err(format!(
+            "FREE_EXPIRED_STILL_ACTIVE: {lapsed} free leg(s) are enabled after their free end"
+        ));
+    }
     Ok(())
 }
 
@@ -249,5 +634,22 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("llmux-import: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A refused read (429) counts as a read; any other failure does not.
+    #[test]
+    fn only_a_429_counts_as_a_read() {
+        assert!(llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: 429"
+        ));
+        assert!(!llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: 500"
+        ));
+        assert!(!llmux_import::discovery::is_rate_limited(
+            "GET https://catalog.example/v1/models: timed out after 20s"
+        ));
     }
 }

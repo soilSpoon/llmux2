@@ -32,11 +32,19 @@ pub trait Runtime {
     fn check(&mut self, binary: &Path, config: &Path) -> Result<String>;
     fn health(&mut self, listen: &str) -> Result<bool>;
     fn slot_health(&mut self, listen: &str, pid: &str) -> Result<bool>;
+    /// The canonical free models the active slot (alone on `listen` before
+    /// any candidate starts) lists for the probe key under the free-only
+    /// header. `None` when the slot cannot be read or no file-backed probe
+    /// key is available: that is no evidence about a candidate.
+    fn active_free_models(&mut self, listen: &str, config: &[u8]) -> Result<Option<usize>>;
+    /// The same count for the candidate, through the socket its PID owns.
+    fn candidate_free_models(&mut self, listen: &str, pid: &str, config: &[u8]) -> Result<usize>;
     fn slot_inference(
         &mut self,
         listen: &str,
         pid: &str,
         config: &[u8],
+        live_config: &[u8],
         probes: ProbeModels<'_>,
     ) -> Result<()>;
     fn sleep(&mut self, seconds: f64);
@@ -58,14 +66,8 @@ pub fn atomic_write(
 ) -> io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temporary, mut output) = loop {
-        let name = parent.join(format!(
-            ".{}.{}-{}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let name = temporary_path(path);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -84,10 +86,83 @@ pub fn atomic_write(
     drop(output);
     fs::rename(&temporary.0, path)
 }
+fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_file_name(format!(
+        ".{}.{}-{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
 struct Temporary(PathBuf);
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+struct SlotFile {
+    path: PathBuf,
+    backup: Option<PathBuf>,
+    replaced: bool,
+}
+impl SlotFile {
+    fn preserve(path: PathBuf) -> Result<Self> {
+        let backup = loop {
+            let name = temporary_path(&path);
+            match fs::hard_link(&path, &name) {
+                Ok(()) => break Some(name),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break None,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot preserve inactive slot file {}: {error}",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        };
+        Ok(Self {
+            path,
+            backup,
+            replaced: false,
+        })
+    }
+    fn install(
+        &mut self,
+        writer: impl FnOnce(&mut File) -> io::Result<()>,
+        mode: u32,
+    ) -> io::Result<()> {
+        atomic_write(&self.path, writer, mode)?;
+        self.replaced = true;
+        Ok(())
+    }
+    fn restore(&mut self) -> Result<()> {
+        if !self.replaced {
+            return Ok(());
+        }
+        if let Some(backup) = self.backup.take() {
+            fs::rename(&backup, &self.path).map_err(|error| {
+                format!(
+                    "{}: {error}; previous file retained at {}",
+                    self.path.display(),
+                    backup.display()
+                )
+            })?;
+        } else if let Err(error) = fs::remove_file(&self.path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(format!("{}: {error}", self.path.display()).into());
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for SlotFile {
+    fn drop(&mut self) {
+        if let Some(backup) = &self.backup {
+            let _ = fs::remove_file(backup);
+        }
     }
 }
 pub fn address_parts(listen: &str) -> Result<(IpAddr, i64)> {
@@ -206,6 +281,7 @@ impl<R: Runtime> Deployment<R> {
         canary: f64,
         billing_acks: &[String],
         probes: ProbeModels<'_>,
+        allow_free_model_drop: bool,
     ) -> Result<String> {
         let resolve = |path: &Path| -> io::Result<PathBuf> {
             Ok(fs::canonicalize(path).unwrap_or(if path.is_absolute() {
@@ -226,14 +302,29 @@ impl<R: Runtime> Deployment<R> {
         }
         let old = active.first().map(String::as_str);
         let candidate = fs::read(config)?;
-        if let Some(slot) = old {
-            billing::check(&self.root, slot, &candidate, billing_acks)?;
+        // Read the active slot's free catalog before the candidate starts:
+        // afterwards both slots share `listen` and a read could reach either.
+        // Only a file-backed probe key resolves here: `env:` references read
+        // the candidate's process, which does not exist yet, so they skip
+        // the comparison rather than guess a key.
+        let active_free = match (old, &probes, allow_free_model_drop) {
+            (Some(_), ProbeModels::Free(_), false) => {
+                self.runtime.active_free_models(&listen, &candidate)?
+            }
+            _ => None,
+        };
+        let live_config = if let Some(slot) = old {
+            let live_config = billing::check(&self.root, slot, &candidate, billing_acks)?;
             if let ProbeModels::Billed(model) = probes {
                 handoff::check_billed_model(&candidate, model)?;
             }
-        } else if !billing_acks.is_empty() {
-            return Err("cannot acknowledge billing changes without an active slot".into());
-        }
+            Some(live_config)
+        } else {
+            if !billing_acks.is_empty() {
+                return Err("cannot acknowledge billing changes without an active slot".into());
+            }
+            None
+        };
         let idle = match old {
             Some("a") => "b",
             Some(_) => "a",
@@ -246,20 +337,27 @@ impl<R: Runtime> Deployment<R> {
                 _ => "a",
             },
         };
-        let target_binary = self.root.join(format!("bin/llmux-server-{idle}"));
-        let target_config = self.root.join(format!("llmux-{idle}.toml"));
         let mut source_binary = File::open(binary)?;
-        atomic_write(
-            &target_binary,
-            |output| io::copy(&mut source_binary, output).map(|_| ()),
-            0o700,
-        )?;
-        atomic_write(&target_config, |output| output.write_all(&candidate), 0o600)?;
-        if self.runtime.check(&target_binary, &target_config)? != listen {
-            return Err("installed configuration changed its listen address".into());
-        }
+        let mut target_binary =
+            SlotFile::preserve(self.root.join(format!("bin/llmux-server-{idle}")))?;
+        let mut target_config = SlotFile::preserve(self.root.join(format!("llmux-{idle}.toml")))?;
+        let mut starting_idle = false;
         let mut stopping_old = false;
+        let mut recorded_new = false;
         let result = (|| -> Result<()> {
+            target_binary.install(
+                |output| io::copy(&mut source_binary, output).map(|_| ()),
+                0o700,
+            )?;
+            target_config.install(|output| output.write_all(&candidate), 0o600)?;
+            if self
+                .runtime
+                .check(&target_binary.path, &target_config.path)?
+                != listen
+            {
+                return Err("installed configuration changed its listen address".into());
+            }
+            starting_idle = true;
             self.runtime.systemctl("start", idle)?;
             let mut last_pid = None;
             for sample in 0..7 {
@@ -281,9 +379,22 @@ impl<R: Runtime> Deployment<R> {
             }
             let pid = last_pid.unwrap_or_default();
             self.wait_for_slot_health(&listen, &pid)?;
-            if old.is_some() {
+            if let (Some(active_free), ProbeModels::Free(_)) = (active_free, &probes) {
+                let candidate_free = self
+                    .runtime
+                    .candidate_free_models(&listen, &pid, &candidate)?;
+                // Twice compared, never divided: integer division rounded half
+                // down, so 1 -> 0 and 3 -> 1 passed as "at least half".
+                if candidate_free * 2 < active_free {
+                    return Err(format!(
+                        "new slot exposes far fewer free models than the active slot: {active_free} -> {candidate_free}"
+                    )
+                    .into());
+                }
+            }
+            if let Some(live_config) = &live_config {
                 self.runtime
-                    .slot_inference(&listen, &pid, &candidate, probes)?;
+                    .slot_inference(&listen, &pid, &candidate, live_config, probes)?;
             }
             let mut canary_left = canary;
             while canary_left > 0.0 {
@@ -295,11 +406,11 @@ impl<R: Runtime> Deployment<R> {
                     return Err("new slot did not remain stable during the canary window".into());
                 }
             }
-            if let Some(old) = old {
+            if let (Some(old), Some(live_config)) = (old, &live_config) {
                 if canary > 0.0 {
                     self.wait_for_slot_health(&listen, &pid)?;
                     self.runtime
-                        .slot_inference(&listen, &pid, &candidate, probes)?;
+                        .slot_inference(&listen, &pid, &candidate, live_config, probes)?;
                 }
                 let state = self.runtime.systemctl("show", idle)?;
                 if stable_pid(&state) != Some(pid.as_str()) {
@@ -318,25 +429,48 @@ impl<R: Runtime> Deployment<R> {
                 |output| output.write_all(record.as_bytes()),
                 0o600,
             )?;
+            recorded_new = true;
             self.runtime.systemctl("enable", idle)?;
             self.runtime
                 .systemctl("disable", if idle == "a" { "b" } else { "a" })?;
             Ok(())
         })();
         if let Err(error) = result {
-            if !stopping_old {
-                if let Err(cleanup) = self.runtime.systemctl("stop", idle) {
-                    return Err(format!(
-                        "deployment failed: {error}; new slot cleanup also failed: {cleanup}"
-                    )
-                    .into());
-                }
-                return Err(format!("deployment failed; old slot unchanged: {error}").into());
+            if stopping_old {
+                return Err(format!(
+                    "handoff reached old-slot stop; new slot remains running; inspect status: {error}"
+                )
+                .into());
             }
-            return Err(format!(
-                "handoff reached old-slot stop; new slot remains running; inspect status: {error}"
-            )
-            .into());
+            let mut error = if starting_idle {
+                if let Err(cleanup) = self.runtime.systemctl("stop", idle) {
+                    let mut message = format!(
+                        "deployment failed: {error}; new slot cleanup also failed: {cleanup}"
+                    );
+                    for file in [&mut target_binary, &mut target_config] {
+                        if let Some(backup) = file.backup.take() {
+                            message.push_str(&format!(
+                                "; previous {} retained at {}",
+                                file.path.display(),
+                                backup.display()
+                            ));
+                        }
+                    }
+                    return Err(message.into());
+                }
+                format!("deployment failed; old slot unchanged: {error}").into()
+            } else {
+                error
+            };
+            if !recorded_new {
+                for file in [&mut target_binary, &mut target_config] {
+                    if let Err(restore) = file.restore() {
+                        error =
+                            format!("{error}; inactive slot restoration failed: {restore}").into();
+                    }
+                }
+            }
+            return Err(error);
         }
         Ok(idle.into())
     }

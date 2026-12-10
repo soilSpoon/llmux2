@@ -1,4 +1,4 @@
-use llmux_login::{Endpoints, Flow, PendingLogin};
+use llmux_login::{Endpoints, Flow, GoogleEndpoints, GoogleFlow, PendingGoogleLogin, PendingLogin};
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -10,10 +10,12 @@ async fn main() {
 }
 
 fn usage() -> &'static str {
-    "usage: llmux-login [codex|xai|nous] [--dir DIR]\n\
+    "usage: llmux-login [codex|xai|nous|antigravity|gemini-cli] [--dir DIR]\n\
      codex: Continue with ChatGPT. Default dir: ~/.config/llmux/codex/\n\
      xai: Continue with xAI (api.x.ai). Default dir: ~/.config/llmux/xai/\n\
      nous: Nous Portal subscription (device code). Default dir: ~/.config/llmux/nous/ (state.json)\n\
+     antigravity: Antigravity Google OAuth. Default dir: ~/.config/llmux/antigravity/\n\
+     gemini-cli: Gemini CLI Google OAuth. Default dir: ~/.config/llmux/gemini-cli/\n\
      Use separate directories for different account/workspace registrations."
 }
 
@@ -40,7 +42,7 @@ fn parse_args(
             Some("--dir") if dir.is_none() => {
                 dir = Some(PathBuf::from(args.next().ok_or("--dir requires a path")?))
             }
-            Some("codex" | "xai" | "nous") if provider.is_none() => {
+            Some("codex" | "xai" | "nous" | "antigravity" | "gemini-cli") if provider.is_none() => {
                 provider = Some(arg.to_str().unwrap().to_owned())
             }
             Some("--help" | "-h") => {
@@ -78,6 +80,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "Sign-in complete. State written to {} (mode 0600). Paste this into llmux.toml:\n{}",
             state_path.display(),
             llmux_login::nous::snippet(&state_path)
+        );
+        return Ok(());
+    }
+    if matches!(provider, "antigravity" | "gemini-cli") {
+        let flow = if provider == "antigravity" {
+            GoogleFlow::antigravity(GoogleEndpoints::default())
+        } else {
+            GoogleFlow::gemini_cli(GoogleEndpoints::default())
+        };
+        let pending = PendingGoogleLogin::start(&dir, flow).await?;
+        println!("Continue with Google:\n{}\nThis private sign-in URL may contain account hints; do not share it.", pending.authorization_url());
+        if webbrowser::open(pending.authorization_url().as_str()).is_err() {
+            eprintln!("Could not open the browser. Open the URL above manually.");
+        }
+        let result = pending.finish().await?;
+        println!(
+            "Sign-in complete. Paste this into llmux.toml:\n{}",
+            result.snippet
         );
         return Ok(());
     }
@@ -143,6 +163,20 @@ mod tests {
             (Some("nous".into()), Some(PathBuf::from("/tmp/n")))
         );
         assert!(default_dir("nous").unwrap().ends_with(".config/llmux/nous"));
+        assert_eq!(
+            parse_args(args(&["antigravity"])).unwrap(),
+            (Some("antigravity".into()), None)
+        );
+        assert_eq!(
+            parse_args(args(&["gemini-cli", "--dir", "/tmp/g"])).unwrap(),
+            (Some("gemini-cli".into()), Some(PathBuf::from("/tmp/g")))
+        );
+        assert!(default_dir("antigravity")
+            .unwrap()
+            .ends_with(".config/llmux/antigravity"));
+        assert!(default_dir("gemini-cli")
+            .unwrap()
+            .ends_with(".config/llmux/gemini-cli"));
         assert!(parse_args(args(&["gitlab"])).is_err());
         assert!(parse_args(args(&["xai", "codex"])).is_err());
         assert!(parse_args(args(&["--dir"])).is_err());

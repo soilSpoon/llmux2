@@ -165,9 +165,18 @@ supply only when the operator explicitly configures the exact pair with
 canonical models, not aliases or the catch-all. Validation SHALL reject a
 missing model, duplicate pair, equal or reverse version, cross-family
 or SKU change, Claude tier substitution (including `sonnet-4.5` →
-`sonnet-4.6`), any date-snapshot substitution, serving-variant substitution,
-unclear extra numeric tokens, namespace/tag-shaped names, changed packaging or
-preview tokens, and a version shape other than the same two numeric components.
+`sonnet-4.6`), any date-snapshot substitution, serving-variant substitution
+across another version, snapshot, family or SKU, unclear extra numeric
+tokens, namespace/tag-shaped names, changed packaging or preview tokens, and
+a version shape other than the same two numeric components. A serving-variant
+pair whose names are identical once every serving-variant token (`low`,
+`high`, `thinking`, `fast`, `ultrafast`) is removed is a valid pair, so one
+side or both may carry a variant (`X-fast` ← `X`, `X-low` ← `X-high`). Such a
+pair SHALL name nonempty `supply_deployments`, so it never opens every leg
+that merely shares the supply model. A serving-variant token inserted between
+numeric version components or split snapshot components is not part of a valid
+pair because stripping it would create a version or snapshot that the original
+name did not contain.
 Validation SHALL also reject the pair when the requested model supports
 streaming and the supply model does not, and when the request model's
 `allowed_keys` is not a subset of the supply model's `allowed_keys` (an
@@ -200,11 +209,16 @@ Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
 priority ordering applies and only legs eligible under `billing`, owner and
 `free_only` rules take part. For a request model with an explicitly configured
-approved DeepSeek exception pair, every eligible same-version candidate SHALL
-instead rank before every upgrade-supply candidate, while the existing
-free/owned/billed ordering remains inside each exactness class. This narrower
-ordering SHALL apply only to request models with such an approved configured
-pair and SHALL NOT change standard same-line upgrades. A configuration without
+approved DeepSeek exception pair or serving-variant pair, every eligible
+same-version candidate SHALL instead rank before every upgrade-supply
+candidate, while the existing free/owned/billed ordering remains inside each
+exactness class. For this ordering, a same-version or same-variant candidate
+is a direct deployment whose upstream ID is not known by the conservative
+identity comparison to be another version, snapshot, family, SKU or serving
+variant; an opaque upstream ID stays exact because the operator's direct
+deployment choice is the only evidence. This narrower ordering SHALL apply
+only to request models with such an approved configured pair and SHALL NOT
+change standard same-line upgrades. A configuration without
 `[[model_upgrades]]` SHALL keep its previous ordering exactly, including the
 free-only `billed_allow` exception. A same-version leg that is unavailable is
 skipped by the normal eligibility rules, after which upgrade supply may serve.
@@ -241,6 +255,26 @@ AND only after those exact candidates are unavailable or fail does it try the
 free upgrade supply
 AND this ordering applies to each approved DeepSeek request direction without
 changing standard same-line upgrade ordering.
+
+#### Scenario: Variant supply follows the same-variant supply
+
+WHEN config contains `[[model_upgrades]]` with `request = "acme-4.1-fast"`,
+`supply = "acme-4.1"`, and a named `supply_deployments` entry, and the request
+has eligible same-variant deployments in more than one billing class
+THEN the request tries every eligible same-variant deployment first, in the
+existing free/owned/billed order, before the variant substitute
+AND `acme-4.1-fast` ← `acme-4.2` and `acme-4.1-fast` ← `acme-4.1-pro` are
+rejected as model upgrade errors.
+
+#### Scenario: A known base upstream waits behind the matching variant
+
+WHEN `acme-4.1-fast` ← `acme-4.1` is configured, the request has a free direct
+deployment whose upstream ID is `acme-4.1`, and a billed direct deployment
+whose upstream ID is `acme-4.1-fast`
+THEN the billed matching-variant deployment is tried before the free
+base-variant deployment
+AND the base-variant deployment remains eligible only in the substitute class
+with the configured upgrade supply.
 
 #### Scenario: Restricted supply keeps its key boundary
 
@@ -516,6 +550,41 @@ windows remain the conservative choice — a sliding span never admits more in
 any interval of that length than its cap, whatever the provider's real
 boundaries.
 
+A leg MAY stop short of a fixed window's `max` by a `park_at_percent`
+below 100, so a window whose crossing bills the account is not spent to
+the last unit. The park point SHALL never be zero while `max` is positive,
+whatever the percentage: 90 percent of a one-cent spend window parks at
+one cent, not none, and a `park_at_percent` of 0 parks a positive cap at
+its first unit rather than closing a window that still has room. A `max`
+of 0 parks at 0.
+
+A leg's own fixed windows are normally soft: a request larger than the whole
+window is admitted to an idle leg rather than refused, so an undersized
+quota cannot idle a deployment. Two kinds are ceilings instead, and a
+request that does not fit an empty one SHALL be refused before any upstream
+call: a spend window (`usd_cents`), wherever it is configured, and a fixed
+TOKEN window on a leg whose billing is `free`. Free supply is an allowance
+the provider cuts off, so a request larger than the whole allowance must
+never reach the upstream; a billed leg's token window stays soft. A
+credential's fixed windows are hard in all units, as before.
+
+The bindings of one route (same provider, credential, endpoint, upstream
+model and quota) share one set of route-local windows, and SHALL read that
+set one way: when any binding of the route is free, its fixed token windows
+carry the free-leg ceiling, and a free-only request is refused before any
+upstream call whichever binding was built first. A billed binding reads the
+same windows as soft, as the next paragraph says. The importer and the
+gateway SHALL NOT split a route's windows by billing, which would double the
+route's allowance.
+
+#### Scenario: Billed binding built before a free binding on the same route
+
+WHEN a route has a billed binding and a free binding, the billed binding is
+built first, and a free-only request needs more tokens than the route's
+whole fixed token window
+THEN the request is refused before any upstream call with no attempt made,
+exactly as it would be if the free binding had been built first.
+
 #### Scenario: Weekly window front-loads after reset
 
 WHEN a credential carries a fixed weekly window anchored at the provider's
@@ -528,6 +597,14 @@ for last week's usage to age out of a sliding window.
 WHEN usage within the current fixed window reaches `max`
 THEN further requests skip the window's deployments until the next boundary,
 and the reported retry time is that boundary.
+
+#### Scenario: Request larger than a free leg's token allowance
+
+WHEN a leg with `billing = "free"` carries a fixed `tokens` window with
+`max = 1000` and its window is empty, and a free-only request needs 2000
+tokens
+THEN the request is refused with zero attempts, the upstream is not called,
+and the same request against a billed leg with the same window is admitted.
 
 ### Requirement: Quota-expiry-first priority
 
@@ -734,9 +811,24 @@ configured name their policy allows.
 
 Outside its billed exceptions, requests from such a key SHALL be admitted only for a requested name
 (canonical or alias, never the catch-all) with at least one free,
-non-fallback deployment that config keeps eligible — it has not expired, and
+non-fallback deployment that config keeps eligible — it has not expired and
 its credential does not start disabled unless an admin override has
-re-enabled it until the next reload. Any other name, including one that
+re-enabled it until the next reload. A free deployment states an allowance
+when any one of these holds: its own quota carries a sliding `tpm` or `tpd`
+token cap, an anchored fixed token cap, or a priced spend cap; its
+credential's quota does; the shared group it draws on does; or the credit
+pool it draws on states a `budget_micros`. A credit pool without a budget
+states no allowance, and request-only `rpm`/`rpd` caps state no token or
+spend allowance. The load-time unknown-allowance list, free-only routing
+rank, and the doctor's inventory SHALL read the allowance from these same
+places, so they never disagree about a free leg. `/v1/models` and request
+admission SHALL NOT refuse a free leg merely because its allowance is
+unknown. A free leg that states no allowance SHALL remain offered to
+free-only traffic; when runtime admission otherwise permits it, free-only
+routing SHALL rank it after otherwise comparable free legs whose allowance
+is stated, regardless of configured priority. The unknown-allowance list
+remains the operator's cue to add the missing cap or drop the `free` mark.
+Any other name, including one that
 would only reach the catch-all, SHALL get the unknown-model 404
 `model_not_found` before any upstream call, so the requestable set matches
 what `/v1/models` can ever advertise and recomputes on every config load.
@@ -746,6 +838,54 @@ Runtime parking (cooldown, quota, not-provisioned, an admin-disabled
 credential) SHALL NOT withdraw admission: the model leaves `/v1/models`
 while parked, its requests stay retryable (429), and both return without
 a config change once a free leg is usable again.
+
+A free leg that states no allowance SHALL count for a free-only request's
+context limit because free-only routing can use it. A free leg whose missing
+or stale trusted credit input makes admission impossible until the operator
+corrects that input SHALL NOT count for the context limit. A free-only
+request too long for every eligible free leg SHALL still fail as
+`context_length_exceeded` at the eligible legs' largest context (so a
+client that allows middle-out truncation can shrink and retry), never as
+all-candidates-exhausted merely because a wider leg would have fit it.
+
+#### Scenario: Wider free leg without an allowance can serve
+
+WHEN a free-only key requests 2000 tokens, one free leg with a stated
+allowance has a 1000-token context and another free leg with no stated
+allowance has a 10000-token context
+THEN the request fails over to the wider unknown-allowance leg instead of
+failing at the narrower stated leg, with or without middle-out allowed.
+
+The same rule SHALL cover the retry hint. A free leg with no stated
+allowance is a recovery candidate by the same runtime rules as any other
+eligible leg. When a stated free leg's allowance is spent and an
+unknown-allowance sibling is idle, the request SHALL fail over to that
+sibling rather than wait for the stated leg's reset. A parked
+unknown-allowance free leg SHALL lend its park's end to the retry hint
+because a retry at that instant can use it.
+
+#### Scenario: Idle free leg without an allowance serves after the stated leg is spent
+
+WHEN a free-only key's stated free leg has spent its fixed token allowance
+and a free sibling with no stated allowance is idle
+THEN the follow-up request is sent to the sibling instead of waiting for
+the stated leg's reset.
+
+#### Scenario: Parked free leg without an allowance waits for the park
+
+WHEN a free-only key's only fitting free leg states no allowance and a
+budget guard has parked it
+THEN the request is exhausted with `attempts = 0` and a `retry_after` that
+waits for the park's end, never as `context_length_exceeded` because the
+billed legs are narrower, and a retry after the park ends can use the leg.
+
+#### Scenario: Parked free leg with an allowance waits for the park
+
+WHEN a free-only key's only fitting free leg states an allowance and a
+budget guard has parked it until a reset an hour away
+THEN the request is exhausted with `attempts = 0` and a `retry_after` that
+waits for the park's end, and never as `context_length_exceeded` because
+the billed legs are narrower.
 
 #### Scenario: Billed-only model hidden from a free-only key
 
@@ -770,6 +910,27 @@ first.
 WHEN a model's only free deployment draws on a disabled credential
 THEN the model drops out of a free-only key's `/v1/models` list until a
 usable free leg returns.
+
+#### Scenario: Free leg on a budgeted credit pool states an allowance
+
+WHEN a model's only free deployment states no cap of its own and draws on a
+credit pool that sets `budget_micros`
+THEN it stays off the load-time unknown-allowance list, appears in a
+free-only key's `/v1/models` list, and its requests reach the upstream.
+
+#### Scenario: Free leg on an unbudgeted credit pool fails closed without becoming unknown
+
+WHEN a model's only free deployment states no cap of its own and draws on a
+credit pool with no `budget_micros`
+THEN it is on the load-time unknown-allowance list and ranks below free legs
+with a stated allowance, but the missing credit input still fails closed: it
+does not appear in a free-only key's `/v1/models` list while unusable, and a
+request gets the retryable credit refusal before any upstream call rather
+than the unknown-model 404. That refusal carries no `Retry-After` hint from
+the missing input itself, because time alone cannot correct it. A missing or
+stale credit leg skipped before credit admission, for example by an ordinary
+route cooldown, SHALL NOT lend that unrelated recovery instant as
+`Retry-After` either.
 
 #### Scenario: Exhausted free leg stops counting
 

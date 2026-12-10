@@ -450,10 +450,13 @@ must be `env:` or `file:` references, never inline values. Token endpoints requi
 HTTPS (HTTP is allowed only on loopback), with no userinfo, query or fragment.
 Timeouts are 1–86400000 ms; refresh skew is 0–86400000 ms. OAuth startup fetches
 the initial access token and fails if that request fails. Access tokens are cached
-and refreshed in the background. For `refresh_token = "file:/path/to/token"`, rotations
-atomically replace that file (mode 0600 on Unix), so restarts use the latest token.
-The directory must be writable; a failed write retains the token in memory but may
-require reauthorization after restart. `env:` references are memory-only. Optional
+and refreshed in the background. For `refresh_token = "file:/path/to/token"`, the
+gateway checks the file for changes before refreshing and atomically writes
+rotations back (mode 0600 on Unix). Gateways that share the file coordinate
+through its adjacent `.lock` file. Keep the directory writable by both slots;
+if the gateway cannot lock or write there, cross-slot coordination is not
+guaranteed. A failed write retains the token in memory but may require
+reauthorization after restart. `env:` references are memory-only. Optional
 `resource` must be an absolute HTTPS URL without credentials or fragment. For Sign in
 with ChatGPT, use `https://auth.openai.com/api/accounts/oauth/token` as `token_url`,
 the issued client ID, `resource = "https://api.openai.com/v1"`, and omit `scopes`.
@@ -743,7 +746,7 @@ offline providers.
 
 ## Mock-upstream load benchmark
 
-On Linux with Cargo and readable `/proc/<pid>/smaps_rollup`, run:
+With Cargo, run:
 
 ```sh
 cargo xtask bench mock-upstream
@@ -778,10 +781,25 @@ workers per server process.
   differences, not the difference of the route medians, is compared to the
   design's **< 1 ms** target. The verdict is advisory, not a CI gate; a wide
   range signals noisy measurements.
-- **Memory:** In fresh processes primed with one JSON request, capture idle
-  proportional set size (PSS), open the configured number of streams, and hold
-  them after their first content event. Report the median of five PSS samples
-  minus idle PSS, divided by the number of held streams. Direct measures the
-  mock process; via-gateway sums the mock and gateway PSS. The difference is
-  added userspace memory per stream at that concurrency, including connection
-  and allocator overhead, but excluding the client and kernel socket buffers.
+- **Memory:** On Linux with readable `/proc/<pid>/smaps_rollup`, in fresh
+  processes primed with one JSON request, capture idle proportional set size
+  (PSS), open the configured number of streams, and hold them after their
+  first content event. Report the median of five PSS samples minus idle PSS,
+  divided by the number of held streams. Direct measures the mock process;
+  via-gateway sums the mock and gateway PSS. The difference is added
+  userspace memory per stream at that concurrency, including connection and
+  allocator overhead, but excluding the client and kernel socket buffers.
+  Other platforms still run the latency and throughput measurements and print
+  `n/a` for this row.
+
+For a bench-only allocation census of the routed request path, run:
+
+```sh
+cargo xtask bench copy-census
+```
+
+The census uses in-process loopback servers and a process-wide benchmark
+allocator. It reports gross allocator requests and bytes for paired direct and
+via-gateway batches, plus isolated admission-parse and provider-build cases.
+Allocator bytes are not memcpy counts; use the static copy-point analysis with
+these numbers when attributing costs.

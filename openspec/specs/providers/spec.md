@@ -16,6 +16,30 @@ configured deployment with its own credential source.
 WHEN two deployments use OAuth (refreshable) and static API keys respectively
 THEN both are usable through the same gateway configuration.
 
+#### Scenario: A running OAuth credential shares a rotating refresh token file
+
+WHEN another gateway replaces a file-backed OAuth refresh token
+THEN the next refresh SHALL use the changed token from disk. Gateways sharing
+the file SHALL serialize the read, refresh and atomic write with an advisory
+lock when available. If the issuer rejects the refresh grant while the file
+changes again, the gateway SHALL retry once with the changed token within the
+same refresh timeout. Grant timeouts on an adopted token SHALL NOT disable the
+credential, even across refreshes, until the token succeeds or is definitively
+rejected. A file that has not changed SHALL NOT supersede an in-memory rotation
+that could not be persisted.
+
+#### Scenario: A shared OAuth token lock remains held at the refresh deadline
+
+WHEN another process holds the shared token lock through the refresh timeout
+THEN the gateway SHALL report a timeout without sending an unlocked grant or
+disabling the credential for later requests. Time spent waiting for the lock
+SHALL NOT reduce the timeout for the subsequent grant exchange. The initial
+token-file read SHALL share the lock deadline; a retry read SHALL share the
+grant deadline. A read timeout SHALL NOT disable the credential. A credential
+source SHALL NOT start another sidecar open or token-file read while its prior
+operation of the same kind is still in flight. Reads SHALL ignore token files
+larger than 64 KiB.
+
 ### Requirement: Dahl account-key rotation
 
 A `dahl` credential SHALL authenticate inference with the current account API
@@ -213,6 +237,41 @@ when the count is absent or invalid.
 WHEN an upstream `response.completed` reports a cached-token count
 THEN the converted non-streaming usage and the terminal streaming usage,
 when emitted, include that count without changing the token totals.
+
+### Requirement: Absent usage counters stay absent
+
+When an upstream's usage object states only some of its counters, the
+converted usage SHALL include only the counters that were stated. An absent
+count SHALL NOT be reported as `0`: a reported zero is a measurement, and
+spend settlement refunds the reservation of a side it reads as measured at
+zero, so an absent output count reported as zero would let repeated
+partially reported responses overspend the allowance. With a counter absent
+the request's usage is incomplete, the reported cost is unknown, and the
+reservation stays in place. A counter the upstream states as `0` SHALL be
+kept as `0`.
+
+#### Scenario: Usage states only the input count
+
+WHEN an upstream reports `usage` with `prompt_tokens` and no
+`completion_tokens` or `output_tokens`
+THEN the converted usage has `input_tokens` and no `output_tokens` key, and
+the request is settled as cost-unknown rather than as a zero-output request.
+
+This rule SHALL hold for every conversion direction. The native `anthropic`
+adapter converts a Messages response to chat usage for a chat request, and
+SHALL keep each counter's presence in that direction too: `prompt_tokens`
+is stated only when the response states `input_tokens`, `completion_tokens`
+only when it states `output_tokens`, and `total_tokens` only when both are
+stated. A stream's final `message_delta` that states no output count SHALL
+keep the count the `message_start` reported rather than reset it.
+
+#### Scenario: Native Messages response states no output count
+
+WHEN a chat request is served by the native `anthropic` adapter and the
+response's `usage` states `input_tokens` but no `output_tokens`
+THEN the converted chat usage has `prompt_tokens`, no `completion_tokens`
+and no `total_tokens`, and the output reservation is kept rather than
+refunded.
 
 ### Requirement: Freebuff via Codebuff Chat Completions
 
@@ -541,6 +600,16 @@ client release. The upstream gates on the advertised client version and
 answers a stale version with a 200 carrying only an unsupported-version
 notice, so the UA moves with the real client line.
 
+The client version MAY be tracked from a configured release feed (a URL
+and the JSON path of the version field) and kept in a per-header state
+file. A feed value that is empty or whitespace only SHALL be a failed
+refresh: the last known value stays in use and is never replaced by an
+empty string. A feed value that cannot be carried in an HTTP header (an
+internal newline or a control byte) SHALL likewise be a failed refresh
+rather than a version, because every request built with it would fail its
+header conversion and silently fall back to the deployment's configured
+value.
+
 The upstream stream ends at EOF without a `data: [DONE]` frame. The adapter
 SHALL treat EOF on a clean SSE event boundary as end-of-stream and EOF with
 bytes still pending in an incomplete event as stream-broken.
@@ -556,6 +625,46 @@ THEN the turn completes normally with the streamed content.
 WHEN the upstream EOFs with a partial SSE event buffered
 THEN the attempt fails as stream-broken.
 
+### Requirement: Gemini CLI v1internal streaming
+
+A `gemini-cli` deployment SHALL send the upstream request to
+`/v1internal:streamGenerateContent?alt=sse` with the deployment's
+`x-llmux-project` header and a User-Agent identifying a current Gemini CLI
+client release. It SHALL use the Gemini CLI Code Assist envelope
+(`user_prompt_id` and snake-case `session_id`) and SHALL NOT use the
+Antigravity envelope identity fields (`requestId`, `userAgent`, `requestType`)
+or inject the Antigravity system instruction.
+
+#### Scenario: Gemini CLI envelope identity
+
+WHEN a `gemini-cli` deployment builds a streaming request
+THEN the body carries `user_prompt_id` and `request.session_id`, and omits the
+Antigravity-only `requestId`, `userAgent`, and `requestType` fields.
+
+### Requirement: Cloud Code chat conversion fidelity
+
+Antigravity and Gemini CLI conversion SHALL preserve ordered user text and
+base64 data-url image parts as Cloud Code `inlineData` parts, reject image
+references it cannot represent rather than dropping them, resolve each tool
+result through its `tool_call_id`, honor explicit `none`, `required`, and named
+`tool_choice` selections, and give every streaming tool-call delta its ordinal
+`index`. The adapters SHALL NOT advertise OpenAI Responses conversion until
+Responses output translation exists.
+
+#### Scenario: Tool and image history keeps its meaning
+
+WHEN a chat history carries a data-url image and out-of-order results for
+parallel tool calls
+THEN the Cloud Code request keeps the image as `inlineData` and labels each
+`functionResponse` with the function named by that result's `tool_call_id`.
+
+#### Scenario: Responses input is not falsely accepted
+
+WHEN a client uses the OpenAI Responses inbound format with a Cloud Code
+deployment
+THEN the adapter reports no conversion support rather than returning Chat
+Completions payloads to a Responses client.
+
 ### Requirement: Keyless deployments
 
 The gateway SHALL support explicit keyless upstreams via `auth = "none"` with
@@ -565,6 +674,89 @@ no credential, for providers that allow anonymous access.
 
 WHEN a deployment is configured with `auth = "none"` and no credential
 THEN requests are sent upstream without an adapter-generated authorization header.
+
+### Requirement: AutoClaw managed gateway
+
+The gateway SHALL serve AutoClaw's managed gateway as an OpenAI-compatible
+`autoclaw` deployment with an `autoclaw_portal` credential. The credential
+SHALL read the signed-in account's `access_token`, `refresh_token`,
+`device_id` and `api_base_url` from one state file, and SHALL resolve the
+signing `app_id` and `app_key` only from `env:` or `file:` references. A
+literal signing value, a missing or relative state file, or a static
+`x-authorization` header on the deployment SHALL fail configuration loading.
+
+Every inference request SHALL carry the access token in `x-authorization`
+as a sensitive header, never in `Authorization`, plus `x-auth-timestamp`
+(unix seconds) and `x-auth-sign`, the MD5 of `app_id`, that timestamp and
+`app_key`. The signature SHALL be computed per request and not stored.
+
+The token lifetime SHALL come from the access token's JWT `exp` claim. The
+source SHALL refresh `refresh_skew_ms` (default 300000) before expiry, and
+SHALL refresh at start when the saved token has less than the skew left.
+A refresh SHALL post the refresh token, `source_id: "autoclaw"` and the
+device id to `<api_base_url>/userapi/v1/refresh`, accept only
+`{code: 0, data: {access_token, refresh_token}}`, and persist the returned
+refresh token before use. `400002` SHALL retry once at
+`/userapi/v1/agent-refresh`. `400000` and every other code SHALL be a
+failed refresh, handled by the existing refresh backoff (doubling to 60s),
+never a retry loop.
+
+A 403 whose body is a top-level `{"code": N}` envelope with no `error`
+object SHALL be classified by that code: `810000` as a spent quota,
+`810001` as a rate limit that honors `retry-after-ms`, and `410004` or
+`410005` as a credential refusal that is never refreshed. Any other 403
+envelope code SHALL keep the generic 403 handling, a credential refusal
+that is never refreshed.
+
+`x-auth-appid` is a static deployment header. The gateway SHALL NOT compare
+it with the credential's `app_id`.
+
+#### Scenario: Signed request
+
+WHEN an `autoclaw` deployment sends an inference request
+THEN the request carries `x-authorization`, `x-auth-timestamp` and
+`x-auth-sign`, and no `Authorization` header.
+
+#### Scenario: Spent credit balance
+
+WHEN the gateway answers 403 with code 810000
+THEN the deployment is treated as quota-exhausted and no refresh is
+attempted.
+
+#### Scenario: Banned account
+
+WHEN the gateway answers 403 with code 410004
+THEN the credential is disabled and no refresh is attempted.
+
+#### Scenario: Re-login required
+
+WHEN a refresh answers code 400000
+THEN the refresh fails and the source waits for its backoff before trying
+again.
+
+#### Scenario: Static app id differs from the signing app id
+
+WHEN a deployment's static `x-auth-appid` differs from its credential's
+`app_id`
+THEN configuration loading succeeds
+AND token refresh succeeds, because the refresh request sends the
+credential's `app_id` itself
+AND each inference request is signed with the credential's `app_id` while
+reporting the other value, so the gateway answers 403 and the deployment
+is parked as a credential refusal until an operator corrects the header.
+
+### Requirement: Startup check collects every credential kind
+
+The startup check that `llmux-server --check` runs SHALL accept every
+configuration the gateway can serve, so it SHALL collect credential ids
+from every credential kind the gateway starts, including `autoclaw_portal`
+accounts.
+
+#### Scenario: Startup check on an AutoClaw deployment
+
+WHEN `llmux-server --check` reads a configuration with an `autoclaw_portal`
+credential and a deployment that uses it
+THEN the check passes.
 
 ### Requirement: Deployment-specific Chat Completions field filtering
 
@@ -763,6 +955,24 @@ THEN requests go to inference-api.nousresearch.com with the portal access token
 via `openai_compat`, refreshed ahead of expiry and once on a 401, the model is
 exposed as `nous/<portal id>`, and it never joins another vendor's combo.
 
+#### Scenario: Google OAuth login for Gemini CLI and Antigravity
+
+WHEN `llmux-login gemini-cli` or `llmux-login antigravity` completes
+THEN the sign-in uses the matching public installed-application Google OAuth
+client, PKCE S256, a loopback callback with exact state matching, and form-based
+token exchange with that client's public installed-application secret; a malformed
+or state-mismatched callback returns 400 without completing or cancelling the
+attempt, so a later valid callback can still finish it. The refresh token and
+client secret are written as separate mode-0600 files beside
+`credentials.json`, and the printed `[[credentials]]` snippet references those
+files rather than printing either secret value. Each snippet names a provider the
+server registers, so a deployment inheriting that credential passes startup
+validation. Gemini CLI uses the Gemini CLI
+client, Cloud Platform/userinfo scopes, and `/oauth2callback`; Antigravity uses
+the Antigravity client, those scopes plus `cclog` and `experimentsandconfigs`,
+and `/oauth-callback`. Errors never include authorization URLs, tokens, client
+secrets, or endpoint response bodies.
+
 #### Scenario: OAuth bearer comes from a configurable token response field
 
 WHEN an `oauth` credential sets `token_field` (default `access_token`)
@@ -788,6 +998,15 @@ rate limit with any retry hint, a JSON 403 whose code or type is
 `model_not_allowed` is a model/deployment failure rather than an auth failure,
 other 403 JSON or plain bodies remain non-refreshable auth failures, and a 401
 remains refreshable.
+
+#### Scenario: Arrearage on an auth status is quota, not auth
+
+WHEN an `openai_compat` upstream answers 401 or 403 with a JSON body whose
+`code`, `type`, or leading `message` word states `Arrearage`
+THEN it is classified as quota exhaustion and the credential is parked until
+the balance settles (next 00:00 UTC without a reset hint), never disabled as
+an authentication failure; the same statuses without that marker stay auth
+failures as above.
 
 #### Scenario: Nous login keeps polling through transient portal responses
 

@@ -1,12 +1,10 @@
 [Unit]
-Description=Discover llmux2 free-model changes every 6 hours
+Description=Refresh the llmux2 runtime leg state overlay every 5 minutes
 
 [Timer]
-# Wall-clock + jitter: enabling the timer never fires a scan immediately,
-# and Persistent runs a scan missed while the host was down at boot.
-OnCalendar=*-*-* 00/6:00
-RandomizedDelaySec=15min
-Persistent=true
+OnBootSec=120
+OnUnitActiveSec=300
+AccuracySec=15
 Unit=llmux2-discovery.service
 
 [Install]

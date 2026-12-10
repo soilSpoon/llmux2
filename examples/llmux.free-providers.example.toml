@@ -10,7 +10,7 @@
 # keyless OpenCode-client lane instead of an operator key.
 #
 # Required environment: LLMUX_CLIENT_KEY, EXPLABS_API_KEY, PACKET_API_KEY,
-# NVIDIA_API_KEY, FREEMODEL_API_KEY, OPENROUTER_API_KEY.
+# NVIDIA_API_KEY, FREEMODEL_API_KEY, MORPH_API_KEY.
 
 [server]
 client_keys = ["env:LLMUX_CLIENT_KEY"]
@@ -42,11 +42,16 @@ provider = "openai_compat"
 key = "env:FREEMODEL_API_KEY"
 quota = { concurrent = 3 }
 
+# Morph Ultra: one paid plan whose daily allowance covers the `morph-*`
+# models below. The legs are free to this gateway (no per-token bill inside
+# the allowance); the allowance itself is shared with every other seat and
+# client on the account, so the budget guard below reads it rather than
+# counting tokens here.
 [[credentials]]
-id = "openrouter-key"
+id = "morph-ultra-key"
 kind = "api_key"
 provider = "openai_compat"
-key = "env:OPENROUTER_API_KEY"
+key = "env:MORPH_API_KEY"
 
 # Account-wide guards. The exact documented account ceilings are used where
 # published; otherwise the rpm is a conservative guard, not a verified quota.
@@ -77,10 +82,28 @@ rpm = 30
 tpm = 400000
 fixed = [ { unit = "tokens", max = 1000000, span_secs = 2592000, anchor = "2026-11-30T00:00:00Z" } ]
 
+# Morph Ultra: a conservative client-side rpm across the three free legs.
+# The plan's real limit is the daily USD allowance, read by the
+# `morph-ultra-allowance` budget guard.
 [[shared_quotas]]
-name = "openrouter-free"
-rpm = 20
-rpd = 50
+name = "morph-ultra-free"
+rpm = 10
+
+# Morph Ultra's plan allowance, as the account usage endpoint reports it:
+# `ultraDailyAllowance {date, limit, spent, resetsAt}`. `$70.00` a day is
+# shared with every other client on the account; the gateway sees only its
+# own spend, so the guard reads the account's own number. The legs park once
+# `limit - spent` is at or below `internal_budget_usd` (here a $10 reserve),
+# until the provider's reset (00:00 UTC). A `null` allowance (key not on the
+# plan) parks the legs until a read succeeds: no free Morph leg is then
+# advertised. Metered or abliterated `morph-*` models are not listed here.
+[[budget_guards]]
+id = "morph-ultra-allowance"
+credential = "morph-ultra-key"
+usage_url = "https://api.morphllm.com/api/v1/account/usage"
+usage_format = "morph_ultra_allowance"
+internal_budget_usd = 10.0
+poll_interval_secs = 300
 
 [[models]]
 name = "explabs-gpt-6-luna"
@@ -292,9 +315,9 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
+# Free Endpoint marker gone from build.nvidia.com on 2026-12-09: parked, not
 # removed, so the evidence row stays readable.
-expires_at = 2026-12-01T00:00:00Z
+expires_at = 2026-12-09T00:00:00Z
 
 [[models]]
 name = "nvidia-mistral-large-4"
@@ -309,6 +332,10 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
+# NVIDIA announces deprecation on 2026-12-14 and shutdown at 2026-12-15
+# 09:00 UTC; stop one hour before the shutdown instead of risking a paid or
+# failed route at the boundary.
+expires_at = 2026-12-15T08:00:00Z
 
 [[models]]
 name = "nvidia-nemotron-3.5-bolt-e4b"
@@ -379,9 +406,9 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-01: parked, not
+# Free Endpoint marker gone from build.nvidia.com on 2026-12-09: parked, not
 # removed, so the evidence row stays readable.
-expires_at = 2026-12-01T00:00:00Z
+expires_at = 2026-12-09T00:00:00Z
 
 [[models]]
 name = "nvidia-nemotron-3.5-lightning"
@@ -440,6 +467,20 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "nvidia-inkling-2-small"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-inkling-2-small"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "thinkingmachines/inkling-2-small"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "freemodel-gpt-6.2-astra"
 capabilities = { stream = true }
 
@@ -448,34 +489,6 @@ id = "freemodel-gpt-6.2-astra"
 credential = "freemodel-key"
 base_url = "https://freemodel.in/v1"
 upstream_model = "gpt-6.2-astra"
-billing = "free"
-shared_quota = "freemodel-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "freemodel-gpt-6-luna"
-capabilities = { stream = true, max_context = 1000000 }
-
-[[models.deployments]]
-id = "freemodel-gpt-6-luna"
-credential = "freemodel-key"
-base_url = "https://freemodel.in/v1"
-upstream_model = "gpt-6-luna"
-billing = "free"
-shared_quota = "freemodel-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "freemodel-grok-4.6"
-capabilities = { stream = true, max_context = 500000 }
-
-[[models.deployments]]
-id = "freemodel-grok-4.6"
-credential = "freemodel-key"
-base_url = "https://freemodel.in/v1"
-upstream_model = "grok-4.6"
 billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
@@ -538,141 +551,43 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "openrouter-ernie-5.5-flash-preview"
-capabilities = { stream = true, max_context = 1024000 }
-
-[[models.deployments]]
-id = "openrouter-ernie-5.5-flash-preview"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "baidu/ernie-5.5-flash-preview:free"
-billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-lfm-3-1.7b"
+name = "morph-kimik31"
 capabilities = { stream = true, max_context = 262144 }
 
 [[models.deployments]]
-id = "openrouter-lfm-3-1.7b"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "liquid/lfm-3-1.7b:free"
+id = "morph-kimik31"
+credential = "morph-ultra-key"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
 billing = "free"
-shared_quota = "openrouter-free"
+shared_quota = "morph-ultra-free"
 priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "openrouter-flint-v1.0"
+name = "morph-dsv41flash"
 capabilities = { stream = true, max_context = 262144 }
 
 [[models.deployments]]
-id = "openrouter-flint-v1.0"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "recursive/flint-v1.0:free"
+id = "morph-dsv41flash"
+credential = "morph-ultra-key"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-dsv41flash"
 billing = "free"
-shared_quota = "openrouter-free"
+shared_quota = "morph-ultra-free"
 priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "openrouter-nemotron-3.5-super-vl"
-capabilities = { stream = true, max_context = 1000000 }
-
-[[models.deployments]]
-id = "openrouter-nemotron-3.5-super-vl"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "nvidia/nemotron-3.5-super-vl:free"
-billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-nemotron-3.5-lightning"
-capabilities = { stream = true, max_context = 1000000 }
-
-[[models.deployments]]
-id = "openrouter-nemotron-3.5-lightning"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "nvidia/nemotron-3.5-lightning:free"
-billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-nemotron-3-ultra"
-capabilities = { stream = true, max_context = 1000000 }
-
-[[models.deployments]]
-id = "openrouter-nemotron-3-ultra"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "nvidia/nemotron-3-ultra-550b-a55b:free"
-billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-nemotron-3-nano-omni"
-capabilities = { stream = true, max_context = 256000 }
-
-[[models.deployments]]
-id = "openrouter-nemotron-3-nano-omni"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-gemma-4-26b-a4b-it"
+name = "morph-dsv41flash-1017"
 capabilities = { stream = true, max_context = 262144 }
 
 [[models.deployments]]
-id = "openrouter-gemma-4-26b-a4b-it"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "google/gemma-4-26b-a4b-it:free"
+id = "morph-dsv41flash-1017"
+credential = "morph-ultra-key"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-dsv41flash-1017"
 billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-gemma-4-31b-it"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "openrouter-gemma-4-31b-it"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "google/gemma-4-31b-it:free"
-billing = "free"
-shared_quota = "openrouter-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "openrouter-free-router"
-capabilities = { stream = true, max_context = 200000 }
-
-[[models.deployments]]
-id = "openrouter-free-router"
-credential = "openrouter-key"
-base_url = "https://openrouter.ai/api/v1"
-upstream_model = "openrouter/free"
-billing = "free"
-shared_quota = "openrouter-free"
+shared_quota = "morph-ultra-free"
 priority = 0
 timeout_ms = 60000
