@@ -976,8 +976,13 @@ fn quota_rate_milli(value: &Value) -> Option<u32> {
     let rate = value
         .as_f64()
         .filter(|rate| rate.is_finite() && *rate > 0.0)?;
-    // Round half away from zero so 0.2 is 200, not 199.
+    // Round half away from zero so 0.2 is 200, not 199. A positive rate
+    // too small to round to one thousandth (0.0004) states no usable
+    // rate: `None`, never `Some(0)`.
     let milli = (rate * 1_000.0).round();
+    if milli < 1.0 {
+        return None;
+    }
     u32::try_from(milli as i64).ok()
 }
 

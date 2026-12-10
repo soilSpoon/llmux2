@@ -272,6 +272,19 @@ fn account_daily_quota_rows_are_free_and_keep_the_deduction_multiplier() {
     assert_eq!(row(&rows, "some-model").quota_multiplier_milli, Some(1000));
 }
 
+/// A positive multiplier too small to round to one thousandth states no
+/// usable rate (`None`, never `Some(0)`); the row stays free.
+#[test]
+fn account_daily_quota_tiny_multiplier_states_no_rate() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "tiny", "quota_multiplier": 0.0004}]}),
+        adapter("100milionseek"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+    assert_eq!(rows[0].quota_multiplier_milli, None);
+}
+
 /// The free id suffix and `quota_multiplier` are separate signals: a
 /// `NoSignal` adapter stays unknown whatever either says.
 #[test]
