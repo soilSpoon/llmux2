@@ -590,8 +590,9 @@ The server SHALL re-read the runtime leg state file (`server.leg_state_path`)
 on a timer when `server.leg_state_poll_interval_secs` is set, and SHALL NOT
 rebuild the executor on that re-read. A `[[leg]]` row that is `parked`, a row
 dropped or turned `active`, SHALL change routing within one poll. The poll
-SHALL apply only what the file may set without a rebuild: a park and its
-recovery. A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
+SHALL apply only what the file may set without a rebuild: a park, its
+recovery, and a free leg's row `free_until` as an input to the expiry gate.
+A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
 only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
 be reported on stderr; a missing file SHALL be an empty state. With the key
 unset the server SHALL read the file at start and on reload only.
@@ -606,6 +607,12 @@ THEN requests no longer route to that leg, and no `/admin/reload` was called.
 WHEN a leg is parked by the state file and the row is removed from the file
 THEN the next poll releases that leg from the file's park, and a park the
 budget guard or a spent balance installed on the same leg stays.
+
+#### Scenario: A reloaded free end changes expiry
+
+WHEN a free leg's state row keeps the same park state but its `free_until`
+is extended or moved into the past
+THEN the next poll uses the new instant in the expiry gate without a rebuild.
 
 #### Scenario: A half-written file changes nothing
 
@@ -973,9 +980,46 @@ end the evidence of a `free` row when the `--leg-state` file holds no
 this free verdict has no 402 evidence behind it. A row turned `billed` by
 balance evidence SHALL NOT carry it.
 
-Limit: no code writes a `balance_402` row into the leg state file yet. The
-writer is a separate change after #301; until it lands a runtime file holds
-no such row and `--leg-state` changes no verdict.
+With `--leg-state` alone the scan SHALL only read the file as evidence;
+it SHALL NOT rewrite the file. With both `--scan-config CONFIG` and
+`--leg-state PATH` the scan SHALL
+reconcile one successful catalog read with only the scanned service's
+configured deployments (matched by base-url host, because config `provider`
+is the wire protocol rather than the service) and atomically replace `PATH`
+with the next runtime
+leg state. The scan SHALL never delete a leg row. A configured free
+upstream id absent from that successful complete-catalog read SHALL be
+written `parked` with `reason = "gone"`; a later catalog row for the same
+model SHALL recover it. A partial scan, such as the Experiential promotion
+page that lists only promoted ids, SHALL NOT park a missing configured leg
+`gone`: absence from the selection is unknown, not removal from the
+provider. A catalog the scan cannot read SHALL fail a writing run
+rather than park every leg as `gone`; with `--leg-state` but without
+`--scan-config` the same unreadable catalog SHALL be a warning and a
+read-only result, not a write error. A scan row that states no free end
+states no provider expiry fact: it SHALL NOT park a leg `expired` by
+itself. Expiry precedence is the runtime's precedence: the operator's
+configured `free_until` wins over the provider-stated scan end, so a
+future configured end SHALL recover an `expired` park even when the
+current scan states no end, and a lapsed configured end SHALL expire the
+leg. Without a configured end, only a free end stated by the current scan
+can park or recover `expired`. A free end SHALL NOT expire a leg the
+operator routes as billed, and SHALL NOT replace a park only the operator
+lifts.
+
+A configured leg the operator routes as billed whose scan row is `free`
+SHALL become `state = "candidate"` with `reason = "correction_to_free"`,
+whether or not it already has a state row, unless an operator-only park is
+already on the leg. It SHALL NOT become an automatic free leg.
+
+A scan write SHALL not reassign a model identity. A free catalog id inside
+the reviewed substitution range of a configured leg SHALL be reported as
+an adoption diff for that leg and SHALL NOT be written as a state-row
+candidate; an id outside the range SHALL be written as
+`state = "candidate"` with `reason = "out_of_substitution_range"`. A
+version difference is outside the range even inside one model family: a
+retired `flint-v1.0` leg is parked `gone` while a listed `flint-v1.1` free
+id remains a candidate, never an automatic replacement.
 
 A row the provider reports `free` whose id is not in the operator's
 configured ids (`--scan-configured`, one upstream id per line) SHALL be
@@ -993,6 +1037,13 @@ one log line naming the provider, the URL host and the top-level JSON keys;
 it SHALL NOT log the response body or any part of the URL query. A public
 catalog SHALL be read without the key; a key-only catalog SHALL refuse to
 run without a key rather than send an anonymous request.
+
+With `--scan-min-interval SECS` and `--scan-last-read PATH` a completed
+catalog read SHALL record the provider's read time before its rows are
+reconciled or written. An unrecognized catalog shape and a later overlay or
+state-write failure SHALL NOT erase that record: the provider was read, so
+the timer SHALL NOT retry it on every tick. A read the provider refuses
+with 429 SHALL likewise be recorded.
 
 The Experiential adapter keeps the promotion-marker page and the probe
 below; no other provider SHALL be probed.
@@ -1050,6 +1101,36 @@ WHEN a provider's catalog reports an id `free` and the id is not among the
 operator's configured ids
 THEN the output line contains `adoption candidate` and no line says the
 model was adopted.
+
+#### Scenario: A configured free end revives an expired leg
+
+WHEN a leg is parked `expired` on a provider-stated end, the operator's
+configured `free_until` is later, and a scan row states no end
+THEN the scan recovers the leg while keeping the provider-stated end as
+row evidence.
+
+#### Scenario: A partial promotion scan is not absence
+
+WHEN a writing scan reconciles an Experiential promotion page that lists
+only promoted ids and a configured leg's id is absent from that page
+THEN the leg is not written `gone` on that evidence alone.
+
+#### Scenario: A retired model version is not reassigned
+
+WHEN a writing scan reconciles a configured free leg for
+`recursive/flint-v1.0` and the successful catalog lists only
+`recursive/flint-v1.1:free` from that family
+THEN the v1.0 leg is written `parked` with `reason = "gone"`, the v1.1 id
+is written as a candidate with `reason = "out_of_substitution_range"`,
+and no automatic adoption or replacement is written.
+
+#### Scenario: A row without a free end states no expiry fact
+
+WHEN a leg has a recorded free end in the past but the current scan row
+states no free end
+THEN the scan does not write or lift an `expired` park on that evidence
+alone; a billed leg stays routable as billed and an operator park keeps
+its operator reason and end.
 
 #### Scenario: Subscription-only 402
 

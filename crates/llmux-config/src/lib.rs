@@ -3,8 +3,9 @@
 mod model_identity;
 
 pub use model_identity::{
-    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
-    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
+    known_variant_upstream_mismatch, model_identity_conflict, snapshot_retarget,
+    upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
     UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
 };
 
@@ -272,6 +273,11 @@ pub struct RuntimeConfig {
     /// exception keeps every eligible same-version candidate ahead of upgrade
     /// supply.
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
+    /// Direct deployments whose upstream IDs are not known to be another
+    /// version, snapshot, family or serving variant, keyed by exact-first
+    /// request model. Opaque upstream IDs stay in this exact class because
+    /// the operator's direct-deployment choice is the only evidence.
+    pub exact_first_matching_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
     /// Free legs whose allowance the config does not state. Free-only
@@ -2223,9 +2229,12 @@ impl RawConfig {
                     conflict.reason()
                 )));
             }
-            let approved_shape_exception =
-                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply);
-            if approved_shape_exception
+            // An exception or variant pair opens only the supply legs the
+            // operator names; it never falls back to every supply deployment.
+            let named_legs_required =
+                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                    || variant_substitution_pair(&upgrade.request, &upgrade.supply);
+            if named_legs_required
                 && upgrade
                     .supply_deployments
                     .as_ref()
@@ -2300,7 +2309,9 @@ impl RawConfig {
                     selected
                 }
             };
-            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply) {
+            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                || variant_substitution_pair(&upgrade.request, &upgrade.supply)
+            {
                 exact_first_upgrade_requests.insert(request_idx);
             }
             model_upgrade_deployments
@@ -2331,6 +2342,25 @@ impl RawConfig {
         let subscription_guards =
             resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
         let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
+        let exact_first_matching_deployments = exact_first_upgrade_requests
+            .iter()
+            .map(|&request_idx| {
+                let request_name = canonical_models[request_idx].name.as_ref();
+                let matching = canonical_models[request_idx]
+                    .deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        !known_variant_upstream_mismatch(
+                            request_name,
+                            deployments[idx.0 as usize].upstream_model.as_ref(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                (request_idx, matching)
+            })
+            .collect();
 
         let mut config = RuntimeConfig {
             budget_guards,
@@ -2399,6 +2429,7 @@ impl RawConfig {
             deployments: deployments.into_boxed_slice(),
             model_upgrade_deployments,
             exact_first_upgrade_requests,
+            exact_first_matching_deployments,
         };
         config.free_allowance_unknown = unknown_free_allowance(&config);
         Ok(config)
@@ -3425,8 +3456,9 @@ billing = "billed"
             "nvidia-laguna-xs-2.1",
             "nvidia-nemotron-3-ultra",
             "nvidia-nemotron-3-nano-omni",
+            "nvidia-inkling-2-small",
             "freemodel-gpt-6.2-astra",
-            "freemodel-gpt-6-luna",
+            "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
             "freemodel-deepseek-v4.1-flash-1017",
@@ -3435,6 +3467,15 @@ billing = "billed"
             "morph-dsv41flash-1017",
         ];
         assert_eq!(parsed.deployments.len(), expected.len());
+        assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| !dep.id.starts_with("morph-"))
+                .count(),
+            31,
+            "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
+        );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
         // is metered and must not appear as a free leg.
@@ -3461,16 +3502,20 @@ billing = "billed"
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // NVIDIA announced deprecation on 2026-12-14 and shutdown at
+                // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
+                "nvidia-mistral-large-4" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
+                }
+                // Parked 2026-12-09: the build.nvidia.com pages for these two
+                // no longer resolve to model pages with Free Endpoint markers.
+                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
+                }
                 "packet-deepseek-v4.1-flash"
                 | "packet-minimax-m3.1-flash"
                 | "packet-qwen2.5-1.5b-instruct" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
-                }
-                // Parked 2026-12-01: the build.nvidia.com pages for these two
-                // lost their Free Endpoint marker, so they are kept but
-                // expired rather than silently serving billable traffic.
-                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_796_083_200)), "{}", dep.id)
                 }
                 id if id.starts_with("opencode-") => {
                     assert_eq!(dep.expires_at, None, "{}", dep.id);
@@ -3508,7 +3553,10 @@ billing = "billed"
         }
         let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
         assert_eq!(deepseek.deployments.len(), 2);
+        assert!(!seen.contains("freemodel-gpt-6-luna"));
         for (id, upstream) in [
+            ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
+            ("freemodel-grok-4.7", "grok-4.7"),
             ("explabs-gpt-6-luna", "gpt-6-luna:free"),
             ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
         ] {

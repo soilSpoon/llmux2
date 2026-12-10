@@ -584,6 +584,8 @@ async fn catalog_scan_of_an_unknown_shape_logs_keys_not_the_body() {
         .arg(format!("{}/api/v1/models", server.url()))
         .output()
         .unwrap();
+    // A scan that only lists candidates has nothing to write: the read
+    // failed, and the run says so without failing.
     assert!(
         out.status.success(),
         "{}",
