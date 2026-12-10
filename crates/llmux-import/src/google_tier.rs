@@ -83,14 +83,9 @@ pub fn judge(status: u16, body: &str) -> Option<GoogleTier> {
                     _ => false,
                 }
             }
-            let bare_zero = [
-                " limit: 0,",
-                " limit: 0\"",
-                " limit:0,",
-                " limit:0\"",
-            ]
-            .iter()
-            .any(|shape| text.contains(shape));
+            let bare_zero = [" limit: 0,", " limit: 0\"", " limit:0,", " limit:0\""]
+                .iter()
+                .any(|shape| text.contains(shape));
             let zero_limit = zero_limit_field(&root) || bare_zero;
             (names_metric && zero_limit).then_some(GoogleTier::NotFree)
         }

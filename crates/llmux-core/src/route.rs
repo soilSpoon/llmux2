@@ -281,7 +281,7 @@ impl Executor {
             let dep = &self.cfg.deployments[index(idx)];
             dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
         });
-let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
+        let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
             || has_upgrades
             || (plan.req.free_only && order.has_unknown_free)
@@ -325,6 +325,7 @@ let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
                             !exact.contains(&idx),
+                            false,
                             !draining,
                             draining_expiry,
                             dep.billing != Billing::Free,
@@ -338,6 +339,7 @@ let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
                             !exact.contains(&idx),
                             !draining,
                             draining_expiry,
+                            false,
                             dep.billing == Billing::Billed,
                             unknown_free,
                             effective_priority(dep, now),
@@ -346,10 +348,11 @@ let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
                 } else {
                     let billed = plan.billed_allowed && dep.billing == Billing::Billed;
                     (
+                        false,
+                        false,
                         !draining,
                         draining_expiry,
                         billed,
-                        false,
                         billed,
                         unknown_free,
                         effective_priority(dep, now),

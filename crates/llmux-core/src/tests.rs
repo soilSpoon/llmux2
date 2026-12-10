@@ -7830,6 +7830,7 @@ async fn a_model_scoped_ledger_parks_the_spent_model_alone_and_recovers_at_the_r
     };
     let file = llmux_types::LegStateFile {
         leg: Vec::new(),
+        auth: Vec::new(),
         ledger: vec![
             // dep0 (kimi-k2.7-code-shaped): 1M of 1M used.
             llmux_types::LedgerRow {

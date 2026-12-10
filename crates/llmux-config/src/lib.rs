@@ -3783,8 +3783,10 @@ upstream_model = "{upstream}"
         // request, but a free-marked upstream model is free capacity:
         // only `billing = "free"` may carry the marker.
         for billing in ["included", "owned_subscription"] {
-            let marked = leg("kenari", "https://api.kenari.dev/v1", "hy4-flash:free")
-                .replace("upstream_model =", &format!("billing = \"{billing}\"\nupstream_model ="));
+            let marked = leg("kenari", "https://api.kenari.dev/v1", "hy4-flash:free").replace(
+                "upstream_model =",
+                &format!("billing = \"{billing}\"\nupstream_model ="),
+            );
             let err = RuntimeConfig::parse(&marked)
                 .err()
                 .expect("a free-marked upstream model must not load as included");

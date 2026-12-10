@@ -1020,7 +1020,11 @@ mod tests {
             "both crossed: the later end's reason stands"
         );
         assert!(tokens.tick(dec(11)));
-        assert_ne!(slot.load(Ordering::Relaxed), 0, "the hour's end keeps the day park");
+        assert_ne!(
+            slot.load(Ordering::Relaxed),
+            0,
+            "the hour's end keeps the day park"
+        );
         assert_eq!(tokens.reason_on("dep", dec(11)), Some(ParkReason::Quota90));
         assert!(tokens.tick(dec(10) + Duration::from_secs(14 * 3600)));
         assert_eq!(slot.load(Ordering::Relaxed), 0, "the reset releases it");
