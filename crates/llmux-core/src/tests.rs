@@ -9992,6 +9992,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             credential: None,
             observed_at: now,
         }],
+        auth: Vec::new(),
         ledger: Vec::new(),
     }
 }
