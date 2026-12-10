@@ -9441,10 +9441,8 @@ async fn a_balance_consuming_leg_is_never_drained_before_expiry() {
 /// Item 다: a state file this build wrote is read by an older build whose
 /// `ParkReason` has `server_5xx` (main, #336) but none of `hourly_cap`,
 /// `auth` or `checkin_required`. Main's reader refuses the whole file for
-/// a reason value it cannot parse, so this build must not write one. The
-/// only new reason that reaches the file is `auth` (the hourly cap and the
-/// check-in park live in memory, in the ledger's own slot), so the file
-/// must not carry the word, and this build must still read the park back.
+/// a reason value it cannot parse, so an auth park reaches the file as
+/// its own `[[auth]]` row and this build must still read it back.
 #[tokio::test]
 async fn park_rows_load_in_a_build_without_the_new_reasons() {
     let (mut executor, _adapter, _credential, _server) = fixture(vec![], false).await;
@@ -9457,33 +9455,29 @@ async fn park_rows_load_in_a_build_without_the_new_reasons() {
     super::park_writes_idle(&path).await;
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
-        text.matches("[[leg]]").count(),
+        text.matches("[[auth]]").count(),
         2,
-        "both legs of the credential are parked: {text}"
+        "both legs of the credential carry an auth row: {text}"
     );
-    // Main's reader refuses the whole file for a `reason` value its
-    // `ParkReason` lacks, so no row names one. (It ignores a key it does
-    // not know, so the cause travels in `park_cause`, which only this
-    // build reads.) The hourly cap and the check-in park never reach the
-    // file at all.
+    assert_eq!(
+        text.matches("[[leg]]").count(),
+        0,
+        "no leg row is written for an auth park: {text}"
+    );
+    // No row names a reason an older build cannot parse.
     assert!(
         !text.contains("\nreason = "),
         "no row names a reason: {text}"
     );
-    assert_eq!(
-        text.matches("park_cause = \"auth\"").count(),
-        2,
-        "the cause of the park rides in the key an older build ignores: {text}"
-    );
     for absent in ["hourly_cap", "checkin_required"] {
         assert!(!text.contains(absent), "{absent} is not written: {text}");
     }
-    // This build reads the file back and sees an auth park on both legs.
+    // This build reads the auth park back on both legs.
     let file = LegStateFile::load(&path).unwrap();
     for id in ["dep0", "dep1"] {
-        let row = file.leg(id).unwrap();
-        assert_eq!(row.state, LegState::Parked);
-        assert_eq!(row.park_reason(), Some(ParkReason::Auth), "{row:?}");
+        let row = file.auth(id).unwrap();
+        assert_eq!(row.credential.as_deref(), Some("first"), "{row:?}");
+        assert!(row.parked_until.is_some(), "{row:?}");
     }
 }
 
