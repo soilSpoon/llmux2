@@ -315,9 +315,11 @@ async fn one_reload_that_enables_polling_wakes_the_leg_state_poll() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux.toml");
     let state_path = dir.path().join("llmux-leg-state.toml");
-    let text =
-        config(&a.url(), &b.url(), &state_path).replace("leg_state_poll_interval_secs = 1\n", "");
-    assert!(!text.contains("leg_state_poll_interval_secs"));
+    let text = config(&a.url(), &b.url(), &state_path).replace(
+        "leg_state_poll_interval_secs = 1\n",
+        "leg_state_poll_interval_secs = 0\n",
+    );
+    assert!(text.contains("leg_state_poll_interval_secs = 0"));
     std::fs::write(&path, text).unwrap();
     let router =
         llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
@@ -360,8 +362,10 @@ async fn a_woken_poll_reads_the_path_of_the_reload_that_woke_it() {
     let path = dir.path().join("llmux.toml");
     let startup_path = dir.path().join("startup-leg-state.toml");
     let moved_path = dir.path().join("moved-leg-state.toml");
-    let text =
-        config(&a.url(), &b.url(), &startup_path).replace("leg_state_poll_interval_secs = 1\n", "");
+    let text = config(&a.url(), &b.url(), &startup_path).replace(
+        "leg_state_poll_interval_secs = 1\n",
+        "leg_state_poll_interval_secs = 0\n",
+    );
     std::fs::write(&path, text).unwrap();
     let router =
         llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
@@ -377,7 +381,10 @@ async fn a_woken_poll_reads_the_path_of_the_reload_that_woke_it() {
     std::fs::write(&moved_path, "").unwrap();
     std::fs::write(
         &path,
-        config(&a.url(), &b.url(), &moved_path).replace("leg_state_poll_interval_secs = 1\n", ""),
+        config(&a.url(), &b.url(), &moved_path).replace(
+            "leg_state_poll_interval_secs = 1\n",
+            "leg_state_poll_interval_secs = 0\n",
+        ),
     )
     .unwrap();
     let (status, body) = reload(&client, &gateway).await;
@@ -474,6 +481,71 @@ async fn pr289_baseline_customer_ids_follow_their_kilo_supply_state() {
         listed_model_ids(&client, &gateway, "ci-key").await,
         customer_ids,
         "the same nine spellings return when the Kilo supply recovers"
+    );
+}
+
+/// The operating proof for discovery: with polling enabled, the customer-facing
+/// `/v1/models` list follows the runtime state file on its own. No reload,
+/// redeploy, or restart is involved in either direction.
+#[tokio::test]
+async fn pr289_customer_model_list_follows_supply_state_without_reload() {
+    env();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    let (config, customer_ids, free_deployment_ids) =
+        baseline_config(dir.path(), "http://127.0.0.1:9", &state_path);
+    std::fs::write(&path, config).unwrap();
+    let mut runtime = RuntimeConfig::load(&path).unwrap();
+    assert_eq!(
+        runtime.server.leg_state_poll_interval,
+        Some(std::time::Duration::from_secs(60)),
+        "the shipped default must poll without a hand-edited config key"
+    );
+    // The contract under test is that polling is on, not that a test waits a
+    // minute twice. Keep the parsed config and shorten only the timer in memory.
+    runtime.server.leg_state_poll_interval = Some(std::time::Duration::from_secs(1));
+    let router = llmux_server::app_with_path(runtime, Some(path.clone()))
+        .await
+        .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    assert_eq!(
+        listed_model_ids(&client, &gateway, "ci-key").await,
+        customer_ids,
+        "all nine baseline spellings start listed"
+    );
+
+    let parked_all = free_deployment_ids
+        .iter()
+        .map(|id| parked(id))
+        .collect::<String>();
+    std::fs::write(&state_path, parked_all).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = listed_model_ids(&client, &gateway, "ci-key").await;
+        if seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        Vec::<String>::new(),
+        "gone supply did not hide the customer-facing model list without a reload"
+    );
+
+    std::fs::write(&state_path, "").unwrap();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = listed_model_ids(&client, &gateway, "ci-key").await;
+        if seen == customer_ids {
+            break;
+        }
+    }
+    assert_eq!(
+        seen, customer_ids,
+        "restored supply did not return the customer-facing model list without a reload"
     );
 }
 

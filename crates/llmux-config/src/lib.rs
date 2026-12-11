@@ -29,6 +29,7 @@ use thiserror::Error;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Default period between balance re-checks of one parked credential.
 const DEFAULT_LEDGER_RECHECK_SECS: u64 = 6 * 3600;
+const DEFAULT_LEG_STATE_POLL_INTERVAL_SECS: u64 = 60;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_REQUEST_BODY_MEMORY_BYTES: u64 = 1024 * 1024;
@@ -2102,10 +2103,9 @@ impl RawConfig {
                         .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
                 ),
                 leg_state_poll_interval: match server.leg_state_poll_interval_secs {
-                    Some(0) => {
-                        return Err(invalid("leg_state_poll_interval_secs must be positive"))
-                    }
-                    secs => secs.map(Duration::from_secs),
+                    Some(0) => None,
+                    Some(secs) => Some(Duration::from_secs(secs)),
+                    None => Some(Duration::from_secs(DEFAULT_LEG_STATE_POLL_INTERVAL_SECS)),
                 },
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
@@ -4243,18 +4243,35 @@ strip_request_fields = {fields}
             "{err}"
         );
         assert!(RuntimeConfig::parse(&with("max_request_bytes = -1")).is_err());
-        let err = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0"))
-            .err()
-            .expect("zero leg state poll interval");
-        assert!(
-            err.to_string()
-                .contains("leg_state_poll_interval_secs must be positive"),
-            "{err}"
-        );
         assert!(
             RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 1")).is_ok(),
             "one second is a valid poll interval"
         );
+    }
+
+    #[test]
+    fn leg_state_poll_defaults_on_and_zero_disables_it() {
+        let base = config(REQUIRED);
+        let with = |extra: &str| {
+            base.replace(
+                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+                &format!("client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n{extra}\n"),
+            )
+        };
+
+        let default = RuntimeConfig::parse(&base).unwrap();
+        assert_eq!(
+            default.server.leg_state_poll_interval,
+            Some(Duration::from_secs(60)),
+            "discovery is part of the shipped deployment, so runtime leg-state polling must not depend on a hand-edited config key"
+        );
+        let custom = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 300")).unwrap();
+        assert_eq!(
+            custom.server.leg_state_poll_interval,
+            Some(Duration::from_secs(300))
+        );
+        let disabled = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0")).unwrap();
+        assert_eq!(disabled.server.leg_state_poll_interval, None);
     }
 
     #[test]

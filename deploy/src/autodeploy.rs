@@ -32,6 +32,13 @@ const RELEASE_FILES: [&str; 8] = [
     "llmux2-autodeploy",
     "llmux2-reload",
 ];
+const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
+    "llmux2-autodeploy.service",
+    "llmux2-autodeploy.timer",
+    "llmux2-discovery.service",
+    "llmux2-discovery.timer",
+];
+const DISCOVERY_SYSTEMD_UNITS: [&str; 2] = ["llmux2-discovery.service", "llmux2-discovery.timer"];
 
 #[derive(Debug, Clone)]
 struct Options {
@@ -188,9 +195,10 @@ fn execute(options: &Options) -> Result<()> {
         failure_for_sha && state["failure"]["recovery"].as_str() == Some("installation_incomplete");
     let missing_tools = missing_installed_release_tools(&options.root);
     let release_dir = options.root.join("releases").join(&sha);
+    let discovery_units_need_install = discovery_units_missing_or_stale(&release_dir);
     let repair_release_tools = current_main
         && (!failure_for_sha || installation_incomplete)
-        && (!missing_tools.is_empty() || installation_incomplete);
+        && (!missing_tools.is_empty() || discovery_units_need_install || installation_incomplete);
     // A serving build is not success while its release tools are incompletely installed.
     // Retry only that installation; do not repeat the slot transition. When the
     // staged release itself predates a newly added tool, fall through and stage
@@ -213,7 +221,8 @@ fn execute(options: &Options) -> Result<()> {
     // Likewise, an already-current gateway whose tool set is incomplete (for
     // example after the first upgrade carried a tool the prior agent did not
     // know) must continue through the verified release path instead of taking it.
-    if current_main && !failure_for_sha && missing_tools.is_empty() {
+    if current_main && !failure_for_sha && missing_tools.is_empty() && !discovery_units_need_install
+    {
         state["last_deployed_sha"] = json!(sha);
         state["last_deployed_at"] = json!(now_epoch());
         state["failure"] = Value::Null;
@@ -842,6 +851,27 @@ fn stage_release(package: &Path, release_dir: &Path, manifest: &Value) -> Result
             return Err(format!("manifest does not include {required}").into());
         }
     }
+    let systemd_files = manifest["systemd_files"]
+        .as_array()
+        .ok_or("manifest systemd_files list is missing")?;
+    let mut expected_systemd = BTreeMap::new();
+    for file in systemd_files {
+        let name = file["name"]
+            .as_str()
+            .ok_or("manifest systemd file entry lacks name")?;
+        let sha = file["sha256"]
+            .as_str()
+            .ok_or("manifest systemd file entry lacks sha256")?;
+        if !is_hex_sha256(sha) {
+            return Err(format!("manifest sha256 for systemd unit {name} is invalid").into());
+        }
+        expected_systemd.insert(name.to_owned(), sha.to_owned());
+    }
+    for required in RELEASE_SYSTEMD_UNITS {
+        if !expected_systemd.contains_key(required) {
+            return Err(format!("manifest does not include systemd unit {required}").into());
+        }
+    }
     fs::create_dir_all(release_dir)?;
     fs::set_permissions(release_dir, fs::Permissions::from_mode(0o700))?;
     for (name, sha) in expected {
@@ -858,6 +888,26 @@ fn stage_release(package: &Path, release_dir: &Path, manifest: &Value) -> Result
             &target,
             |output| io::copy(&mut input, output).map(|_| ()),
             0o700,
+        )?;
+    }
+    let package_systemd = package.join("systemd");
+    let release_systemd = release_dir.join("systemd");
+    fs::create_dir_all(&release_systemd)?;
+    fs::set_permissions(&release_systemd, fs::Permissions::from_mode(0o700))?;
+    for (name, sha) in expected_systemd {
+        if !RELEASE_SYSTEMD_UNITS.contains(&name.as_str()) {
+            continue;
+        }
+        let source = package_systemd.join(&name);
+        if sha256sum(&source)? != sha {
+            return Err(format!("extracted systemd unit {name} sha256 mismatch").into());
+        }
+        let target = release_systemd.join(&name);
+        let mut input = File::open(&source)?;
+        atomic_write(
+            &target,
+            |output| io::copy(&mut input, output).map(|_| ()),
+            0o600,
         )?;
     }
     let version = run_capture(Command::new(release_dir.join("llmux-server")).arg("--version"))?;
@@ -1060,10 +1110,36 @@ fn missing_installed_release_tools(root: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+fn user_systemd_dir() -> Result<PathBuf> {
+    let home =
+        std::env::var_os("HOME").ok_or("HOME is not set for the user-systemd installation")?;
+    if home.is_empty() {
+        return Err("HOME is empty for the user-systemd installation".into());
+    }
+    Ok(PathBuf::from(home).join(".config/systemd/user"))
+}
+
+fn discovery_units_missing_or_stale(release_dir: &Path) -> bool {
+    let Ok(target_dir) = user_systemd_dir() else {
+        return true;
+    };
+    DISCOVERY_SYSTEMD_UNITS.into_iter().any(|name| {
+        let source = release_dir.join("systemd").join(name);
+        let target = target_dir.join(name);
+        match (fs::read(&source), fs::read(&target)) {
+            (Ok(expected), Ok(actual)) => expected != actual,
+            _ => true,
+        }
+    })
+}
+
 fn release_tools_staged(release_dir: &Path) -> bool {
     RELEASE_FILES
         .into_iter()
         .all(|name| release_dir.join(name).is_file())
+        && RELEASE_SYSTEMD_UNITS
+            .into_iter()
+            .all(|name| release_dir.join("systemd").join(name).is_file())
 }
 
 fn complete_release_tool_installation(
@@ -1108,11 +1184,48 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
             0o700,
         )?;
     }
+    let discovery_changed = install_discovery_units(release_dir)?;
     println!(
-        "autodeploy: installed release tools under {}",
-        root.join("bin").display()
+        "autodeploy: installed release tools under {}{}",
+        root.join("bin").display(),
+        if discovery_changed {
+            "; discovery user units installed and timer enabled"
+        } else {
+            "; discovery user units already current"
+        }
     );
     Ok(())
+}
+
+fn install_discovery_units(release_dir: &Path) -> Result<bool> {
+    let target_dir = user_systemd_dir()?;
+    fs::create_dir_all(&target_dir)?;
+    fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700))?;
+    let mut changed = false;
+    for name in DISCOVERY_SYSTEMD_UNITS {
+        let expected = fs::read(release_dir.join("systemd").join(name))?;
+        let target = target_dir.join(name);
+        let current = fs::read(&target).ok();
+        if current.as_deref() != Some(expected.as_slice()) {
+            atomic_write(&target, |output| output.write_all(&expected), 0o600)?;
+            changed = true;
+        }
+    }
+    if changed {
+        run_status(
+            Command::new("systemctl").arg("--user").arg("daemon-reload"),
+            "reload user systemd units",
+        )?;
+        run_status(
+            Command::new("systemctl")
+                .arg("--user")
+                .arg("enable")
+                .arg("--now")
+                .arg("llmux2-discovery.timer"),
+            "enable the discovery timer",
+        )?;
+    }
+    Ok(changed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1191,6 +1304,17 @@ fn validate_manifest(manifest: &Value, sha: &str) -> Result<()> {
     for name in RELEASE_FILES {
         if !files.iter().any(|file| file["name"].as_str() == Some(name)) {
             return Err(format!("latest.json lacks file {name}").into());
+        }
+    }
+    let systemd_files = manifest["systemd_files"]
+        .as_array()
+        .ok_or("latest.json lacks systemd_files")?;
+    for name in RELEASE_SYSTEMD_UNITS {
+        if !systemd_files
+            .iter()
+            .any(|file| file["name"].as_str() == Some(name))
+        {
+            return Err(format!("latest.json lacks systemd unit {name}").into());
         }
     }
     Ok(())
@@ -1352,6 +1476,10 @@ mod tests {
             .iter()
             .map(|name| json!({"name":name,"sha256":"a".repeat(64),"size":1}))
             .collect::<Vec<_>>();
+        let systemd_files = RELEASE_SYSTEMD_UNITS
+            .iter()
+            .map(|name| json!({"name":name,"sha256":"a".repeat(64),"size":1}))
+            .collect::<Vec<_>>();
         let manifest = json!({
             "schema_version":1,
             "commit_sha":sha,
@@ -1360,6 +1488,7 @@ mod tests {
             "required_checks":REQUIRED_CHECKS,
             "tarball":{"name":"x.tar.gz","sha256":"b".repeat(64),"size":1},
             "files":files,
+            "systemd_files":systemd_files,
         });
         validate_manifest(&manifest, sha).unwrap();
         let wrong_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1582,6 +1711,10 @@ mod tests {
             .iter()
             .map(|name| json!({"name":name,"sha256":"a".repeat(64),"size":1}))
             .collect::<Vec<_>>();
+        let systemd_files = RELEASE_SYSTEMD_UNITS
+            .iter()
+            .map(|name| json!({"name":name,"sha256":"a".repeat(64),"size":1}))
+            .collect::<Vec<_>>();
         let manifest = json!({
             "schema_version":1,
             "commit_sha":sha,
@@ -1590,6 +1723,7 @@ mod tests {
             "required_checks":REQUIRED_CHECKS,
             "tarball":{"name":"x.tar.gz","sha256":"b".repeat(64),"size":1},
             "files":files,
+            "systemd_files":systemd_files,
         });
         validate_manifest(&manifest, sha).unwrap();
 
@@ -1607,6 +1741,10 @@ mod tests {
 
         let mut bad = manifest.clone();
         bad["files"] = json!([{"name":"llmux-server","sha256":"a".repeat(64)}]);
+        assert!(validate_manifest(&bad, sha).is_err());
+
+        let mut bad = manifest.clone();
+        bad["systemd_files"] = json!([{"name":"llmux2-discovery.timer","sha256":"a".repeat(64)}]);
         assert!(validate_manifest(&bad, sha).is_err());
     }
 
