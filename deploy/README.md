@@ -319,9 +319,13 @@ The dashboard key is sent over plain HTTP only to loopback or to an IP address
 currently assigned to the same host. The second form keeps authenticated alerts
 working when the gateway binds an explicit LAN address such as
 `192.168.1.20:8090`: because the alert timer is co-located, the operating
-system keeps that connection on the host. A target not assigned to the host is
-refused before connecting. Monitor that deployment from its own host, or run
-the check behind a loopback forward such as
+system keeps that connection on the host. An IPv4-mapped IPv6 spelling such as
+`[::ffff:192.168.1.20]:8090` is treated as the same IPv4 address for this
+locality check. When an IPv6 target carries an interface scope, that scope must
+be the interface that owns the target address; an unknown or mismatched scope is
+not accepted as proof of locality. A target not assigned to the host is refused
+before connecting. Monitor that deployment from its own host, or run the check
+behind a loopback forward such as
 `ssh -N -L 127.0.0.1:18090:192.168.1.20:8090 opc@host` with
 `listen = "127.0.0.1:18090"`; do not expose the key to plaintext network
 traffic.

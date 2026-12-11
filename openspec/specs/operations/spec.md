@@ -332,10 +332,15 @@ and leave the snapshot untouched. `llmux2-alert` SHALL NOT take the deployment l
 The authenticated admin request SHALL use plain HTTP only when its target is
 loopback or an IP address currently assigned to the same host. In either case
 the operating system keeps the connection host-local, so a gateway bound to an
-explicit LAN address can still be monitored by its co-located alert timer. A
-target outside the host SHALL be refused before connecting, the refusal SHALL
-NOT repeat the key, and remote monitoring SHALL use a loopback forward rather
-than sending the key over plaintext network traffic.
+explicit LAN address can still be monitored by its co-located alert timer. For
+this locality decision, an IPv4-mapped IPv6 address SHALL be compared as its
+embedded IPv4 address while the original socket address remains the connection
+target. A scoped IPv6 target SHALL be host-local only when its scope resolves
+to the interface that owns the target address; an unknown or mismatched scope
+SHALL NOT be accepted as proof of locality. A target outside the host SHALL be
+refused before connecting, the refusal SHALL NOT repeat the key, and remote
+monitoring SHALL use a loopback forward rather than sending the key over
+plaintext network traffic.
 
 #### Scenario: Breach reports and exits
 
@@ -362,6 +367,16 @@ THEN the authenticated deployment check reaches the gateway and thresholds are e
 
 WHEN `llmux2-alert` is given a dashboard key and a target address not assigned to the host
 THEN it refuses before connecting, and the reported alert does not repeat the key.
+
+#### Scenario: Mapped IPv4 listener stays monitored
+
+WHEN the gateway listens on an IPv4-mapped IPv6 spelling of an address assigned to the same host
+THEN `llmux2-alert` evaluates the locality rule as the embedded IPv4 address and reaches the co-located gateway.
+
+#### Scenario: Scoped address must match its owning interface
+
+WHEN a scoped IPv6 alert target names a different interface than the interface that owns the target address
+THEN `llmux2-alert` refuses to send the dashboard key before connecting.
 
 ### Requirement: Bounded fallback traffic visibility
 The gateway SHALL expose reporting-only deployment `fallback` flags, defaulting

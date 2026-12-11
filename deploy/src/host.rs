@@ -73,10 +73,11 @@ pub fn health(listen: &str) -> Result<bool> {
     };
     Ok(operation().unwrap_or(false))
 }
-/// Every IP address currently assigned to a network interface on this host.
-/// A fresh scan is deliberate: interface addresses can change, and the bearer
-/// policy must not rely on a stale address having remained local.
-fn interface_addresses() -> Vec<IpAddr> {
+/// Every IP address currently assigned to a network interface on this host,
+/// paired with the interface index that owns it. A fresh scan is deliberate:
+/// interface addresses can change, and the bearer policy must not rely on a
+/// stale address having remained local.
+fn interface_addresses() -> Vec<(IpAddr, u32)> {
     unsafe {
         let mut interfaces = std::ptr::null_mut();
         if libc::getifaddrs(&mut interfaces) != 0 {
@@ -87,15 +88,17 @@ fn interface_addresses() -> Vec<IpAddr> {
         while !current.is_null() {
             let interface = &*current;
             if !interface.ifa_addr.is_null() {
+                let index = libc::if_nametoindex(interface.ifa_name);
                 let family = i32::from((*interface.ifa_addr).sa_family);
                 if family == libc::AF_INET {
                     let socket = &*(interface.ifa_addr as *const libc::sockaddr_in);
-                    addresses.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                        socket.sin_addr.s_addr,
-                    ))));
+                    addresses.push((
+                        IpAddr::V4(Ipv4Addr::from(u32::from_be(socket.sin_addr.s_addr))),
+                        index,
+                    ));
                 } else if family == libc::AF_INET6 {
                     let socket = &*(interface.ifa_addr as *const libc::sockaddr_in6);
-                    addresses.push(IpAddr::V6(Ipv6Addr::from(socket.sin6_addr.s6_addr)));
+                    addresses.push((IpAddr::V6(Ipv6Addr::from(socket.sin6_addr.s6_addr)), index));
                 }
             }
             current = interface.ifa_next;
@@ -105,21 +108,44 @@ fn interface_addresses() -> Vec<IpAddr> {
     }
 }
 
+fn normalize_mapped_ipv4(host: IpAddr) -> IpAddr {
+    match host {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(host, IpAddr::V4),
+        IpAddr::V4(_) => host,
+    }
+}
+
 /// Plain HTTP is a safe bearer transport only when the operating system keeps
 /// the connection on this host. Loopback is the normal case; an explicit LAN
 /// address is equally host-local when the gateway and this ops tool are
 /// co-located and that address is assigned to one of this machine's interfaces.
-fn bearer_transport_is_host_local(host: IpAddr) -> bool {
-    host.is_loopback() || interface_addresses().contains(&host)
+/// IPv4-mapped IPv6 spellings describe the same IPv4 interface address for
+/// this check, while a scoped IPv6 target is local only when the named scope
+/// is the interface that owns the address.
+fn bearer_transport_is_host_local(host: IpAddr, scope: Option<&str>) -> bool {
+    let host = normalize_mapped_ipv4(host);
+    let required_scope = match scope {
+        Some(scope) => match scope_index(scope) {
+            Ok(index) => Some(index),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    if required_scope.is_none() && host.is_loopback() {
+        return true;
+    }
+    interface_addresses().iter().any(|(address, index)| {
+        *address == host && required_scope.is_none_or(|scope| *index == scope)
+    })
 }
 
 /// Authenticated GET against the gateway over plain host-local HTTP.
 /// Returns the status code and full body (capped at 4 MiB).
 pub fn http_get(listen: &str, path: &str, bearer: Option<&str>) -> Result<(u16, Vec<u8>)> {
     let (host, scope, port) = scoped_address_parts(listen)?;
-    if bearer.is_some() && !bearer_transport_is_host_local(host) {
+    if bearer.is_some() && !bearer_transport_is_host_local(host, scope) {
         return Err(
-            "refusing to send a bearer key over plain HTTP to an address that is neither loopback nor assigned to this machine; use a loopback forward to the gateway"
+            "refusing to send a bearer key over plain HTTP to an address that is neither loopback nor assigned to this machine with a matching interface scope; use a loopback forward to the gateway"
                 .into(),
         );
     }
@@ -245,6 +271,21 @@ fn health_body(
         }
     }
 }
+fn scope_index(scope: &str) -> io::Result<u32> {
+    if scope.bytes().all(|b| b.is_ascii_digit()) {
+        return scope
+            .parse::<u32>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    }
+    let name = std::ffi::CString::new(scope)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(index)
+}
+
 pub(crate) fn socket_address(
     host: IpAddr,
     port: u16,
@@ -259,20 +300,12 @@ pub(crate) fn socket_address(
             "IPv4 address cannot have a scope id",
         ));
     };
-    let scope_id = if scope.bytes().all(|b| b.is_ascii_digit()) {
-        scope
-            .parse::<u32>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
-    } else {
-        let name = std::ffi::CString::new(scope)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        index
-    };
-    Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)))
+    Ok(SocketAddr::V6(SocketAddrV6::new(
+        ip,
+        port,
+        0,
+        scope_index(scope)?,
+    )))
 }
 pub struct Host {
     root: PathBuf,

@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{BufRead, BufReader, Write},
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output},
@@ -305,11 +305,58 @@ fn admin_bearer_key_is_sent_from_key_file() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("ALERT"));
 }
 
-/// A non-loopback IPv4 address assigned to this test host. This independent
-/// getifaddrs scan chooses the same kind of address a production gateway may
-/// bind on a LAN interface; the implementation under test has its own copy of
-/// the policy decision.
+/// IPv4 addresses assigned to this test host, with their interface indexes.
+/// This independent getifaddrs scan chooses the same kind of address a
+/// production gateway may bind on a LAN interface; the implementation under
+/// test has its own copy of the policy decision.
+fn interface_ipv4s() -> Vec<(Ipv4Addr, u32)> {
+    unsafe {
+        let mut interfaces = std::ptr::null_mut();
+        if libc::getifaddrs(&mut interfaces) != 0 {
+            return Vec::new();
+        }
+        let mut addresses = Vec::new();
+        let mut current = interfaces;
+        while !current.is_null() {
+            let interface = &*current;
+            if !interface.ifa_addr.is_null()
+                && i32::from((*interface.ifa_addr).sa_family) == libc::AF_INET
+            {
+                let socket = &*(interface.ifa_addr as *const libc::sockaddr_in);
+                let address = Ipv4Addr::from(u32::from_be(socket.sin_addr.s_addr));
+                let index = libc::if_nametoindex(interface.ifa_name);
+                if index != 0 {
+                    addresses.push((address, index));
+                }
+            }
+            current = interface.ifa_next;
+        }
+        libc::freeifaddrs(interfaces);
+        addresses
+    }
+}
+
 fn local_non_loopback_ipv4() -> Option<Ipv4Addr> {
+    let addresses = interface_ipv4s();
+    addresses
+        .iter()
+        .find(|(address, _)| address.is_private() && !address.is_loopback())
+        .or_else(|| {
+            addresses
+                .iter()
+                .find(|(address, _)| !address.is_loopback() && !address.is_unspecified())
+        })
+        .map(|(address, _)| *address)
+}
+
+fn non_loopback_interface_index() -> Option<u32> {
+    interface_ipv4s()
+        .into_iter()
+        .find(|(address, _)| !address.is_loopback() && !address.is_unspecified())
+        .map(|(_, index)| index)
+}
+
+fn loopback_ipv6_scope() -> Option<u32> {
     unsafe {
         let mut interfaces = std::ptr::null_mut();
         if libc::getifaddrs(&mut interfaces) != 0 {
@@ -320,16 +367,16 @@ fn local_non_loopback_ipv4() -> Option<Ipv4Addr> {
         while !current.is_null() {
             let interface = &*current;
             if !interface.ifa_addr.is_null()
-                && i32::from((*interface.ifa_addr).sa_family) == libc::AF_INET
+                && i32::from((*interface.ifa_addr).sa_family) == libc::AF_INET6
             {
-                let socket = &*(interface.ifa_addr as *const libc::sockaddr_in);
-                let address = Ipv4Addr::from(u32::from_be(socket.sin_addr.s_addr));
-                if !address.is_loopback() && !address.is_unspecified() {
-                    if address.is_private() {
-                        selected = Some(address);
+                let socket = &*(interface.ifa_addr as *const libc::sockaddr_in6);
+                let address = Ipv6Addr::from(socket.sin6_addr.s6_addr);
+                if address.is_loopback() {
+                    let index = libc::if_nametoindex(interface.ifa_name);
+                    if index != 0 {
+                        selected = Some(index);
                         break;
                     }
-                    selected.get_or_insert(address);
                 }
             }
             current = interface.ifa_next;
@@ -384,6 +431,109 @@ fn pr289_alert_still_refuses_a_bearer_to_a_non_local_plaintext_address() {
     assert!(
         stderr.contains("plain HTTP") && stderr.contains("loopback"),
         "the refusal must name the plaintext-key rule: {stderr}"
+    );
+    assert!(
+        !stderr.contains("s3cret"),
+        "the refusal must not repeat the key: {stderr}"
+    );
+}
+
+#[test]
+fn pr289_alert_normalizes_mapped_ipv4_for_locality_only() {
+    let ipv4 = local_non_loopback_ipv4()
+        .expect("the test host must have a non-loopback local IPv4 interface");
+    let mapped = ipv4.to_ipv6_mapped();
+    let home = Home::new();
+    let gateway = Gateway::start_on(&mapped.to_string(), Some("s3cret"), vec![]);
+    assert!(
+        gateway.listen.contains("::ffff:"),
+        "fixture must use the mapped IPv6 listener: {}",
+        gateway.listen
+    );
+    home.record(&gateway.listen);
+    let key = home.0.join("dashboard.key");
+    fs::write(&key, "s3cret\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = home.config(&format!(
+        "key_file = \"{}\"\nmax_disabled = 0\n",
+        key.display()
+    ));
+
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a mapped address assigned to this host must keep alert checks: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let remote = Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped();
+    let home = Home::new();
+    home.record(&format!("[{remote}]:9"));
+    let key = home.0.join("dashboard.key");
+    fs::write(&key, "s3cret\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = home.config(&format!("key_file = \"{}\"\n", key.display()));
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("plain HTTP"),
+        "a nonlocal mapped address must still be refused: {stderr}"
+    );
+}
+
+#[test]
+fn pr289_alert_checks_a_scoped_ipv6_address_on_its_exact_interface() {
+    let loopback_scope = loopback_ipv6_scope().expect("test host has no IPv6 loopback interface");
+    let wrong_scope =
+        non_loopback_interface_index().expect("test host has no non-loopback interface");
+    assert_ne!(loopback_scope, wrong_scope);
+
+    let home = Home::new();
+    let gateway = Gateway::start_on("::1", Some("s3cret"), vec![]);
+    let scoped_listen = gateway
+        .listen
+        .replacen(']', &format!("%{loopback_scope}]"), 1);
+    home.record(&scoped_listen);
+    let key = home.0.join("dashboard.key");
+    fs::write(&key, "s3cret\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = home.config(&format!(
+        "key_file = \"{}\"\nmax_disabled = 0\n",
+        key.display()
+    ));
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the exact loopback scope must stay usable: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The same address written with another interface's scope is not proof of
+    // locality. Before the scope-aware check this was accepted on the address
+    // alone and reached connect(2); it must now be refused as a plaintext-key
+    // target before any connection attempt.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let home = Home::new();
+    home.record(&format!("[::1%{wrong_scope}]:{port}"));
+    let key = home.0.join("dashboard.key");
+    fs::write(&key, "s3cret\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = home.config(&format!("key_file = \"{}\"\n", key.display()));
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("plain HTTP") && stderr.contains("scope"),
+        "the mismatched scope must be refused before connecting: {stderr}"
     );
     assert!(
         !stderr.contains("s3cret"),
