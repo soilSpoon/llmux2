@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output},
@@ -66,8 +66,12 @@ struct Gateway {
 }
 impl Gateway {
     fn start(key: Option<&str>, bodies: Vec<String>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let listen = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        Self::start_on("127.0.0.1", key, bodies)
+    }
+
+    fn start_on(address: &str, key: Option<&str>, bodies: Vec<String>) -> Self {
+        let listener = TcpListener::bind((address, 0)).unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
         let key = key.map(str::to_owned);
         thread::spawn(move || {
             let mut bodies: VecDeque<String> = bodies.into();
@@ -299,4 +303,90 @@ fn admin_bearer_key_is_sent_from_key_file() {
     let output = home.run(&["--config", config.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("ALERT"));
+}
+
+/// A non-loopback IPv4 address assigned to this test host. This independent
+/// getifaddrs scan chooses the same kind of address a production gateway may
+/// bind on a LAN interface; the implementation under test has its own copy of
+/// the policy decision.
+fn local_non_loopback_ipv4() -> Option<Ipv4Addr> {
+    unsafe {
+        let mut interfaces = std::ptr::null_mut();
+        if libc::getifaddrs(&mut interfaces) != 0 {
+            return None;
+        }
+        let mut selected = None;
+        let mut current = interfaces;
+        while !current.is_null() {
+            let interface = &*current;
+            if !interface.ifa_addr.is_null()
+                && i32::from((*interface.ifa_addr).sa_family) == libc::AF_INET
+            {
+                let socket = &*(interface.ifa_addr as *const libc::sockaddr_in);
+                let address = Ipv4Addr::from(u32::from_be(socket.sin_addr.s_addr));
+                if !address.is_loopback() && !address.is_unspecified() {
+                    if address.is_private() {
+                        selected = Some(address);
+                        break;
+                    }
+                    selected.get_or_insert(address);
+                }
+            }
+            current = interface.ifa_next;
+        }
+        libc::freeifaddrs(interfaces);
+        selected
+    }
+}
+
+#[test]
+fn pr289_alert_authenticates_to_a_gateway_on_a_local_non_loopback_address() {
+    let address = local_non_loopback_ipv4()
+        .expect("the test host must have a non-loopback local IPv4 interface");
+    let home = Home::new();
+    let gateway = Gateway::start_on(&address.to_string(), Some("s3cret"), vec![]);
+    assert!(
+        !gateway.listen.starts_with("127."),
+        "fixture must use the local non-loopback address: {}",
+        gateway.listen
+    );
+    home.record(&gateway.listen);
+    let key = home.0.join("dashboard.key");
+    fs::write(&key, "s3cret\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = home.config(&format!(
+        "key_file = \"{}\"\nmax_disabled = 0\n",
+        key.display()
+    ));
+
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a host-local listener must keep authenticated alert checks: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn pr289_alert_still_refuses_a_bearer_to_a_non_local_plaintext_address() {
+    let home = Home::new();
+    home.record("192.0.2.1:9");
+    let key = home.0.join("dashboard.key");
+    fs::write(&key, "s3cret\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = home.config(&format!("key_file = \"{}\"\n", key.display()));
+
+    let output = home.run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("plain HTTP") && stderr.contains("loopback"),
+        "the refusal must name the plaintext-key rule: {stderr}"
+    );
+    assert!(
+        !stderr.contains("s3cret"),
+        "the refusal must not repeat the key: {stderr}"
+    );
 }

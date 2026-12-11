@@ -184,39 +184,36 @@ fn execute(options: &Options) -> Result<()> {
     let sha = string_field(&main, "sha", "main commit")?.to_owned();
     let current_main = before.ok && before.build.as_deref() == Some(sha.as_str());
     let failure_for_sha = state["failure"]["sha"].as_str() == Some(sha.as_str());
+    let installation_incomplete =
+        failure_for_sha && state["failure"]["recovery"].as_str() == Some("installation_incomplete");
+    let missing_tools = missing_installed_release_tools(&options.root);
+    let release_dir = options.root.join("releases").join(&sha);
+    let repair_release_tools = current_main
+        && (!failure_for_sha || installation_incomplete)
+        && (!missing_tools.is_empty() || installation_incomplete);
     // A serving build is not success while its release tools are incompletely installed.
-    // Retry only that installation; do not repeat the slot transition.
+    // Retry only that installation; do not repeat the slot transition. When the
+    // staged release itself predates a newly added tool, fall through and stage
+    // it again through the normal verified download path first.
     if current_main
-        && failure_for_sha
-        && state["failure"]["recovery"].as_str() == Some("installation_incomplete")
+        && installation_incomplete
         && !backoff_active(&state, &sha)
+        && release_tools_staged(&release_dir)
     {
-        let release_dir = options.root.join("releases").join(&sha);
-        match install_release_tools(&options.root, &release_dir) {
-            Ok(()) => {
-                state["last_deployed_sha"] = json!(sha);
-                state["last_deployed_at"] = json!(now_epoch());
-                state["failure"] = Value::Null;
-                write_event(
-                    &mut state,
-                    "release_tools_installed",
-                    "release tool installation completed; serving build reverified",
-                );
-                save_state(&state_path, &state)?;
-                println!("autodeploy: completed release tool installation for {sha}");
-                return Ok(());
-            }
-            Err(error) => {
-                let message = format!("release tool installation failed: {error}");
-                record_failure(&mut state, &sha, &message, Recovery::InstallationIncomplete);
-                save_state(&state_path, &state)?;
-                return Err(message.into());
-            }
-        }
+        return complete_release_tool_installation(
+            &options.root,
+            &release_dir,
+            &mut state,
+            &state_path,
+            &sha,
+        );
     }
     // A preserved incomplete failure for this sha (candidate healthy but the serial
     // transition did not verify complete) must not be overwritten by the shortcut.
-    if current_main && !failure_for_sha {
+    // Likewise, an already-current gateway whose tool set is incomplete (for
+    // example after the first upgrade carried a tool the prior agent did not
+    // know) must continue through the verified release path instead of taking it.
+    if current_main && !failure_for_sha && missing_tools.is_empty() {
         state["last_deployed_sha"] = json!(sha);
         state["last_deployed_at"] = json!(now_epoch());
         state["failure"] = Value::Null;
@@ -355,6 +352,16 @@ fn execute(options: &Options) -> Result<()> {
     stage_result?;
     extract_cleanup?;
     prune_release_dirs(&options.root, 2, Some(&sha))?;
+
+    if repair_release_tools {
+        return complete_release_tool_installation(
+            &options.root,
+            &release_dir,
+            &mut state,
+            &state_path,
+            &sha,
+        );
+    }
 
     // Only an uncertain recovery may retain the prior pair. A retry whose last
     // failure still had a verified healthy service (`not_needed`) or whose rollback
@@ -1043,6 +1050,49 @@ fn attempt_rollback(
             "rollback health/build verification failed",
         );
         Recovery::Failed
+    }
+}
+
+fn missing_installed_release_tools(root: &Path) -> Vec<&'static str> {
+    RELEASE_FILES
+        .into_iter()
+        .filter(|name| !root.join("bin").join(name).is_file())
+        .collect()
+}
+
+fn release_tools_staged(release_dir: &Path) -> bool {
+    RELEASE_FILES
+        .into_iter()
+        .all(|name| release_dir.join(name).is_file())
+}
+
+fn complete_release_tool_installation(
+    root: &Path,
+    release_dir: &Path,
+    state: &mut Value,
+    state_path: &Path,
+    sha: &str,
+) -> Result<()> {
+    match install_release_tools(root, release_dir) {
+        Ok(()) => {
+            state["last_deployed_sha"] = json!(sha);
+            state["last_deployed_at"] = json!(now_epoch());
+            state["failure"] = Value::Null;
+            write_event(
+                state,
+                "release_tools_installed",
+                "release tool installation completed; serving build reverified",
+            );
+            save_state(state_path, state)?;
+            println!("autodeploy: completed release tool installation for {sha}");
+            Ok(())
+        }
+        Err(error) => {
+            let message = format!("release tool installation failed: {error}");
+            record_failure(state, sha, &message, Recovery::InstallationIncomplete);
+            save_state(state_path, state)?;
+            Err(message.into())
+        }
     }
 }
 

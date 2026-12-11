@@ -305,8 +305,35 @@ fn pr289_discovery_service_scans_against_the_active_slot_config() {
     );
 }
 
+/// Decode the C-style escapes systemd applies inside a quoted command-line
+/// item. The discovery script needs only the quote and backslash rules; an
+/// unsupported escape fails the harness rather than feeding Bash a command
+/// systemd would not actually produce.
+fn systemd_unescape(script: &str) -> String {
+    let mut decoded = String::with_capacity(script.len());
+    let mut chars = script.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => decoded.push('\\'),
+            Some('"') => decoded.push('"'),
+            Some('\'') => decoded.push('\''),
+            Some('n') => decoded.push('\n'),
+            Some('r') => decoded.push('\r'),
+            Some('t') => decoded.push('\t'),
+            Some(other) => panic!("unsupported systemd escape \\{other}"),
+            None => panic!("unsupported trailing systemd escape"),
+        }
+    }
+    decoded
+}
+
 /// Render the discovery unit's bash script the way systemd does for this
-/// test: `$$` becomes the shell `$`, and `%h` becomes the fixture home. The
+/// test: `$$` becomes the shell `$`, `%h` becomes the fixture home, and
+/// systemd's own escape decoding happens before Bash receives the script. The
 /// unit deliberately avoids nested single quotes so this extraction is exact.
 fn rendered_discovery_script(home: &Path) -> String {
     let line = exec_start_lines("llmux2-discovery.service").pop().unwrap();
@@ -314,7 +341,7 @@ fn rendered_discovery_script(home: &Path) -> String {
         .split_once("-c '")
         .and_then(|(_, script)| script.strip_suffix('\''))
         .expect("discovery ExecStart is a single-quoted bash script");
-    script
+    systemd_unescape(script)
         .replace("$$", "$")
         .replace("%h", home.to_str().unwrap())
 }

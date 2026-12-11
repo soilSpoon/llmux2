@@ -2,7 +2,7 @@ use crate::{alert::Monitor, scoped_address_parts, Result, Runtime};
 use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV6, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::mpsc,
@@ -73,13 +73,53 @@ pub fn health(listen: &str) -> Result<bool> {
     };
     Ok(operation().unwrap_or(false))
 }
-/// Authenticated GET against the gateway over plain loopback HTTP.
+/// Every IP address currently assigned to a network interface on this host.
+/// A fresh scan is deliberate: interface addresses can change, and the bearer
+/// policy must not rely on a stale address having remained local.
+fn interface_addresses() -> Vec<IpAddr> {
+    unsafe {
+        let mut interfaces = std::ptr::null_mut();
+        if libc::getifaddrs(&mut interfaces) != 0 {
+            return Vec::new();
+        }
+        let mut addresses = Vec::new();
+        let mut current = interfaces;
+        while !current.is_null() {
+            let interface = &*current;
+            if !interface.ifa_addr.is_null() {
+                let family = i32::from((*interface.ifa_addr).sa_family);
+                if family == libc::AF_INET {
+                    let socket = &*(interface.ifa_addr as *const libc::sockaddr_in);
+                    addresses.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                        socket.sin_addr.s_addr,
+                    ))));
+                } else if family == libc::AF_INET6 {
+                    let socket = &*(interface.ifa_addr as *const libc::sockaddr_in6);
+                    addresses.push(IpAddr::V6(Ipv6Addr::from(socket.sin6_addr.s6_addr)));
+                }
+            }
+            current = interface.ifa_next;
+        }
+        libc::freeifaddrs(interfaces);
+        addresses
+    }
+}
+
+/// Plain HTTP is a safe bearer transport only when the operating system keeps
+/// the connection on this host. Loopback is the normal case; an explicit LAN
+/// address is equally host-local when the gateway and this ops tool are
+/// co-located and that address is assigned to one of this machine's interfaces.
+fn bearer_transport_is_host_local(host: IpAddr) -> bool {
+    host.is_loopback() || interface_addresses().contains(&host)
+}
+
+/// Authenticated GET against the gateway over plain host-local HTTP.
 /// Returns the status code and full body (capped at 4 MiB).
 pub fn http_get(listen: &str, path: &str, bearer: Option<&str>) -> Result<(u16, Vec<u8>)> {
     let (host, scope, port) = scoped_address_parts(listen)?;
-    if bearer.is_some() && !host.is_loopback() {
+    if bearer.is_some() && !bearer_transport_is_host_local(host) {
         return Err(
-            "refusing to send a bearer key over plain HTTP to a non-loopback address; use a loopback forward to the gateway"
+            "refusing to send a bearer key over plain HTTP to an address that is neither loopback nor assigned to this machine; use a loopback forward to the gateway"
                 .into(),
         );
     }

@@ -298,6 +298,13 @@ THEN the agent records the failure, restores the preserved binary/config pair
 when the previous build is not healthy, reports the rollback result, and exits
 nonzero for the journal/notification path.
 
+#### Scenario: An already-current first upgrade completes a new tool
+
+WHEN the serving build already equals current `main` but a release tool is
+missing because the prior agent's compiled-in tool list predated it
+THEN the replacement agent verifies and stages that current candidate, installs
+the complete tool set, records success, and does not repeat the slot transition.
+
 ### Requirement: Alert thresholds over gateway stats
 
 `llmux2-ops` SHALL build a standalone `llmux2-alert` binary that probes the
@@ -322,6 +329,14 @@ attempts per deployment, and SHALL apply only when new attempts reach
 re-base the snapshot. A 200 response without a `deployments` array SHALL alert
 and leave the snapshot untouched. `llmux2-alert` SHALL NOT take the deployment lock.
 
+The authenticated admin request SHALL use plain HTTP only when its target is
+loopback or an IP address currently assigned to the same host. In either case
+the operating system keeps the connection host-local, so a gateway bound to an
+explicit LAN address can still be monitored by its co-located alert timer. A
+target outside the host SHALL be refused before connecting, the refusal SHALL
+NOT repeat the key, and remote monitoring SHALL use a loopback forward rather
+than sending the key over plaintext network traffic.
+
 #### Scenario: Breach reports and exits
 
 WHEN a configured threshold is exceeded or a probe fails
@@ -336,6 +351,17 @@ THEN the run records a fresh baseline and reports no failure-ratio breach.
 
 WHEN new attempts are below `min_attempts`
 THEN no failure-ratio breach fires regardless of the ratio.
+
+#### Scenario: Co-located explicit LAN listener stays monitored
+
+WHEN the gateway listens on a non-loopback address assigned to the same host
+and `llmux2-alert` has a dashboard key file
+THEN the authenticated deployment check reaches the gateway and thresholds are evaluated.
+
+#### Scenario: Remote plaintext alert key refused
+
+WHEN `llmux2-alert` is given a dashboard key and a target address not assigned to the host
+THEN it refuses before connecting, and the reported alert does not repeat the key.
 
 ### Requirement: Bounded fallback traffic visibility
 The gateway SHALL expose reporting-only deployment `fallback` flags, defaulting

@@ -450,6 +450,54 @@ fn deploys_exact_candidate_and_records_success() {
 }
 
 #[test]
+fn pr289_already_current_release_installs_tools_the_prior_agent_omitted() {
+    let fixture = Fixture::new();
+    // The first upgrade to the release carrying llmux2-reload is performed by
+    // the old agent. That process can only copy the tool names it was compiled
+    // with, so the new agent starts its next poll with the gateway already
+    // current and every old tool installed except the new reload command.
+    for name in RELEASE_FILES {
+        if name == "llmux2-reload" || name == "llmux2-deploy" {
+            continue;
+        }
+        let path = fixture.root.join("bin").join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(fixture.root.join("build"), &fixture.target).unwrap();
+
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    assert!(
+        fixture.root.join("bin/llmux2-reload").is_file(),
+        "the already-current shortcut must not leave the new release tool uninstalled"
+    );
+    assert!(
+        fixture
+            .root
+            .join("releases")
+            .join(&fixture.target)
+            .join("llmux2-reload")
+            .is_file(),
+        "the missing tool must come from the verified staged release"
+    );
+    let curl_calls = fs::read_to_string(fixture.root.join("curl-calls")).unwrap();
+    assert!(
+        curl_calls.contains("download.test/latest.json")
+            && curl_calls.contains("download.test/release.tar.gz"),
+        "the repair must use the verified release download path: {curl_calls}"
+    );
+    assert_eq!(
+        fixture.deploy_calls(),
+        "",
+        "tool completion must not repeat the slot transition"
+    );
+    let state = fixture.state();
+    assert_eq!(state["failure"], Value::Null);
+    assert_eq!(state["last_deployed_sha"], fixture.target);
+}
+
+#[test]
 fn failed_transition_restores_preserved_pair() {
     let fixture = Fixture::new();
     fs::write(fixture.root.join("mode"), "break").unwrap();

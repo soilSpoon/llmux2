@@ -235,7 +235,11 @@ agent:
   exactly equal to the candidate commit before installing the release tools
   or recording success; incomplete release-tool installation is recorded as
   `installation_incomplete` and retried with backoff without repeating the slot
-  transition, and success is not recorded before every release tool is installed;
+  transition, and success is not recorded before every release tool is installed.
+  If a later poll already serves current `main` but a tool is missing because
+  the prior agent's compiled-in list predated it, the replacement agent verifies
+  and stages that same candidate, completes installation, and still does not
+  repeat the slot transition;
 - writes `autodeploy-state.json` with the last success, last failure, rollback
   result, and a sha-scoped retry backoff;
 - emits an `ALERT` line and exits nonzero on deployment failure so the unit's
@@ -310,6 +314,17 @@ min_attempts = 10                  # window floor for failure_ratio (default 10;
 max_cooldowns = 2                  # more than this many cooling deployments
 max_disabled = 0                   # any disabled deployment alerts
 ```
+
+The dashboard key is sent over plain HTTP only to loopback or to an IP address
+currently assigned to the same host. The second form keeps authenticated alerts
+working when the gateway binds an explicit LAN address such as
+`192.168.1.20:8090`: because the alert timer is co-located, the operating
+system keeps that connection on the host. A target not assigned to the host is
+refused before connecting. Monitor that deployment from its own host, or run
+the check behind a loopback forward such as
+`ssh -N -L 127.0.0.1:18090:192.168.1.20:8090 opc@host` with
+`listen = "127.0.0.1:18090"`; do not expose the key to plaintext network
+traffic.
 
 `failure_ratio` compares new `failed_attempts + stream_errors` against new
 attempts (`routed + failed_attempts` — `routed` already counts requests that
