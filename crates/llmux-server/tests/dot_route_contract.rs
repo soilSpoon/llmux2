@@ -448,11 +448,8 @@ async fn tool_calls_inside_a_stream_are_relayed() {
 // alone. These tests assert what the code does now; they are named for the
 // resulting defect so a fix has a red test to turn green.
 
-/// A plain leg: a 403 from the bridge reaches the buyer as a 429
-/// `rate_limit_exceeded`, the answer llmux2 gives when no candidate is left,
-/// and the credential is disabled. llmux2 applies a non-reusable auth error
-/// as a dead account, so one refused request takes the key out of service;
-/// the upstream's 403 itself never reaches the buyer.
+/// A plain leg: a 403 reaches the buyer as a 429, and the credential
+/// is closed by an auth park (see `assert_auth_park_closes_the_credential`).
 async fn assert_denial_on_a_plain_leg(wire: Wire) {
     let (_dir, server, _upstream, calls) =
         gateway(failure(StatusCode::FORBIDDEN, DENIED_403), wire, false).await;
@@ -464,21 +461,44 @@ async fn assert_denial_on_a_plain_leg(wire: Wire) {
         value["error"]["code"], "rate_limit_exceeded",
         "{wire:?}: {text}"
     );
+    assert_auth_park_closes_the_credential(&server, &calls, wire, &text).await;
+}
+
+/// The second request is a local 429 with no new upstream call.
+/// The admin disabled flag stays false: a park ends at its re-check,
+/// a manual disable does not.
+async fn assert_auth_park_closes_the_credential(
+    server: &TestServer,
+    calls: &Arc<std::sync::Mutex<usize>>,
+    wire: Wire,
+    first_text: &str,
+) {
+    let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{wire:?}: a closed credential must not serve ({text})"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        1,
+        "{wire:?}: the closed leg must not be called again ({first_text})"
+    );
     assert!(
-        credential_disabled(&server.url()).await,
-        "{wire:?}: one bridge 403 did not disable the credential ({text})"
+        !credential_disabled(&server.url()).await,
+        "{wire:?}: an auth park is not a manual disable ({first_text})"
     );
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_and_disables_the_credential_on_responses(
+async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_and_closes_the_credential_on_responses(
 ) {
     assert_denial_on_a_plain_leg(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_and_disables_the_credential_on_chat(
-) {
+async fn bridge_denial_before_stream_is_reported_as_a_rate_limit_and_closes_the_credential_on_chat()
+{
     assert_denial_on_a_plain_leg(Wire::Chat).await;
 }
 
@@ -619,9 +639,8 @@ async fn bridge_rate_limit_inside_a_responses_stream_is_relayed_after_a_200() {
 
 /// An expired login is a refreshable auth error, but an api_key leg has
 /// nothing to refresh, so llmux2 applies it the same way as a refusal: the
-/// buyer gets a 429 and the credential is disabled. An expired login is
-/// treated as a dead key and taken out of service.
-async fn assert_expired_login_disables_the_credential(wire: Wire) {
+/// buyer gets a 429 and the credential is closed by an auth park.
+async fn assert_expired_login_closes_the_credential(wire: Wire) {
     let (_dir, server, _upstream, calls) =
         gateway(failure(StatusCode::UNAUTHORIZED, EXPIRED_401), wire, false).await;
     let (status, text) = send(&server.url(), wire.path(), &wire.request(false)).await;
@@ -632,20 +651,17 @@ async fn assert_expired_login_disables_the_credential(wire: Wire) {
         value["error"]["code"], "rate_limit_exceeded",
         "{wire:?}: {text}"
     );
-    assert!(
-        credential_disabled(&server.url()).await,
-        "{wire:?}: an expired login did not disable the credential ({text})"
-    );
+    assert_auth_park_closes_the_credential(&server, &calls, wire, &text).await;
 }
 
 #[tokio::test]
-async fn expired_login_before_stream_is_reported_as_a_rate_limit_and_disables_the_credential_on_responses(
+async fn expired_login_before_stream_is_reported_as_a_rate_limit_and_closes_the_credential_on_responses(
 ) {
-    assert_expired_login_disables_the_credential(Wire::Responses).await;
+    assert_expired_login_closes_the_credential(Wire::Responses).await;
 }
 
 #[tokio::test]
-async fn expired_login_before_stream_is_reported_as_a_rate_limit_and_disables_the_credential_on_chat(
-) {
-    assert_expired_login_disables_the_credential(Wire::Chat).await;
+async fn expired_login_before_stream_is_reported_as_a_rate_limit_and_closes_the_credential_on_chat()
+{
+    assert_expired_login_closes_the_credential(Wire::Chat).await;
 }

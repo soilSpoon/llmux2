@@ -69,12 +69,24 @@ fn provider_table_covers_every_connected_provider() {
 
 #[test]
 fn openrouter_free_ids_come_from_the_free_suffix_not_from_price() {
-    // `openrouter/free` is priced 0 but is not a `:free` model.
+    // `openrouter/free` is priced 0 but is not a `:free` model. The 12
+    // `:free` ids are the catalog of 2026-12-04 (WO-SUPPLY-REPAIR): every
+    // one rises as a free candidate from the suffix alone.
     assert_eq!(
         id_list(&free_ids("openrouter")),
         [
             "google/gemma-4-31b-it:free",
-            "nvidia/nemotron-3.5-super-vl:free"
+            "nvidia/nemotron-3.5-super-vl:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "baidu/ernie-5.5-flash-preview:free",
+            "liquid/lfm-3-1.7b:free",
+            "particle-ai/particle-1:free",
+            "recursive/flint-v1.1:free",
+            "~recursive/flint-latest:free",
+            "scaledown/toolcall:free",
         ]
     );
 }

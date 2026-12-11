@@ -4146,10 +4146,40 @@ async fn wait_for_park_row(path: &std::path::Path, id: &str) -> llmux_types::Leg
             if let Some(row) = file.leg(id) {
                 return row.clone();
             }
+            if let Some(auth) = file.auth(id) {
+                let mut row = llmux_types::LegRow::parked(
+                    id,
+                    ParkReason::Auth,
+                    auth.parked_until,
+                    auth.observed_at,
+                );
+                row.credential = auth.credential.clone();
+                row.upstream_model = auth.upstream_model.clone();
+                return row;
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "no row for {id} after 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait, bounded, until no `[[auth]]` rows remain in the leg state file.
+async fn wait_for_auth_rows_gone(path: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let gone = !path.exists()
+            || llmux_types::LegStateFile::load(path)
+                .map(|file| file.auth.is_empty())
+                .unwrap_or(false);
+        if gone {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "auth rows remained after 5s"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -7234,9 +7264,11 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 free_until: None,
                 free_until_source: None,
                 upstream_model: None,
+                credential: None,
                 observed_at: observed,
             },
         ],
+        auth: Vec::new(),
         ledger: Vec::new(),
     }
 }
@@ -7482,6 +7514,7 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         free_until: None,
         free_until_source: None,
         upstream_model: None,
+        credential: None,
         observed_at: now,
     };
     assert_eq!(executor.sync_leg_state(&file), 1);
@@ -7616,6 +7649,7 @@ async fn leg_state_file_park_times_out_on_its_own_like_the_budget_guard() {
             Some(until),
             observed,
         )],
+        auth: Vec::new(),
         ledger: Vec::new(),
     };
     let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
@@ -7642,6 +7676,7 @@ async fn leg_state_file_candidates_are_not_parks() {
             ParkReason::CorrectionToFree,
             observed,
         )],
+        auth: Vec::new(),
         ledger: Vec::new(),
     };
     let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
@@ -7789,6 +7824,7 @@ async fn a_candidate_marker_never_parks_in_any_build() {
 fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_types::LegStateFile {
     llmux_types::LegStateFile {
         leg: Vec::new(),
+        auth: Vec::new(),
         ledger: vec![llmux_types::LedgerRow {
             id: "first".into(),
             ledger: llmux_types::FreeQuotaLedger {
@@ -7895,8 +7931,10 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             free_until: None,
             free_until_source: None,
             upstream_model: None,
+            credential: None,
             observed_at: observed,
         }],
+        auth: Vec::new(),
         ledger: Vec::new(),
     };
     // dep0 expired by config and the file says "active"; dep1 has not.
@@ -8557,6 +8595,170 @@ async fn client_version_refusal_that_persists_after_refresh_parks_the_leg() {
     assert!(executor.bindings[0].limits.not_provisioned());
 }
 
+// --- WO-SUPPLY-REPAIR: a runtime auth park and a manual disable are two states ---
+
+/// The leg state file path a test gives its executor.
+fn state_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("llmux-leg-state.toml")
+}
+
+/// Hold the same exclusive file lock the leg-state writer uses. The file
+/// guard releases it on drop.
+fn hold_state_lock(path: &std::path::Path) -> std::fs::File {
+    use std::os::unix::io::AsRawFd;
+
+    let mut lock_name = path.file_name().unwrap().to_owned();
+    lock_name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_file_name(lock_name))
+        .unwrap();
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "the test must hold the writer lock");
+    lock
+}
+
+/// A fatal auth answer parks the credential in the runtime leg state file
+/// with reason `auth`, on every leg the credential serves. The file is what
+/// keeps the park across a redeploy; a flag in memory cannot.
+#[tokio::test]
+async fn a_fatal_auth_answer_parks_the_credential_in_the_state_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(state_file(&dir));
+    // dep0 answers with the fatal auth error; the request then moves to dep2,
+    // on another credential, and succeeds. dep1 is never tried: it parks
+    // with dep0's credential.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    // The file write is queued; wait for both rows.
+    wait_for_park_row(&state_file(&dir), "dep0").await;
+    wait_for_park_row(&state_file(&dir), "dep1").await;
+    let file = llmux_types::LegStateFile::load(&state_file(&dir)).unwrap();
+    let mut ids: Vec<_> = file.auth.iter().map(|row| row.id.as_str()).collect();
+    ids.sort_unstable();
+    // dep0 answered; dep1 is on the same credential and parks with it.
+    // dep2 is on another credential and is untouched.
+    assert_eq!(ids, ["dep0", "dep1"], "{file:?}");
+    for row in &file.auth {
+        assert!(
+            row.parked_until.is_some(),
+            "an auth park ends at a re-check, not by a signal alone: {row:?}"
+        );
+    }
+    assert!(
+        file.leg.is_empty(),
+        "an auth park is not the leg's own row: {file:?}"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+}
+
+/// The park outlives the process: a redeploy is a new executor reading the
+/// same file, and the credential starts parked, not open.
+#[tokio::test]
+async fn an_auth_park_survives_a_redeploy() {
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let until = SystemTime::now() + Duration::from_secs(6 * 3_600);
+    let file = llmux_types::LegStateFile {
+        leg: vec![
+            llmux_types::LegRow::parked("dep0", ParkReason::Auth, Some(until), seen),
+            llmux_types::LegRow::parked("dep1", ParkReason::Auth, Some(until), seen),
+        ],
+        auth: Vec::new(),
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    assert_eq!(executor.leg_state("dep2"), Some(LegState::Active));
+    assert_eq!(
+        executor.credential_disabled("first"),
+        Some(false),
+        "a park is not a disable: the credential is closed by its park, and the doctor can tell the two apart"
+    );
+}
+
+/// The re-check is the recovery signal: once the park's time has passed the
+/// legs are open again without anyone acting, and take one more attempt.
+#[tokio::test]
+async fn an_auth_park_ends_at_its_recheck() {
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Auth,
+            Some(past),
+            seen,
+        )],
+        auth: Vec::new(),
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// A credential the config disables is not revived by the runtime: a
+/// recovery signal, a lapsed park or an auth park on a peer never opens it,
+/// and it gets no park row. The config is a person's decision. The admin
+/// API's explicit re-enable is a person's decision too, and is the one
+/// path that overrides it until the next reload.
+#[tokio::test]
+async fn a_config_disabled_credential_is_never_revived_by_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _server) =
+        fixture_with_leg_state(Default::default(), &["first"]).await;
+    executor.set_leg_state_path(state_file(&dir));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.credential_config_disabled("first"));
+    assert!(!executor.credential_config_disabled("second"));
+    // A recovery signal for the leg revives nothing.
+    assert!(!executor.recover_deployment("dep0"), "nothing revived");
+    // An auth park names the credential and covers none of its legs.
+    assert_eq!(executor.park_credential_auth("first"), 0);
+    // An admin re-enable opens it until the next reload.
+    assert!(executor.set_credential_disabled("first", false));
+    assert!(executor.credential_admin_enabled("first"));
+    assert!(executor.credential_disabled("first") == Some(false));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.leg_state("dep0") == Some(LegState::Active));
+    // Once an admin has enabled it the credential runs, so an auth failure
+    // on it is a runtime condition and parks like any other. Before that it
+    // never runs, and the config disable alone wrote no row.
+    assert!(
+        !state_file(&dir).exists(),
+        "a manual disable writes no park row"
+    );
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The row names the runtime reason, never the config disable.
+    let row = wait_for_park_row(&state_file(&dir), "dep0").await;
+    assert_eq!(row.reason, Some(ParkReason::Auth));
+    // Disabling again closes it, and the config is still what it was.
+    executor.set_credential_disabled("first", true);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.credential_config_disabled("first"));
+}
+
 // --- A free leg is parked after consecutive upstream 5xx ---------------
 //
 // A free upstream that answers 5xx again and again is out, not busy. The
@@ -9057,6 +9259,443 @@ async fn a_request_after_midnight_before_the_first_tick_still_requires_todays_ch
     );
 }
 
+/// A leg with no credential (`auth = "none"`, a static header) is parked by
+/// its own fatal auth answer, and only that leg: every nameless leg shares
+/// the empty credential id, so a park by credential would close them all.
+#[tokio::test]
+async fn a_credentialless_legs_auth_failure_parks_only_that_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full_billing(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed; 3],
+        [Some("Bearer k-one"), Some("Bearer k-two"), None],
+    )
+    .await;
+    executor.set_leg_state_path(state_file(&dir));
+    // dep0 answers with the fatal auth error; the request moves on to the
+    // next nameless leg, which is another upstream and answers.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "the peer nameless leg is not parked with it"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // dep1 is a nameless leg too, on another static key: untouched.
+    assert_eq!(
+        executor.leg_state("dep1"),
+        Some(LegState::Active),
+        "a nameless peer is not parked with it"
+    );
+    wait_for_park_row(&state_file(&dir), "dep0").await;
+    let file = llmux_types::LegStateFile::load(&state_file(&dir)).unwrap();
+    let mut ids: Vec<_> = file.auth.iter().map(|row| row.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["dep0"], "{file:?}");
+}
+
+/// An admin re-enable is a person's decision about the credential: it
+/// clears an auth park on its legs, as it opened a credential the runtime
+/// closed. Only the auth park goes: a check-in park on the same leg stays.
+#[tokio::test]
+async fn an_admin_re_enable_clears_an_auth_park() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(state_file(&dir));
+    // dep0's fatal auth answer parks the credential `first`: dep0 and dep1.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    wait_for_park_row(&state_file(&dir), "dep0").await;
+    wait_for_park_row(&state_file(&dir), "dep1").await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(!executor.deployment_available(DeploymentIdx(1), InboundFormat::OpenAiChat, 0));
+    // The admin re-enables the credential.
+    assert!(executor.set_credential_disabled("first", false));
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the admin re-enable ends the auth park"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(1), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // The credential's auth rows left the file: a redeploy does not park it
+    // again. The clear is queued behind the rows it clears, so wait for the
+    // writer to commit it.
+    wait_for_auth_rows_gone(&state_file(&dir)).await;
+    let file = llmux_types::LegStateFile::load(&state_file(&dir)).unwrap();
+    assert_eq!(file.auth.len(), 0, "{file:?}");
+    // A park of another cause on the same leg is not the admin's to clear.
+    let until = SystemTime::now() + Duration::from_secs(6 * 3_600);
+    assert!(executor.park_deployment("dep0", ParkReason::Manual, Some(until)));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert!(executor.set_credential_disabled("first", false));
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a park of another cause stays"
+    );
+}
+
+/// An auth park row names the credential whose key was refused. A
+/// redeploy that puts a different credential on the same leg id must not
+/// inherit the park: the new credential never failed. A row without the
+/// field (an older file) parks as before.
+#[tokio::test]
+async fn an_auth_park_does_not_follow_a_deployment_whose_credential_was_replaced() {
+    // A row that names a credential, as the fixed writer writes it.
+    let with_credential = |credential: &str| {
+        llmux_types::LegStateFile::parse(&format!(
+            "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\nreason = \"auth\"\nparked_until = 2099-01-01T00:00:00Z\nobserved_at = 2026-12-01T00:00:00Z\ncredential = \"{credential}\"\n"
+        ))
+        .unwrap()
+        .0
+    };
+    // dep0 runs on `first`, not on `old-key`: the park is not its own.
+    let file = with_credential("old-key");
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a park that names another credential does not close this leg"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // A row that names this deployment's credential parks it.
+    let file = with_credential("first");
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // A row with no credential (an older file) parks it as before.
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let until = SystemTime::now() + Duration::from_secs(6 * 3_600);
+    let mut file = llmux_types::LegStateFile::default();
+    file.leg.push(llmux_types::LegRow::parked(
+        "dep0",
+        ParkReason::Auth,
+        Some(until),
+        seen,
+    ));
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// Removing an auth park row from the leg state file releases the leg: a
+/// poll that no longer sees the row clears the auth park it installed,
+/// the one the runtime wrote to memory as well. A budget park on the same
+/// leg is not the row's and stays.
+#[tokio::test]
+async fn removing_an_auth_row_releases_the_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(state_file(&dir));
+    // dep0's fatal auth answer parks the credential `first`: dep0 and dep1.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    let first = wait_for_park_row(&state_file(&dir), "dep0").await;
+    assert_eq!(first.reason, Some(ParkReason::Auth));
+    let text = std::fs::read_to_string(state_file(&dir)).unwrap();
+    assert!(
+        text.contains("credential = \"first\""),
+        "the row names the credential the park is about: {text}"
+    );
+    wait_for_park_row(&state_file(&dir), "dep1").await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
+    // The operator removes both rows.
+    let emptied = llmux_types::LegStateFile::default();
+    executor.sync_leg_state(&emptied);
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "removing the auth row releases the leg"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+}
+
+/// A file auth row added while the process is running closes the leg on
+/// the next poll even when the runtime auth slot was zero until then.
+/// This fixture uses the older `[[leg]]` spelling so the same behavior is
+/// covered for files written before the separate `[[auth]]` table.
+#[tokio::test]
+async fn a_new_auth_row_added_during_polling_closes_the_leg() {
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let until = SystemTime::now() + Duration::from_secs(6 * 3_600);
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Auth,
+            Some(until),
+            seen,
+        )],
+        auth: Vec::new(),
+        ledger: Vec::new(),
+    };
+    let (executor, _adapter, _server) =
+        fixture_with_leg_state(llmux_types::LegStateFile::default(), &[]).await;
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    executor.sync_leg_state(&file);
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a new file auth row applies even when the runtime slot was empty"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+/// Auth and cooldown parks of one leg are independent rows. Recovering
+/// the credential must not erase the leg's own unexpired cooldown.
+#[tokio::test]
+async fn auth_recovery_preserves_an_unexpired_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+    let cooldown_until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut seed = llmux_types::LegStateFile::default();
+    seed.leg.push(llmux_types::LegRow::parked(
+        "dep0",
+        ParkReason::Manual,
+        Some(cooldown_until),
+        seen,
+    ));
+    std::fs::write(&path, seed.to_toml()).unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(path.clone());
+
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    wait_for_park_row(&path, "dep0").await;
+    assert!(executor.set_credential_disabled("first", false));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while path.exists()
+        && std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("credential = \"first\"")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the credential's auth rows remained after 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .expect("the leg's own cooldown row survives auth recovery");
+    assert_eq!(row.reason, Some(ParkReason::Manual), "{row:?}");
+    assert_eq!(row.parked_until, Some(cooldown_until), "{row:?}");
+}
+
+/// A state-file poll that runs before this process's auth writer commits
+/// must not mistake "not written yet" for "written, then removed".
+#[tokio::test]
+async fn a_poll_before_the_auth_write_commits_does_not_clear_the_park() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(path.clone());
+    // Queue the credential's auth rows while the writer cannot commit them.
+    // This is the one instant the poll and the writer race in production.
+    let lock = hold_state_lock(&path);
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    executor.sync_leg_state(&llmux_types::LegStateFile::default());
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a queued auth write is not evidence that the park was removed"
+    );
+    drop(lock);
+}
+
+/// A send that cannot publish the auth row must not leave the row counted
+/// as pending. The old order counted after `try_send`; a closed lane made
+/// the increment run anyway, leaking a pending key forever, so a poll could
+/// never again treat the file's cleared park as the recovery.
+#[tokio::test]
+async fn an_auth_row_that_cannot_be_queued_leaves_no_pending_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let lane = park_lanes().lane(&path);
+    // Close the lane: no drain task can receive the row.
+    drop(
+        lane.receiver
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take(),
+    );
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let key = auth_pending_key("dep0", Some("first"));
+    let queued = lane.submit(
+        &path,
+        ParkOperation::Row((
+            "dep0".into(),
+            "model".into(),
+            ParkReason::Auth,
+            Some(until),
+            Some("first".into()),
+        )),
+    );
+    assert!(
+        !queued,
+        "a row that cannot reach the queue must be reported as not queued"
+    );
+    assert!(
+        !lane.auth_write_pending(&key),
+        "a row that never reached the queue must not stay pending"
+    );
+}
+
+/// The count is taken before the row is published, so the row is counted
+/// from the moment it is queued, not only after the send returns. A poll
+/// during that window sees a pending write, and a poll after the writer
+/// commits the row reads the park from the file instead of a stale count.
+#[tokio::test]
+async fn an_auth_row_is_counted_until_the_writer_commits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let lane = park_lanes().lane(&path);
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let key = auth_pending_key("dep0", Some("first"));
+    // Hold the writer's file lock so the queued row cannot commit yet:
+    // this pins the window the count must cover.
+    let lock = hold_state_lock(&path);
+    assert!(
+        lane.submit(
+            &path,
+            ParkOperation::Row((
+                "dep0".into(),
+                "model".into(),
+                ParkReason::Auth,
+                Some(until),
+                Some("first".into()),
+            )),
+        ),
+        "the row is queued"
+    );
+    assert!(
+        lane.auth_write_pending(&key),
+        "the row is counted while the writer cannot commit it"
+    );
+    drop(lock);
+    park_writes_idle(&path).await;
+    assert!(
+        !lane.auth_write_pending(&key),
+        "a committed auth row is no longer pending"
+    );
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.auth
+            .iter()
+            .any(|row| row.credential.as_deref() == Some("first")),
+        "the queued auth row reached the file: {file:?}"
+    );
+}
+
+/// The writer applies rows and credential-auth clears in queue order: an
+/// auth row queued before the clear cannot commit after it and recreate
+/// the park, while a row queued after the clear is a new failure and stays.
+#[tokio::test]
+async fn a_queued_auth_write_does_not_recreate_a_cleared_park() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(path.clone());
+    let writer = executor.balance_spent_writer().expect("a state writer");
+
+    // Hold the writer lock until all three operations are queued. The writer
+    // is then forced to prove their order when the lock is released.
+    let lock = hold_state_lock(&path);
+
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    writer.record_credential(
+        "dep0",
+        "model",
+        ParkReason::Auth,
+        Some(until),
+        Some("first".into()),
+    );
+    writer.clear_auth("first");
+    writer.record_credential(
+        "dep1",
+        "model",
+        ParkReason::Auth,
+        Some(until),
+        Some("first".into()),
+    );
+    drop(lock);
+    super::park_writes_idle(&path).await;
+
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let ids: Vec<_> = file.auth.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["dep1"],
+        "the row before the clear must not reappear; the row after it is new: {file:?}"
+    );
+}
+
 /// The leg-state expiry row the auth-retry tests sync into the executor.
 fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
     let now = SystemTime::now();
@@ -9069,8 +9708,10 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             free_until: Some(now - Duration::from_secs(1)),
             free_until_source: Some("expiration_date".into()),
             upstream_model: None,
+            credential: None,
             observed_at: now,
         }],
+        auth: Vec::new(),
         ledger: Vec::new(),
     }
 }

@@ -11,6 +11,10 @@
 //! - `ZERO_200_BLOCKED_BILLED`: no 200, and a free-declared leg that
 //!   free-only traffic cannot reach structurally (fallback, catch-all,
 //!   disabled credential, expired) — supply that is connected but hidden.
+//! - `MANUALLY_DISABLED`: a leg whose credential is `disabled = true` in
+//!   config. A person switched it off; the runtime never switches it back
+//!   on, and it is not a runtime park. When `free_only_eligible` is true
+//!   its supply would return if the credential were enabled again.
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
 //! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
@@ -109,6 +113,13 @@ pub enum Status {
     Zero200Err,
     #[serde(rename = "ZERO_200_IDLE")]
     Zero200Idle,
+    /// A leg whose credential is `disabled = true` in config: a person
+    /// switched it off, and nothing in the runtime switches it back on. Its
+    /// traffic says nothing (it had none), and its billing says nothing
+    /// (nothing is mislabelled). What matters is that its free legs are
+    /// supply that comes back when the credential is switched on again.
+    #[serde(rename = "MANUALLY_DISABLED")]
+    ManuallyDisabled,
     /// A name a free-only key's catalog offers that has no free leg a
     /// free-only request could use: the advertisement promises supply the
     /// configuration does not have.
@@ -277,15 +288,30 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 // leg whose credential is enabled and that is unexpired at
                 // the report's reference time. An unstated allowance lowers
                 // its rank; it no longer hides the leg.
+                // Switched off by hand: every leg's credential is disabled
+                // in config. Checked before the traffic statuses because a
+                // leg that cannot run always has no traffic.
+                let manually_disabled = !deployments.is_empty()
+                    && deployments.iter().all(|dep| {
+                        inventory
+                            .credentials
+                            .get(dep.credential.as_deref().unwrap_or_default())
+                            .is_some_and(|credential| credential.disabled)
+                    });
                 let reference = now.unix_timestamp_nanos().unsigned_abs();
+                // A manually disabled row answers a different question: not
+                // "can free-only traffic reach it now" but "would it, once
+                // the credential is switched back on". The credential's
+                // state is left out of the test for that row alone.
                 let free_only_eligible = deployments.iter().any(|dep| {
                     dep.billing == Billing::Free
                         && !dep.fallback
                         && dep.upstream_model.as_ref() != "*"
-                        && inventory
-                            .credentials
-                            .get(dep.credential.as_deref().unwrap_or_default())
-                            .is_none_or(|credential| !credential.disabled)
+                        && (manually_disabled
+                            || inventory
+                                .credentials
+                                .get(dep.credential.as_deref().unwrap_or_default())
+                                .is_none_or(|credential| !credential.disabled))
                         && dep.effective_expiry().is_none_or(|end| {
                             end.duration_since(UNIX_EPOCH)
                                 .is_ok_and(|age| age.as_nanos() > reference)
@@ -300,6 +326,8 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                     .any(|row| ids.iter().any(|id| id == row.deployment.as_ref()));
                 let status = if billing_disagrees {
                     Status::BillingDisagreesWithProvider
+                } else if manually_disabled {
+                    Status::ManuallyDisabled
                 } else if count_200_24h > 0 {
                     Status::Serving200
                 } else if free_marked && !free_only_eligible {
