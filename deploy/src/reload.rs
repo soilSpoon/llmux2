@@ -58,6 +58,12 @@ pub fn run(listen: &str, key_file: &Path) -> Result<()> {
 
 fn post_reload(listen: &str, bearer: &str) -> Result<(u16, Vec<u8>)> {
     let (host, scope, port) = scoped_address_parts(listen)?;
+    if !host.is_loopback() {
+        return Err(
+            "refusing to send the dashboard key over plain HTTP to a non-loopback address; use a loopback forward to the gateway"
+                .into(),
+        );
+    }
     let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
     let address = socket_address(host, port, scope)?;
     let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;

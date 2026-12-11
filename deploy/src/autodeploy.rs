@@ -22,7 +22,7 @@ const DEFAULT_REPO: &str = "soilSpoon/llmux2";
 const DEFAULT_TAG: &str = "main-autodeploy";
 const REQUIRED_CHECKS: [&str; 4] = ["check", "coverage", "advisories", "tlc"];
 const EXPECTED_WORKFLOW: &str = ".github/workflows/deploy-release.yml";
-const RELEASE_FILES: [&str; 7] = [
+const RELEASE_FILES: [&str; 8] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -30,6 +30,7 @@ const RELEASE_FILES: [&str; 7] = [
     "llmux2-probe",
     "llmux2-alert",
     "llmux2-autodeploy",
+    "llmux2-reload",
 ];
 
 #[derive(Debug, Clone)]

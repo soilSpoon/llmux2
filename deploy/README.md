@@ -14,7 +14,8 @@ Build `cargo build --locked --release -p llmux-server -p llmux2-ops`. From the r
 mkdir -p "$HOME/llmux2/bin" "$HOME/.config/systemd/user"
 chmod 700 "$HOME/llmux2" "$HOME/llmux2/bin"
 install -m 700 target/release/llmux2-deploy target/release/llmux2-guard \
-  target/release/llmux2-alert target/release/llmux2-autodeploy "$HOME/llmux2/bin/"
+  target/release/llmux2-alert target/release/llmux2-autodeploy \
+  target/release/llmux2-reload "$HOME/llmux2/bin/"
 install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
@@ -442,15 +443,17 @@ the operations wiring (this change does not call it).
 ### `llmux2-discovery.timer`
 
 `deploy/systemd/llmux2-discovery.{service,timer}` is the discovery loop that
-writes the state file: every 5 minutes it runs `llmux-import --scan-free
-PROVIDER --leg-state llmux-leg-state.toml`. The timer is short so a park is
-reflected in minutes, but each provider's `/models` is read at most once per
-`--scan-min-interval` seconds (900 in the unit): the read time per provider
-is kept in `--scan-last-read scan-read.toml`, and a run inside the interval
-ends without contacting the provider. A missing or malformed read-time file
-reads rather than starves a provider. The unit is a draft until the
-`--leg-state` writer (PR #320) is on main; install it with the other `llmux2-*`
-user units (`UMask=0077`, `%h/llmux2`).
+writes the state file: every 5 minutes it resolves the recorded active slot's
+TOML from `active.json` and runs `llmux-import --scan-free PROVIDER
+--scan-config <active-slot-toml>` once per catalogue provider. The scan uses
+that config's effective state path (`server.leg_state_path`, defaulting to
+`llmux-leg-state.toml` beside the config). The timer is short so a park is
+reflected in minutes, but each connected provider's `/models` is read at most
+once per `--scan-min-interval` seconds (900 in the unit): the read time per
+provider is kept in `--scan-last-read scan-read.toml`, and a run inside the
+interval ends without contacting the provider. A missing or malformed
+read-time file reads rather than starves a provider. Install it with the
+other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`).
 
 ### `site.toml` changes that have not reached the running config
 
@@ -490,10 +493,12 @@ systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 runs `llmux2-discovery.service`, which loops every catalogue provider
 in the importer's provider table (OpenRouter, Kilo, Kenari,
 100milionseek and the rest) and runs `llmux-import --scan-free
-<provider>` once per provider. Catalogue scans are metadata GETs only:
+<provider>` once per provider, passing the active slot config as
+`--scan-config`. Providers with no deployment in that config are skipped
+before any network read. Catalogue scans are metadata GETs only:
 **zero model calls**, so a run cannot spend quota or bill an account.
-Each run merges only its own provider's legs into the runtime leg
-state file (`$HOME/llmux2/llmux-leg-state.toml`) and honours
+Each run merges only its own provider's legs into the config's effective
+runtime leg state file and honours
 `--scan-min-interval 900` with `--scan-last-read
 $HOME/llmux2/scan-read.toml`, so a provider is read at most once per
 15 minutes however often the timer fires. The running server applies
@@ -506,11 +511,12 @@ server reads the leg state file only at startup and on `POST
 /admin/reload` and a discovery write applies no earlier than the next
 restart. `server.leg_state_path` may be omitted: its default is
 `llmux-leg-state.toml` beside the config file, which is where the unit
-writes. A provider whose scan fails fails the unit after the remaining
-providers ran, so the failure is visible in the journal instead of
-silently serving stale state. A site whose catalogue needs a key for a
-non-public provider adds that provider's `--scan-key-file` through an
-`ExecStart` drop-in.
+writes. A provider whose enabled scan fails fails the unit after the
+remaining providers ran, so the failure is visible in the journal instead of
+silently serving stale state. A connected non-public catalogue uses the
+`api_key` credential already configured for one of that service's
+deployments. An optional `$HOME/llmux2/scan-keys/<provider>` file overrides
+that key for only the provider named by its filename.
 
 ```sh
 systemctl --user enable --now llmux2-discovery.timer

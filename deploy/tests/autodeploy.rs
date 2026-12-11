@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-const RELEASE_FILES: [&str; 7] = [
+const RELEASE_FILES: [&str; 8] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -18,6 +18,7 @@ const RELEASE_FILES: [&str; 7] = [
     "llmux2-probe",
     "llmux2-alert",
     "llmux2-autodeploy",
+    "llmux2-reload",
 ];
 
 struct Fixture {
@@ -959,4 +960,26 @@ fn active_listen(root: &Path) -> String {
 
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn pr289_arm64_release_ships_the_reload_command() {
+    // The packager and the autodeploy validator are two independent lists.
+    // Both must know llmux2-reload or one side either omits it from the
+    // tarball or rejects a tarball that carries it.
+    let packaging = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/package-arm64-release.py"),
+    )
+    .unwrap();
+    assert!(
+        packaging.contains("\"llmux2-reload\""),
+        "package-arm64-release.py must package llmux2-reload"
+    );
+    let autodeploy =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/autodeploy.rs"))
+            .unwrap();
+    assert!(
+        autodeploy.contains("\"llmux2-reload\""),
+        "autodeploy must accept and install llmux2-reload"
+    );
 }

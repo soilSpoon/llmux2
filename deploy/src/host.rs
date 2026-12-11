@@ -77,6 +77,12 @@ pub fn health(listen: &str) -> Result<bool> {
 /// Returns the status code and full body (capped at 4 MiB).
 pub fn http_get(listen: &str, path: &str, bearer: Option<&str>) -> Result<(u16, Vec<u8>)> {
     let (host, scope, port) = scoped_address_parts(listen)?;
+    if bearer.is_some() && !host.is_loopback() {
+        return Err(
+            "refusing to send a bearer key over plain HTTP to a non-loopback address; use a loopback forward to the gateway"
+                .into(),
+        );
+    }
     let port = u16::try_from(port).map_err(|_| "Port out of range 0-65535")?;
     let timeout = Duration::from_secs(2);
     let address = socket_address(host, port, scope)?;

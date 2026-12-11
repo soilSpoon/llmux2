@@ -1,0 +1,591 @@
+//! Regression coverage for the shipped discovery timer: the scan reads the
+//! active config to decide whether a provider is connected, where the runtime
+//! leg state lives, and which already-configured catalog credential may read a
+//! key-only catalog. All provider endpoints are loopback fixtures with
+//! synthetic keys.
+
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::Json,
+    routing::get,
+    Router,
+};
+use llmux_testkit::TestServer;
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    process::Output,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+
+fn scan_config(
+    dir: &tempfile::TempDir,
+    base_url: &str,
+    upstream_model: &str,
+    leg_state_path: Option<&Path>,
+) -> PathBuf {
+    let client_key = dir.path().join("client.key");
+    let provider_key = dir.path().join("provider.key");
+    std::fs::write(&client_key, "synthetic-client-key").unwrap();
+    std::fs::write(&provider_key, "synthetic-provider-key").unwrap();
+    let leg_state_path = leg_state_path
+        .map(|path| format!("leg_state_path = \"{}\"\n", path.display()))
+        .unwrap_or_default();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["file:{}"]
+{}
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "{}"
+upstream_model = "{}"
+billing = "free"
+"#,
+            client_key.display(),
+            leg_state_path,
+            provider_key.display(),
+            base_url,
+            upstream_model
+        ),
+    )
+    .unwrap();
+    config
+}
+
+fn catalog_server_body() -> serde_json::Value {
+    json!({"object": "list", "data": [
+        {"id": "vendor/alpha:free", "pricing": {"prompt": "0"}}
+    ]})
+}
+
+async fn run_scan(args: Vec<String>) -> Output {
+    tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+        command.args(args);
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// The timer cannot know a deployment-specific `server.leg_state_path`: with
+/// `--scan-config`, the scan itself must resolve the same effective path the
+/// gateway reads. Explicit `--leg-state` remains an override for a read-only
+/// or test scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_scan_config_supplies_the_effective_leg_state_path() {
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(|| async { Json(catalog_server_body()) }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("custom-leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        Some(&state_path),
+    );
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "openrouter".into(),
+        "--scan-page-url".into(),
+        format!("{}/api/v1/models", server.url()),
+        "--scan-config".into(),
+        config.display().to_string(),
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path)
+        .unwrap_or_else(|error| panic!("{}: {error}", state_path.display()));
+    let row = state.leg("serving-leg").expect("serving-leg row");
+    assert_eq!(row.state, llmux_types::LegState::Active);
+}
+
+/// A provider absent from the active config is not connected. The timer still
+/// loops the provider table, but that run is a successful no-op before any
+/// network read; a keyless private catalog must not turn every tick red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Json(catalog_server_body())
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        None,
+    );
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "numes".into(),
+        "--scan-page-url".into(),
+        format!("{}/api/v1/models", server.url()),
+        "--scan-config".into(),
+        config.display().to_string(),
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("no configured deployments"), "{stdout}");
+    assert_eq!(hits.load(Ordering::Relaxed), 0, "no catalog read");
+}
+
+/// A connected key-only catalog already has its account credential in the
+/// gateway config. The scheduled scan uses that key instead of requiring a
+/// duplicate `--scan-key-file` drop-in; the key value is never printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_scan_config_uses_the_configured_private_catalog_key() {
+    let authorization = Arc::new(Mutex::new(None::<String>));
+    let seen = Arc::clone(&authorization);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move |headers: HeaderMap| {
+            let seen = Arc::clone(&seen);
+            async move {
+                *seen.lock().unwrap() = headers
+                    .get("authorization")
+                    .map(|value| value.to_str().unwrap().to_string());
+                Json(catalog_server_body())
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = scan_config(
+        &dir,
+        "https://api.numes.ai/api/v1",
+        "vendor/alpha:free",
+        None,
+    );
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "numes".into(),
+        "--scan-page-url".into(),
+        format!("{}/api/v1/models", server.url()),
+        "--scan-config".into(),
+        config.display().to_string(),
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        authorization.lock().unwrap().as_deref(),
+        Some("Bearer synthetic-provider-key")
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !combined.contains("synthetic-provider-key"),
+        "the key must not be logged: {combined}"
+    );
+}
+
+const ERNIE_FREE: &str = "baidu/ernie-5.5-flash-preview:free";
+const PARTICLE_FREE: &str = "particle-ai/particle-1:free";
+
+fn exact_free_id_base_id(exact: &str) -> &str {
+    exact.strip_suffix(":free").expect("exact free id")
+}
+
+fn exact_free_id_catalog(rows: serde_json::Value) -> String {
+    json!({"object": "list", "data": rows}).to_string()
+}
+
+fn exact_free_id_paid_rows() -> serde_json::Value {
+    json!([
+        {"id": exact_free_id_base_id(ERNIE_FREE), "isFree": false, "pricing": {"prompt": "0.0001", "completion": "0.0001"}},
+        {"id": exact_free_id_base_id(PARTICLE_FREE), "isFree": false, "pricing": {"prompt": "0.0001", "completion": "0.0001"}}
+    ])
+}
+
+fn exact_free_id_free_and_paid_rows() -> serde_json::Value {
+    json!([
+        {"id": exact_free_id_base_id(ERNIE_FREE), "isFree": false, "pricing": {"prompt": "0.0001", "completion": "0.0001"}},
+        {"id": ERNIE_FREE, "isFree": true, "pricing": {"prompt": "0", "completion": "0"}},
+        {"id": exact_free_id_base_id(PARTICLE_FREE), "isFree": false, "pricing": {"prompt": "0.0001", "completion": "0.0001"}},
+        {"id": PARTICLE_FREE, "isFree": true, "pricing": {"prompt": "0", "completion": "0"}}
+    ])
+}
+
+fn exact_free_id_two_provider_config(dir: &tempfile::TempDir, state_path: &Path) -> PathBuf {
+    let client_key = dir.path().join("client.key");
+    let openrouter_key = dir.path().join("openrouter.key");
+    let kilo_key = dir.path().join("kilo.key");
+    std::fs::write(&client_key, "synthetic-client-key").unwrap();
+    std::fs::write(&openrouter_key, "synthetic-openrouter-key").unwrap();
+    std::fs::write(&kilo_key, "synthetic-kilo-key").unwrap();
+    let deployments = [
+        (
+            "openrouter-ernie",
+            "openrouter-key",
+            "https://openrouter.ai/api/v1",
+            ERNIE_FREE,
+        ),
+        (
+            "openrouter-particle",
+            "openrouter-key",
+            "https://openrouter.ai/api/v1",
+            PARTICLE_FREE,
+        ),
+        (
+            "kilo-ernie",
+            "kilo-key",
+            "https://ai-gateway.kilo.ai/api/v1",
+            ERNIE_FREE,
+        ),
+        (
+            "kilo-particle",
+            "kilo-key",
+            "https://ai-gateway.kilo.ai/api/v1",
+            PARTICLE_FREE,
+        ),
+    ]
+    .iter()
+    .map(|(id, credential, base_url, upstream_model)| {
+        format!(
+            r#"[[models.deployments]]
+id = "{id}"
+credential = "{credential}"
+base_url = "{base_url}"
+upstream_model = "{upstream_model}"
+billing = "free"
+"#
+        )
+    })
+    .collect::<String>();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["file:{}"]
+leg_state_path = "{}"
+
+[[credentials]]
+id = "openrouter-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[credentials]]
+id = "kilo-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[models]]
+name = "m"
+{deployments}"#,
+            client_key.display(),
+            state_path.display(),
+            openrouter_key.display(),
+            kilo_key.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+async fn scan_exact_free_id_provider(
+    provider: &str,
+    url: String,
+    config: &Path,
+    extra: &[String],
+) -> Output {
+    let mut args = vec![
+        "--scan-free".into(),
+        provider.into(),
+        "--scan-page-url".into(),
+        url,
+        "--scan-config".into(),
+        config.display().to_string(),
+    ];
+    args.extend(extra.iter().cloned());
+    run_scan(args).await
+}
+
+/// The two exact free ids from the 2026-12-11 catalog check. When only
+/// the paid base-row remains, the exact `:free` leg is `gone`: the paid
+/// row is never free evidence and never edits the leg to the paid id.
+/// When one provider relists the exact rows, only that provider's legs
+/// recover; the other provider stays parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_exact_free_ids_park_and_resurrect_per_provider() {
+    let openrouter_body = Arc::new(Mutex::new(exact_free_id_catalog(exact_free_id_paid_rows())));
+    let kilo_body = Arc::new(Mutex::new(exact_free_id_catalog(exact_free_id_paid_rows())));
+    let openrouter_route = Arc::clone(&openrouter_body);
+    let kilo_route = Arc::clone(&kilo_body);
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/openrouter",
+                get(move || {
+                    let body = Arc::clone(&openrouter_route);
+                    async move { body.lock().unwrap().clone() }
+                }),
+            )
+            .route(
+                "/kilo",
+                get(move || {
+                    let body = Arc::clone(&kilo_route);
+                    async move { body.lock().unwrap().clone() }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = exact_free_id_two_provider_config(&dir, &state_path);
+    for (provider, path) in [("openrouter", "/openrouter"), ("kilo", "/kilo")] {
+        let out = scan_exact_free_id_provider(
+            provider,
+            format!("{}{}", server.url(), path),
+            &config,
+            &[],
+        )
+        .await;
+        assert!(
+            out.status.success(),
+            "{provider}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in [
+        "openrouter-ernie",
+        "openrouter-particle",
+        "kilo-ernie",
+        "kilo-particle",
+    ] {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(llmux_types::ParkReason::Gone), "{id}");
+    }
+    for paid in [
+        exact_free_id_base_id(ERNIE_FREE),
+        exact_free_id_base_id(PARTICLE_FREE),
+    ] {
+        assert_eq!(state.leg(paid), None, "the paid row is not substituted");
+    }
+
+    *kilo_body.lock().unwrap() = exact_free_id_catalog(exact_free_id_free_and_paid_rows());
+    let out =
+        scan_exact_free_id_provider("kilo", format!("{}/kilo", server.url()), &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in ["kilo-ernie", "kilo-particle"] {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Active, "{id}");
+        assert_eq!(row.reason, None, "{id}");
+    }
+    for id in ["openrouter-ernie", "openrouter-particle"] {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(llmux_types::ParkReason::Gone), "{id}");
+    }
+
+    *openrouter_body.lock().unwrap() = exact_free_id_catalog(exact_free_id_free_and_paid_rows());
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        format!("{}/openrouter", server.url()),
+        &config,
+        &[],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in [
+        "openrouter-ernie",
+        "openrouter-particle",
+        "kilo-ernie",
+        "kilo-particle",
+    ] {
+        assert_eq!(
+            state.leg(id).expect(id).state,
+            llmux_types::LegState::Active,
+            "{id}"
+        );
+    }
+}
+
+/// A 429 is a refused catalog read, not a catalog that removed the model:
+/// the writing scan fails, the leg state bytes stay exactly as they were,
+/// and the read time is still recorded so the timer does not retry every
+/// tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_exact_free_id_scan_429_changes_no_leg() {
+    let answer = Arc::new(Mutex::new((
+        StatusCode::OK,
+        exact_free_id_catalog(json!([
+            {"id": ERNIE_FREE, "pricing": {"prompt": "0", "completion": "0"}}
+        ])),
+    )));
+    let route_answer = Arc::clone(&answer);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let answer = Arc::clone(&route_answer);
+            async move { answer.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        ERNIE_FREE,
+        Some(&state_path),
+    );
+    let url = format!("{}/api/v1/models", server.url());
+    let out = scan_exact_free_id_provider("openrouter", url.clone(), &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read(&state_path).unwrap();
+    *answer.lock().unwrap() = (
+        StatusCode::TOO_MANY_REQUESTS,
+        "{\"error\":\"rate limited\"}".into(),
+    );
+    let last_read = dir.path().join("scan-read.toml");
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        url,
+        &config,
+        &[
+            "--scan-min-interval".into(),
+            "900".into(),
+            "--scan-last-read".into(),
+            last_read.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(!out.status.success(), "a 429 read is not a successful scan");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("429"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&state_path).unwrap(), before);
+    assert!(std::fs::read_to_string(&last_read)
+        .expect("429 read time")
+        .contains("openrouter"));
+}
+
+/// A catalog envelope that says there is another page is not a complete
+/// catalog. Because the adapter contract makes exactly one metadata GET,
+/// that response is unreadable evidence for reconciliation: the scan fails
+/// and leaves the exact free leg active rather than inferring removal from
+/// the rows of page one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_exact_free_id_paginated_catalog_changes_no_leg() {
+    let body = Arc::new(Mutex::new(exact_free_id_catalog(json!([
+        {"id": ERNIE_FREE, "pricing": {"prompt": "0", "completion": "0"}}
+    ]))));
+    let route_body = Arc::clone(&body);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let body = Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        ERNIE_FREE,
+        Some(&state_path),
+    );
+    let url = format!("{}/api/v1/models", server.url());
+    let out = scan_exact_free_id_provider("openrouter", url.clone(), &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read(&state_path).unwrap();
+    *body.lock().unwrap() = json!({
+        "object": "list",
+        "data": [{"id": "unrelated/other:free", "pricing": {"prompt": "0", "completion": "0"}}],
+        "has_more": true,
+        "next": "page-2"
+    })
+    .to_string();
+    let out = scan_exact_free_id_provider("openrouter", url, &config, &[]).await;
+    assert!(
+        !out.status.success(),
+        "a paginated catalog is not evidence of removal"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("partial catalog"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&state_path).unwrap(), before);
+}

@@ -2,9 +2,13 @@
 //! loop has. These tests pin the parts an operator relies on: every unit
 //! named in the README exists, every `ExecStart` names a binary the deploy
 //! tree ships or an installed-by-README script, timers carry their schedule
-//! and catch up after downtime, and the discovery unit reloads the running
-//! gateway instead of redeploying it.
-use std::path::PathBuf;
+//! and catch up after downtime, and the discovery unit writes the runtime leg
+//! state the gateway polls instead of redeploying it.
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn units() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("systemd")
@@ -182,8 +186,8 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
     // Integrated design (#320 overlay + multi-provider loop): the
     // importer scans one provider per run, so the unit loops the
     // catalogue provider table. Each run is a metadata GET only (zero
-    // model calls), merges only its own provider's legs into the shared
-    // leg state file, and honours the per-provider read interval. The
+    // model calls), merges only its own provider's legs into the active
+    // config's effective leg state file, and honours the per-provider read interval. The
     // server applies the file by polling it, so there is deliberately
     // no ExecStartPost reload to swallow a refusal.
     let text = unit("llmux2-discovery.service");
@@ -228,7 +232,7 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
     );
     for flag in [
         "--scan-free",
-        "--leg-state",
+        "--scan-config",
         "--scan-min-interval",
         "--scan-last-read",
     ] {
@@ -238,8 +242,16 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
         );
     }
     assert!(
-        command.contains("--leg-state %h/llmux2/llmux-leg-state.toml"),
-        "leg state path must be ~/llmux2/llmux-leg-state.toml: {command}"
+        command.contains("--scan-config \"$$config\""),
+        "the active slot config must reach the scan as a bash variable: {command}"
+    );
+    assert!(
+        command.contains("%h/llmux2/scan-keys/$$provider"),
+        "a private catalog key must be selectable per provider: {command}"
+    );
+    assert!(
+        command.contains("\"$${key_args[@]}\""),
+        "the key arguments must reach bash as an escaped array: {command}"
     );
     assert!(
         command.contains("--scan-min-interval 900"),
@@ -265,4 +277,127 @@ fn discovery_service_budgets_a_long_run() {
             "discovery must bound {key}"
         );
     }
+}
+
+#[test]
+fn pr289_discovery_service_scans_against_the_active_slot_config() {
+    // The scan writes only when it can read the gateway config. The unit must
+    // resolve the active slot the same way prune.sh does and pass that TOML;
+    // the importer then derives the effective leg-state path from it instead
+    // of writing a hardcoded sibling that a moved server.leg_state_path does
+    // not read.
+    let text = unit("llmux2-discovery.service");
+    assert!(
+        text.contains("active.json"),
+        "discovery must read the active slot record: {text}"
+    );
+    assert!(
+        text.contains("llmux-$$slot.toml"),
+        "discovery must choose llmux-a.toml or llmux-b.toml from the record: {text}"
+    );
+    assert!(
+        text.contains("--scan-config"),
+        "discovery must pass the active slot config: {text}"
+    );
+    assert!(
+        !text.contains("--leg-state %h/llmux2/llmux-leg-state.toml"),
+        "a hardcoded leg-state path bypasses server.leg_state_path: {text}"
+    );
+}
+
+/// Render the discovery unit's bash script the way systemd does for this
+/// test: `$$` becomes the shell `$`, and `%h` becomes the fixture home. The
+/// unit deliberately avoids nested single quotes so this extraction is exact.
+fn rendered_discovery_script(home: &Path) -> String {
+    let line = exec_start_lines("llmux2-discovery.service").pop().unwrap();
+    let script = line
+        .split_once("-c '")
+        .and_then(|(_, script)| script.strip_suffix('\''))
+        .expect("discovery ExecStart is a single-quoted bash script");
+    script
+        .replace("$$", "$")
+        .replace("%h", home.to_str().unwrap())
+}
+
+#[test]
+fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
+    let root = std::env::temp_dir().join(format!(
+        "llmux2-discovery-unit-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = root.join("home");
+    let deploy = home.join("llmux2");
+    let bin = deploy.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(deploy.join("scan-keys")).unwrap();
+    std::fs::write(
+        deploy.join("active.json"),
+        r#"{"slot": "b", "listen": "127.0.0.1:8090"}"#,
+    )
+    .unwrap();
+    std::fs::write(deploy.join("llmux-b.toml"), "# fixture config\n").unwrap();
+    std::fs::write(deploy.join("scan-keys/numes"), "synthetic-scan-key\n").unwrap();
+    let log = root.join("args.log");
+    let importer = bin.join("llmux-import");
+    std::fs::write(
+        &importer,
+        format!(
+            "#!/bin/bash\nprintf -- '%s\\n' '---' >> '{}'\nprintf '%s\\n' \"$@\" >> '{}'\n",
+            log.display(),
+            log.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = importer.metadata().unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&importer, permissions).unwrap();
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    let runs: Vec<&str> = log.split("---\n").filter(|run| !run.is_empty()).collect();
+    assert_eq!(runs.len(), 11, "one importer run per catalogue provider");
+    let numes = runs
+        .iter()
+        .find(|run| run.starts_with("--scan-free\nnumes\n"))
+        .expect("numes run");
+    assert!(
+        numes.contains(&format!(
+            "--scan-key-file\n{}",
+            deploy.join("scan-keys/numes").display()
+        )),
+        "the per-provider key file reaches only numes: {numes}"
+    );
+    assert!(
+        numes.contains(&format!(
+            "--scan-config\n{}",
+            deploy.join("llmux-b.toml").display()
+        )),
+        "the active b-slot config reaches the scan: {numes}"
+    );
+    let openrouter = runs
+        .iter()
+        .find(|run| run.starts_with("--scan-free\nopenrouter\n"))
+        .expect("openrouter run");
+    assert!(
+        !openrouter.contains("--scan-key-file"),
+        "no key argument is invented for a provider without a key file: {openrouter}"
+    );
+    assert!(
+        runs.iter().all(|run| !run.contains("--leg-state")),
+        "the config-derived effective state path is not overridden: {log}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

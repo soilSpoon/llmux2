@@ -209,3 +209,24 @@ fn reload_help_exits_zero() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("usage: llmux2-reload"));
 }
+
+#[test]
+fn pr289_reload_refuses_a_non_loopback_plaintext_target() {
+    let home = Home::new();
+    let output = home.run(&[
+        "--listen",
+        "192.0.2.1:9",
+        "--key-file",
+        home.key_file("secret-dashboard-key").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("plain HTTP") && stderr.contains("loopback"),
+        "the refusal must name the plaintext-key rule: {stderr}"
+    );
+    assert!(
+        !stderr.contains("secret-dashboard-key"),
+        "the refusal must not repeat the key: {stderr}"
+    );
+}
