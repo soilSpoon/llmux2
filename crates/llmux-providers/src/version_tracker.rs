@@ -245,7 +245,7 @@ impl FileClientVersionTracker {
     /// Replaces the bundle client so an HTTPS test can trust its own
     /// listener. The production client keeps the webpki roots.
     #[cfg(test)]
-    pub(crate) fn with_bundle_client_for_test(mut self, bundle_client: BundleHttpClient) -> Self {
+    fn with_bundle_client_for_test(mut self, bundle_client: BundleHttpClient) -> Self {
         self.bundle_client = bundle_client;
         self
     }
