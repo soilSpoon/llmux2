@@ -65,6 +65,10 @@ tpm = 250000
 tpd = 900000
 
 [[shared_quotas]]
+name = "experiential-free-launch"
+rpm = 10
+
+[[shared_quotas]]
 name = "packet-token-factory"
 rpm = 20
 
@@ -132,6 +136,23 @@ billing = "free"
 shared_quota = "experiential-free-core"
 priority = 0
 timeout_ms = 60000
+
+[[models]]
+name = "explabs-qwen4-35b-a3b-uncensored"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "explabs-qwen4-35b-a3b-uncensored"
+credential = "explabs-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "qwen4-35b-a3b-uncensored:free"
+billing = "free"
+shared_quota = "experiential-free-launch"
+priority = 0
+timeout_ms = 60000
+# No provider end date is published for the free launch: use a short
+# conservative expiry and let the daily scan extend it while it remains listed.
+expires_at = 2026-12-14T00:00:00Z
 
 [[models]]
 name = "deepseek-v4.1-flash"
