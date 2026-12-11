@@ -733,7 +733,7 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
     ) -> bool {
-        self.has_structural_leg(name, now, live_enabled, false)
+        self.has_structural_leg(name, now, live_enabled, false, |_| true)
     }
 
     /// Exact deployments plus explicitly configured upgrade supply. The
