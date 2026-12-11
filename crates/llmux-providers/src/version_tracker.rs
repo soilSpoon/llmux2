@@ -159,14 +159,39 @@ impl Service<hyper_util::client::legacy::connect::dns::Name> for PublicInternetR
     }
 }
 
+/// The connector under the TLS layer. It must accept a non-HTTP scheme:
+/// the TLS layer picks HTTPS first and hands the same URI down, and
+/// `HttpConnector` refuses it by default, so an HTTPS bundle URL would
+/// never be dialed.
+fn bundle_http_connector() -> HttpConnector<PublicInternetResolver> {
+    let mut http = HttpConnector::new_with_resolver(PublicInternetResolver);
+    http.enforce_http(false);
+    http
+}
+
+/// The bundle client over the given TLS configuration. Test-only: the
+/// production path uses the webpki roots, while the HTTPS regression test
+/// trusts its own local listener.
+#[cfg(test)]
+fn bundle_client_with_tls_config(tls: rustls::ClientConfig) -> BundleHttpClient {
+    let https = HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(bundle_http_connector());
+    Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(https)
+}
+
 fn bundle_http_client() -> BundleHttpClient {
-    let http = HttpConnector::new_with_resolver(PublicInternetResolver);
     let https = HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(http);
+        .wrap_connector(bundle_http_connector());
     Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .build(https)
@@ -215,6 +240,14 @@ impl FileClientVersionTracker {
 
     pub fn state_path(&self) -> &Path {
         &self.state_path
+    }
+
+    /// Replaces the bundle client so an HTTPS test can trust its own
+    /// listener. The production client keeps the webpki roots.
+    #[cfg(test)]
+    pub(crate) fn with_bundle_client_for_test(mut self, bundle_client: BundleHttpClient) -> Self {
+        self.bundle_client = bundle_client;
+        self
     }
 
     /// Reads `field_path` out of a JSON document. Each segment indexes an
@@ -862,6 +895,120 @@ mod tests {
         // Same release again: the recorded lane, and no second download.
         assert_eq!(tracker.refresh().await.unwrap().as_deref(), Some("8"));
         assert_eq!(bundles.load(Ordering::Relaxed), 1);
+    }
+
+    /// The production bundle URL is HTTPS. The TLS layer chooses the
+    /// scheme and hands the same URI to the inner connector, which refuses
+    /// any scheme but HTTP unless told otherwise: before the fix the
+    /// request failed inside the connector and no HTTPS bundle was ever
+    /// read. This serves the bundle over a trusted loopback TLS listener
+    /// and reads it through the real request path.
+    #[tokio::test]
+    async fn the_bundle_is_read_over_https() {
+        let (url, server) = https_bundle_once(br#""X-DeepAI-Code-Theos":"9""#).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            dir.path().join("deepai_code.json"),
+            VersionSource::Unconfigured,
+        )
+        .with_bundle_client_for_test(https_bundle_client());
+        let response = tracker
+            .request_bundle(&url, http::Method::GET)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = tracker.body(response, 1024 * 1024).await.unwrap();
+        assert_eq!(
+            FileClientVersionTracker::lane_from_bundle(&body).as_deref(),
+            Some("9")
+        );
+        server.await.unwrap();
+    }
+
+    /// The fixture CA and its leaf certificate, decoded once for the test's
+    /// TLS server and client. The CA is the trust anchor; the leaf is what
+    /// the server presents, so the chain is verified the way production
+    /// verifies a real host.
+    fn https_bundle_identity() -> (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use base64::Engine as _;
+        fn der(pem: &str) -> Vec<u8> {
+            let body: String = pem
+                .lines()
+                .filter(|line| !line.starts_with("-----"))
+                .collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .expect("the fixture is valid PEM")
+        }
+        let ca = rustls::pki_types::CertificateDer::from(der(include_str!(
+            "../tests/fixtures/ca-cert.pem"
+        )));
+        let leaf = rustls::pki_types::CertificateDer::from(der(include_str!(
+            "../tests/fixtures/leaf-cert.pem"
+        )));
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                der(include_str!("../tests/fixtures/leaf-key.pem")),
+            ));
+        (vec![leaf], ca, key)
+    }
+
+    /// A bundle client that trusts only the fixture CA, so the HTTPS
+    /// transfer completes against the local listener.
+    fn https_bundle_client() -> BundleHttpClient {
+        let (_, ca, _) = https_bundle_identity();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).expect("the fixture CA is a trust anchor");
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        bundle_client_with_tls_config(tls)
+    }
+
+    /// Serves one HTTPS GET with `body` on a loopback port and returns its
+    /// URL plus the accept task.
+    async fn https_bundle_once(body: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (chain, _, key) = https_bundle_identity();
+        let tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(socket).await.unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        (
+            format!("https://127.0.0.1:{port}/DeepAI-Code-0.3.56.dmg"),
+            task,
+        )
     }
 
     /// The release feed is read as electron-updater writes it: `version`

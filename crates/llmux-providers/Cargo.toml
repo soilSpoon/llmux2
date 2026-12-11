@@ -32,6 +32,11 @@ tokio = { workspace = true, features = ["sync", "process", "io-util"] }
 [dev-dependencies]
 axum.workspace = true
 llmux-testkit.workspace = true
+# The HTTPS bundle regression test terminates TLS on a loopback listener
+# with a fixture certificate, using the same ring-backed rustls the
+# production client already links.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [features]
 # Test-only: accept loopback hosts as the DashScope-compatible endpoint so the
