@@ -1036,6 +1036,57 @@ pub fn unknown_shape_note(provider: &str, url: &str, body: &Value) -> String {
     )
 }
 
+/// Whether a recognizable catalog envelope says the rows continue on
+/// another page. The adapter contract is exactly one metadata GET, so such
+/// a response is not a complete catalog: absence from page one is unknown,
+/// never evidence that the provider removed a model.
+fn catalog_page_is_incomplete(body: &Value) -> bool {
+    let Some(rows) = model_rows(body) else {
+        return false;
+    };
+    let Some(object) = body.as_object() else {
+        return false;
+    };
+    if object
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|total| total as usize > rows.len())
+    {
+        return true;
+    }
+    fn present(value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::Bool(present) => *present,
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Number(_) => true,
+            Value::Array(values) => !values.is_empty(),
+            Value::Object(values) => !values.is_empty(),
+        }
+    }
+    fn continuation(map: &serde_json::Map<String, Value>) -> bool {
+        map.get("has_more") == Some(&Value::Bool(true))
+            || ["next", "next_page", "next_cursor", "continuation"]
+                .iter()
+                .any(|key| map.get(*key).is_some_and(present))
+    }
+    continuation(object)
+        || ["links", "pagination", "meta"]
+            .iter()
+            .filter_map(|key| object.get(*key).and_then(Value::as_object))
+            .any(continuation)
+}
+
+/// Log line for a catalog whose own envelope says this page is incomplete.
+/// The scan does not follow page two because the adapter contract bounds
+/// the read to one metadata GET; the writing caller must fail instead.
+pub fn partial_catalog_note(provider: &str, url: &str) -> String {
+    format!(
+        "discovery: provider {provider} host {} returned a partial catalog (pagination continues); verdict unknown",
+        url_host(url)
+    )
+}
+
 /// Where a free offer's end date came from in provider metadata: the
 /// instant plus the field it was read from, so a report can say both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1336,7 +1387,7 @@ pub async fn scan_catalog(
         _ => {
             return Err(format!(
                 "GET {provider} catalog: url must be https or loopback http: {url}"
-            ))
+            ));
         }
     }
     let fetch = async {
@@ -1373,6 +1424,9 @@ pub async fn scan_catalog(
         // note is returned with no rows so that no caller mistakes it for
         // evidence that the provider lists nothing.
         return Ok((Vec::new(), Some(unknown_shape_note(provider, url, &body))));
+    }
+    if catalog_page_is_incomplete(&body) {
+        return Ok((Vec::new(), Some(partial_catalog_note(provider, url))));
     }
     let rows = with_adoption_state(classify_catalog(&body, adapter), known);
     // The rows the 402 answers demote, by id: the balance marker and the

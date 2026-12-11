@@ -1,16 +1,32 @@
 [Unit]
-# Runtime leg state overlay (work order 4898150f item 3a): re-reads each
-# connected provider's model catalog and writes parks, recoveries, billing
-# corrections and adoption candidates into the leg state file the running
-# server re-reads on its own timer (server.leg_state_poll_interval_secs).
-# It never deploys: a change that needs the config itself (a new credential
-# or model) goes through llmux2-deploy or POST /admin/reload.
+Description=Discover free-model changes across every connected llmux2 provider
+# Runtime leg state overlay: re-reads each catalogue provider's model
+# catalog and writes parks, recoveries, billing corrections and adoption
+# candidates into the leg state file the running server re-reads on its
+# own timer (server.leg_state_poll_interval_secs), so no reload step is
+# needed and a refused reload can never leave stale state serving
+# silently. A change that needs the config itself (a new credential or
+# model) still goes through llmux2-deploy or POST /admin/reload.
 #
-# Provider read times live in scan-read.toml: the timer may fire every few
-# minutes, but a provider is read at most once per --scan-min-interval.
+# The importer scans one provider per run (`--scan-free PROVIDER`), so
+# the loop below runs it once per catalogue provider. Each run merges
+# only its own provider's legs into the shared leg state file, leaving
+# the other providers' rows as they are. Catalogue scans are metadata
+# GETs only: zero model calls, so a run cannot spend quota or bill an
+# account. Provider read times live in scan-read.toml: the timer may
+# fire every few minutes, but a provider is read at most once per
+# --scan-min-interval. A provider whose scan fails fails the unit (the
+# remaining providers still run), so the failure is visible in the
+# journal instead of silently serving stale state. The active slot config
+# decides which catalogues are connected; unconnected providers are skipped,
+# and a connected private catalogue uses the api_key already configured for
+# one of its deployments. An optional %h/llmux2/scan-keys/<provider> file
+# overrides that catalog key for the one provider named by its filename.
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/llmux2
-ExecStart=%h/llmux2/bin/llmux-import --scan-free kenari --leg-state %h/llmux2/llmux-leg-state.toml --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml
+ExecStart=/bin/bash -c 'slot=$$(grep -o "\\"slot\\": *\\"[ab]\\"" %h/llmux2/active.json 2>/dev/null | head -n 1 | cut -d\\" -f 4); case "$$slot" in a|b) ;; *) echo "llmux2-discovery: active.json does not record slot a or b" >&2; exit 1;; esac; config="%h/llmux2/llmux-$$slot.toml"; if [ ! -f "$$config" ]; then echo "llmux2-discovery: active slot config $$config is missing" >&2; exit 1; fi; failed=0; for provider in openrouter numes orcarouter kilo iteracompute runcrate kenari respan cantrust apinex 100milionseek; do key_args=(); keyfile="%h/llmux2/scan-keys/$$provider"; if [ -f "$$keyfile" ]; then key_args=(--scan-key-file "$$keyfile"); fi; %h/llmux2/bin/llmux-import --scan-free $$provider $${key_args[@]+"$${key_args[@]}"} --scan-config "$$config" --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml || failed=1; done; exit $$failed'
+TimeoutStartSec=1800
+MemoryMax=256M
 UMask=0077

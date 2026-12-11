@@ -20,6 +20,7 @@ BINARIES = [
     "llmux2-probe",
     "llmux2-alert",
     "llmux2-autodeploy",
+    "llmux2-reload",
 ]
 
 

@@ -14,7 +14,8 @@ Build `cargo build --locked --release -p llmux-server -p llmux2-ops`. From the r
 mkdir -p "$HOME/llmux2/bin" "$HOME/.config/systemd/user"
 chmod 700 "$HOME/llmux2" "$HOME/llmux2/bin"
 install -m 700 target/release/llmux2-deploy target/release/llmux2-guard \
-  target/release/llmux2-alert target/release/llmux2-autodeploy "$HOME/llmux2/bin/"
+  target/release/llmux2-alert target/release/llmux2-autodeploy \
+  target/release/llmux2-reload "$HOME/llmux2/bin/"
 install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
@@ -234,7 +235,11 @@ agent:
   exactly equal to the candidate commit before installing the release tools
   or recording success; incomplete release-tool installation is recorded as
   `installation_incomplete` and retried with backoff without repeating the slot
-  transition, and success is not recorded before every release tool is installed;
+  transition, and success is not recorded before every release tool is installed.
+  If a later poll already serves current `main` but a tool is missing because
+  the prior agent's compiled-in list predated it, the replacement agent verifies
+  and stages that same candidate, completes installation, and still does not
+  repeat the slot transition;
 - writes `autodeploy-state.json` with the last success, last failure, rollback
   result, and a sha-scoped retry backoff;
 - emits an `ALERT` line and exits nonzero on deployment failure so the unit's
@@ -309,6 +314,21 @@ min_attempts = 10                  # window floor for failure_ratio (default 10;
 max_cooldowns = 2                  # more than this many cooling deployments
 max_disabled = 0                   # any disabled deployment alerts
 ```
+
+The dashboard key is sent over plain HTTP only to loopback or to an IP address
+currently assigned to the same host. The second form keeps authenticated alerts
+working when the gateway binds an explicit LAN address such as
+`192.168.1.20:8090`: because the alert timer is co-located, the operating
+system keeps that connection on the host. An IPv4-mapped IPv6 spelling such as
+`[::ffff:192.168.1.20]:8090` is treated as the same IPv4 address for this
+locality check. When an IPv6 target carries an interface scope, that scope must
+be the interface that owns the target address; an unknown or mismatched scope is
+not accepted as proof of locality. A target not assigned to the host is refused
+before connecting. Monitor that deployment from its own host, or run the check
+behind a loopback forward such as
+`ssh -N -L 127.0.0.1:18090:192.168.1.20:8090 opc@host` with
+`listen = "127.0.0.1:18090"`; do not expose the key to plaintext network
+traffic.
 
 `failure_ratio` compares new `failed_attempts + stream_errors` against new
 attempts (`routed + failed_attempts` — `routed` already counts requests that
@@ -442,15 +462,17 @@ the operations wiring (this change does not call it).
 ### `llmux2-discovery.timer`
 
 `deploy/systemd/llmux2-discovery.{service,timer}` is the discovery loop that
-writes the state file: every 5 minutes it runs `llmux-import --scan-free
-PROVIDER --leg-state llmux-leg-state.toml`. The timer is short so a park is
-reflected in minutes, but each provider's `/models` is read at most once per
-`--scan-min-interval` seconds (900 in the unit): the read time per provider
-is kept in `--scan-last-read scan-read.toml`, and a run inside the interval
-ends without contacting the provider. A missing or malformed read-time file
-reads rather than starves a provider. The unit is a draft until the
-`--leg-state` writer (PR #320) is on main; install it with the other `llmux2-*`
-user units (`UMask=0077`, `%h/llmux2`).
+writes the state file: every 5 minutes it resolves the recorded active slot's
+TOML from `active.json` and runs `llmux-import --scan-free PROVIDER
+--scan-config <active-slot-toml>` once per catalogue provider. The scan uses
+that config's effective state path (`server.leg_state_path`, defaulting to
+`llmux-leg-state.toml` beside the config). The timer is short so a park is
+reflected in minutes, but each connected provider's `/models` is read at most
+once per `--scan-min-interval` seconds (900 in the unit): the read time per
+provider is kept in `--scan-last-read scan-read.toml`, and a run inside the
+interval ends without contacting the provider. A missing or malformed
+read-time file reads rather than starves a provider. Install it with the
+other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`).
 
 ### `site.toml` changes that have not reached the running config
 
@@ -483,6 +505,46 @@ install -m 700 deploy/prune.sh "$HOME/llmux2/bin/llmux2-prune.sh"
 install -m 700 target/release/llmux-import "$HOME/llmux2/bin/"
 systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 ```
+
+## Free-model discovery
+
+`llmux2-discovery.timer` (fires 120s after boot, then every 5 minutes)
+runs `llmux2-discovery.service`, which loops every catalogue provider
+in the importer's provider table (OpenRouter, Kilo, Kenari,
+100milionseek and the rest) and runs `llmux-import --scan-free
+<provider>` once per provider, passing the active slot config as
+`--scan-config`. Providers with no deployment in that config are skipped
+before any network read. Catalogue scans are metadata GETs only:
+**zero model calls**, so a run cannot spend quota or bill an account.
+Each run merges only its own provider's legs into the config's effective
+runtime leg state file and honours
+`--scan-min-interval 900` with `--scan-last-read
+$HOME/llmux2/scan-read.toml`, so a provider is read at most once per
+15 minutes however often the timer fires. The running server applies
+the fresh state by polling the leg state file
+(`server.leg_state_poll_interval_secs`), so parks, billing corrections
+and new free variants apply without a redeploy and without a reload
+step. That polling is opt-in: set `leg_state_poll_interval_secs`
+(60-300 seconds recommended) under `[server]` in the site TOML, or the
+server reads the leg state file only at startup and on `POST
+/admin/reload` and a discovery write applies no earlier than the next
+restart. `server.leg_state_path` may be omitted: its default is
+`llmux-leg-state.toml` beside the config file, which is where the unit
+writes. A provider whose enabled scan fails fails the unit after the
+remaining providers ran, so the failure is visible in the journal instead of
+silently serving stale state. A connected non-public catalogue uses the
+`api_key` credential already configured for one of that service's
+deployments. An optional `$HOME/llmux2/scan-keys/<provider>` file overrides
+that key for only the provider named by its filename.
+
+```sh
+systemctl --user enable --now llmux2-discovery.timer
+```
+
+Free, mutable and promotional aliases change daily or more often
+(MODEL-IDENTITY-RULES §7); the 5-minute cadence with a 15-minute
+per-provider floor keeps provider reads modest while parks and
+corrections land promptly.
 
 The probe reads the gateway client key from `--key-file`
 (`$HOME/llmux2/client.key`), prints a JSON report naming each check's status,

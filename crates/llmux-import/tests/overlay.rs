@@ -434,9 +434,9 @@ fn a_billed_leg_the_catalog_prices_at_zero_is_a_correction_candidate() {
 
 /// (ii) A new free variant inside the allowed substitution range is
 /// reported for adoption after one probe; the probe is the caller's step.
-/// The configured leg's own id is still listed, so nothing is parked. The
-/// variant is the same version in another grade: the leg's own id with the
-/// free marker is the same model, not a variant.
+/// The configured leg's own exact id is still listed, so nothing is parked.
+/// The variant is the same version in another grade, not merely the same
+/// exact id with or without the free marker.
 #[test]
 fn a_new_free_variant_inside_the_range_is_marked_for_adoption() {
     let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
@@ -514,9 +514,9 @@ fn a_new_free_variant_outside_the_range_is_a_candidate_only() {
 /// The configured leg's id is gone and a free variant of the same version
 /// in another grade is listed: the leg parks `gone` and the variant is
 /// reported as the adoption that would replace it. The variant is another
-/// grade (`-fast`), not the same id with the free marker: that one is the
-/// same model still listed (see
-/// `a_free_marker_on_one_side_only_is_the_same_model_not_a_gone_leg`).
+/// grade (`-fast`); a row differing only by the free marker is a different
+/// exact capacity ref (see
+/// `exact_free_id_marker_on_one_side_only_is_a_different_capacity_ref`).
 #[test]
 fn a_gone_leg_and_its_free_replacement_are_both_reported() {
     let configured = vec![kilo_leg("kilo-flint-1-1", "recursive/flint-v1.1")];
@@ -706,7 +706,7 @@ fn rows_the_scan_does_not_cover_are_kept() {
 }
 
 // --- The scan is one provider's; a row keeps what the scan does not
-// decide; `:free` is a price marker, not a different model --------------
+// decide; the free marker is part of the exact upstream id --------------
 
 /// A config with two providers. `or-gemma` is on OpenRouter, the scanned
 /// provider; `numes-kimi` and `numes-deepseek` are on Numes, which the
@@ -921,39 +921,47 @@ fn billed_to_free_scans_do_not_reopen_operator_parks() {
     }
 }
 
-/// `:free` on one side only is the same model: the leg `x-1.2:free` matches
-/// the catalog row `x-1.2`, and the other way round, and is not gone. A
-/// model that is really absent, and a different model, still are.
+/// The exact upstream id is the capacity ref. A row that differs only by
+/// the free marker is a different catalog row: it neither keeps the exact
+/// leg alive nor resurrects it. The scan parks the configured exact id
+/// `gone`; whether the markerless row is itself worth adoption is a
+/// separate reviewed-candidate decision.
 #[test]
-fn a_free_marker_on_one_side_only_is_the_same_model_not_a_gone_leg() {
+fn exact_free_id_marker_on_one_side_only_is_a_different_capacity_ref() {
     let empty = LegStateFile::default();
     for (leg_model, catalog_model) in [("x-1.2:free", "x-1.2"), ("x-1.2", "x-1.2:free")] {
         let configured = vec![kilo_leg("leg", leg_model)];
         let (file, diff) =
             reconcile_with_diff(&configured, &[free(catalog_model)], &empty, observed());
+        let row = file.leg("leg").expect("leg row");
         assert_eq!(
-            file.leg("leg").unwrap().state,
-            LegState::Active,
-            "{leg_model} is listed as {catalog_model}"
+            row.state,
+            LegState::Parked,
+            "{catalog_model} is not the exact upstream id {leg_model}"
         );
+        assert_eq!(row.reason, Some(ParkReason::Gone), "{leg_model}");
         assert!(
-            !diff
-                .iter()
-                .any(|change| matches!(change, OverlayDiff::Parked { .. })),
-            "{leg_model} is not gone"
+            diff.iter().any(|change| matches!(
+                change,
+                OverlayDiff::Parked {
+                    reason: ParkReason::Gone,
+                    ..
+                }
+            )),
+            "{leg_model} is gone, not substituted: {diff:?}"
         );
     }
-    let gone = reconcile_with_diff(
+    let exact = reconcile_with_diff(
         &[kilo_leg("leg", "x-1.2:free")],
-        &[free("x-1.3")],
+        &[free("x-1.2:free")],
         &empty,
         observed(),
     )
     .0;
     assert_eq!(
-        gone.leg("leg").unwrap().reason,
-        Some(ParkReason::Gone),
-        "a model that is really absent is gone"
+        exact.leg("leg").unwrap().state,
+        LegState::Active,
+        "the exact free row is the leg's row"
     );
 }
 

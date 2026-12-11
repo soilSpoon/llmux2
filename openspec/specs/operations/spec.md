@@ -28,7 +28,8 @@ fails before any deployment is attempted does not receive routing headers.
 ### Requirement: Standalone slot deployment tools
 
 The non-default `llmux2-ops` workspace package SHALL build standalone
-`llmux2-deploy`, `llmux2-guard` and `llmux2-autodeploy` binaries installed under `$HOME/llmux2/bin`.
+`llmux2-deploy`, `llmux2-guard`, `llmux2-autodeploy` and `llmux2-reload`
+binaries installed under `$HOME/llmux2/bin`.
 Production hosts SHALL NOT require Python or Cargo for deployment or recovery.
 The tools SHALL serialize through the same deployment lock, use private atomic
 file replacement, preserve the source and installed configuration checks,
@@ -297,6 +298,13 @@ THEN the agent records the failure, restores the preserved binary/config pair
 when the previous build is not healthy, reports the rollback result, and exits
 nonzero for the journal/notification path.
 
+#### Scenario: An already-current first upgrade completes a new tool
+
+WHEN the serving build already equals current `main` but a release tool is
+missing because the prior agent's compiled-in tool list predated it
+THEN the replacement agent verifies and stages that current candidate, installs
+the complete tool set, records success, and does not repeat the slot transition.
+
 ### Requirement: Alert thresholds over gateway stats
 
 `llmux2-ops` SHALL build a standalone `llmux2-alert` binary that probes the
@@ -321,6 +329,19 @@ attempts per deployment, and SHALL apply only when new attempts reach
 re-base the snapshot. A 200 response without a `deployments` array SHALL alert
 and leave the snapshot untouched. `llmux2-alert` SHALL NOT take the deployment lock.
 
+The authenticated admin request SHALL use plain HTTP only when its target is
+loopback or an IP address currently assigned to the same host. In either case
+the operating system keeps the connection host-local, so a gateway bound to an
+explicit LAN address can still be monitored by its co-located alert timer. For
+this locality decision, an IPv4-mapped IPv6 address SHALL be compared as its
+embedded IPv4 address while the original socket address remains the connection
+target. A scoped IPv6 target SHALL be host-local only when its scope resolves
+to the interface that owns the target address; an unknown or mismatched scope
+SHALL NOT be accepted as proof of locality. A target outside the host SHALL be
+refused before connecting, the refusal SHALL NOT repeat the key, and remote
+monitoring SHALL use a loopback forward rather than sending the key over
+plaintext network traffic.
+
 #### Scenario: Breach reports and exits
 
 WHEN a configured threshold is exceeded or a probe fails
@@ -335,6 +356,27 @@ THEN the run records a fresh baseline and reports no failure-ratio breach.
 
 WHEN new attempts are below `min_attempts`
 THEN no failure-ratio breach fires regardless of the ratio.
+
+#### Scenario: Co-located explicit LAN listener stays monitored
+
+WHEN the gateway listens on a non-loopback address assigned to the same host
+and `llmux2-alert` has a dashboard key file
+THEN the authenticated deployment check reaches the gateway and thresholds are evaluated.
+
+#### Scenario: Remote plaintext alert key refused
+
+WHEN `llmux2-alert` is given a dashboard key and a target address not assigned to the host
+THEN it refuses before connecting, and the reported alert does not repeat the key.
+
+#### Scenario: Mapped IPv4 listener stays monitored
+
+WHEN the gateway listens on an IPv4-mapped IPv6 spelling of an address assigned to the same host
+THEN `llmux2-alert` evaluates the locality rule as the embedded IPv4 address and reaches the co-located gateway.
+
+#### Scenario: Scoped address must match its owning interface
+
+WHEN a scoped IPv6 alert target names a different interface than the interface that owns the target address
+THEN `llmux2-alert` refuses to send the dashboard key before connecting.
 
 ### Requirement: Bounded fallback traffic visibility
 The gateway SHALL expose reporting-only deployment `fallback` flags, defaulting
@@ -578,11 +620,33 @@ The admin API SHALL offer `POST /admin/reload` that re-reads the config file,
 validates and rebuilds the executor, and swaps it in atomically. A failed
 reload SHALL leave the running config untouched and report the error. The
 request path SHALL stay overhead-free: one atomic read per request, no locks.
+The `llmux2-reload` command uses plain loopback HTTP only: when its target
+address is not loopback, it SHALL refuse before connecting rather than send
+the dashboard key across a network, and the refusal SHALL NOT include the key
+value. For this locality decision, an IPv4-mapped IPv6 address SHALL compare
+as its embedded IPv4 address while the original socket address remains the
+connection target. A remote reload SHALL go through a loopback forward
+instead.
 
 #### Scenario: Bad config rejected safely
 
 WHEN the new config fails validation
 THEN the reload reports the error and the old config keeps serving.
+
+#### Scenario: Remote plaintext key refused
+
+WHEN `llmux2-reload` is given a non-loopback target and a key file
+THEN it refuses before connecting, and its error does not repeat the key.
+
+#### Scenario: IPv4-mapped loopback remains loopback
+
+WHEN `llmux2-reload` is given an IPv4-mapped IPv6 loopback target and a key file
+THEN the locality decision treats it as loopback and the command connects to the original socket address.
+
+#### Scenario: IPv4-mapped remote plaintext key refused
+
+WHEN `llmux2-reload` is given an IPv4-mapped IPv6 non-loopback target and a key file
+THEN it refuses before connecting, and its error does not repeat the key.
 
 ### Requirement: The runtime leg state file is re-read while running
 
@@ -963,39 +1027,50 @@ that instant, a row without one is evidence until its recovery signal. A
 an `active` or `candidate` row SHALL NOT be evidence. A row turned `billed`
 this way SHALL NOT be an adoption candidate.
 
-Park rows are keyed by deployment id. The scan does not read the operator's
-config, so it SHALL NOT map a deployment id to a model id; a `balance_402`
-park row whose id matches no catalog model id SHALL change no verdict and
-SHALL be named in one stderr line telling the operator that park rows are
-keyed by deployment id. A leg state file with no such row SHALL change no
-catalog row.
+Park rows are keyed by deployment id. Even when `--scan-config` is present,
+the scan SHALL NOT use that config to map a deployment id to a model id; a
+`balance_402` park row whose id matches no catalog model id SHALL change no
+verdict and SHALL be named in one stderr line telling the operator that park
+rows are keyed by deployment id. A leg state file with no such row SHALL
+change no catalog row.
 
-When `--leg-state` names a file that is missing, unreadable or not a valid
-leg state file, the scan SHALL write one warning line to stderr naming the
-path and SHALL continue with the provider's signal alone. Without
-`--leg-state` the scan SHALL make no 402 evidence change and SHALL end the
-evidence of every `free` row with `no-402-evidence`. The same marker SHALL
-end the evidence of a `free` row when the `--leg-state` file holds no
-`balance_402` park row at all, or none for that row's id: the marker means
-this free verdict has no 402 evidence behind it. A row turned `billed` by
-balance evidence SHALL NOT carry it.
+The scan's leg-state path is explicit `--leg-state PATH` when present;
+otherwise, with `--scan-config CONFIG`, it is the config's effective runtime
+path (`server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
+CONFIG). When that path names a file that is missing, unreadable or not a
+valid leg state file, the scan SHALL write one warning line to stderr naming
+the path and SHALL continue with the provider's signal alone. Without
+`--leg-state` and without `--scan-config` the scan SHALL make no 402 evidence
+change and SHALL end the evidence of every `free` row with
+`no-402-evidence`. The same marker SHALL end the evidence of a `free` row
+when the scan's leg-state file holds no `balance_402` park row at all, or
+none for that row's id: the marker means this free verdict has no 402
+evidence behind it. A row turned `billed` by balance evidence SHALL NOT
+carry it.
 
 With `--leg-state` alone the scan SHALL only read the file as evidence;
-it SHALL NOT rewrite the file. With both `--scan-config CONFIG` and
-`--leg-state PATH` the scan SHALL
-reconcile one successful catalog read with only the scanned service's
-configured deployments (matched by base-url host, because config `provider`
-is the wire protocol rather than the service) and atomically replace `PATH`
-with the next runtime
-leg state. The scan SHALL never delete a leg row. A configured free
+it SHALL NOT rewrite the file. With `--scan-config CONFIG` the scan SHALL
+first identify the scanned service's configured deployments (matched by
+base-url host, because config `provider` is the wire protocol rather than the
+service). When none is configured, the scan SHALL succeed without reading the
+catalog. Otherwise it SHALL reconcile one successful catalog read with those
+deployments and atomically replace the scan's leg-state path with the next
+runtime leg state. The scan SHALL never delete a leg row. A configured free
 upstream id absent from that successful complete-catalog read SHALL be
 written `parked` with `reason = "gone"`; a later catalog row for the same
-model SHALL recover it. A partial scan, such as the Experiential promotion
-page that lists only promoted ids, SHALL NOT park a missing configured leg
-`gone`: absence from the selection is unknown, not removal from the
-provider. A catalog the scan cannot read SHALL fail a writing run
-rather than park every leg as `gone`; with `--leg-state` but without
-`--scan-config` the same unreadable catalog SHALL be a warning and a
+exact upstream id SHALL recover it. A row differing only by the free
+marker (`:free` or `-free`) is a different catalog row: it SHALL NOT keep
+the configured exact id active, resurrect it, replace its upstream id, or
+be treated as the paid/free twin of that leg. A partial scan, such as the
+Experiential promotion page that lists only promoted ids, SHALL NOT park a
+missing configured leg `gone`: absence from the selection is unknown, not
+removal from the provider. A catalog envelope that says another page
+exists (a continuation link or cursor, `has_more`, or a total beyond the
+rows read) is likewise incomplete evidence: because the scan makes exactly
+one metadata GET, it SHALL treat that response as unreadable rather than
+parking ids missing from page one. A catalog the scan cannot read SHALL fail
+a writing run rather than park every leg as `gone`; with `--leg-state` but
+without `--scan-config` the same unreadable catalog SHALL be a warning and a
 read-only result, not a write error. A scan row that states no free end
 states no provider expiry fact: it SHALL NOT park a leg `expired` by
 itself. Expiry precedence is the runtime's precedence: the operator's
@@ -1036,7 +1111,10 @@ A catalog of a shape the adapter does not know SHALL yield no candidates and
 one log line naming the provider, the URL host and the top-level JSON keys;
 it SHALL NOT log the response body or any part of the URL query. A public
 catalog SHALL be read without the key; a key-only catalog SHALL refuse to
-run without a key rather than send an anonymous request.
+run without a key rather than send an anonymous request. With `--scan-config`,
+an `api_key` credential already configured for a deployment of that service
+MAY supply the catalog key, an explicit `--scan-key-file` SHALL win, and the
+key value SHALL NOT appear in output.
 
 With `--scan-min-interval SECS` and `--scan-last-read PATH` a completed
 catalog read SHALL record the provider's read time before its rows are
@@ -1123,6 +1201,22 @@ WHEN a writing scan reconciles a configured free leg for
 THEN the v1.0 leg is written `parked` with `reason = "gone"`, the v1.1 id
 is written as a candidate with `reason = "out_of_substitution_range"`,
 and no automatic adoption or replacement is written.
+
+#### Scenario: A paid markerless twin is not the exact free id
+
+WHEN a configured leg routes `vendor/model:free` and a successful complete
+catalog lists only the paid row `vendor/model`
+THEN the exact free leg is written `parked` with `reason = "gone"`, the
+leg's upstream id is not rewritten, and the paid row is neither free
+evidence nor an automatic replacement.
+
+#### Scenario: A catalog page with a continuation is not removal evidence
+
+WHEN a successful catalog response has a known model-list envelope but its
+own pagination metadata says another page exists
+THEN a writing scan fails as an unreadable or partial catalog and leaves
+every prior leg row unchanged, even when the configured exact id is absent
+from the first page.
 
 #### Scenario: A row without a free end states no expiry fact
 
@@ -1387,6 +1481,7 @@ free by buyer traffic or a budgeted probe
 THEN its row reports `classification = "promo_extended"` rather than
 `still_free`, so stale expiry metadata or a real extension can be reviewed.
 
+
 #### Scenario: Lapsed free offer still active
 
 WHEN a configured free leg has a `free_until` that the gateway treats as
@@ -1399,6 +1494,46 @@ gateway is still routing to a leg whose announced free period has ended.
 WHEN the leg's configured `expires_at` has itself passed
 THEN the gateway already skips that leg, so its row SHALL NOT report
 `free_expired_still_active` whatever its `free_until`.
+
+### Requirement: Scheduled free-model discovery
+
+The shipped `llmux2-discovery.timer` SHALL run the free-model discovery
+scan on its 5-minute cadence (`OnUnitActiveSec=300`). The service SHALL
+resolve the recorded active slot from `active.json` and pass that slot's
+TOML as `--scan-config` to one `--scan-free PROVIDER` run per provider in
+`llmux-import`'s provider table. A provider with no deployment in the active
+config SHALL be skipped before any catalog read, while an enabled provider's
+failed scan SHALL still fail the unit. An optional
+`$HOME/llmux2/scan-keys/<provider>` file SHALL be passed as that one
+provider's `--scan-key-file`, taking precedence over a catalog key resolved
+from the active config. The service SHALL make zero
+model calls: catalogue scans are metadata GETs only, so a scan cannot
+spend quota or bill an account. Each run SHALL write only its own
+provider's legs into the active config's effective runtime leg state file,
+leaving the other providers' rows as they are, and SHALL honour
+`--scan-min-interval` with `--scan-last-read` so a provider is read at
+most once per interval. The running server applies the fresh state by
+polling the leg state file (`leg_state_poll_interval_secs`, 60-300
+seconds recommended; without it polling is off and the file is read
+only at startup and on `POST /admin/reload`), so a scan applies
+without a redeploy and without a reload step. The leg state path is
+`server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
+the config file. A provider scan
+that fails SHALL fail the unit after the remaining providers ran, so
+stale state is never served silently.
+
+#### Scenario: A missed discovery run catches up
+
+WHEN the host was down and the timer resumes
+THEN the scan runs on the next tick and each provider whose minimum
+interval has lapsed is read again.
+
+#### Scenario: Discovery applies without a redeploy
+
+WHEN a discovery scan changes the leg state
+THEN the running gateway serves the new state after its next leg-state
+poll and no slot swap, reload or binary deploy happens.
+
 
 ### Requirement: Reviewed free-tier conditions
 

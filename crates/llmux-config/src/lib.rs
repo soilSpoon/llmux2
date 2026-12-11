@@ -302,10 +302,24 @@ pub struct ConfigInventory {
     /// The global `server.deny` list: a name it matches is not in the
     /// catalog, whatever a key's list says.
     pub deny: Vec<String>,
-    /// The `[[model_upgrades]]` pairs, request name to supply name. Supply
-    /// a pair routes a request to counts as supply for the request's name,
-    /// as in the server's catalog.
-    pub model_upgrades: Vec<(String, String)>,
+    /// The `[[model_upgrades]]` pairs, request name to supply name and the
+    /// supply deployments each pair opens. Supply a pair routes a request to
+    /// counts as supply for the request's name, as in the server's catalog;
+    /// `supply_deployments` is `None` only when the pair opens every
+    /// deployment of its supply model, as the runtime loader resolves an
+    /// omitted list.
+    pub model_upgrades: Vec<ModelUpgradeInventory>,
+}
+
+/// One `[[model_upgrades]]` pair as the inventory reads it.
+pub struct ModelUpgradeInventory {
+    /// The exact request model name.
+    pub request: String,
+    /// The exact supply model name.
+    pub supply: String,
+    /// The supply deployments the pair opens, by id. `None` opens every
+    /// deployment of the supply model.
+    pub supply_deployments: Option<Vec<Arc<str>>>,
 }
 
 /// A leg whose `billing` contradicts the class its provider's own metadata
@@ -440,6 +454,23 @@ impl ConfigInventory {
         self.deny.iter().any(|pattern| glob_match(pattern, name))
     }
 
+    /// The deployments of `supply` that `selected` opens: every deployment
+    /// when the pair names none, otherwise only the ones it names.
+    fn upgrade_supply_legs<'a>(
+        &'a self,
+        supply: &'a str,
+        selected: Option<&'a [Arc<str>]>,
+    ) -> impl Iterator<Item = &'a DeploymentInventory> + 'a {
+        self.models
+            .iter()
+            .find(|model| model.name.as_ref() == supply)
+            .into_iter()
+            .flat_map(|model| model.deployments.iter())
+            .filter(move |dep| {
+                selected.is_none_or(|ids| ids.iter().any(|id| id.as_ref() == dep.id.as_ref()))
+            })
+    }
+
     /// Whether a free-only request for `name` has free supply at `now`: a
     /// free leg of the name, or of a name an approved upgrade pair routes
     /// it to, that is usable as far as the config can tell. Owned
@@ -459,18 +490,12 @@ impl ConfigInventory {
             || self
                 .model_upgrades
                 .iter()
-                .filter(|(request, _)| request == name)
-                // One hop, as the server routes it: the supply's own legs.
-                .any(|(_, supply)| {
-                    self.models
-                        .iter()
-                        .find(|model| model.name.as_ref() == supply.as_str())
-                        .is_some_and(|model| {
-                            model
-                                .deployments
-                                .iter()
-                                .any(|dep| self.is_free_leg(dep, now, owned_subscription))
-                        })
+                .filter(|upgrade| upgrade.request == name)
+                // One hop, as the server routes it: only the supply legs the
+                // pair opens, never every deployment of the supply model.
+                .any(|upgrade| {
+                    self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref())
+                        .any(|dep| self.is_free_leg(dep, now, owned_subscription))
                 })
     }
 
@@ -478,24 +503,20 @@ impl ConfigInventory {
     /// unexpired billed leg, matching the server's candidate set for a
     /// `billed_allow` exception.
     fn has_usable_billed_supply(&self, name: &str, now: SystemTime) -> bool {
-        let usable = |model: &ModelInventory| {
-            model.deployments.iter().any(|dep| {
-                dep.billing == Billing::Billed && dep.effective_expiry().is_none_or(|end| now < end)
-            })
+        let usable = |dep: &DeploymentInventory| {
+            dep.billing == Billing::Billed && dep.effective_expiry().is_none_or(|end| now < end)
         };
         self.models
             .iter()
             .find(|model| model.name.as_ref() == name)
-            .is_some_and(usable)
+            .is_some_and(|model| model.deployments.iter().any(usable))
             || self
                 .model_upgrades
                 .iter()
-                .filter(|(request, _)| request == name)
-                .any(|(_, supply)| {
-                    self.models
-                        .iter()
-                        .find(|model| model.name.as_ref() == supply.as_str())
-                        .is_some_and(usable)
+                .filter(|upgrade| upgrade.request == name)
+                .any(|upgrade| {
+                    self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref())
+                        .any(usable)
                 })
     }
 }
@@ -776,7 +797,31 @@ impl RuntimeConfig {
         live_enabled: impl Fn(&str) -> bool,
         owned_subscription: bool,
     ) -> bool {
-        self.has_structural_leg(name, now, live_enabled, owned_subscription)
+        self.has_structural_leg(name, now, live_enabled, owned_subscription, |_| true)
+    }
+
+    /// Whether `name` is offered to this request and at least one offering
+    /// leg's account meets the offer's terms. A free leg a ledger meters
+    /// lends free-only traffic an allowance only while the account qualifies,
+    /// so a model whose only free legs are unconfirmed is unknown (404), not
+    /// a retryable 429 that a later request could succeed on. Runtime parking
+    /// is not part of this test: a parked but otherwise offered model stays
+    /// offered and the executor answers it.
+    pub fn has_offered_leg_with_account(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+        owned_subscription: bool,
+        account_qualifies: impl Fn(DeploymentIdx) -> bool,
+    ) -> bool {
+        self.has_structural_leg(
+            name,
+            now,
+            live_enabled,
+            owned_subscription,
+            account_qualifies,
+        )
     }
 
     fn has_structural_leg(
@@ -785,6 +830,7 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
         owned_subscription: bool,
+        account_qualifies: impl Fn(DeploymentIdx) -> bool,
     ) -> bool {
         // The catch-all is never a lookup name, so it can never count.
         self.model_names.get(name).is_some_and(|&index| {
@@ -795,6 +841,7 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+                    && account_qualifies(idx)
             })
         })
     }
@@ -1392,7 +1439,13 @@ impl RawConfig {
             deny: server.deny,
             model_upgrades: model_upgrades
                 .into_iter()
-                .map(|upgrade| (upgrade.request, upgrade.supply))
+                .map(|upgrade| ModelUpgradeInventory {
+                    request: upgrade.request,
+                    supply: upgrade.supply,
+                    supply_deployments: upgrade
+                        .supply_deployments
+                        .map(|ids| ids.into_iter().map(Arc::from).collect()),
+                })
                 .collect(),
             credentials: credential_inventories,
             shared_quotas,
@@ -5858,6 +5911,138 @@ supply = "muse-spark-1.3"
         assert!(
             advertised.is_empty(),
             "upgrade supply is supply: {advertised:?}"
+        );
+    }
+
+    /// `supply_deployments` opens only the supply legs it names, exactly as
+    /// the server resolves the pair. A free leg of the supply model the
+    /// operator did not select is not supply, so the doctor still names the
+    /// request model; selecting it is supply, and the doctor stays quiet.
+    #[test]
+    fn only_the_supply_deployments_a_pair_names_count_as_supply() {
+        let config = |selected: &str| {
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["req"]
+free_only = true
+
+[[models]]
+name = "req"
+[[models.deployments]]
+id = "req-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "req"
+billing = "billed"
+
+[[models]]
+name = "supply"
+[[models.deployments]]
+id = "supply-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+[[models.deployments]]
+id = "supply-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+
+[[model_upgrades]]
+request = "req"
+supply = "supply"
+supply_deployments = ["{selected}"]
+"#
+            )
+        };
+        let unselected = ConfigInventory::parse(&config("supply-billed")).expect("it loads");
+        let advertised = unselected.advertised_without_free_leg();
+        assert_eq!(
+            advertised
+                .iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["req"],
+            "the free supply leg this pair does not select is not supply"
+        );
+        let selected = ConfigInventory::parse(&config("supply-free")).expect("it loads");
+        assert!(
+            selected.advertised_without_free_leg().is_empty(),
+            "the selected free supply leg is supply"
+        );
+    }
+
+    /// The same rule for a `billed_allow` exception: only the billed supply
+    /// legs the pair names keep the name from being reported.
+    #[test]
+    fn only_the_selected_billed_supply_leg_counts_for_an_allow_exception() {
+        let config = |selected: &str| {
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid-only"]
+billed_allow = ["paid-only"]
+free_only = true
+
+[[models]]
+name = "paid-only"
+
+[[models]]
+name = "supply"
+[[models.deployments]]
+id = "supply-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+[[models.deployments]]
+id = "supply-billed-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+
+[[model_upgrades]]
+request = "paid-only"
+supply = "supply"
+supply_deployments = ["{selected}"]
+"#
+            )
+        };
+        let unselected =
+            ConfigInventory::parse(&config("supply-billed-expired")).expect("it loads");
+        let advertised = unselected.advertised_without_free_leg();
+        assert_eq!(
+            advertised
+                .iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["paid-only"],
+            "an expired billed leg the pair does select cannot serve the exception, and the
+             unexpired one it does not select must not be counted in its place"
+        );
+        let selected = ConfigInventory::parse(&config("supply-billed")).expect("it loads");
+        assert!(
+            selected.advertised_without_free_leg().is_empty(),
+            "the selected unexpired billed supply leg serves the exception"
         );
     }
 
