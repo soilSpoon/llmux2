@@ -134,8 +134,7 @@ fn parked(id: &str) -> String {
 
 const ERNIE_FREE: &str = "baidu/ernie-5.5-flash-preview:free";
 const PARTICLE_FREE: &str = "particle-ai/particle-1:free";
-const OPENAI_COMPAT_PREFIX: &str =
-    "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c";
+const OPENAI_COMPAT_PREFIX: &str = "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c";
 
 /// The customer-facing shape measured on 2026-12-11: five Ernie spellings
 /// and four Particle spellings. Every free deployment behind them serves
@@ -212,8 +211,9 @@ fn baseline_customer_models(kilo_url: &str) -> (String, Vec<String>, Vec<String>
             ));
         }
         if billed_fallback {
+            let fallback_upstream = upstream.strip_suffix(":free").unwrap_or(upstream);
             text.push_str(&format!(
-                "[[models.deployments]]\nid = \"{slug}-billed-fallback\"\ncredential = \"kilo-external\"\nbase_url = \"{kilo_url}/v1\"\nupstream_model = \"{upstream}\"\nbilling = \"billed\"\npriority = 2\nfallback = true\n"
+                "[[models.deployments]]\nid = \"{slug}-billed-fallback\"\ncredential = \"kilo-external\"\nbase_url = \"{kilo_url}/v1\"\nupstream_model = \"{fallback_upstream}\"\nbilling = \"billed\"\npriority = 2\nfallback = true\n"
             ));
         }
     }
