@@ -132,6 +132,146 @@ fn parked(id: &str) -> String {
     format!("[[leg]]\nid = \"{id}\"\nstate = \"parked\"\nreason = \"gone\"\n{OBSERVED}\n")
 }
 
+const ERNIE_FREE: &str = "baidu/ernie-5.5-flash-preview:free";
+const PARTICLE_FREE: &str = "particle-ai/particle-1:free";
+const OPENAI_COMPAT_PREFIX: &str =
+    "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c";
+
+/// The customer-facing shape measured on 2026-12-11: five Ernie spellings
+/// and four Particle spellings. Every free deployment behind them serves
+/// the exact upstream id through Kilo, including the spellings that start
+/// with `openrouter/`; `openai-compatible` and `kilo` also carry a billed
+/// fallback that must not count as free supply.
+fn baseline_customer_models(kilo_url: &str) -> (String, Vec<String>, Vec<String>) {
+    let ernie_openai = format!("{OPENAI_COMPAT_PREFIX}/{ERNIE_FREE}");
+    let particle_openai = format!("{OPENAI_COMPAT_PREFIX}/{PARTICLE_FREE}");
+    let groups = [
+        (
+            ernie_openai.as_str(),
+            Some("kilo-ernie-5.5-flash-preview:free"),
+            ERNIE_FREE,
+            "ernie-openai",
+            true,
+        ),
+        (
+            "openrouter/baidu/ernie-5.5-flash-preview:free",
+            Some("ernie-5.5-flash-preview:free"),
+            ERNIE_FREE,
+            "ernie-openrouter",
+            false,
+        ),
+        (
+            "kilo/baidu/ernie-5.5-flash-preview:free",
+            None,
+            ERNIE_FREE,
+            "ernie-kilo",
+            true,
+        ),
+        (
+            particle_openai.as_str(),
+            Some("particle-1:free"),
+            PARTICLE_FREE,
+            "particle-openai",
+            true,
+        ),
+        (
+            "openrouter/particle-ai/particle-1:free",
+            None,
+            PARTICLE_FREE,
+            "particle-openrouter",
+            false,
+        ),
+        (
+            "kilo/particle-ai/particle-1:free",
+            None,
+            PARTICLE_FREE,
+            "particle-kilo",
+            true,
+        ),
+    ];
+    let mut text = String::new();
+    let mut customer_ids = Vec::new();
+    let mut free_deployment_ids = Vec::new();
+    for (name, alias, upstream, slug, billed_fallback) in groups {
+        customer_ids.push(name.to_owned());
+        text.push_str(&format!("[[models]]\nname = \"{name}\"\n"));
+        if let Some(alias) = alias {
+            customer_ids.push(alias.to_owned());
+            text.push_str(&format!("aliases = [\"{alias}\"]\n"));
+        }
+        for priority in 0..2 {
+            let deployment = format!("{slug}-kilo-{priority}");
+            free_deployment_ids.push(deployment.clone());
+            let auth = if priority == 0 {
+                "auth = \"none\"\nprovider = \"openai_compat\"\n".to_owned()
+            } else {
+                "credential = \"kilo-external\"\n".to_owned()
+            };
+            text.push_str(&format!(
+                "[[models.deployments]]\nid = \"{deployment}\"\n{auth}base_url = \"{kilo_url}/v1\"\nupstream_model = \"{upstream}\"\nbilling = \"free\"\npriority = {priority}\n"
+            ));
+        }
+        if billed_fallback {
+            text.push_str(&format!(
+                "[[models.deployments]]\nid = \"{slug}-billed-fallback\"\ncredential = \"kilo-external\"\nbase_url = \"{kilo_url}/v1\"\nupstream_model = \"{upstream}\"\nbilling = \"billed\"\npriority = 2\nfallback = true\n"
+            ));
+        }
+    }
+    customer_ids.sort();
+    (text, customer_ids, free_deployment_ids)
+}
+
+fn baseline_config(
+    dir: &std::path::Path,
+    kilo_url: &str,
+    leg_state_path: &std::path::Path,
+) -> (String, Vec<String>, Vec<String>) {
+    let ci_key = dir.join("ci");
+    std::fs::write(&ci_key, "ci-key").unwrap();
+    let (models, customer_ids, free_deployment_ids) = baseline_customer_models(kilo_url);
+    let config = format!(
+        r#"
+[server]
+client_keys = ["env:LLMUX_LEG_STATE_CLIENT", "file:{}"]
+dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
+leg_state_path = "{}"
+
+[[server.key_policies]]
+key = "file:{}"
+free_only = true
+
+[[credentials]]
+id = "kilo-external"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_LEG_STATE_PROVIDER"
+
+{models}"#,
+        ci_key.display(),
+        leg_state_path.display(),
+        ci_key.display(),
+    );
+    (config, customer_ids, free_deployment_ids)
+}
+
+async fn listed_model_ids(client: &HttpClient, gateway: &TestServer, key: &str) -> Vec<String> {
+    let (status, body) = call(
+        client,
+        "GET",
+        &format!("{}/v1/models", gateway.url()),
+        Some(key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]
+        .as_array()
+        .expect("model list")
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 /// The leg state file at `path` once its park-row writer is done, with
 /// the row for `id` parked as a spent balance. The gateway records that
 /// park off the request's thread, so the row can land just after the
@@ -284,6 +424,57 @@ async fn park_and_recover_in_the_leg_state_file_apply_on_reload() {
     let (status, body) = reload(&client, &gateway).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(chat(&client, &gateway).await, "from-a");
+}
+
+/// The 2026-12-11 operating baseline's nine customer-facing ids follow
+/// their twelve Kilo free supply legs, not their spelling. Parking every
+/// free leg hides the canonical ids and aliases even where a billed
+/// fallback exists; recovering those legs brings the same nine back.
+#[tokio::test]
+async fn pr289_baseline_customer_ids_follow_their_kilo_supply_state() {
+    env();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    let (config, customer_ids, free_deployment_ids) =
+        baseline_config(dir.path(), "http://127.0.0.1:9", &state_path);
+    assert_eq!(customer_ids.len(), 9, "{customer_ids:?}");
+    assert_eq!(free_deployment_ids.len(), 12, "{free_deployment_ids:?}");
+    std::fs::write(&path, config).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    assert_eq!(
+        listed_model_ids(&client, &gateway, "ci-key").await,
+        customer_ids,
+        "all nine baseline spellings start as free catalog entries"
+    );
+
+    let parked_all = free_deployment_ids
+        .iter()
+        .map(|id| parked(id))
+        .collect::<String>();
+    std::fs::write(&state_path, parked_all).unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        listed_model_ids(&client, &gateway, "ci-key").await,
+        Vec::<String>::new(),
+        "every spelling must hide when all of its Kilo free supply is parked"
+    );
+
+    std::fs::write(&state_path, "").unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        listed_model_ids(&client, &gateway, "ci-key").await,
+        customer_ids,
+        "the same nine spellings return when the Kilo supply recovers"
+    );
 }
 
 #[tokio::test]
