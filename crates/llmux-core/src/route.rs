@@ -10,9 +10,10 @@
 use bytes::Bytes;
 
 use super::{
-    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_priority,
-    fits_context, fits_output, hold_permit, index, materialize_attempt_request, rate_limited,
-    skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse, FREE_5XX_PARK_AFTER,
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
+    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
+    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    FREE_5XX_PARK_AFTER,
 };
 use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -110,7 +111,7 @@ impl Plan<'_> {
     }
 
     fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing == Billing::Billed && self.billed_allowed)
+        (billing.spends_money() && self.billed_allowed)
             || billing.eligible(self.req.free_only, self.req.owned_subscription)
     }
 
@@ -280,17 +281,16 @@ impl Executor {
             .map(|deployments| &deployments[..])
             .unwrap_or(&[]);
         let has_upgrades = !upgrade_deployments.is_empty();
+        let now = SystemTime::now();
         let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
-            self.cfg.deployments[index(idx)]
-                .priority_boost_until
-                .is_some()
+            let dep = &self.cfg.deployments[index(idx)];
+            dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
         });
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
             || has_upgrades
             || (plan.req.free_only && order.has_unknown_free)
         {
-            let now = SystemTime::now();
             let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
             legs.extend(upgrade_deployments.iter().copied());
             let exact: &[DeploymentIdx] = self
@@ -301,6 +301,22 @@ impl Executor {
                 .unwrap_or(&model.deployments);
             let rank = |idx: DeploymentIdx| {
                 let dep = &self.cfg.deployments[index(idx)];
+                // A leg whose offer lapses within a day is drained first:
+                // an allowance that expires unused is wasted. It never
+                // reaches a class it could not serve (a closed or expired
+                // leg is filtered before this ordering). `false` sorts
+                // first, so a draining leg's key carries `!draining`.
+                // Inside the window, draining candidates of the same
+                // class go by nearest effective expiry before priority:
+                // the allowance that lapses soonest is used first.
+                let draining = draining_before_expiry(dep, now);
+                let draining_expiry = if draining {
+                    llmux_types::effective_expiry(dep)
+                } else {
+                    None
+                };
+                // A free leg without a stated allowance remains visible, but
+                // ranks behind supply whose free allowance is known.
                 let unknown_free = plan.req.free_only
                     && dep.billing == Billing::Free
                     && !self.free_allowance_known(idx, now);
@@ -309,6 +325,9 @@ impl Executor {
                 // An explicitly configured approved-shape exception instead
                 // keeps every exact candidate ahead of upgrade supply, with
                 // the same free/owned/billed order inside each exactness.
+                // Draining orders only candidates of the same exactness and
+                // eligibility: an upgrade leg that lapses within a day
+                // still waits behind a usable same-version leg.
                 // Without an upgrade pair the previous ordering is kept
                 // exactly: billed is the free-only `billed_allow`
                 // exception and the exact flag is constant.
@@ -316,6 +335,9 @@ impl Executor {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
                             !exact.contains(&idx),
+                            false,
+                            !draining,
+                            draining_expiry,
                             dep.billing != Billing::Free,
                             dep.billing == Billing::Billed,
                             unknown_free,
@@ -325,6 +347,9 @@ impl Executor {
                         (
                             dep.billing != Billing::Free,
                             !exact.contains(&idx),
+                            !draining,
+                            draining_expiry,
+                            false,
                             dep.billing == Billing::Billed,
                             unknown_free,
                             effective_priority(dep, now),
@@ -333,8 +358,11 @@ impl Executor {
                 } else {
                     let billed = plan.billed_allowed && dep.billing == Billing::Billed;
                     (
-                        billed,
                         false,
+                        false,
+                        !draining,
+                        draining_expiry,
+                        billed,
                         billed,
                         unknown_free,
                         effective_priority(dep, now),
@@ -936,7 +964,9 @@ impl Executor {
             }
             (
                 _,
-                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted { reset_at })),
+                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted {
+                    reset_at, ..
+                })),
             ) => cool_deployment(
                 &attempt.binding.limits,
                 reset_at,
@@ -944,7 +974,7 @@ impl Executor {
                 self.cfg.cooldown.max,
                 self.cfg.cooldown.quota_max,
             ),
-            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at }))) => {
+            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at, .. }))) => {
                 cool_credential(
                     &attempt.binding.limits,
                     &attempt.binding.observed,
@@ -958,9 +988,35 @@ impl Executor {
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
             }
-            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { subscription_only }))) => {
-                // A 402 parks every leg on the credential through the
-                // ledger: `balance_402` for a re-check, `subscription_only`
+            (
+                _,
+                Err(GatewayError::Client(UpstreamError::BalanceSpent {
+                    subscription_only,
+                    body,
+                })),
+            ) => {
+                // A 402 whose body carries the free-tier quota metric is a
+                // verdict about this model on the key (the free tier does
+                // not serve it, or its allowance is used up), not about
+                // the key's balance: only the leg that answered parks,
+                // for a re-check, and the request moves to the next
+                // candidate. The buyer is not refused.
+                if llmux_types::free_tier_metric(&body) && !subscription_only {
+                    self.park_free_tier_refused(
+                        attempt.dep,
+                        trace
+                            .upstream_model
+                            .as_deref()
+                            .expect("attempt model before send"),
+                    );
+                    state.last_transient = Some(UpstreamError::BalanceSpent {
+                        subscription_only,
+                        body,
+                    });
+                    return;
+                }
+                // Any other 402 parks every leg on the credential through
+                // the ledger: `balance_402` for a re-check, `subscription_only`
                 // for good.
                 self.park_balance_spent(&attempt.dep.credential, subscription_only);
                 // The leg that answered is also recorded in the runtime
@@ -1171,9 +1227,11 @@ fn record_sent_attempt(
                 _ => None,
             }),
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => {
-                    request_log::UpstreamErrorSummary::from_error(error, &attempt_secrets(attempt))
-                }
+                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
+                    error,
+                    &attempt_secrets(attempt),
+                    trace.current_leg_status,
+                ),
                 _ => None,
             }),
             upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),

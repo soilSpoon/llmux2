@@ -272,6 +272,15 @@ pub struct Deployment {
     /// Whether probing this leg can spend money or quota; `Billed` is the
     /// safe default when the config does not say.
     pub billing: Billing,
+    /// The provider's meter shows a price on this leg's rows even though
+    /// the leg is marked `free`: each call draws down a prepaid balance
+    /// (OpenDesign `glm-5.4`, `hy4-flash`: "Not counted toward Coding Plan
+    /// quota", measured 2026-12-04) rather than an unlimited benefit. A
+    /// marker only in this change: routing, ordering and advertisement
+    /// still go by `billing`; the free/included/metered rule is the next
+    /// change. Read with the ledger cap, whose source is the dashboard
+    /// reading time, as no API reports the balance.
+    pub balance_consuming: bool,
 }
 
 /// The one instant after which a leg is no longer eligible: the earlier of
@@ -348,6 +357,21 @@ pub enum Billing {
 }
 
 impl Billing {
+    /// Whether one more request on a leg billed this way costs money. The
+    /// one question routing asks of billing: order, advertisement and the
+    /// free-only gate all go through here, so a class added to the enum is
+    /// placed by its answer, never by a comparison left behind.
+    pub fn spends_money(self) -> bool {
+        match self {
+            Self::Billed => true,
+            // Already paid for as a flat rate: one more request adds no
+            // cost, so an Included leg orders, advertises and passes the
+            // free-only gate like a free leg. (The plan's own limits and
+            // expiry still apply to it through its ledger and expiry.)
+            Self::Free | Self::Included | Self::OwnedSubscription => false,
+        }
+    }
+
     /// Whether a leg billed this way may serve a request. Free-only requests
     /// see free and included legs, plus owned-subscription legs when their
     /// key opted in.
@@ -639,7 +663,7 @@ mod tests {
 
 #[cfg(test)]
 mod free_until_tests {
-    use super::{effective_expiry, Deployment, DeploymentIdx, ProviderKind};
+    use super::{effective_expiry, Billing, Deployment, DeploymentIdx, ProviderKind};
     use std::time::SystemTime;
 
     fn at(secs: u64) -> SystemTime {
@@ -669,6 +693,7 @@ mod free_until_tests {
             priority_boost: None,
             priority_boost_until: None,
             billing: super::Billing::Free,
+            balance_consuming: false,
         }
     }
 
@@ -702,6 +727,19 @@ mod free_until_tests {
         assert_eq!(
             effective_expiry(&deployment(Some(at(20)), Some(at(20)))),
             Some(at(20))
+        );
+    }
+
+    #[test]
+    fn an_included_leg_costs_nothing_for_one_more_request() {
+        // Included capacity is already paid for as a flat rate (a plan, a
+        // subscription, a benefit allowance): one more request adds no
+        // cost. If `spends_money` said otherwise, an Included leg would
+        // sort below every free leg, never be drained before its expiry,
+        // and be refused to free-only keys.
+        assert!(
+            !Billing::Included.spends_money(),
+            "an Included leg costs nothing for one more request"
         );
     }
 

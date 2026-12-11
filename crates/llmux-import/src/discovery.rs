@@ -362,7 +362,13 @@ fn error_text(body: &Value) -> String {
 }
 
 fn quota_error_class(status: StatusCode, code: &str) -> &'static str {
-    if status == StatusCode::TOO_MANY_REQUESTS
+    // Google AI Studio names the free tier's own metric in the message and
+    // states its limit: at `limit: 0` the free tier has no allowance for
+    // this model at all (measured 2026-12-05 on `gemini-3.1-pro-preview`,
+    // five keys). That is not a quota that resets, so it is named apart.
+    if code.contains("_free_tier_input_token_count") && code.contains("limit: 0") {
+        "free_tier_zero"
+    } else if status == StatusCode::TOO_MANY_REQUESTS
         || code.contains("rate_limit")
         || code.contains("rate-limit")
         || code.contains("ratelimit")

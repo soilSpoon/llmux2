@@ -350,7 +350,10 @@ fn client_error(status: StatusCode, body: Bytes, convert: bool) -> UpstreamError
             message.starts_with("Your credit balance is too low to access the Anthropic API.")
         })
     {
-        return UpstreamError::QuotaExhausted { reset_at: None };
+        return UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        };
     }
     let model_not_found = crate::openai_compat::is_model_not_found(status, details);
     if !model_not_found
@@ -1264,6 +1267,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
         };
         let mut req = GatewayRequest {
             format: InboundFormat::AnthropicMessages,
@@ -1410,6 +1414,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
         };
         for (format, body) in [
             (
@@ -1510,6 +1515,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
         };
         let hash = "31ca399bfc61dac0b442a6bef7c00cd06cf9682c11b9192fb26a918b4a9130f8";
         let raw = "raw-client-SHOULD-NOT-LEAK";

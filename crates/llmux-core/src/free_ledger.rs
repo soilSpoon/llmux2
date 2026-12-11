@@ -84,6 +84,15 @@ pub struct Ledger {
     /// holds that value: a longer park another cause set since is not the
     /// ledger's to end.
     parked_until: Mutex<Vec<Option<u64>>>,
+    /// Usage of the current clock hour, in the ledger's unit. Not kept in
+    /// the state file: an hour of use lost to a restart lets one hour run
+    /// over its ceiling, and no more.
+    hour_used: AtomicU64,
+    /// Start of the clock hour `hour_used` belongs to, as epoch seconds.
+    hour_start: Mutex<u64>,
+    /// The hourly ceiling in force (`effective_hourly_cap`); `0` turns it
+    /// off, as a ledger with no cap does.
+    hourly_cap: u64,
 }
 
 /// A leg's park slot: epoch nanos of the park's end, 0 for none.
@@ -148,6 +157,13 @@ impl Ledger {
             reasons: Mutex::new(Vec::new()),
             parked_window: Mutex::new(Vec::new()),
             parked_until: Mutex::new(Vec::new()),
+            hour_used: AtomicU64::new(0),
+            hour_start: Mutex::new(hour_of(now)),
+            hourly_cap: if qualifies {
+                ledger.effective_hourly_cap()
+            } else {
+                0
+            },
         }
     }
 
@@ -340,19 +356,50 @@ impl Ledger {
     /// `Arc` to this ledger.
     pub fn charge_and_park(&self, amount: u64, now: SystemTime) -> bool {
         // Taken under the same lock as `tick`, so a reset's "usage starts
-        // over" and a charge that reaches the line are ordered. The park a
-        // charge sets is recorded against the window that is current when
-        // it is set: the old one before the tick moves it, the new one after.
-        // Held for the whole call, through the park below.
-        let window = self
+        // over" and a charge that reaches the line are ordered. A charge
+        // that completes after a reset but before the periodic tick must
+        // count in the new window: otherwise a running server carries
+        // yesterday's usage into today and parks a request today's usage
+        // does not justify. The window moves here, under the same lock, as
+        // the tick would move it; a park this charge sets then belongs to
+        // the new window, so the first tick leaves it alone.
+        let mut window = self
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        let current = self.window_of(now, *window);
+        if current != *window {
+            self.used.store(0, Ordering::Relaxed);
+            *window = current;
+        }
         if !matches!(self.charge(self.unit, amount), Charge::Charged) {
             return false;
         }
-        if !self.at_park() {
+        // Both ceilings are checked on every charge: one charge can cross
+        // both. When both cross, park with the later end's reason.
+        let hourly = self.charge_hour(amount, now);
+        let quota = self.at_park();
+        if !hourly && !quota {
             return false;
+        }
+        let set_in = self.window_of(now, *window);
+        if hourly && quota {
+            let hour_until = next_hour(now).or_else(|| now.checked_add(self.recheck));
+            let quota_until = self
+                .reset
+                .next_reset(now)
+                .or_else(|| now.checked_add(self.recheck));
+            if quota_until > hour_until {
+                self.park_all(ParkReason::Quota90, quota_until, set_in);
+            } else {
+                self.park_all(ParkReason::HourlyCap, hour_until, set_in);
+            }
+            return true;
+        }
+        if hourly {
+            let until = next_hour(now).or_else(|| now.checked_add(self.recheck));
+            self.park_all(ParkReason::HourlyCap, until, set_in);
+            return true;
         }
         // With a reset the park lasts until it. A ledger without one has
         // no instant to wait for, so the park lasts one re-check interval,
@@ -435,6 +482,92 @@ impl Ledger {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// Usage of the current clock hour, in the ledger's unit.
+    pub fn hour_used(&self) -> u64 {
+        self.hour_used.load(Ordering::Relaxed)
+    }
+
+    /// The hourly ceiling in force; `0` when none is.
+    pub fn hourly_cap(&self) -> u64 {
+        self.hourly_cap
+    }
+
+    /// Add `amount` to the hour's usage, starting a new hour when the
+    /// clock has moved past the one counted. Returns true when the hour's
+    /// ceiling is reached, so the covered legs park until the next hour.
+    fn charge_hour(&self, amount: u64, now: SystemTime) -> bool {
+        if self.hourly_cap == 0 {
+            return false;
+        }
+        let mut start = self
+            .hour_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let hour = hour_of(now);
+        if hour != *start {
+            self.hour_used.store(0, Ordering::Relaxed);
+            *start = hour;
+        }
+        self.hour_used.fetch_add(amount, Ordering::Relaxed);
+        cap_reached(self.hourly_cap, self.hour_used())
+    }
+
+    /// Start a new hour when the clock has moved, and release every
+    /// `hourly_cap` park set in an hour that is over. Returns true when a
+    /// park was released.
+    fn tick_hour(&self, now: SystemTime) -> bool {
+        let hour = hour_of(now);
+        let mut start = self
+            .hour_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if hour == *start {
+            return false;
+        }
+        self.hour_used.store(0, Ordering::Relaxed);
+        *start = hour;
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        let mut parked_window = self
+            .parked_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut parked_until = self
+            .parked_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut released = false;
+        for ((((slot, _), stored), set_in), self_until) in covered
+            .iter()
+            .zip(reasons.iter_mut())
+            .zip(parked_window.iter_mut())
+            .zip(parked_until.iter_mut())
+        {
+            if *stored != Some(ParkReason::HourlyCap) {
+                continue;
+            }
+            // Another cause has parked the leg for longer since: not the
+            // hour's park any more, and not the hour's to end. The ledger
+            // forgets its own word on the leg, as a reset does.
+            let until = slot.load(Ordering::Relaxed);
+            if self_until.is_some_and(|own| own != until) {
+                *stored = None;
+                *set_in = None;
+                *self_until = None;
+                // The ledger's word on the leg ended with the hour all the
+                // same: the leg is no longer parked for the hour's reason.
+                released = true;
+                continue;
+            }
+            slot.store(0, Ordering::Relaxed);
+            *stored = None;
+            *set_in = None;
+            *self_until = None;
+            released = true;
+        }
+        released
+    }
+
     pub fn reset(&self) -> &LedgerReset {
         &self.reset
     }
@@ -459,16 +592,18 @@ impl Ledger {
     /// true when that happened. Several missed resets collapse into one
     /// new window (usage is not replayed).
     pub fn tick(&self, now: SystemTime) -> bool {
+        // An hour park ends with its hour, whatever the ledger's reset.
+        let hour_moved = self.tick_hour(now);
         let mut start = self
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(*start);
         let Some(reset) = self.reset.next_reset(started) else {
-            return false;
+            return hour_moved;
         };
         if reset > now {
-            return false;
+            return hour_moved;
         }
         // Parks set for the window that starts at `started` are parks of
         // the window that is over once this tick moves the start.
@@ -582,6 +717,19 @@ impl Ledger {
     }
 }
 
+/// The clock hour `at` belongs to, as epoch seconds (the hour's start).
+fn hour_of(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() / 3600 * 3600)
+}
+
+/// The start of the clock hour after `at`.
+fn next_hour(at: SystemTime) -> Option<SystemTime> {
+    at.checked_add(Duration::from_secs(
+        3600 - (at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() % 3600),
+    ))
+}
+
 /// How much of `unit` one completed request consumed, in ledger units. A
 /// request-based ledger charges one per request whatever its token count.
 pub fn charge_amount(unit: LedgerUnit, tokens: u64) -> u64 {
@@ -621,6 +769,9 @@ pub struct LedgerRow {
     pub checkin_state: Option<CheckinState>,
     /// Whether the legs on this ledger must be parked now.
     pub past_threshold: bool,
+    /// The hour's usage and its ceiling, as `(used, cap)`; `cap` is `0`
+    /// when no hourly ceiling applies.
+    pub hour: (u64, u64),
 }
 
 impl Ledger {
@@ -644,6 +795,7 @@ impl Ledger {
                 }
             }),
             past_threshold: self.at_park(),
+            hour: (self.hour_used(), self.hourly_cap()),
         }
     }
 }
@@ -663,6 +815,7 @@ mod tests {
                 account_requirement: None,
                 account_eligible: None,
                 daily_checkin_required: false,
+                hourly_cap: None,
             },
             0,
             RECHECK,
@@ -735,6 +888,180 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_hour_parks_until_the_next_hour_and_keeps_the_day() {
+        // Day cap 800, hourly ceiling one eighth of it (100) by default.
+        // Like the day cap, the hour stops at 90% of its ceiling: the
+        // request that crosses a provider's limit is the billed one.
+        let tokens = ledger(800, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        assert_eq!(tokens.hourly_cap(), 100);
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
+        // 10:00 to 10:59: 89 tokens fit, the 90th is the park line.
+        assert!(!tokens.charge_and_park(89, dec(10)));
+        assert!(tokens.charge_and_park(1, dec(10) + Duration::from_secs(60)));
+        assert_eq!(tokens.hour_used(), 90);
+        assert_ne!(
+            slot.load(Ordering::Relaxed),
+            0,
+            "the leg parks for the hour"
+        );
+        assert_eq!(
+            tokens.reason_on("dep", dec(10) + Duration::from_secs(60)),
+            Some(ParkReason::HourlyCap)
+        );
+        // The day's usage is kept: 90 of 800 is far from the 90% line.
+        assert_eq!(tokens.used(), 90);
+        assert!(!tokens.at_park());
+        // 11:00: a new hour. The tick releases the hour park and the
+        // ceiling counts from zero, with the day's 90 still charged.
+        assert!(tokens.tick(dec(11)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0, "the hour park is released");
+        assert!(!tokens.tick(dec(11) + Duration::from_secs(1)));
+        assert_eq!(tokens.hour_used(), 0);
+        assert_eq!(tokens.used(), 90);
+        assert!(!tokens.charge_and_park(89, dec(11) + Duration::from_secs(1)));
+        // The stated ceiling wins over the eighth.
+        let stated = Ledger::at(
+            "stated",
+            &spec_with_hourly(800, Some(40)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        assert_eq!(stated.hourly_cap(), 40);
+        assert!(!stated.charge_and_park(35, dec(10)));
+        assert!(stated.charge_and_park(1, dec(10)));
+        // `Some(0)` turns the hourly ceiling off.
+        let off = Ledger::at(
+            "off",
+            &spec_with_hourly(800, Some(0)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        assert_eq!(off.hourly_cap(), 0);
+        assert!(!off.charge_and_park(700, dec(10)));
+    }
+
+    #[test]
+    fn an_hour_park_is_released_on_the_covered_leg_and_names_its_reason() {
+        let tokens = ledger(800, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
+        assert!(tokens.charge_and_park(100, dec(10) + Duration::from_secs(30 * 60)));
+        assert_eq!(
+            tokens.reason_on("dep", dec(10) + Duration::from_secs(30 * 60)),
+            Some(ParkReason::HourlyCap)
+        );
+        assert_ne!(slot.load(Ordering::Relaxed), 0, "the leg is parked");
+        // Still parked at 10:59.
+        assert!(!tokens.tick(dec(10) + Duration::from_secs(59 * 60)));
+        assert_eq!(
+            tokens.reason_on("dep", dec(10) + Duration::from_secs(59 * 60)),
+            Some(ParkReason::HourlyCap)
+        );
+        // Released at 11:00.
+        assert!(tokens.tick(dec(11)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert_eq!(tokens.reason_on("dep", dec(11)), None);
+        assert_eq!(
+            ParkReason::HourlyCap.recovery_signal(),
+            llmux_types::RecoverySignal::LedgerReset
+        );
+    }
+
+    /// The end of an hour releases the hour's own park, not a longer park
+    /// another cause set on the same leg since: an operator park for two
+    /// days must survive the next clock hour exactly as it survives a
+    /// ledger reset.
+    #[test]
+    fn an_hour_that_ends_keeps_a_longer_park_from_another_cause() {
+        let tokens = Ledger::at(
+            "t",
+            &spec_with_hourly(100, Some(12)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        let a = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&a), "dep0");
+        let now = dec(10);
+        assert!(tokens.charge_and_park(100, now));
+        // This charge crosses both ceilings (100 of 100 daily, 100 over the
+        // 12/hour cap): checked together, the later-ending quota park
+        // (until the reset) stands over the hour's.
+        assert_eq!(tokens.reason_on("dep0", now), Some(ParkReason::Quota90));
+        // Another cause parks the leg for two days, past this hour.
+        let two_days = epoch_nanos(dec(58));
+        a.store(two_days, Ordering::Relaxed);
+        // The clock passes into the next hour. The standing park is the
+        // quota park, so the hour's end releases nothing of the ledger's.
+        tokens.tick(dec(11) + Duration::from_secs(1));
+        assert_eq!(
+            a.load(Ordering::Relaxed),
+            two_days,
+            "the hour's end must clear only the hour's park"
+        );
+    }
+
+    /// One charge crosses the hour ceiling and the day's 90% line at
+    /// once: the day park (until the reset) survives the hour's end.
+    #[test]
+    fn a_charge_crossing_both_ceilings_parks_until_the_reset() {
+        let tokens = Ledger::at(
+            "t",
+            &spec_with_hourly(800, Some(40)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
+        assert!(tokens.charge_and_park(720, dec(10)));
+        assert_eq!(
+            tokens.reason_on("dep", dec(10)),
+            Some(ParkReason::Quota90),
+            "both crossed: the later end's reason stands"
+        );
+        assert!(!tokens.tick(dec(11)), "the hour's end releases no day park");
+        assert_ne!(
+            slot.load(Ordering::Relaxed),
+            0,
+            "the hour's end keeps the day park"
+        );
+        assert_eq!(tokens.reason_on("dep", dec(11)), Some(ParkReason::Quota90));
+        assert!(tokens.tick(dec(10) + Duration::from_secs(14 * 3600)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0, "the reset releases it");
+    }
+
+    /// A spec whose hour ceiling is off, for the tests about the day's
+    /// park alone: with the default eighth, a small cap parks on the hour
+    /// first and the day's reason never shows.
+    fn spec_without_hourly(
+        cap: u64,
+        unit: LedgerUnit,
+        reset: LedgerReset,
+    ) -> llmux_types::FreeQuotaLedger {
+        let mut ledger = spec(cap, unit, reset);
+        ledger.hourly_cap = Some(0);
+        ledger
+    }
+
+    fn spec_with_hourly(cap: u64, hourly: Option<u64>) -> llmux_types::FreeQuotaLedger {
+        let mut ledger = spec(cap, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        ledger.hourly_cap = hourly;
+        ledger
+    }
+
+    #[test]
     fn an_unpublished_cap_meters_nothing() {
         // Google Free Tier: RPM/RPD not public. Nothing is counted, so
         // nothing parks on an invented number.
@@ -791,6 +1118,7 @@ mod tests {
             account_requirement: None,
             account_eligible: None,
             daily_checkin_required: false,
+            hourly_cap: None,
         }
     }
 
@@ -835,7 +1163,7 @@ mod tests {
     fn a_ledger_without_an_account_requirement_keeps_its_cap() {
         let plain = Ledger::at(
             "100milionseek",
-            &spec(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
             None,
@@ -879,7 +1207,7 @@ mod tests {
         // passes it zeroes the usage and releases the park with it.
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
             None,
@@ -907,17 +1235,16 @@ mod tests {
     }
 
     #[test]
-    fn a_park_set_in_the_new_window_before_the_first_tick_survives_it() {
-        // Yesterday's usage is past the line and the file says so. The
-        // server comes up just after the reset and, before the first tick,
-        // a request completes on that old usage: the charge parks the legs
-        // until tomorrow's reset. That park was set in the new window and
-        // must outlive the tick that zeroes the usage it was set on.
+    fn a_charge_after_the_reset_counts_in_the_new_window() {
+        // A long-running server: yesterday's usage is still on the ledger
+        // when the reset passes, and the periodic tick has not run yet. A
+        // request completes before it; its one unit belongs to the new
+        // window, so it must not park the legs on yesterday's 95.
         let started = dec(0) - Duration::from_secs(3600);
         let now = dec(1);
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             95,
             RECHECK,
             Some(
@@ -930,18 +1257,52 @@ mod tests {
         );
         let slot = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&slot), "dep0");
-        tokens.reseed_park(now);
-        // The request completes before the first tick.
-        assert!(tokens.charge_and_park(1, now));
-        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
-        // The first tick starts the new window. The park set on the old
-        // usage, in this window, stays: the ledger is still past the line
-        // until the window's usage is charged.
-        assert!(tokens.tick(now + Duration::from_secs(60)));
-        // Usage starts over with the window, as on every tick that passes
-        // a reset; the park is what must survive.
-        assert_eq!(tokens.used(), 0);
-        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert!(!tokens.charge_and_park(1, now));
+        assert_eq!(tokens.used(), 1);
+        assert_eq!(tokens.window_start(), epoch_secs(dec(0)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert_eq!(tokens.reason_on("dep0", now), None);
+        // The tick in the same new window is not another reset.
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 1);
+        assert_eq!(tokens.window_start(), epoch_secs(dec(0)));
+    }
+
+    #[test]
+    fn a_park_set_by_new_window_usage_before_the_first_tick_survives_it() {
+        // Yesterday's usage is past the line, but it is stale: the charge
+        // that reaches the line is one of today's. The park it sets belongs
+        // to the new window and must outlive the first tick.
+        let started = dec(0) - Duration::from_secs(3600);
+        let now = dec(1);
+        let tokens = Ledger::at(
+            "t",
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            None,
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        // The first charge starts today's count; only today's usage parks.
+        assert!(!tokens.charge_and_park(45, now));
+        assert_eq!(tokens.used(), 45);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert!(tokens.charge_and_park(45, now));
+        assert_eq!(tokens.used(), 90);
+        let until = epoch_nanos(dec(24));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        // The first tick in this window must not clear a stop that today's
+        // usage justifies.
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 90);
+        assert_eq!(slot.load(Ordering::Relaxed), until);
         assert_eq!(tokens.reason_on("dep0", dec(2)), Some(ParkReason::Quota90));
     }
 
@@ -954,7 +1315,7 @@ mod tests {
         let started = dec(0) - Duration::from_secs(3600);
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             95,
             RECHECK,
             Some(
@@ -1099,7 +1460,15 @@ mod tests {
 
     #[test]
     fn a_park_lands_in_the_covered_legs_slots_with_its_reason() {
-        let tokens = ledger(100, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        let tokens = Ledger::at(
+            "t",
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         let a = Arc::new(AtomicU64::new(0));
         let b = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&a), "dep0");
@@ -1130,12 +1499,14 @@ mod tests {
     }
 
     /// A ledger reset clears the ledger's own park, not a longer park
-    /// another cause set on the same leg in the meantime.
+    /// another cause set on the same leg in the meantime. The hour's
+    /// ceiling is off here: this test is about the day's park alone (with
+    /// the default hour ceiling the charge below parks for the hour).
     #[test]
     fn a_reset_keeps_a_longer_park_from_another_cause() {
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
             None,
@@ -1166,7 +1537,17 @@ mod tests {
         // then lasts one re-check interval, like a balance 402: the leg is
         // let out for one attempt and parked again if the ledger is still
         // at or past 90%.
-        let fixed = ledger(100, LedgerUnit::Requests, LedgerReset::None);
+        // The hour's ceiling is off here: this test is about the day's park
+        // alone (an hour ceiling of 12 would park first, until the next hour).
+        let fixed = Ledger::at(
+            "fixed",
+            &spec_without_hourly(100, LedgerUnit::Requests, LedgerReset::None),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
         let a = Arc::new(AtomicU64::new(0));
         fixed.cover(Arc::clone(&a), "dep0");
         let now = dec(10);

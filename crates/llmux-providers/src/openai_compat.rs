@@ -9,9 +9,9 @@ use http::{
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use llmux_types::{
-    provider, AuthError, AuthMaterial, Billing, BoxStream, BuildError, ChatRequestField,
-    CredentialSource, Deployment, GatewayRequest, GatewayResponse, InboundFormat, LimitObservation,
-    ProviderAdapter, ProviderKind, SseEvent, Support, UpstreamError,
+    provider, AuthError, AuthMaterial, BoxStream, BuildError, ChatRequestField, CredentialSource,
+    Deployment, GatewayRequest, GatewayResponse, InboundFormat, LimitObservation, ProviderAdapter,
+    ProviderKind, SseEvent, Support, UpstreamError,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -419,7 +419,7 @@ const FREE_STRIP_FIELDS: &[ChatRequestField] = &[
 ];
 
 fn strip_fields(dep: &Deployment) -> Cow<'_, [ChatRequestField]> {
-    if dep.billing == Billing::Billed {
+    if dep.billing.spends_money() {
         return Cow::Borrowed(&dep.strip_request_fields[..]);
     }
     let mut strip = dep.strip_request_fields.to_vec();
@@ -1222,6 +1222,18 @@ fn gemini_retry_delay(value: &str) -> Option<Duration> {
     (!duration.is_zero()).then_some(duration.min(MAX_RESET_HINT))
 }
 
+/// DeepAI Code's refusal codes: a retry with the same key, lane or
+/// address cannot change the answer, so the leg parks for a person. The
+/// daily balance codes (`theos_exhausted`, `theos_insufficient`) are not
+/// here: they park on the balance's own refresh hint (#243), which a retry
+/// does not shorten either.
+fn deepai_refusal(marker: &str) -> bool {
+    matches!(
+        marker,
+        "machine_required" | "check_in_refused" | "machine_bound" | "network_bound"
+    )
+}
+
 fn classify_error_details(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1445,10 +1457,12 @@ fn classify_error_details(
         {
             UpstreamError::BalanceSpent {
                 subscription_only: llmux_types::subscription_only_402(&body),
+                body: body.clone(),
             }
         }
         402 => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, cf_daily, monthly, wait_raw),
+            body: body.clone(),
         },
         429 if quota
             || free_allowance
@@ -1463,10 +1477,26 @@ fn classify_error_details(
                 reset_at: quota_reset(now, cf_daily || ultra_daily, monthly, wait_raw)
                     .or_else(|| free_allowance.then(|| next_utc_monday(now)))
                     .or_else(|| daily_quota.then(|| next_utc_midnight(now))),
+                body: body.clone(),
+            }
+        }
+        // Alibaba Cloud Model Studio (DashScope): `AllocationQuota.FreeTierOnly`
+        // means this model's free allowance is spent and the account is set
+        // to "free quota only", so the model is refused, not the key. Each
+        // model has its own allowance, so only the leg that answered parks;
+        // the console may show a fresh allowance later (a new grant), and
+        // the leg then recovers by the ordinary cooldown.
+        _status
+            if matches!(code, "AllocationQuota.FreeTierOnly")
+                || matches!(kind, "AllocationQuota.FreeTierOnly") =>
+        {
+            UpstreamError::DeploymentQuotaExhausted {
+                reset_at: quota_reset(now, false, false, wait_raw),
             }
         }
         429 if usage_limit => UpstreamError::QuotaExhausted {
             reset_at: usage_reset.or_else(|| quota_reset(now, false, false, wait_raw)),
+            body: body.clone(),
         },
         429 if free_reason.as_deref() == Some("err_free_rate") => {
             // Only the free window's own end parks the credential: the body's
@@ -1481,6 +1511,7 @@ fn classify_error_details(
                 // shorten it and retry while the window is still closed.
                 Some(wait) => UpstreamError::QuotaExhausted {
                     reset_at: now.checked_add(wait),
+                    body: body.clone(),
                 },
                 // No window end means free capacity is saturated upstream, not
                 // that our window is full: stay a deployment-local limit, but
@@ -1515,15 +1546,21 @@ fn classify_error_details(
         401 | 403 if arrearage => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
+            body: body.clone(),
         },
-        // DeepAI Code refuses a client it cannot attest (`machine_required`,
-        // `check_in_refused`). The key is valid and no lane value repairs
-        // it: the gateway does not imitate the app's check-in or its proof
-        // headers, so the leg parks until someone decides, with no retry and
-        // the key untouched.
+        // DeepAI Code refuses a client it cannot attest, or one it places on
+        // a network it does not serve: `machine_required`, `check_in_refused`,
+        // `machine_bound`, `network_bound`, and the 401 `not_available` (the
+        // provider classed this server's address as VPN or proxy traffic).
+        // The key is valid and no lane value repairs it: the gateway does
+        // not imitate the app's check-in or its proof headers, and it does
+        // not retry from the same address, so the leg parks until someone
+        // decides, with no retry and the key untouched.
         _status
-            if matches!(code, "machine_required" | "check_in_refused")
-                || matches!(kind, "machine_required" | "check_in_refused") =>
+            if deepai_refusal(code)
+                || deepai_refusal(kind)
+                || (status == StatusCode::UNAUTHORIZED
+                    && matches!(code, "not_available" | "not_available_region")) =>
         {
             UpstreamError::NotProvisioned
         }
@@ -1536,6 +1573,7 @@ fn classify_error_details(
             UpstreamError::QuotaExhausted {
                 reset_at: theos_refresh_at(details, now)
                     .or_else(|| quota_reset(now, false, false, wait_raw)),
+                body: body.clone(),
             }
         }
         403 if matches!(code, "theos_insufficient") || matches!(kind, "theos_insufficient") => {
@@ -1561,11 +1599,15 @@ fn classify_error_details(
         // codes keep the generic 403 handling.
         403 if envelope_code == Some(810_000) => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, false, false, wait_raw),
+            body: body.clone(),
         },
         403 if envelope_code == Some(810_001) => UpstreamError::RateLimited { retry_after: wait },
         403 if matches!(envelope_code, Some(410_004 | 410_005)) => {
             UpstreamError::Auth { refreshable: false }
         }
+        // The markup is transient upstream noise and is not handed to the
+        // account-trip scan: its "rule violation" and "terms" words are not
+        // the provider speaking about this account.
         403 if body.trim_ascii_start().starts_with(b"<") => UpstreamError::Server {
             status,
             body: Bytes::new(),
@@ -1582,6 +1624,7 @@ fn classify_error_details(
         400..=499 if arrearage => UpstreamError::QuotaExhausted {
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
+            body: body.clone(),
         },
         400 | 413 | 422
             if code == "context_length_exceeded"
@@ -2000,6 +2043,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let client = Client::builder(TokioExecutor::new()).build_http();
@@ -2117,7 +2161,7 @@ mod tests {
         let body = br#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1018000}}"#;
         assert!(matches!(
             classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), Bytes::from_static(body), now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == SystemTime::UNIX_EPOCH + Duration::from_secs(1_018_000)
         ));
         // Without a usable reset it is still a spent window, not a throttle;
@@ -2134,7 +2178,7 @@ mod tests {
                         Bytes::copy_from_slice(body.as_bytes()),
                         now
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: None }
+                    UpstreamError::QuotaExhausted { reset_at: None, .. }
                 ),
                 "{body}"
             );
@@ -2142,7 +2186,7 @@ mod tests {
     }
 
     fn dashscope_log_deployment(base_url: &str) -> Deployment {
-        use llmux_types::{DeploymentIdx, QuotaSpec};
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec};
         let adapter = OpenAiCompat::new("openai_compat");
         Deployment {
             headers: Default::default(),
@@ -2165,6 +2209,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Free,
+            balance_consuming: false,
             fallback: false,
         }
     }
@@ -2458,7 +2503,7 @@ mod tests {
                 Bytes::copy_from_slice(body.as_bytes()),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(28_800)
         ));
 
@@ -2474,7 +2519,7 @@ mod tests {
                 Bytes::copy_from_slice(body.as_bytes()),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(37)
         ));
     }
@@ -2520,7 +2565,7 @@ mod tests {
                 now,
                 received
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(30)
         ));
     }
@@ -2658,7 +2703,7 @@ mod tests {
             );
             let wait = Duration::from_millis(wait);
             match error {
-                UpstreamError::QuotaExhausted { reset_at } if daily => {
+                UpstreamError::QuotaExhausted { reset_at, .. } if daily => {
                     assert_eq!(reset_at, Some(now + wait))
                 }
                 UpstreamError::RateLimited { retry_after } if !daily => {
@@ -2719,7 +2764,7 @@ mod tests {
         // 810000: credit spent, a quota with no reported reset time.
         assert!(matches!(
             classify(403, r#"{"code":810000,"msg":"credit exhausted"}"#),
-            UpstreamError::QuotaExhausted { reset_at: None }
+            UpstreamError::QuotaExhausted { reset_at: None, .. }
         ));
         // 410004 / 410005: banned or deleted account, never refreshable.
         for code in [410004, 410005] {
@@ -2801,6 +2846,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -2889,6 +2935,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         // The deployment header carries the value the bundle shipped with;
@@ -2991,7 +3038,8 @@ mod tests {
             matches!(
                 balance,
                 UpstreamError::BalanceSpent {
-                    subscription_only: false
+                    subscription_only: false,
+                    ..
                 }
             ),
             "{balance:?}"
@@ -3007,7 +3055,8 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
-                        subscription_only: true
+                        subscription_only: true,
+                        ..
                     }
                 ),
                 "{body} -> {error:?}"
@@ -3028,7 +3077,8 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
-                        subscription_only: false
+                        subscription_only: false,
+                        ..
                     }
                 ),
                 "{body} -> {error:?}"
@@ -3312,7 +3362,7 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: None }
+            UpstreamError::QuotaExhausted { reset_at: None, .. }
         ));
         // A spent balance still carries the account's refresh hint, so the
         // credential-wide park ends when the upstream says the balance refills
@@ -3326,7 +3376,7 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(100)
         ));
         assert!(matches!(
@@ -3349,9 +3399,27 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::DeploymentQuotaExhausted { reset_at: Some(reset) }
+            UpstreamError::DeploymentQuotaExhausted { reset_at: Some(reset), .. }
                 if reset == now + Duration::from_secs(100)
         ));
+    }
+
+    /// The 401 `not_available`: the provider classed this server's address
+    /// as VPN or proxy traffic. No retry from the same address changes the
+    /// answer, so the leg parks and the key stays enabled: a 401 that is
+    /// not an auth failure must not disable a key that is valid.
+    #[test]
+    fn deepai_code_401_not_available_is_a_network_location_refusal_not_an_auth_failure() {
+        let now = SystemTime::UNIX_EPOCH;
+        let error = classify_error(
+            StatusCode::UNAUTHORIZED,
+            &HeaderMap::new(),
+            Bytes::from_static(
+                br#"{"error":{"code":"not_available","message":"Service not available from your network location."}}"#,
+            ),
+            now,
+        );
+        assert!(matches!(error, UpstreamError::NotProvisioned), "{error:?}");
     }
 
     /// A refusal DeepAI Code ties to the client's machine or check-in
@@ -3367,6 +3435,8 @@ mod tests {
             for body in [
                 r#"{"error":{"code":"machine_required","message":"Restart DeepAI Code."}}"#,
                 r#"{"error":{"type":"check_in_refused","message":"Check in again."}}"#,
+                r#"{"error":{"code":"machine_bound","message":"This key is bound to another machine."}}"#,
+                r#"{"error":{"code":"network_bound","message":"This key is bound to another network."}}"#,
             ] {
                 let error = classify_error(
                     status,
@@ -3480,7 +3550,7 @@ mod tests {
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         check(&headers, Some(Duration::from_secs(2)));
         assert!(
-            matches!(classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, Bytes::from_static(br#"{"error":{"code":"insufficient_quota"}}"#), now), UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(2))
+            matches!(classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, Bytes::from_static(br#"{"error":{"code":"insufficient_quota"}}"#), now), UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now + Duration::from_secs(2))
         );
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("bad"));
         headers.insert("retry-after-ms", HeaderValue::from_static("NaN"));
@@ -3490,6 +3560,24 @@ mod tests {
             HeaderValue::from_static("999999999999999999999999"),
         );
         check(&headers, Some(MAX_RETRY));
+    }
+
+    #[test]
+    fn alibaba_free_tier_only_parks_the_model_leg_not_the_key() {
+        // S1/S2: Alibaba refuses a model whose free allowance is spent while
+        // the account is on "free quota only". Per model, so the leg parks
+        // and the credential's other models keep serving; never a key
+        // refusal, never a buyer refusal.
+        for status in [403, 429] {
+            let error = classify(
+                status,
+                r#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted."}}"#,
+            );
+            assert!(
+                matches!(error, UpstreamError::DeploymentQuotaExhausted { .. }),
+                "{status}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -3503,7 +3591,8 @@ mod tests {
                 r#"{"error":{"code":"insufficient_balance","message":"need 921.87, have 0"}}"#
             ),
             UpstreamError::BalanceSpent {
-                subscription_only: false
+                subscription_only: false,
+                ..
             }
         ));
         // "subscription", any case, anywhere: the model needs a plan this
@@ -3518,7 +3607,8 @@ mod tests {
                 matches!(
                     error,
                     UpstreamError::BalanceSpent {
-                        subscription_only: true
+                        subscription_only: true,
+                        ..
                     }
                 ),
                 "{body:?} -> {error:?}"
@@ -3535,7 +3625,7 @@ mod tests {
         // cooldown policy's quota_max — not the generic retry cap — bounds it.
         assert!(matches!(
             classify_error(StatusCode::PAYMENT_REQUIRED, &headers, Bytes::from_static(br#"{"error":{"message":"quota"}}"#), now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(2_592_000)
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now + Duration::from_secs(2_592_000)
         ));
         // Proactive reset headers keep their full length too.
         let adapter = OpenAiCompat::new("test");
@@ -3716,7 +3806,7 @@ mod tests {
                         Bytes::from(body.clone()),
                         now,
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
                 ),
                 "{body}"
             );
@@ -3780,7 +3870,7 @@ mod tests {
                         Bytes::from(body.as_bytes()),
                         now,
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
                 ),
                 "{body} must park the credential until UTC midnight, got {:?}",
                 classify_error(
@@ -3806,7 +3896,7 @@ mod tests {
                     Bytes::from_static(daily.as_bytes()),
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now + Duration::from_secs(3_600)
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now + Duration::from_secs(3_600)
             ),
             "a Retry-After shorter than the daily boundary is honored, got {:?}",
             classify_error(
@@ -3831,7 +3921,7 @@ mod tests {
                     Bytes::from_static(daily.as_bytes()),
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
             ),
             "a generic throttle hint must not shorten the daily park, got {:?}",
             classify_error(
@@ -3871,7 +3961,7 @@ mod tests {
                     Bytes::from_static(body.as_bytes()),
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == midnight
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == midnight
             ),
             "morph ultra daily budget exhaustion must park until UTC midnight"
         );
@@ -3917,7 +4007,7 @@ mod tests {
             assert!(
                 matches!(
                     classify_error(status, &HeaderMap::new(), Bytes::from_static(body.as_bytes()), now),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == next_month
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == next_month
                 ),
                 "{status} {body}"
             );
@@ -3938,7 +4028,7 @@ mod tests {
                 Bytes::from_static(br#"{"error":{"message":"monthly quota exceeded"}}"#),
                 SystemTime::from(december),
             ),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == SystemTime::from(january)
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == SystemTime::from(january)
         ));
     }
 
@@ -4040,14 +4130,14 @@ mod tests {
             assert!(
                 matches!(
                     classify_error(StatusCode::TOO_MANY_REQUESTS, &headers, body.clone(), now),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == monday
                 ),
                 "Retry-After {hint} must not preempt the weekly reset"
             );
         }
         assert!(matches!(
             classify_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), body, now),
-            UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+            UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == monday
         ));
     }
 
@@ -4090,7 +4180,7 @@ mod tests {
                         body.clone(),
                         SystemTime::from(now),
                     ),
-                    UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == SystemTime::from(monday)
+                    UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == SystemTime::from(monday)
                 ),
                 "free_allowance_used must park until the next Monday 00:00 UTC"
             );
@@ -4124,7 +4214,7 @@ mod tests {
                     body,
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == expected
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == expected
             ),
             "error.free_tier.resets_at must be honored as the provider-reported reset"
         );
@@ -4150,7 +4240,7 @@ mod tests {
                     body,
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == now
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == now
             ),
             "a past error.free_tier.resets_at means the allowance has already reset"
         );
@@ -4182,7 +4272,7 @@ mod tests {
                     body,
                     now,
                 ),
-                UpstreamError::QuotaExhausted { reset_at: Some(reset) } if reset == monday
+                UpstreamError::QuotaExhausted { reset_at: Some(reset), .. } if reset == monday
             ),
             "a malformed error.free_tier.resets_at is not exact quota evidence"
         );
@@ -4228,6 +4318,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Free,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -4313,6 +4404,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -4342,6 +4434,7 @@ mod tests {
             .unwrap();
         let Err(UpstreamError::QuotaExhausted {
             reset_at: Some(reset),
+            ..
         }) = adapter.parse_response(&req, &dep, response).await
         else {
             panic!("expected a credential quota exhaustion with a reset")
@@ -4453,7 +4546,7 @@ mod tests {
             QuotaUntil(SystemTime),
             Limited(Option<Duration>),
         }
-        let rows: [(&str, StatusCode, &HeaderMap, Bytes, Expected); 7] = [
+        let rows: [(&str, StatusCode, &HeaderMap, Bytes, Expected); 8] = [
             (
                 "Runcrate 529 Free capacity is full right now",
                 StatusCode::from_u16(529).unwrap(),
@@ -4492,6 +4585,15 @@ mod tests {
                 Expected::Server(503),
             ),
             (
+                "Google 503 high demand (AI Studio, measured 12/05)",
+                StatusCode::SERVICE_UNAVAILABLE,
+                &plain,
+                Bytes::from_static(
+                    br#"[{"error":{"code":503,"message":"The model is currently experiencing high demand. Please try again later.","status":"UNAVAILABLE"}}]"#,
+                ),
+                Expected::Server(503),
+            ),
+            (
                 "freemodel 200 empty_answer/overloaded_error",
                 StatusCode::OK,
                 &plain,
@@ -4510,7 +4612,7 @@ mod tests {
         fn actual(error: &UpstreamError) -> Expected {
             match error {
                 UpstreamError::Server { status, .. } => Expected::Server(status.as_u16()),
-                UpstreamError::QuotaExhausted { reset_at } => {
+                UpstreamError::QuotaExhausted { reset_at, .. } => {
                     Expected::QuotaUntil(reset_at.expect("a stated reset"))
                 }
                 UpstreamError::RateLimited { retry_after } => Expected::Limited(*retry_after),
@@ -4851,6 +4953,7 @@ mod tests {
         .await;
         let UpstreamError::QuotaExhausted {
             reset_at: Some(reset),
+            ..
         } = error
         else {
             panic!("expected a quota error with its reset, got {error:?}");
@@ -4879,6 +4982,7 @@ mod tests {
         .await;
         let UpstreamError::QuotaExhausted {
             reset_at: Some(reset),
+            ..
         } = error
         else {
             panic!("expected a quota error with its reset, got {error:?}");
@@ -5014,7 +5118,10 @@ mod tests {
             } else {
                 assert!(matches!(
                     error,
-                    UpstreamError::QuotaExhausted { reset_at: Some(_) }
+                    UpstreamError::QuotaExhausted {
+                        reset_at: Some(_),
+                        ..
+                    }
                 ));
             }
         }
@@ -5045,6 +5152,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Free,
+            balance_consuming: false,
             fallback: false,
         };
         let req = GatewayRequest {
@@ -5319,6 +5427,7 @@ mod tests {
             free_until: None,
             free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
             fallback: false,
         };
         let send = |adapter: &OpenAiCompat, dep: &Deployment| {

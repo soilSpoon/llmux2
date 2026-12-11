@@ -360,7 +360,13 @@ impl ConfigInventory {
                     &dep.base_url,
                     &dep.upstream_model,
                     dep.billing,
-                )?;
+                )
+                // A leg the operator marked as drawing on a balance is not
+                // free supply, whatever list its model is on.
+                .or_else(|| {
+                    (dep.balance_consuming && !dep.billing.spends_money())
+                        .then_some(CatalogVerdict::Billed)
+                })?;
                 Some(BillingDisagreement {
                     deployment: Arc::clone(&dep.id),
                     provider: llmux_types::known_tiers::provider_for_base_url(&dep.base_url)
@@ -605,6 +611,9 @@ pub struct DeploymentInventory {
     pub free_until: Option<SystemTime>,
     pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
+    /// The provider's meter prices this leg's rows although it is marked
+    /// `free`: a prepaid balance, not an unlimited benefit, pays for it.
+    pub balance_consuming: bool,
     /// A fallback leg serves only when no regular leg can; it is hidden
     /// supply for a plain lookup.
     pub fallback: bool,
@@ -1251,6 +1260,11 @@ struct RawDeployment {
     free_until_source: Option<String>,
     #[serde(default)]
     billing: Billing,
+    /// Set when the provider's usage meter shows a price on this leg's
+    /// rows: a prepaid balance pays for it. A marker only; routing still
+    /// goes by `billing`.
+    #[serde(default)]
+    balance_consuming: bool,
 }
 
 #[derive(Deserialize)]
@@ -1410,6 +1424,7 @@ impl RawConfig {
                     free_until,
                     free_until_source,
                     billing: deployment.billing,
+                    balance_consuming: deployment.balance_consuming,
                     fallback: deployment.fallback,
                 });
             }
@@ -2169,7 +2184,7 @@ impl RawConfig {
                     .is_some_and(|base_url| free_marked(base_url, &dep.upstream_model));
                 // A free-marked upstream model is free for everyone, so a
                 // plan marker on it would hide the cheaper classification.
-                if matches!(dep.billing, Billing::Billed | Billing::Included) && free_marked {
+                if dep.billing != Billing::Free && free_marked {
                     return Err(invalid(&format!(
                         "deployment {id} upstream_model '{}' is a free-marked upstream model; register it with billing = \"free\" or drop the marker",
                         dep.upstream_model
@@ -2236,6 +2251,7 @@ impl RawConfig {
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
                     billing: dep.billing,
+                    balance_consuming: dep.balance_consuming,
                 });
             }
 
@@ -3020,7 +3036,7 @@ fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError
     for dep in deployments
         .iter()
         .filter(included)
-        .filter(|dep| dep.billing == Billing::Billed)
+        .filter(|dep| dep.billing.spends_money())
     {
         if let Some(free) = declared_free.get(dep.credential.as_ref()) {
             return Err(invalid(&format!(
@@ -3862,6 +3878,22 @@ upstream_model = "{upstream}"
             assert!(
                 err.to_string().contains("free-marked upstream model"),
                 "{upstream}: {err}"
+            );
+        }
+        // Included and owned-subscription legs do not spend money per
+        // request, but a free-marked upstream model is free capacity:
+        // only `billing = "free"` may carry the marker.
+        for billing in ["included", "owned_subscription"] {
+            let marked = leg("kenari", "https://api.kenari.dev/v1", "hy4-flash:free").replace(
+                "upstream_model =",
+                &format!("billing = \"{billing}\"\nupstream_model ="),
+            );
+            let err = RuntimeConfig::parse(&marked)
+                .err()
+                .expect("a free-marked upstream model must not load as included");
+            assert!(
+                err.to_string().contains("free-marked upstream model"),
+                "{billing}: {err}"
             );
         }
         // A `:free` name on a host whose marker is unreviewed (an import
@@ -5575,6 +5607,148 @@ quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor 
         let row = &disagreements[0];
         assert_eq!(row.provider, "apinex");
         assert_eq!(row.upstream_model.as_ref(), "free/gemini-3.1-pro");
+    }
+
+    /// OpenDesign. The lint names a `free` billing on `glm-5.4` and not on
+    /// `hy4-flash`; `deepseek-v4-1-flash` agrees. That is the table as it
+    /// stands (`KNOWN_MODEL_TIERS`), and it is what this test pins. Red
+    /// before the rows: all three agreed as unknown.
+    ///
+    /// Evidence behind each row:
+    /// - `glm-5.4` is `Billed`: it is not on the documented unlimited list
+    ///   (`/model-credits/` §6), and its usage-meter rows carry a price
+    ///   (dashboard read 2026-12-04). Its exact ledger row was waived on
+    ///   2026-12-03 (`settlementWaived=true`, `chargeCredits=0`).
+    /// - `hy4-flash` is a `Free` candidate: not on that list under its own
+    ///   id, and only assumed to be the "HunYuan 4 Flash" the list names.
+    ///   Its exact ledger row was waived on 2026-12-03 in the same way. Its
+    ///   usage-meter rows carry a price too (same 2026-12-04 read); on that
+    ///   dashboard the row amounts and the balance drop did not reconcile,
+    ///   and which of the two is the actual deduction was not determined.
+    ///
+    /// Both models are unverified after 2026-12-03. This test asserts the
+    /// lint's current behaviour, not that `hy4-flash` is free: when a newer
+    /// exact ledger row or a balance drop settles the row, the table row and
+    /// this assertion change together.
+    #[test]
+    fn the_lint_names_a_free_glm_5_4_and_not_a_free_hy4_flash_at_opendesign() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "deepseek-v4-1-flash"
+[[models.deployments]]
+id = "opendesign-deepseek"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "deepseek-v4-1-flash"
+billing = "free"
+
+[[models]]
+name = "glm-5.4"
+[[models.deployments]]
+id = "opendesign-glm-5-4"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "glm-5.4"
+billing = "free"
+
+[[models]]
+name = "hy4-flash"
+[[models.deployments]]
+id = "opendesign-hy4-flash"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        let named: Vec<_> = disagreements
+            .iter()
+            .map(|row| row.upstream_model.as_ref())
+            .collect();
+        assert_eq!(named, vec!["glm-5.4"]);
+    }
+
+    /// A leg the provider's meter prices although it is marked free
+    /// carries the balance-consuming marker, so the ledger cap and its
+    /// source can be found from it. Red before the field: nothing told a
+    /// prepaid-balance leg from an unlimited benefit.
+    #[test]
+    fn a_priced_leg_marked_free_carries_the_balance_marker() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[models]]
+name = "glm-5.4"
+[[models.deployments]]
+id = "opendesign-glm-5-4"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "glm-5.4"
+billing = "free"
+balance_consuming = true
+expires_at = 2026-12-11T14:59:59Z
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-04T00:00:00Z" } ] }
+
+[[models]]
+name = "deepseek-v4-1-flash"
+[[models.deployments]]
+id = "opendesign-deepseek-v4-1-flash"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "deepseek-v4-1-flash"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let glm = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|dep| dep.id.as_ref() == "opendesign-glm-5-4")
+            .expect("the leg is inventoried");
+        assert!(glm.balance_consuming);
+        assert!(
+            !glm.billing.spends_money(),
+            "a marker only: still free to routing"
+        );
+        let deepseek = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|dep| dep.id.as_ref() == "opendesign-deepseek-v4-1-flash")
+            .expect("the leg is inventoried");
+        assert!(!deepseek.balance_consuming);
+        // The runtime config carries the same marker.
+        let runtime = RuntimeConfig::parse(config).expect("the runtime config loads");
+        let glm = runtime
+            .deployments
+            .iter()
+            .find(|dep| dep.id.as_ref() == "opendesign-glm-5-4")
+            .expect("the leg is loaded");
+        assert!(glm.balance_consuming);
+        assert!(!glm.billing.spends_money());
+        // A leg the lint does not name is free supply; a priced leg marked
+        // free is named, so it is not advertised as free whatever list its
+        // model is on. Signal source: the operator's reading of the
+        // provider dashboard (`balance_consuming = true`).
+        let disagreements = inventory.billing_disagreements();
+        let named: Vec<_> = disagreements
+            .iter()
+            .map(|row| row.deployment.as_ref())
+            .collect();
+        assert_eq!(named, ["opendesign-glm-5-4"]);
     }
 
     /// The same rule for a model the provider metadata calls paid: a leg

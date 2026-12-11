@@ -36,9 +36,9 @@ use llmux_providers::{
 };
 use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
-    provider, AcpAgentSpec, Billing, ContextOverflow, CredentialSource, GatewayRequest,
-    GatewayResponse, InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore,
-    SseEvent, TrafficClass, UpstreamError, MINIMAL_OPENAI_CHAT_COST,
+    provider, AcpAgentSpec, ContextOverflow, CredentialSource, GatewayRequest, GatewayResponse,
+    InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore, SseEvent, TrafficClass,
+    UpstreamError, MINIMAL_OPENAI_CHAT_COST,
 };
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -859,7 +859,7 @@ fn billed_allowed(
         && config.model_names.get(model).is_some_and(|&index| {
             config
                 .deployment_candidates(index)
-                .any(|idx| config.deployments[idx.0 as usize].billing == Billing::Billed)
+                .any(|idx| config.deployments[idx.0 as usize].billing.spends_money())
         })
 }
 
