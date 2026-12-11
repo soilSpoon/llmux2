@@ -6,7 +6,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
@@ -56,7 +56,11 @@ struct Gateway {
 }
 impl Gateway {
     fn start(status: u16, body: &str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_on("127.0.0.1", status, body)
+    }
+
+    fn start_on(address: &str, status: u16, body: &str) -> Self {
+        let listener = TcpListener::bind((address, 0)).unwrap();
         let listen = listener.local_addr().unwrap().to_string();
         let (send, requests) = std::sync::mpsc::channel();
         let body = body.to_string();
@@ -224,6 +228,56 @@ fn pr289_reload_refuses_a_non_loopback_plaintext_target() {
     assert!(
         stderr.contains("plain HTTP") && stderr.contains("loopback"),
         "the refusal must name the plaintext-key rule: {stderr}"
+    );
+    assert!(
+        !stderr.contains("secret-dashboard-key"),
+        "the refusal must not repeat the key: {stderr}"
+    );
+}
+
+#[test]
+fn pr289_reload_accepts_ipv4_mapped_loopback() {
+    let home = Home::new();
+    let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    let gateway = Gateway::start_on(
+        &mapped.to_string(),
+        200,
+        r#"{"reloaded":true,"models":[],"warnings":[]}"#,
+    );
+    assert!(
+        gateway.listen.contains("::ffff:"),
+        "fixture must use the mapped loopback listener: {}",
+        gateway.listen
+    );
+    let output = home.run(&[
+        "--listen",
+        &gateway.listen.clone(),
+        "--key-file",
+        home.key_file("secret-dashboard-key").to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "IPv4-mapped loopback is still loopback: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, authorization) = gateway.accepted();
+    assert_eq!(
+        authorization.as_deref(),
+        Some("Bearer secret-dashboard-key")
+    );
+
+    let output = home.run(&[
+        "--listen",
+        "[::ffff:192.0.2.1]:9",
+        "--key-file",
+        home.key_file("secret-dashboard-key").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("plain HTTP") && stderr.contains("loopback"),
+        "a non-loopback mapped address must stay refused: {stderr}"
     );
     assert!(
         !stderr.contains("secret-dashboard-key"),

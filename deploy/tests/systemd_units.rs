@@ -419,7 +419,7 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
         .find(|run| run.starts_with("--scan-free\nopenrouter\n"))
         .expect("openrouter run");
     assert_eq!(
-        openrouter,
+        *openrouter,
         format!(
             "--scan-free\nopenrouter\n--scan-config\n{}\n--scan-min-interval\n900\n--scan-last-read\n{}\n",
             deploy.join("llmux-b.toml").display(),
