@@ -1290,15 +1290,20 @@ async fn route_request(
     };
 
     // Outside the key's billed exceptions, a name without eligible free or
-    // opted-in subscription capacity is unknown to a free-only key. The
-    // refusal is logged so unserved demand stays visible.
+    // opted-in subscription capacity is unknown to a free-only key. A free
+    // leg whose account is not confirmed to qualify lends no allowance, so a
+    // model offered only by such legs is unknown too: 404, like a name with
+    // no leg, rather than a retryable 429 for a model the catalog never
+    // listed. Runtime parking still leaves the model offered, and the
+    // executor answers a parked model.
     if key_free_only
         && !billed_allowed
-        && !active.config.has_structural_offered_leg(
+        && !active.config.has_offered_leg_with_account(
             &model,
             SystemTime::now(),
             |id| active.executor.credential_admin_enabled(id),
             owned_subscription,
+            |idx| active.executor.free_account_qualifies(idx),
         )
     {
         let error = GatewayError::UnknownModel;
