@@ -356,14 +356,22 @@ impl Ledger {
     /// `Arc` to this ledger.
     pub fn charge_and_park(&self, amount: u64, now: SystemTime) -> bool {
         // Taken under the same lock as `tick`, so a reset's "usage starts
-        // over" and a charge that reaches the line are ordered. The park a
-        // charge sets is recorded against the window that is current when
-        // it is set: the old one before the tick moves it, the new one after.
-        // Held for the whole call, through the park below.
-        let window = self
+        // over" and a charge that reaches the line are ordered. A charge
+        // that completes after a reset but before the periodic tick must
+        // count in the new window: otherwise a running server carries
+        // yesterday's usage into today and parks a request today's usage
+        // does not justify. The window moves here, under the same lock, as
+        // the tick would move it; a park this charge sets then belongs to
+        // the new window, so the first tick leaves it alone.
+        let mut window = self
             .window_start
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        let current = self.window_of(now, *window);
+        if current != *window {
+            self.used.store(0, Ordering::Relaxed);
+            *window = current;
+        }
         if !matches!(self.charge(self.unit, amount), Charge::Charged) {
             return false;
         }
@@ -1227,17 +1235,16 @@ mod tests {
     }
 
     #[test]
-    fn a_park_set_in_the_new_window_before_the_first_tick_survives_it() {
-        // Yesterday's usage is past the line and the file says so. The
-        // server comes up just after the reset and, before the first tick,
-        // a request completes on that old usage: the charge parks the legs
-        // until tomorrow's reset. That park was set in the new window and
-        // must outlive the tick that zeroes the usage it was set on.
+    fn a_charge_after_the_reset_counts_in_the_new_window() {
+        // A long-running server: yesterday's usage is still on the ledger
+        // when the reset passes, and the periodic tick has not run yet. A
+        // request completes before it; its one unit belongs to the new
+        // window, so it must not park the legs on yesterday's 95.
         let started = dec(0) - Duration::from_secs(3600);
         let now = dec(1);
         let tokens = Ledger::at(
             "t",
-            &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             95,
             RECHECK,
             Some(
@@ -1250,18 +1257,52 @@ mod tests {
         );
         let slot = Arc::new(AtomicU64::new(0));
         tokens.cover(Arc::clone(&slot), "dep0");
-        tokens.reseed_park(now);
-        // The request completes before the first tick.
-        assert!(tokens.charge_and_park(1, now));
-        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
-        // The first tick starts the new window. The park set on the old
-        // usage, in this window, stays: the ledger is still past the line
-        // until the window's usage is charged.
-        assert!(tokens.tick(now + Duration::from_secs(60)));
-        // Usage starts over with the window, as on every tick that passes
-        // a reset; the park is what must survive.
-        assert_eq!(tokens.used(), 0);
-        assert_eq!(slot.load(Ordering::Relaxed), epoch_nanos(dec(24)));
+        assert!(!tokens.charge_and_park(1, now));
+        assert_eq!(tokens.used(), 1);
+        assert_eq!(tokens.window_start(), epoch_secs(dec(0)));
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert_eq!(tokens.reason_on("dep0", now), None);
+        // The tick in the same new window is not another reset.
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 1);
+        assert_eq!(tokens.window_start(), epoch_secs(dec(0)));
+    }
+
+    #[test]
+    fn a_park_set_by_new_window_usage_before_the_first_tick_survives_it() {
+        // Yesterday's usage is past the line, but it is stale: the charge
+        // that reaches the line is one of today's. The park it sets belongs
+        // to the new window and must outlive the first tick.
+        let started = dec(0) - Duration::from_secs(3600);
+        let now = dec(1);
+        let tokens = Ledger::at(
+            "t",
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            95,
+            RECHECK,
+            Some(
+                started
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+            ),
+            None,
+            now,
+        );
+        let slot = Arc::new(AtomicU64::new(0));
+        tokens.cover(Arc::clone(&slot), "dep0");
+        // The first charge starts today's count; only today's usage parks.
+        assert!(!tokens.charge_and_park(45, now));
+        assert_eq!(tokens.used(), 45);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        assert!(tokens.charge_and_park(45, now));
+        assert_eq!(tokens.used(), 90);
+        let until = epoch_nanos(dec(24));
+        assert_eq!(slot.load(Ordering::Relaxed), until);
+        // The first tick in this window must not clear a stop that today's
+        // usage justifies.
+        assert!(!tokens.tick(now + Duration::from_secs(60)));
+        assert_eq!(tokens.used(), 90);
+        assert_eq!(slot.load(Ordering::Relaxed), until);
         assert_eq!(tokens.reason_on("dep0", dec(2)), Some(ParkReason::Quota90));
     }
 
