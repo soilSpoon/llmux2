@@ -9557,6 +9557,90 @@ async fn a_poll_before_the_auth_write_commits_does_not_clear_the_park() {
     drop(lock);
 }
 
+/// A send that cannot publish the auth row must not leave the row counted
+/// as pending. The old order counted after `try_send`; a closed lane made
+/// the increment run anyway, leaking a pending key forever, so a poll could
+/// never again treat the file's cleared park as the recovery.
+#[tokio::test]
+async fn an_auth_row_that_cannot_be_queued_leaves_no_pending_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let lane = park_lanes().lane(&path);
+    // Close the lane: no drain task can receive the row.
+    drop(
+        lane.receiver
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take(),
+    );
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let key = auth_pending_key("dep0", Some("first"));
+    let queued = lane.submit(
+        &path,
+        ParkOperation::Row((
+            "dep0".into(),
+            "model".into(),
+            ParkReason::Auth,
+            Some(until),
+            Some("first".into()),
+        )),
+    );
+    assert!(
+        !queued,
+        "a row that cannot reach the queue must be reported as not queued"
+    );
+    assert!(
+        !lane.auth_write_pending(&key),
+        "a row that never reached the queue must not stay pending"
+    );
+}
+
+/// The count is taken before the row is published, so the row is counted
+/// from the moment it is queued, not only after the send returns. A poll
+/// during that window sees a pending write, and a poll after the writer
+/// commits the row reads the park from the file instead of a stale count.
+#[tokio::test]
+async fn an_auth_row_is_counted_until_the_writer_commits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let lane = park_lanes().lane(&path);
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let key = auth_pending_key("dep0", Some("first"));
+    // Hold the writer's file lock so the queued row cannot commit yet:
+    // this pins the window the count must cover.
+    let lock = hold_state_lock(&path);
+    assert!(
+        lane.submit(
+            &path,
+            ParkOperation::Row((
+                "dep0".into(),
+                "model".into(),
+                ParkReason::Auth,
+                Some(until),
+                Some("first".into()),
+            )),
+        ),
+        "the row is queued"
+    );
+    assert!(
+        lane.auth_write_pending(&key),
+        "the row is counted while the writer cannot commit it"
+    );
+    drop(lock);
+    park_writes_idle(&path).await;
+    assert!(
+        !lane.auth_write_pending(&key),
+        "a committed auth row is no longer pending"
+    );
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.auth
+            .iter()
+            .any(|row| row.credential.as_deref() == Some("first")),
+        "the queued auth row reached the file: {file:?}"
+    );
+}
+
 /// The writer applies rows and credential-auth clears in queue order: an
 /// auth row queued before the clear cannot commit after it and recreate
 /// the park, while a row queued after the clear is a new failure and stays.

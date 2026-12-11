@@ -589,29 +589,41 @@ impl ParkLane {
             ParkOperation::Row(row) => auth_pending_key_for_row(row),
             ParkOperation::ClearAuth(_) => None,
         };
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(queued)) =
-            self.sender.try_send(QueuedPark {
-                operation,
-                seq,
-                attempts: 0,
-            })
-        {
-            self.report_loss(
-                path,
-                queued.operation.loss_id(),
-                &format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
-                None,
-            );
-            return false;
-        }
-        if let Some(key) = pending_key {
+        // Count the auth row before it can be written. The drain task may
+        // receive, write and untrack it before a later increment runs; an
+        // untrack of a count that does not exist is a no-op, and the later
+        // increment would leave the key pending forever, so a poll would
+        // never release a park the operator cleared. The count is rolled
+        // back when the send fails and the row will never be written.
+        if let Some(key) = &pending_key {
             *self
                 .auth_pending
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
-                .entry(key)
+                .entry(key.clone())
                 .or_insert(0) += 1;
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = self.sender.try_send(QueuedPark {
+            operation,
+            seq,
+            attempts: 0,
+        }) {
+            if let Some(key) = &pending_key {
+                self.untrack_auth_key(key);
+            }
+            let (id, reason) = match err {
+                tokio::sync::mpsc::error::TrySendError::Full(queued) => (
+                    queued.operation.loss_id().to_owned(),
+                    format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
+                ),
+                tokio::sync::mpsc::error::TrySendError::Closed(queued) => (
+                    queued.operation.loss_id().to_owned(),
+                    "lost: the park lane's writer is closed".to_owned(),
+                ),
+            };
+            self.report_loss(path, &id, &reason, None);
+            return false;
         }
         let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
         if *draining {
@@ -632,6 +644,19 @@ impl ParkLane {
         true
     }
 
+    fn untrack_auth_key(&self, key: &str) {
+        let mut pending = self
+            .auth_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = pending.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(key);
+            }
+        }
+    }
+
     fn untrack_auth_row(&self, operation: &ParkOperation) {
         let ParkOperation::Row(row) = operation else {
             return;
@@ -639,16 +664,7 @@ impl ParkLane {
         let Some(key) = auth_pending_key_for_row(row) else {
             return;
         };
-        let mut pending = self
-            .auth_pending
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if let Some(count) = pending.get_mut(&key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                pending.remove(&key);
-            }
-        }
+        self.untrack_auth_key(&key);
     }
 
     fn auth_cleared_at(&self, key: &str) -> Option<u64> {
