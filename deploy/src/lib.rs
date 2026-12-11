@@ -7,8 +7,8 @@ mod host;
 pub mod reload;
 
 pub use cli::{main_entry, Tool};
-pub(crate) use host::{normalize_mapped_ipv4, socket_address};
 pub use host::{health, http_get, systemctl_args, unit_active, Host};
+pub(crate) use host::{normalize_mapped_ipv4, socket_address};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},

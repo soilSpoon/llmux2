@@ -623,7 +623,10 @@ request path SHALL stay overhead-free: one atomic read per request, no locks.
 The `llmux2-reload` command uses plain loopback HTTP only: when its target
 address is not loopback, it SHALL refuse before connecting rather than send
 the dashboard key across a network, and the refusal SHALL NOT include the key
-value. A remote reload SHALL go through a loopback forward instead.
+value. For this locality decision, an IPv4-mapped IPv6 address SHALL compare
+as its embedded IPv4 address while the original socket address remains the
+connection target. A remote reload SHALL go through a loopback forward
+instead.
 
 #### Scenario: Bad config rejected safely
 
@@ -633,6 +636,16 @@ THEN the reload reports the error and the old config keeps serving.
 #### Scenario: Remote plaintext key refused
 
 WHEN `llmux2-reload` is given a non-loopback target and a key file
+THEN it refuses before connecting, and its error does not repeat the key.
+
+#### Scenario: IPv4-mapped loopback remains loopback
+
+WHEN `llmux2-reload` is given an IPv4-mapped IPv6 loopback target and a key file
+THEN the locality decision treats it as loopback and the command connects to the original socket address.
+
+#### Scenario: IPv4-mapped remote plaintext key refused
+
+WHEN `llmux2-reload` is given an IPv4-mapped IPv6 non-loopback target and a key file
 THEN it refuses before connecting, and its error does not repeat the key.
 
 ### Requirement: The runtime leg state file is re-read while running
