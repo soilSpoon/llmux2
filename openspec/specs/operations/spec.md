@@ -233,12 +233,20 @@ network path, SSH key, Python, or Cargo. It SHALL independently verify current
 exact head SHA, manifest schema, tarball size and SHA-256, extracted file
 hashes, and the embedded server commit before deployment. The trusted
 tarball and manifest SHALL carry the autodeploy and discovery user-systemd
-units as hashed operational inputs. Tool installation SHALL install the
-discovery service/timer from those verified bytes into the user-systemd
-directory, atomically and privately, and SHALL enable the timer when the
-installed bytes change. An already-current gateway with missing or stale
-discovery units SHALL repair them through the same verified download path
-without repeating the slot transition. It SHALL compare
+units as hashed operational inputs. For the default production root, tool
+installation SHALL install the discovery service/timer from those verified
+bytes into the user-systemd directory, atomically and privately. It SHALL
+enable the timer when the installed bytes change or when a previous
+activation did not complete. A local activation receipt separate from the
+unit bytes SHALL make that retry converge without repeating the systemd
+enablement of an unchanged, already activated installation. An
+already-current gateway with missing, stale or unactivated discovery units
+SHALL repair them through the same verified download path without repeating
+the slot transition. Because the shipped user-level unit names
+`$HOME/llmux2`, automatic installation and activation SHALL apply only when
+the selected autodeploy root is that default root. A nondefault root SHALL
+skip discovery installation and activation visibly rather than scan the
+wrong deployment. It SHALL compare
 the candidate with the serving or recorded baseline and refuse a behind or
 diverged commit.
 
@@ -1065,7 +1073,10 @@ base-url host, because config `provider` is the wire protocol rather than the
 service). When none is configured, the scan SHALL succeed without reading the
 catalog. Otherwise it SHALL reconcile one successful catalog read with those
 deployments and atomically replace the scan's leg-state path with the next
-runtime leg state. The scan SHALL never delete a leg row. A configured free
+runtime leg state. The replacement SHALL use the same writer lock as gateway
+park updates: the scan reads the latest file after acquiring that lock and
+writes before releasing it, while the catalog request stays outside the lock.
+The scan SHALL never delete a leg row. A configured free
 upstream id absent from that successful complete-catalog read SHALL be
 written `parked` with `reason = "gone"`; a later catalog row for the same
 exact upstream id SHALL recover it. A row differing only by the free

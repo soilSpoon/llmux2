@@ -29,6 +29,8 @@ const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
 const DISCOVERY_SYSTEMD_UNITS: [&str; 2] = ["llmux2-discovery.service", "llmux2-discovery.timer"];
 
 struct Fixture {
+    base: PathBuf,
+    home: PathBuf,
     root: PathBuf,
     fakebin: PathBuf,
     target: String,
@@ -37,15 +39,29 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_discovery_root(true)
+    }
+
+    fn new_nondefault_root() -> Self {
+        Self::with_discovery_root(false)
+    }
+
+    fn with_discovery_root(default_root: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir().join(format!(
             "llmux2-autodeploy-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).unwrap();
+        let home = base.join("home");
+        let root = if default_root {
+            home.join("llmux2")
+        } else {
+            base.join("deployment")
+        };
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir(root.join("home")).unwrap();
         let target = "1".repeat(40);
         let old = "0".repeat(40);
         fs::create_dir(root.join("bin")).unwrap();
@@ -68,6 +84,8 @@ impl Fixture {
         let fakebin = root.join("fakebin");
         fs::create_dir(&fakebin).unwrap();
         let fixture = Self {
+            base,
+            home,
             root,
             fakebin,
             target,
@@ -193,7 +211,7 @@ impl Fixture {
                 "PATH",
                 format!("{}:{original_path}", self.fakebin.display()),
             )
-            .env("HOME", self.root.join("home"))
+            .env("HOME", &self.home)
             .output()
             .unwrap()
     }
@@ -207,17 +225,17 @@ impl Fixture {
     }
 
     fn user_systemd_dir(&self) -> PathBuf {
-        self.root.join("home/.config/systemd/user")
+        self.home.join(".config/systemd/user")
     }
 
     fn systemctl_calls(&self) -> String {
-        fs::read_to_string(self.root.join("home/systemctl-calls")).unwrap_or_default()
+        fs::read_to_string(self.home.join("systemctl-calls")).unwrap_or_default()
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.base);
     }
 }
 
@@ -402,6 +420,9 @@ fn write_fake_systemctl(fixture: &Fixture) {
         &path,
         "#!/bin/sh
 printf '%s\n' \"$*\" >> \"$HOME/systemctl-calls\"
+if [ -f \"$HOME/systemctl-fail-enable\" ] && [ \"$*\" = \"--user enable --now llmux2-discovery.timer\" ]; then
+  exit 1
+fi
 exit 0
 ",
     )
@@ -513,6 +534,69 @@ fn deploys_exact_candidate_and_records_success() {
         fixture.systemctl_calls(),
         "--user daemon-reload\n--user enable --now llmux2-discovery.timer\n",
         "a fresh deploy installs and enables the discovery timer once"
+    );
+}
+
+#[test]
+fn failed_discovery_activation_retries_after_the_same_bytes_are_in_place() {
+    let fixture = Fixture::new();
+    fs::write(fixture.home.join("systemctl-fail-enable"), "").unwrap();
+
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1), "{}", lossy(&first.stderr));
+    for unit in DISCOVERY_SYSTEMD_UNITS {
+        assert!(
+            fixture.user_systemd_dir().join(unit).is_file(),
+            "the failed activation already wrote {unit}"
+        );
+    }
+    let first_calls = fixture.systemctl_calls();
+    assert_eq!(
+        first_calls, "--user daemon-reload\n--user enable --now llmux2-discovery.timer\n",
+        "the first attempt reaches activation after both writes"
+    );
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(
+        fixture.root.join("autodeploy-state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(fixture.home.join("systemctl-fail-enable")).unwrap();
+
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0), "{}", lossy(&second.stderr));
+    assert_eq!(
+        fixture.systemctl_calls(),
+        first_calls.repeat(2),
+        "the retry must activate the timer even when the unit bytes already match"
+    );
+}
+
+#[test]
+fn nondefault_root_does_not_activate_the_default_discovery_timer() {
+    let fixture = Fixture::new_nondefault_root();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    for unit in DISCOVERY_SYSTEMD_UNITS {
+        assert!(
+            !fixture.user_systemd_dir().join(unit).exists(),
+            "a nondefault root must not claim the default user's {unit}"
+        );
+    }
+    assert_eq!(
+        fixture.systemctl_calls(),
+        "",
+        "a nondefault root must not enable the default discovery timer"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("default root"),
+        "the skipped activation is visible to the operator: {combined}"
     );
 }
 

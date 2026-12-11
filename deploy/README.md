@@ -477,9 +477,13 @@ other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`). The trusted
 autodeploy bundle carries the unit files and their hashes; after a verified
 transition, and on an already-current repair pass, `llmux2-autodeploy`
 installs the exact discovery service/timer bytes under
-`$HOME/.config/systemd/user` and enables the timer when those bytes changed.
-A later poll with unchanged units does not repeat the enable or the slot
-transition.
+`$HOME/.config/systemd/user`. It enables the timer when those bytes change or
+when a previous activation did not complete, then records a local activation
+receipt. A later poll with unchanged, already activated units does not repeat
+the enable or the slot transition. The shipped unit is user-level and names
+`%h/llmux2`, so autodeploy installs and activates these units only for the
+default `$HOME/llmux2` root. A nondefault `--root` skips their installation
+and logs that limitation instead of scanning the wrong deployment.
 
 ### `site.toml` changes that have not reached the running config
 
@@ -524,7 +528,10 @@ in the importer's provider table (OpenRouter, Kilo, Kenari,
 before any network read. Catalogue scans are metadata GETs only:
 **zero model calls**, so a run cannot spend quota or bill an account.
 Each run merges only its own provider's legs into the config's effective
-runtime leg state file and honours
+runtime leg state file. The scan takes the same writer lock as gateway park
+updates, reads the latest file inside that lock, and atomically writes the
+merged state before releasing it; the catalog request stays outside the lock.
+It honours
 `--scan-min-interval 900` with `--scan-last-read
 $HOME/llmux2/scan-read.toml`, so a provider is read at most once per
 15 minutes however often the timer fires. The running server applies
