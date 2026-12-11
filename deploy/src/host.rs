@@ -108,7 +108,7 @@ fn interface_addresses() -> Vec<(IpAddr, u32)> {
     }
 }
 
-fn normalize_mapped_ipv4(host: IpAddr) -> IpAddr {
+pub(crate) fn normalize_mapped_ipv4(host: IpAddr) -> IpAddr {
     match host {
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(host, IpAddr::V4),
         IpAddr::V4(_) => host,
