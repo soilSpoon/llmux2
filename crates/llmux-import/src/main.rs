@@ -282,7 +282,7 @@ fn scan_free_candidates(
             None => Ok(default.to_string()),
         }
     };
-    let key = key_file
+    let explicit_key = key_file
         .map(|path| {
             fs::read_to_string(&path)
                 .map_err(|_| "could not read --scan-key-file".to_string())
@@ -318,10 +318,83 @@ fn scan_free_candidates(
             )
         }
     };
+    // The active gateway config is the operator's connection inventory: a
+    // scheduled scan touches only services present there, so an unconnected
+    // key-only catalog is a successful no-op rather than a standing failure.
+    let scan_config = config_file
+        .as_deref()
+        .map(|path| {
+            llmux_config::RuntimeConfig::load(path)
+                .map_err(|e| format!("could not load --scan-config {}: {e}", path.display()))
+        })
+        .transpose()?;
+    let scan_hosts = scan_service_hosts(&scan)?;
+    let service_deployments: Vec<_> = scan_config
+        .as_ref()
+        .map(|config| {
+            config
+                .deployments
+                .iter()
+                .filter(|dep| deployment_on_service_hosts(dep, &scan_hosts))
+                .collect()
+        })
+        .unwrap_or_default();
+    if scan_config.is_some() && service_deployments.is_empty() {
+        let config_path = config_file.as_deref().expect("scan config was loaded");
+        println!(
+            "scan-free {provider}: no configured deployments in {}; catalog not read",
+            config_path.display()
+        );
+        return Ok(());
+    }
+    // Catalog metadata is shared within a service, so any configured api_key
+    // credential for that service can read a key-only catalog. Experlabs
+    // probes are account-specific and still require an explicit
+    // --scan-credential scope.
+    let key = explicit_key.or_else(|| {
+        if !matches!(scan, discovery::ScanPlan::Catalog { .. }) {
+            return None;
+        }
+        let config = scan_config.as_ref()?;
+        service_deployments
+            .iter()
+            .filter(|dep| {
+                credential
+                    .as_deref()
+                    .is_none_or(|credential| dep.credential.as_ref() == credential)
+            })
+            .find_map(|dep| {
+                config
+                    .api_keys
+                    .get(dep.credential.as_ref())
+                    .map(|key| key.key.to_string())
+            })
+    });
+    let private_catalog_without_key = match &scan {
+        discovery::ScanPlan::Catalog {
+            provider, adapter, ..
+        } if key.is_none() && scan_config.is_some() && !adapter.public => Some(provider),
+        _ => None,
+    };
+    if let Some(provider) = private_catalog_without_key {
+        return Err(format!(
+            "--scan-free {provider} needs --scan-key-file or a configured api_key credential: its catalog is not public"
+        ));
+    }
+    // `--leg-state` remains an explicit override. With the gateway config,
+    // the scan otherwise uses the same effective path the server reads:
+    // server.leg_state_path when set, or the config's sibling default.
+    let scan_state_file = leg_state_file.clone().or_else(|| {
+        config_file.as_deref().and_then(|config_path| {
+            scan_config
+                .as_ref()
+                .map(|config| config.leg_state_path(Some(config_path)))
+        })
+    });
     // The leg state file when it was read and parsed; kept so the unmatched
     // park rows can be named after the scan.
     let mut leg_state: Option<llmux_types::LegStateFile> = None;
-    let scan = match (&mut scan, leg_state_file.as_deref()) {
+    let scan = match (&mut scan, scan_state_file.as_deref()) {
         (plan @ discovery::ScanPlan::Catalog { .. }, Some(path)) => {
             // A missing, unreadable or unparseable file is one warning line,
             // not a failed scan: the operator asked for the scan, and the
@@ -394,7 +467,7 @@ fn scan_free_candidates(
         discovery::record_scan_read(path, provider, SystemTime::now())?;
     }
     if let Some(note) = unreadable {
-        if leg_state_file.is_some() && config_file.is_some() {
+        if scan_state_file.is_some() && scan_config.is_some() {
             return Err(note);
         }
         eprintln!("llmux-import: {note}");
@@ -438,19 +511,16 @@ fn scan_free_candidates(
             row.id, row.listed, verdict, free_until, row.evidence
         );
     }
-    // Close the loop: with the gateway's config and the leg state file,
-    // this scan becomes the state the server re-reads on its next reload.
-    if let (Some(state_path), Some(config_path)) =
-        (leg_state_file.as_deref(), config_file.as_deref())
-    {
+    // Close the loop: with the gateway's config and the effective leg state
+    // path, this scan becomes the state the server re-reads on its own timer.
+    if let (Some(state_path), Some(config)) = (scan_state_file.as_deref(), scan_config.as_ref()) {
         // Only the scanned provider's legs: the scan says nothing about
         // any other provider, so their rows stay as they are. A reviewed
         // service can serve deployments on a host other than its catalog
         // URL (Kenari, 100milionseek): match those too.
-        let hosts = scan_service_hosts(scan)?;
         let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
         let configured =
-            configured_legs(config_path, &hosts, credential.as_deref(), shared_verdicts)?;
+            configured_legs(config, &scan_hosts, credential.as_deref(), shared_verdicts)?;
         let previous = match fs::read_to_string(state_path) {
             Ok(text) => llmux_types::LegStateFile::parse(&text)
                 .map(|(file, _)| file)
@@ -524,28 +594,24 @@ fn reviewed_serving_hosts(provider: &str) -> &'static [&'static str] {
     }
 }
 
+fn deployment_on_service_hosts(dep: &llmux_types::Deployment, service_hosts: &[&str]) -> bool {
+    dep.base_url
+        .host()
+        .is_some_and(|host| service_hosts.contains(&host))
+}
+
 /// The configured legs of the gateway's config that belong to the scanned
 /// service, as the overlay sees them.
 fn configured_legs(
-    config_path: &std::path::Path,
+    config: &llmux_config::RuntimeConfig,
     service_hosts: &[&str],
     scan_credential: Option<&str>,
     shared_verdicts: bool,
 ) -> Result<Vec<llmux_import::discovery::overlay::ConfiguredLeg>, String> {
-    let config = llmux_config::RuntimeConfig::load(config_path).map_err(|e| {
-        format!(
-            "could not load --scan-config {}: {e}",
-            config_path.display()
-        )
-    })?;
     Ok(config
         .deployments
         .iter()
-        .filter(|dep| {
-            dep.base_url
-                .host()
-                .is_some_and(|host| service_hosts.contains(&host))
-        })
+        .filter(|dep| deployment_on_service_hosts(dep, service_hosts))
         .map(|dep| llmux_import::discovery::overlay::ConfiguredLeg {
             id: dep.id.to_string(),
             upstream_model: dep.upstream_model.to_string(),

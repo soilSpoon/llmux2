@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-const RELEASE_FILES: [&str; 7] = [
+const RELEASE_FILES: [&str; 8] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -18,6 +18,7 @@ const RELEASE_FILES: [&str; 7] = [
     "llmux2-probe",
     "llmux2-alert",
     "llmux2-autodeploy",
+    "llmux2-reload",
 ];
 
 struct Fixture {
@@ -446,6 +447,54 @@ fn deploys_exact_candidate_and_records_success() {
         .join(&fixture.target)
         .join("llmux-server")
         .is_file());
+}
+
+#[test]
+fn pr289_already_current_release_installs_tools_the_prior_agent_omitted() {
+    let fixture = Fixture::new();
+    // The first upgrade to the release carrying llmux2-reload is performed by
+    // the old agent. That process can only copy the tool names it was compiled
+    // with, so the new agent starts its next poll with the gateway already
+    // current and every old tool installed except the new reload command.
+    for name in RELEASE_FILES {
+        if name == "llmux2-reload" || name == "llmux2-deploy" {
+            continue;
+        }
+        let path = fixture.root.join("bin").join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(fixture.root.join("build"), &fixture.target).unwrap();
+
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    assert!(
+        fixture.root.join("bin/llmux2-reload").is_file(),
+        "the already-current shortcut must not leave the new release tool uninstalled"
+    );
+    assert!(
+        fixture
+            .root
+            .join("releases")
+            .join(&fixture.target)
+            .join("llmux2-reload")
+            .is_file(),
+        "the missing tool must come from the verified staged release"
+    );
+    let curl_calls = fs::read_to_string(fixture.root.join("curl-calls")).unwrap();
+    assert!(
+        curl_calls.contains("download.test/latest.json")
+            && curl_calls.contains("download.test/release.tar.gz"),
+        "the repair must use the verified release download path: {curl_calls}"
+    );
+    assert_eq!(
+        fixture.deploy_calls(),
+        "",
+        "tool completion must not repeat the slot transition"
+    );
+    let state = fixture.state();
+    assert_eq!(state["failure"], Value::Null);
+    assert_eq!(state["last_deployed_sha"], fixture.target);
 }
 
 #[test]
@@ -959,4 +1008,26 @@ fn active_listen(root: &Path) -> String {
 
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn pr289_arm64_release_ships_the_reload_command() {
+    // The packager and the autodeploy validator are two independent lists.
+    // Both must know llmux2-reload or one side either omits it from the
+    // tarball or rejects a tarball that carries it.
+    let packaging = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/package-arm64-release.py"),
+    )
+    .unwrap();
+    assert!(
+        packaging.contains("\"llmux2-reload\""),
+        "package-arm64-release.py must package llmux2-reload"
+    );
+    let autodeploy =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/autodeploy.rs"))
+            .unwrap();
+    assert!(
+        autodeploy.contains("\"llmux2-reload\""),
+        "autodeploy must accept and install llmux2-reload"
+    );
 }

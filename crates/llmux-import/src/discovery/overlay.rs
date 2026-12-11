@@ -485,15 +485,6 @@ fn decide(
     }
 }
 
-/// Whether a catalog id and a configured leg's upstream model are the same
-/// model. The free marker is a price tag, not a version: it is written on
-/// whichever side names the free offer, so it comes off both before the
-/// comparison. Without this a leg configured as `x-1.2:free` was gone as
-/// soon as the catalog listed `x-1.2` (or the other way round).
-fn same_model(catalog_id: &str, upstream_model: &str) -> bool {
-    strip_free_marker(catalog_id) == strip_free_marker(upstream_model)
-}
-
 /// The parks a free catalog row lifts: those whose recovery signal in
 /// `ParkReason::recovery_signal` is a fact this scan sees — the catalog
 /// (`gone`, `expired`), the price (`paid_now`) or a key that is billed
@@ -506,27 +497,21 @@ fn free_row_lifts(parked_reason: Option<ParkReason>) -> bool {
     )
 }
 
-/// The catalog row that is this leg's. A provider can list a model
-/// twice, once billed and once `:free`; the marker tells the two rows
-/// apart, so a leg configured as `x:free` follows the free row even when
-/// the billed row comes first. When the catalog has one row for the
-/// model, that row is the leg's whichever side carries the marker (D3).
+/// The catalog row that is this leg's. Capacity is keyed by the exact
+/// upstream id: a row that differs only by the free marker is another
+/// offer, not evidence for this leg. Thus a leg configured as `x:free`
+/// follows its exact free row when the catalog lists both rows, and when
+/// only `x` remains the exact free leg is gone rather than reassigned to
+/// the paid or free markerless id.
 fn leg_scan_row<'a>(scan: &'a [ScanRow], leg: &ConfiguredLeg) -> Option<&'a ScanRow> {
-    let same_model = |r: &&ScanRow| same_model(&r.id, &leg.upstream_model);
-    let same_marker = |r: &&ScanRow| has_free_marker(&r.id) == has_free_marker(&leg.upstream_model);
-    scan.iter()
-        .find(|r| same_model(r) && same_marker(r))
-        .or_else(|| scan.iter().find(same_model))
+    scan.iter().find(|row| row.id == leg.upstream_model)
 }
 
-/// Whether an id ends in a provider's free marker.
-fn has_free_marker(id: &str) -> bool {
-    id.len() != strip_free_marker(id).len()
-}
-
-/// The price markers providers append to a free id. They say the id is
-/// free, not which version it is, so they come off before the #248
-/// version comparison (`x-1.2:free` may stand in for `x-1.2`).
+/// The price markers providers append to a free id. They are part of the
+/// exact capacity ref for scan matching, but not part of the model-version
+/// string the reviewed substitution rule compares; they come off only for
+/// that candidate judgment, never for deciding whether this leg's exact
+/// upstream id is still listed.
 fn strip_free_marker(id: &str) -> &str {
     [":free", "-free"]
         .iter()
