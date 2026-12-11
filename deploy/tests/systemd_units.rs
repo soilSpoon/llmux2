@@ -250,8 +250,8 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
         "a private catalog key must be selectable per provider: {command}"
     );
     assert!(
-        command.contains("\"$${key_args[@]}\""),
-        "the key arguments must reach bash as an escaped array: {command}"
+        command.contains("$${key_args[@]+\"$${key_args[@]}\"}"),
+        "empty key arguments must use the bash-3.2-safe alternate-value array expansion: {command}"
     );
     assert!(
         command.contains("--scan-min-interval 900"),
@@ -418,9 +418,14 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
         .iter()
         .find(|run| run.starts_with("--scan-free\nopenrouter\n"))
         .expect("openrouter run");
-    assert!(
-        !openrouter.contains("--scan-key-file"),
-        "no key argument is invented for a provider without a key file: {openrouter}"
+    assert_eq!(
+        openrouter,
+        format!(
+            "--scan-free\nopenrouter\n--scan-config\n{}\n--scan-min-interval\n900\n--scan-last-read\n{}\n",
+            deploy.join("llmux-b.toml").display(),
+            deploy.join("scan-read.toml").display()
+        ),
+        "a provider without a key file must produce exactly the importer argv, with no empty argument"
     );
     assert!(
         runs.iter().all(|run| !run.contains("--leg-state")),
