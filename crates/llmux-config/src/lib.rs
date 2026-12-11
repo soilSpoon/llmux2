@@ -3486,6 +3486,7 @@ billing = "billed"
         let expected = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
+            "explabs-qwen4-35b-a3b-uncensored",
             "packet-deepseek-v4.1-flash",
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
@@ -3525,7 +3526,7 @@ billing = "billed"
                 .iter()
                 .filter(|dep| !dep.id.starts_with("morph-"))
                 .count(),
-            30,
+            31,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3554,6 +3555,12 @@ billing = "billed"
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // The XPLabs free launch has no provider end date; use the
+                // scan tracker's short conservative expiry instead of an
+                // open-ended promotional lane.
+                "explabs-qwen4-35b-a3b-uncensored" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_206_400)), "{}", dep.id)
+                }
                 // NVIDIA announced deprecation on 2026-12-14 and shutdown at
                 // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
                 "nvidia-mistral-large-4" => {
