@@ -2388,7 +2388,9 @@ billing = "free"
     );
     assert!(parked_paid_now(), "the ordinary positive price must park");
 
-    *body.lock().unwrap() = r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0e1.0,"output":0}}]}"#.to_owned();
+    *body.lock().unwrap() =
+        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0e1.0,"output":0}}]}"#
+            .to_owned();
     let out = scan();
     assert!(
         !out.status.success(),
