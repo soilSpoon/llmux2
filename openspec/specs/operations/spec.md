@@ -1144,6 +1144,18 @@ state-write failure SHALL NOT erase that record: the provider was read, so
 the timer SHALL NOT retry it on every tick. A read the provider refuses
 with 429 SHALL likewise be recorded.
 
+With `--scan-outcome-file PATH` the scan SHALL write one machine-readable
+outcome token before exiting in these cases: `completed` after a successful
+scan, including any requested leg-state write; `skipped-interval` when the
+minimum read interval makes the run a no-op; `skipped-unconfigured` when the
+active config has no deployment for the service; and `catalog-unreadable`
+when the provider evidence cannot be fetched, decoded as a known catalog, or
+treated as complete. A usage error or an operational failure (for example a
+state-write failure) SHALL NOT be relabeled as a catalog outcome: the
+caller SHALL treat a missing, unreadable, or process-inconsistent outcome as
+an operational failure. The outcome file is control metadata only and SHALL
+NOT carry a credential, response body, or model-row payload.
+
 The Experiential adapter keeps the promotion-marker page and the probe
 below; no other provider SHALL be probed.
 
@@ -1523,8 +1535,12 @@ scan on its 5-minute cadence (`OnUnitActiveSec=300`). The service SHALL
 resolve the recorded active slot from `active.json` and pass that slot's
 TOML as `--scan-config` to one `--scan-free PROVIDER` run per provider in
 `llmux-import`'s provider table. A provider with no deployment in the active
-config SHALL be skipped before any catalog read, while an enabled provider's
-failed scan SHALL still fail the unit. An optional
+config SHALL be skipped before any catalog read. The service SHALL pass a
+per-provider `--scan-outcome-file` and use its token to classify the run:
+`completed` or `skipped-interval` is coverage, `skipped-unconfigured` is
+neutral, `catalog-unreadable` is a provider-scoped catalog failure, and a
+missing, unreadable, or process-inconsistent outcome is an operational
+failure. An optional
 `$HOME/llmux2/scan-keys/<provider>` file SHALL be passed as that one
 provider's `--scan-key-file`, taking precedence over a catalog key resolved
 from the active config. The service SHALL make zero
@@ -1539,15 +1555,37 @@ seconds; setting it to 0 disables polling so the file is read
 only at startup and on `POST /admin/reload`), so a scan applies
 without a redeploy and without a reload step. The leg state path is
 `server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
-the config file. A provider scan
-that fails SHALL fail the unit after the remaining providers ran, so
-stale state is never served silently.
+the config file. Every provider scan SHALL still run before the aggregate
+result is decided. A catalog-unreadable provider SHALL fail the unit when no
+connected provider scan completed or was fresh in its interval; when such
+coverage exists, the unit SHALL succeed but SHALL log a partial catalog scan
+failure, and the provider's own error SHALL remain in the journal with its
+provider, URL, and HTTP status when the read returned one. If every
+connected provider catalog is unreadable, or any scan outcome is missing or
+operationally inconsistent, the unit SHALL fail, so stale state is never
+served silently.
 
 #### Scenario: A missed discovery run catches up
 
 WHEN the host was down and the timer resumes
 THEN the scan runs on the next tick and each provider whose minimum
 interval has lapsed is read again.
+
+#### Scenario: One catalog fails while another provider succeeds
+
+WHEN one connected provider's catalog read fails and another connected
+provider scan completes or is fresh in the same service run
+THEN every provider is still attempted, the failed provider's prior leg rows
+are not rewritten from the unreadable catalog, the successful provider's own
+leg-state changes are written, the journal keeps the failed provider, URL,
+and HTTP status, and the unit reports a partial catalog scan failure without
+exiting nonzero.
+
+#### Scenario: Every connected catalog fails
+
+WHEN no connected provider scan completes or is fresh in its interval
+THEN the unit exits nonzero after the remaining provider scans ran, with
+each provider's catalog failure still visible.
 
 #### Scenario: Discovery applies without a redeploy
 

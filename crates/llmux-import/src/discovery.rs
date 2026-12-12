@@ -1268,6 +1268,36 @@ pub enum ScanPlan {
     },
 }
 
+/// Why one scan plan could not produce usable rows. `Usage` is a local
+/// input error before the provider read; `ProviderRead` means the provider
+/// evidence itself could not be fetched or decoded, so absence of rows is
+/// never evidence that models went away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanError {
+    Usage(String),
+    ProviderRead(String),
+}
+
+impl ScanError {
+    pub fn is_provider_read(&self) -> bool {
+        matches!(self, Self::ProviderRead(_))
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Usage(message) | Self::ProviderRead(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ScanError {}
+
 impl ScanPlan {
     /// Give the plan the text of the runtime leg state file. Its `parked`
     /// `balance_402` rows become 402 answers for the catalog scan. No code
@@ -1294,7 +1324,7 @@ impl ScanPlan {
         client: &HttpClient,
         key: Option<&str>,
         known: &[String],
-    ) -> Result<Vec<ScanRow>, String> {
+    ) -> Result<Vec<ScanRow>, ScanError> {
         self.run_reported(client, key, known)
             .await
             .map(|(rows, _)| rows)
@@ -1309,7 +1339,7 @@ impl ScanPlan {
         client: &HttpClient,
         key: Option<&str>,
         known: &[String],
-    ) -> Result<(Vec<ScanRow>, Option<String>), String> {
+    ) -> Result<(Vec<ScanRow>, Option<String>), ScanError> {
         match self {
             Self::Experlabs { page, base } => scan_experlabs(client, page, base, key, known)
                 .await
@@ -1356,20 +1386,20 @@ pub async fn scan_catalog(
     // `Some(answers)` when the operator gave a leg state file (possibly
     // holding no balance park); `None` when no file was given.
     balance_402: Option<&[Balance402Answer]>,
-) -> Result<(Vec<ScanRow>, Option<String>), String> {
+) -> Result<(Vec<ScanRow>, Option<String>), ScanError> {
     if key.is_none() && !adapter.public {
-        return Err(format!(
+        return Err(ScanError::Usage(format!(
             "--scan-free {provider} needs --scan-key-file: its catalog is not public"
-        ));
+        )));
     }
     // The same https-or-loopback rule as the probe: the key rides the
     // Authorization header and must never leave on a plaintext channel.
     match url.parse::<Uri>() {
         Ok(uri) if is_https_or_loopback_http(&uri) => {}
         _ => {
-            return Err(format!(
+            return Err(ScanError::Usage(format!(
                 "GET {provider} catalog: url must be https or loopback http: {url}"
-            ));
+            )));
         }
     }
     let fetch = async {
@@ -1377,29 +1407,45 @@ pub async fn scan_catalog(
         // A public catalog is read anonymously even when a key was given:
         // the key is sent only where the catalog needs it.
         let key = key.filter(|_| !adapter.public);
-        let request = with_headers(builder, &HeaderMap::new(), key, Full::new(Bytes::new()))?;
-        let response = client.request(request).await.map_err(|e| e.to_string())?;
+        let request = with_headers(builder, &HeaderMap::new(), key, Full::new(Bytes::new()))
+            .map_err(|e| {
+                ScanError::Usage(format!(
+                    "scan-free {provider}: could not build GET {url}: {e}"
+                ))
+            })?;
+        let response = client.request(request).await.map_err(|e| {
+            ScanError::ProviderRead(format!("scan-free {provider}: GET {url}: {e}"))
+        })?;
         let status = response.status();
         let bytes = Limited::new(response.into_body(), MAX_PAGE_BODY)
             .collect()
             .await
             .map(|c| c.to_bytes())
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((status, bytes))
+            .map_err(|e| {
+                ScanError::ProviderRead(format!("scan-free {provider}: GET {url}: {e}"))
+            })?;
+        Ok::<_, ScanError>((status, bytes))
     };
     let (status, bytes) = tokio::time::timeout(PAGE_TIMEOUT, fetch)
         .await
-        .map_err(|_| format!("GET {url}: timed out after {PAGE_TIMEOUT:?}"))??;
+        .map_err(|_| {
+            ScanError::ProviderRead(format!(
+                "scan-free {provider}: GET {url}: timed out after {PAGE_TIMEOUT:?}"
+            ))
+        })??;
     if !status.is_success() {
         // Keep the form `is_rate_limited` reads: the status ends the line.
-        return Err(format!("GET {url}: {}", status.as_u16()));
+        return Err(ScanError::ProviderRead(format!(
+            "scan-free {provider}: GET {url}: {}",
+            status.as_u16()
+        )));
     }
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-        format!(
+        ScanError::ProviderRead(format!(
             "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
             url_host(url),
             status.as_u16()
-        )
+        ))
     })?;
     if !is_catalog_shape(&body) {
         // Nothing recognisable: a failed read, not an empty catalog. The
@@ -1472,8 +1518,10 @@ pub async fn scan_experlabs(
     probe_base: &str,
     key: Option<&str>,
     known: &[String],
-) -> Result<Vec<ScanRow>, String> {
-    let html = fetch_text(client, page_url).await?;
+) -> Result<Vec<ScanRow>, ScanError> {
+    let html = fetch_text(client, page_url)
+        .await
+        .map_err(|e| ScanError::ProviderRead(format!("scan-free experlabs: {e}")))?;
     let catalog = fetch_json(
         client,
         &format!("{}/models", probe_base.trim_end_matches('/')),
