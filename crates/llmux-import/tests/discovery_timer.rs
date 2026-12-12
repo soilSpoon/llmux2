@@ -684,3 +684,170 @@ async fn pr289_exact_free_id_paginated_catalog_changes_no_leg() {
     );
     assert_eq!(std::fs::read(&state_path).unwrap(), before);
 }
+
+fn kenari_openrouter_config(dir: &tempfile::TempDir, state_path: &Path) -> PathBuf {
+    let client_key = dir.path().join("client.key");
+    let kenari_key = dir.path().join("kenari.key");
+    let openrouter_key = dir.path().join("openrouter.key");
+    std::fs::write(&client_key, "synthetic-client-key").unwrap();
+    std::fs::write(&kenari_key, "synthetic-kenari-key").unwrap();
+    std::fs::write(&openrouter_key, "synthetic-openrouter-key").unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["file:{}"]
+leg_state_path = "{}"
+
+[[credentials]]
+id = "kenari-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[credentials]]
+id = "openrouter-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[models]]
+name = "m"
+
+[[models.deployments]]
+id = "kenari-leg"
+credential = "kenari-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash:free"
+billing = "free"
+
+[[models.deployments]]
+id = "openrouter-leg"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "vendor/alpha:free"
+billing = "free"
+"#,
+            client_key.display(),
+            state_path.display(),
+            kenari_key.display(),
+            openrouter_key.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// One provider's catalog 404 is a read failure for that provider alone:
+/// it must name provider, URL and status, leave that provider's prior state
+/// untouched, and not stop another provider's successful scan in the same
+/// discovery cycle from reconciling its own legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kenari_404_preserves_prior_state_and_openrouter_scan_still_writes() {
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/kenari-models",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": {"message": "not found"}})),
+                    )
+                }),
+            )
+            .route(
+                "/openrouter-models",
+                get(|| async {
+                    Json(json!({"object": "list", "data": [
+                        {"id": "vendor/alpha:free"}
+                    ]}))
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(
+        &state_path,
+        r#"[[leg]]
+id = "kenari-leg"
+state = "active"
+observed_at = 2026-01-01T00:00:00Z
+"#,
+    )
+    .unwrap();
+    let before = std::fs::read(&state_path).unwrap();
+    let config = kenari_openrouter_config(&dir, &state_path);
+    let outcome_file = dir.path().join("kenari.outcome");
+    let kenari_url = format!("{}/kenari-models", server.url());
+    let out = scan_exact_free_id_provider("kenari", kenari_url.clone(), &config, &[
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        !out.status.success(),
+        "a catalog 404 is not a successful scan of that provider"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("scan-free kenari: GET"),
+        "error names the provider and read: {stderr}"
+    );
+    assert!(
+        stderr.contains(&kenari_url),
+        "error names the catalog URL: {stderr}"
+    );
+    assert!(
+        stderr.contains("404"),
+        "error names the HTTP status: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "catalog-unreadable"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        before,
+        "the 404 is not evidence that Kenari legs expired, recovered, or went away"
+    );
+
+    let outcome_file = dir.path().join("openrouter.outcome");
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        format!("{}/openrouter-models", server.url()),
+        &config,
+        &[
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "completed"
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    assert_eq!(
+        state.leg("kenari-leg").expect("kenari row").state,
+        llmux_types::LegState::Active,
+        "the failed Kenari read keeps its prior row"
+    );
+    assert_eq!(
+        state
+            .leg("openrouter-leg")
+            .expect("openrouter row")
+            .state,
+        llmux_types::LegState::Active,
+        "the healthy provider in the same cycle still reconciles"
+    );
+}
