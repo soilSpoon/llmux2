@@ -238,9 +238,12 @@ deployments.
 
 ### Requirement: Quota state is observable
 
-Cooldown state SHALL expose scope and reset time (existing
-`cooldown_ms` per deployment, plus the cooled family/credential) so monitoring
-and alerting report "resets at T" rather than a generic failure.
+The admin deployment snapshot SHALL report, for every deployment, the
+credential it serves and every bound quota window's span, unit, limit, live
+spend, remaining headroom and reset time once used, alongside the cooled scope
+and `cooldown_ms`. Shared windows SHALL appear on each deployment that draws on
+them, matching their real scope. Monitoring and alerting then report "resets at
+T" and "N left" instead of a generic failure.
 
 ### Requirement: No billed legs behind free-only paths
 

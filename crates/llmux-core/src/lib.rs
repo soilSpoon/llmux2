@@ -1801,6 +1801,7 @@ impl Executor {
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
                                 cooldown_scope: binding.limits.cooldown_scope(now),
                                 in_flight: binding.limits.inflight(),
+                                quota_windows: binding.limits.window_snapshots(now),
                             },
                         ),
                     )
