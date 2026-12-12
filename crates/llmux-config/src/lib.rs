@@ -3147,6 +3147,7 @@ billing = "billed"
         let expected = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
+            "explabs-gpt-6.3-astra",
             "packet-deepseek-v4.1-flash",
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
@@ -3154,7 +3155,6 @@ billing = "billed"
             "opencode-seaglass-alpha-free",
             "opencode-iceman-free",
             "opencode-deepseek-v4.1-flash-free",
-            "opencode-flint-40b-free",
             "opencode-hy4-flash-free",
             "opencode-mimo-v2.6-flash-free",
             "opencode-nemotron-3.5-lightning-free",
@@ -3172,6 +3172,7 @@ billing = "billed"
             "nvidia-nemotron-3-nano-omni",
             "nvidia-inkling-2-small",
             "freemodel-gpt-6.2-astra",
+            "freemodel-gpt-6-luna",
             "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
@@ -3187,7 +3188,7 @@ billing = "billed"
                 .iter()
                 .filter(|dep| !dep.id.starts_with("morph-"))
                 .count(),
-            31,
+            32,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3216,14 +3217,20 @@ billing = "billed"
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // The XPLabs free launch has no provider end date; use the
+                // scan tracker's short conservative expiry instead of an
+                // open-ended promotional lane.
+                "explabs-gpt-6.3-astra" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_292_800)), "{}", dep.id)
+                }
                 // NVIDIA announced deprecation on 2026-12-14 and shutdown at
                 // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
                 "nvidia-mistral-large-4" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
                 }
-                // Parked 2026-12-09: the build.nvidia.com pages for these two
-                // no longer resolve to model pages with Free Endpoint markers.
-                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
+                // Parked 2026-12-09: the build.nvidia.com page no longer resolves
+                // to a model page with a Free Endpoint marker.
+                "nvidia-glm-5.3-flash" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
                 }
                 "packet-deepseek-v4.1-flash"
@@ -3267,9 +3274,10 @@ billing = "billed"
         }
         let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
         assert_eq!(deepseek.deployments.len(), 2);
-        assert!(!seen.contains("freemodel-gpt-6-luna"));
+        assert!(seen.contains("freemodel-gpt-6-luna"));
         for (id, upstream) in [
             ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
+            ("freemodel-gpt-6-luna", "gpt-6-luna"),
             ("freemodel-grok-4.7", "grok-4.7"),
             ("explabs-gpt-6-luna", "gpt-6-luna:free"),
             ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
