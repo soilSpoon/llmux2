@@ -100,8 +100,7 @@ struct AppState {
     /// Wakes the leg state poll after a reload, apart from `budget_wake`:
     /// one reload's `notify_one` stores one permit, and with three workers
     /// on one `Notify` the leg poll could lose it and stay asleep — for
-    /// good, when the poll interval is unset and the reload is its only
-    /// wake-up.
+    /// good, when polling is disabled and the reload is its only wake-up.
     leg_state_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -439,9 +438,9 @@ mod leg_state_poll {
     }
 
     /// Runs until the app state is dropped. The period is
-    /// `server.leg_state_poll_interval`; with it unset the loop only waits
-    /// for the reload wake-up, so the file is still read at start and on
-    /// `/admin/reload`.
+    /// `server.leg_state_poll_interval`; when polling is disabled the loop
+    /// only waits for the reload wake-up, so the file is still read at start
+    /// and on `/admin/reload`.
     pub(crate) fn spawn(state: std::sync::Weak<AppState>) {
         tokio::spawn(async move {
             let Some(app) = state.upgrade() else { return };

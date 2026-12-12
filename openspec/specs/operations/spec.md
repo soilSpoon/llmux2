@@ -231,7 +231,22 @@ GitHub metadata outward from the host without a GitHub credential, inbound
 network path, SSH key, Python, or Cargo. It SHALL independently verify current
 `main`, the required check-runs, workflow-run event/branch/path/success and
 exact head SHA, manifest schema, tarball size and SHA-256, extracted file
-hashes, and the embedded server commit before deployment. It SHALL compare
+hashes, and the embedded server commit before deployment. The trusted
+tarball and manifest SHALL carry the autodeploy and discovery user-systemd
+units as hashed operational inputs. For the default production root, tool
+installation SHALL install the discovery service/timer from those verified
+bytes into the user-systemd directory, atomically and privately. It SHALL
+enable the timer when the installed bytes change or when a previous
+activation did not complete. A local activation receipt separate from the
+unit bytes SHALL make that retry converge without repeating the systemd
+enablement of an unchanged, already activated installation. An
+already-current gateway with missing, stale or unactivated discovery units
+SHALL repair them through the same verified download path without repeating
+the slot transition. Because the shipped user-level unit names
+`$HOME/llmux2`, automatic installation and activation SHALL apply only when
+the selected autodeploy root is that default root. A nondefault root SHALL
+skip discovery installation and activation visibly rather than scan the
+wrong deployment. It SHALL compare
 the candidate with the serving or recorded baseline and refuse a behind or
 diverged commit.
 
@@ -651,15 +666,18 @@ THEN it refuses before connecting, and its error does not repeat the key.
 ### Requirement: The runtime leg state file is re-read while running
 
 The server SHALL re-read the runtime leg state file (`server.leg_state_path`)
-on a timer when `server.leg_state_poll_interval_secs` is set, and SHALL NOT
-rebuild the executor on that re-read. A `[[leg]]` row that is `parked`, a row
+on a timer and SHALL NOT rebuild the executor on that re-read.
+`server.leg_state_poll_interval_secs` SHALL default to 60 seconds so the
+shipped discovery loop does not depend on a hand-edited config key; setting it
+to 0 SHALL disable polling, while a positive value SHALL choose that cadence.
+A `[[leg]]` row that is `parked`, a row
 dropped or turned `active`, SHALL change routing within one poll. The poll
 SHALL apply only what the file may set without a rebuild: a park, its
 recovery, and a free leg's row `free_until` as an input to the expiry gate.
 A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
 only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
-be reported on stderr; a missing file SHALL be an empty state. With the key
-unset the server SHALL read the file at start and on reload only.
+be reported on stderr; a missing file SHALL be an empty state. With polling
+disabled the server SHALL read the file at start and on reload only.
 
 #### Scenario: A park applies without a reload
 
@@ -1055,7 +1073,10 @@ base-url host, because config `provider` is the wire protocol rather than the
 service). When none is configured, the scan SHALL succeed without reading the
 catalog. Otherwise it SHALL reconcile one successful catalog read with those
 deployments and atomically replace the scan's leg-state path with the next
-runtime leg state. The scan SHALL never delete a leg row. A configured free
+runtime leg state. The replacement SHALL use the same writer lock as gateway
+park updates: the scan reads the latest file after acquiring that lock and
+writes before releasing it, while the catalog request stays outside the lock.
+The scan SHALL never delete a leg row. A configured free
 upstream id absent from that successful complete-catalog read SHALL be
 written `parked` with `reason = "gone"`; a later catalog row for the same
 exact upstream id SHALL recover it. A row differing only by the free
@@ -1513,8 +1534,8 @@ provider's legs into the active config's effective runtime leg state file,
 leaving the other providers' rows as they are, and SHALL honour
 `--scan-min-interval` with `--scan-last-read` so a provider is read at
 most once per interval. The running server applies the fresh state by
-polling the leg state file (`leg_state_poll_interval_secs`, 60-300
-seconds recommended; without it polling is off and the file is read
+polling the leg state file (`leg_state_poll_interval_secs`, default 60
+seconds; setting it to 0 disables polling so the file is read
 only at startup and on `POST /admin/reload`), so a scan applies
 without a redeploy and without a reload step. The leg state path is
 `server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside

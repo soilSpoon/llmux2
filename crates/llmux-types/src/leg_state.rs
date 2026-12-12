@@ -421,13 +421,30 @@ impl LegStateFile {
         if rows.is_empty() {
             return Ok(());
         }
+        Self::replace_locked(path, |mut file| {
+            for row in rows {
+                Self::merge_park(&mut file, row);
+            }
+            (file, ())
+        })
+    }
+
+    /// Replace the whole file under the same writer lock used for gateway
+    /// park updates. The current file is read only after the lock is held,
+    /// the caller transforms that latest state, and the result is written
+    /// atomically before the lock is released. Expensive outside input, such
+    /// as a discovery catalog read, belongs before this call rather than in
+    /// the transformation.
+    pub fn replace_locked<T>(
+        path: &std::path::Path,
+        replace: impl FnOnce(Self) -> (Self, T),
+    ) -> std::io::Result<T> {
         // The lock lives as long as this binding, through the write.
         let _lock = park_lock(path)?;
-        let mut file = Self::load(path)?;
-        for row in rows {
-            Self::merge_park(&mut file, row);
-        }
-        crate::persist::atomic_write(path, file.to_toml().as_bytes())
+        let current = Self::load(path)?;
+        let (next, output) = replace(current);
+        crate::persist::atomic_write(path, next.to_toml().as_bytes())?;
+        Ok(output)
     }
 
     /// The merge `extend_park` performs, once the file is loaded, for a

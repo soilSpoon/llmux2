@@ -399,7 +399,7 @@ async fn top3_hy4_flash_has_one_free_leg_and_loses_it_at_the_expiry() {
     {
         let legs = legs().await;
         legs.opendesign.answer.store(503, Ordering::Relaxed);
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2099-12-11T14:59:59Z").await;
         let (status, _body) = chat(&gateway, "hy4-flash").await;
         assert!(
             status.is_server_error() || status.is_client_error(),

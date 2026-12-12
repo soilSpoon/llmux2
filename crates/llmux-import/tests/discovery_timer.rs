@@ -126,6 +126,101 @@ async fn pr289_scan_config_supplies_the_effective_leg_state_path() {
     assert_eq!(row.state, llmux_types::LegState::Active);
 }
 
+#[cfg(unix)]
+fn leg_state_lock_file(path: &Path) -> std::fs::File {
+    use std::os::unix::io::AsRawFd;
+    let file_name = path
+        .file_name()
+        .expect("leg state file name")
+        .to_string_lossy();
+    let lock_path = path.with_file_name(format!("{file_name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(result, 0, "the test fixture must hold the writer lock");
+    file
+}
+
+/// A scan writes the same leg-state file the gateway updates when a free leg
+/// parks. While a gateway writer holds that file's lock, the scan must not
+/// replace the file underneath it; it fails the scan instead and can retry on
+/// the next timer tick.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr354_scan_write_is_serialized_with_gateway_park_updates() {
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(|| async { Json(catalog_server_body()) }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("custom-leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        Some(&state_path),
+    );
+    let args = || {
+        vec![
+            "--scan-free".into(),
+            "openrouter".into(),
+            "--scan-page-url".into(),
+            format!("{}/api/v1/models", server.url()),
+            "--scan-config".into(),
+            config.display().to_string(),
+        ]
+    };
+    let before = std::fs::read(&state_path).unwrap();
+    let _held_lock = leg_state_lock_file(&state_path);
+    let out = run_scan(args()).await;
+    assert!(
+        !out.status.success(),
+        "a scan that cannot serialize its write must fail rather than replace the file"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        before,
+        "the contended scan leaves the gateway-visible state untouched"
+    );
+    drop(_held_lock);
+    llmux_types::LegStateFile::extend_park(
+        &state_path,
+        llmux_types::LegRow::parked(
+            "gateway-parked-leg",
+            llmux_types::ParkReason::Balance402,
+            None,
+            std::time::SystemTime::now(),
+        ),
+    )
+    .unwrap();
+
+    let retry = run_scan(args()).await;
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    assert_eq!(
+        state.leg("serving-leg").expect("serving-leg row").state,
+        llmux_types::LegState::Active
+    );
+    assert_eq!(
+        state
+            .leg("gateway-parked-leg")
+            .expect("gateway park survives the scan")
+            .state,
+        llmux_types::LegState::Parked
+    );
+}
+
 /// A provider absent from the active config is not connected. The timer still
 /// loops the provider table, but that run is a successful no-op before any
 /// network read; a keyless private catalog must not turn every tick red.

@@ -443,15 +443,16 @@ credential and `expires_at`, which the file can never reopen.
 
 | Change | Where it is written | How it reaches the running server |
 |---|---|---|
-| Park a leg (quota spent, gone, 402) | `[[leg]] state = "parked"` in the state file | **State-file poll**: `server.leg_state_poll_interval_secs` (default off; set it to 60–300). No reload, no redeploy. |
+| Park a leg (quota spent, gone, 402) | `[[leg]] state = "parked"` in the state file | **State-file poll**: `server.leg_state_poll_interval_secs` (default 60 seconds; set it to 0 to disable). No reload, no redeploy. |
 | Recover a leg (reset, row dropped or `state = "active"`) | the state file | the same poll |
 | Billing correction (`CorrectionToFree`), free_until, adoption candidate | a `[[leg]]` row in the state file | the same poll (a candidate is not a park; it only records the observation) |
 | Free-quota ledger: cap, reset, 90% park | `[[ledger]]` in the state file | read at start and on `/admin/reload`; the poll does not rebuild ledgers, so a ledger row added later needs a reload |
 | New credential, new model, `[server]`/`[routing]` setting, `site.toml` overlay | the slot TOML (`llmux-next.toml` + `--overlay`) | `llmux2-deploy` slot swap, or `POST /admin/reload` when the file on disk changed |
 | `disabled = true` for one credential | the config, or `POST /admin/credentials/{id}` | `/admin/reload`, or the admin call |
 
-`server.leg_state_poll_interval_secs` turns the poll on. Unset, the file is
-read at start and on `/admin/reload` only. A malformed file changes nothing
+`server.leg_state_poll_interval_secs` defaults to 60 seconds, matching the
+shipped discovery deployment. Set it to 0 to turn the poll off; then the file
+is read at start and on `/admin/reload` only. A malformed file changes nothing
 on a poll (the previous parks stay and the error is logged), and the poll
 clears only the park the file installed, so a budget-guard or spent-balance
 park on the same leg stays.
@@ -472,7 +473,17 @@ once per `--scan-min-interval` seconds (900 in the unit): the read time per
 provider is kept in `--scan-last-read scan-read.toml`, and a run inside the
 interval ends without contacting the provider. A missing or malformed
 read-time file reads rather than starves a provider. Install it with the
-other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`).
+other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`). The trusted
+autodeploy bundle carries the unit files and their hashes; after a verified
+transition, and on an already-current repair pass, `llmux2-autodeploy`
+installs the exact discovery service/timer bytes under
+`$HOME/.config/systemd/user`. It enables the timer when those bytes change or
+when a previous activation did not complete, then records a local activation
+receipt. A later poll with unchanged, already activated units does not repeat
+the enable or the slot transition. The shipped unit is user-level and names
+`%h/llmux2`, so autodeploy installs and activates these units only for the
+default `$HOME/llmux2` root. A nondefault `--root` skips their installation
+and logs that limitation instead of scanning the wrong deployment.
 
 ### `site.toml` changes that have not reached the running config
 
@@ -517,18 +528,21 @@ in the importer's provider table (OpenRouter, Kilo, Kenari,
 before any network read. Catalogue scans are metadata GETs only:
 **zero model calls**, so a run cannot spend quota or bill an account.
 Each run merges only its own provider's legs into the config's effective
-runtime leg state file and honours
+runtime leg state file. The scan takes the same writer lock as gateway park
+updates, reads the latest file inside that lock, and atomically writes the
+merged state before releasing it; the catalog request stays outside the lock.
+It honours
 `--scan-min-interval 900` with `--scan-last-read
 $HOME/llmux2/scan-read.toml`, so a provider is read at most once per
 15 minutes however often the timer fires. The running server applies
 the fresh state by polling the leg state file
 (`server.leg_state_poll_interval_secs`), so parks, billing corrections
 and new free variants apply without a redeploy and without a reload
-step. That polling is opt-in: set `leg_state_poll_interval_secs`
-(60-300 seconds recommended) under `[server]` in the site TOML, or the
-server reads the leg state file only at startup and on `POST
-/admin/reload` and a discovery write applies no earlier than the next
-restart. `server.leg_state_path` may be omitted: its default is
+step. That polling defaults to 60 seconds. Set
+`leg_state_poll_interval_secs` under `[server]` in the site TOML only to
+choose a different cadence, or set it to 0 to read the leg state file only
+at startup and on `POST /admin/reload`; in that disabled case a discovery
+write applies no earlier than the next restart. `server.leg_state_path` may be omitted: its default is
 `llmux-leg-state.toml` beside the config file, which is where the unit
 writes. A provider whose enabled scan fails fails the unit after the
 remaining providers ran, so the failure is visible in the journal instead of

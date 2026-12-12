@@ -521,26 +521,16 @@ fn scan_free_candidates(
         let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
         let configured =
             configured_legs(config, &scan_hosts, credential.as_deref(), shared_verdicts)?;
-        let previous = match fs::read_to_string(state_path) {
-            Ok(text) => llmux_types::LegStateFile::parse(&text)
-                .map(|(file, _)| file)
-                .map_err(|e| format!("--leg-state {}: {e}", state_path.display()))?,
-            // A missing file is an empty state: the first scan writes it.
-            Err(_) => llmux_types::LegStateFile::default(),
-        };
-        let now = std::time::SystemTime::now();
-        let (next, diff) = if scan.is_partial_catalog() {
-            discovery::overlay::reconcile_partial_with_diff(&configured, &rows, &previous, now)
-        } else {
-            discovery::overlay::reconcile_with_diff(&configured, &rows, &previous, now)
-        };
-        // Write through a sibling temporary file, so a crash mid-write
-        // leaves the previous state whole and the server never reads a
-        // half-written file.
-        let tmp = state_path.with_extension("toml.tmp");
-        fs::write(&tmp, next.to_toml()).map_err(|e| format!("could not write leg state: {e}"))?;
-        fs::rename(&tmp, state_path)
-            .map_err(|e| format!("could not replace leg state {}: {e}", state_path.display()))?;
+        let partial_catalog = scan.is_partial_catalog();
+        let diff = llmux_types::LegStateFile::replace_locked(state_path, |previous| {
+            let now = std::time::SystemTime::now();
+            if partial_catalog {
+                discovery::overlay::reconcile_partial_with_diff(&configured, &rows, &previous, now)
+            } else {
+                discovery::overlay::reconcile_with_diff(&configured, &rows, &previous, now)
+            }
+        })
+        .map_err(|e| format!("could not update leg state {}: {e}", state_path.display()))?;
         for change in &diff {
             eprintln!("leg state: {change:?}");
         }
