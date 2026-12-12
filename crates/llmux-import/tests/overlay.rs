@@ -31,6 +31,7 @@ fn scan_row(id: &str, verdict: ProbeVerdict) -> ScanRow {
         park_reason: None,
         free_until: None,
         free_until_source: None,
+        quota_multiplier_milli: None,
     }
 }
 
