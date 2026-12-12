@@ -86,6 +86,20 @@ fn runcrate_row_with_price(field: &str, value: Value) -> Value {
     row
 }
 
+/// Classify one markerless 1017 row without serializing its pricing through
+/// `serde_json::json!`: the raw decimal exponent spelling is the behavior
+/// under test.
+fn runcrate_verdict_for_raw_pricing(pricing: &str) -> CatalogVerdict {
+    let body = format!(
+        r#"{{"data":[{{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","pricing":{pricing}}}]}}"#
+    );
+    let body: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("raw catalog must be valid JSON: {error}\n{body}"));
+    let rows = discovery::classify_catalog(&body, &adapter("runcrate"));
+    assert_eq!(rows.len(), 1, "{body}");
+    rows[0].verdict
+}
+
 #[test]
 fn provider_table_covers_every_connected_provider() {
     for provider in PROVIDERS {
@@ -274,6 +288,76 @@ fn runcrate_bad_price_evidence_is_unknown_not_free_recovery() {
         assert_eq!(rows.len(), 1, "{case}: {row}");
         assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}: {row}");
     }
+}
+
+/// A decimal exponent too small for binary `f64` is still the nonzero price
+/// the catalog published. The sign comes from the decimal representation:
+/// positive tiny values are billing evidence, negative tiny values are invalid,
+/// and only a mantissa of zero is free-price evidence.
+#[test]
+fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
+    let cases = [
+        (
+            "tiny positive numeric input",
+            r#"{"input":1e-999,"output":0,"prompt":"0","completion":"0"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny positive numeric output",
+            r#"{"input":0,"output":1e-324,"prompt":"0","completion":"0"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny positive string prompt",
+            r#"{"input":0,"output":0,"prompt":"1e-999","completion":"0"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny positive string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"1e-324"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny negative numeric input",
+            r#"{"input":-1e-999,"output":0,"prompt":"0","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "tiny negative numeric output",
+            r#"{"input":0,"output":-1e-324,"prompt":"0","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "tiny negative string prompt",
+            r#"{"input":0,"output":0,"prompt":"-1e-999","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "tiny negative string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"-1e-324"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "true decimal zero control",
+            r#"{"input":0e0,"output":-0,"prompt":"0e0","completion":"-0.0"}"#,
+            CatalogVerdict::Free,
+        ),
+        (
+            "overflowing string control",
+            r#"{"input":0,"output":0,"prompt":"1e999","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, pricing, expected)| {
+            let actual = runcrate_verdict_for_raw_pricing(pricing);
+            (actual != *expected).then(|| {
+                format!("{name}: verdict={actual:?} expected={expected:?}")
+            })
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The provider publishes per-million prices as JSON numbers and per-token

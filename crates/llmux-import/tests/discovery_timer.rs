@@ -705,6 +705,14 @@ fn runcrate_row_with_pricing(pricing: serde_json::Value) -> serde_json::Value {
     row
 }
 
+/// Keep tiny decimal exponents as raw response bytes. Building the fixture
+/// through `serde_json::json!` would convert them to `f64` before the scan.
+fn runcrate_catalog_with_raw_pricing(pricing: &str) -> String {
+    format!(
+        r#"{{"object":"list","data":[{{"id":"{RUNCRATE_1017}","pricing":{pricing}}}]}}"#
+    )
+}
+
 fn runcrate_1017_row() -> serde_json::Value {
     let path = format!(
         "{}/tests/fixtures/discovery/runcrate-1017-20261212.json",
@@ -938,4 +946,109 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
         assert_eq!(row.state, llmux_types::LegState::Parked, "{id}");
         assert_eq!(row.reason, Some(llmux_types::ParkReason::PaidNow), "{id}");
     }
+}
+
+/// Tiny nonzero prices must not look like a free recovery. Positive tiny
+/// evidence keeps a `paid_now` park because the row is billed; negative tiny
+/// evidence keeps it because the row is unknown. A valid all-zero row is the
+/// control that does revive the legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr355_tiny_decimal_exponent_prices_do_not_revive_paid_now_legs() {
+    let positive_normal = runcrate_catalog_with_raw_pricing(
+        r#"{"input":0.1029,"output":0.3087,"prompt":"0.0000001029","completion":"0.0000003087"}"#,
+    );
+    let body = Arc::new(Mutex::new(positive_normal.clone()));
+    let route_body = Arc::clone(&body);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let body = Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = runcrate_marker_config(&dir, &state_path);
+    let url = format!("{}/api/v1/models", server.url());
+
+    let scan = || {
+        scan_exact_free_id_provider("runcrate", url.clone(), &config, &[])
+    };
+    let parked_count = || {
+        let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+        RUNCRATE_1017_LEGS
+            .iter()
+            .filter(|id| {
+                state.leg(id).is_some_and(|row| {
+                    row.state == llmux_types::LegState::Parked
+                        && row.reason == Some(llmux_types::ParkReason::PaidNow)
+                })
+            })
+            .count()
+    };
+
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(parked_count(), RUNCRATE_1017_LEGS.len());
+
+    let cases = [
+        (
+            "positive tiny numeric and string prices",
+            r#"{"input":1e-999,"output":0,"prompt":"1e-999","completion":"0"}"#,
+        ),
+        (
+            "negative tiny numeric and string prices",
+            r#"{"input":-1e-999,"output":0,"prompt":"-1e-999","completion":"0"}"#,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, pricing) in cases {
+        *body.lock().unwrap() = positive_normal.clone();
+        let out = scan().await;
+        assert!(
+            out.status.success(),
+            "{name} repark: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        *body.lock().unwrap() = runcrate_catalog_with_raw_pricing(pricing);
+        let out = scan().await;
+        assert!(
+            out.status.success(),
+            "{name} scan: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parked = parked_count();
+        if parked != RUNCRATE_1017_LEGS.len() {
+            failures.push(format!(
+                "{name}: parked={parked} expected={}",
+                RUNCRATE_1017_LEGS.len()
+            ));
+        }
+    }
+
+    *body.lock().unwrap() = runcrate_catalog_with_raw_pricing(
+        r#"{"input":0,"output":0,"prompt":"0","completion":"0"}"#,
+    );
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "zero control: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        assert_eq!(
+            state.leg(id).expect(id).state,
+            llmux_types::LegState::Active,
+            "zero control must revive {id}"
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
