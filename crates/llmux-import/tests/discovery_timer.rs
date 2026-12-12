@@ -697,6 +697,14 @@ state = "active"
 observed_at = 2026-12-01T00:00:00Z
 "#;
 
+/// The 1017 row with only its price object replaced, so a test can keep the
+/// rest of the provider shape while changing the price evidence.
+fn runcrate_row_with_pricing(pricing: serde_json::Value) -> serde_json::Value {
+    let mut row = runcrate_1017_row();
+    row["pricing"] = pricing;
+    row
+}
+
 fn runcrate_1017_row() -> serde_json::Value {
     let path = format!(
         "{}/tests/fixtures/discovery/runcrate-1017-20261212.json",
@@ -872,4 +880,62 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
         state.leg("other-provider-free-leg"),
         before.leg("other-provider-free-leg")
     );
+
+    // The review example: a numeric per-token `prompt` where the provider
+    // publishes a string. A wrong JSON type is no evidence, so the active
+    // legs stay active instead of parking on a shape the provider never
+    // sends, and a wrong-typed positive price is no billing fact either.
+    for wrong in [
+        json!({"input": 0, "output": 0, "prompt": 0, "completion": "0"}),
+        json!({"input": 0, "output": 0, "prompt": 0.0000001029, "completion": "0.0000003087"}),
+    ] {
+        *body.lock().unwrap() = json!({"object": "list", "data": [runcrate_row_with_pricing(wrong)]})
+            .to_string();
+        let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+        for id in RUNCRATE_1017_LEGS {
+            let row = state.leg(id).expect(id);
+            assert_eq!(row.state, llmux_types::LegState::Active, "{id}");
+            assert_eq!(row.reason, None, "{id}");
+        }
+    }
+
+    // A wrong-typed zero is not a free recovery: with the legs parked at the
+    // real positive price, the review example leaves them parked as
+    // `paid_now` instead of reviving them on a shape the provider never sends.
+    *body.lock().unwrap() = json!({"object": "list", "data": [runcrate_1017_row()]}).to_string();
+    let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(llmux_types::ParkReason::PaidNow), "{id}");
+    }
+
+    *body.lock().unwrap() = json!({"object": "list", "data": [runcrate_row_with_pricing(
+        json!({"input": 0, "output": 0, "prompt": 0, "completion": "0"})
+    )]})
+    .to_string();
+    let out = scan_exact_free_id_provider("runcrate", url, &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(llmux_types::ParkReason::PaidNow), "{id}");
+    }
 }

@@ -276,6 +276,103 @@ fn runcrate_bad_price_evidence_is_unknown_not_free_recovery() {
     }
 }
 
+/// The provider publishes per-million prices as JSON numbers and per-token
+/// prices as JSON strings. A field of the other JSON type is not the price
+/// the provider meant, so the markerless row carries no evidence: `unknown`,
+/// never `free` or `billed`, and the leg keeps its state.
+#[test]
+fn runcrate_markerless_wrong_price_type_is_unknown() {
+    for (case, row) in [
+        (
+            "review example: numeric per-token prompt",
+            json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"input": 0, "output": 0, "prompt": 0, "completion": "0"}}),
+        ),
+        (
+            "quoted per-million input",
+            runcrate_row_with_price("input", json!("0")),
+        ),
+        (
+            "quoted positive per-million input",
+            runcrate_row_with_price("input", json!("0.1029")),
+        ),
+        (
+            "quoted per-million output",
+            runcrate_row_with_price("output", json!("0")),
+        ),
+        (
+            "quoted positive per-million output",
+            runcrate_row_with_price("output", json!("0.3087")),
+        ),
+        (
+            "numeric per-token prompt",
+            runcrate_row_with_price("prompt", json!(0)),
+        ),
+        (
+            "numeric positive per-token prompt",
+            runcrate_row_with_price("prompt", json!(0.0000001029)),
+        ),
+        (
+            "numeric per-token completion",
+            runcrate_row_with_price("completion", json!(0)),
+        ),
+        (
+            "numeric positive per-token completion",
+            runcrate_row_with_price("completion", json!(0.0000003087)),
+        ),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{case}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}");
+    }
+}
+
+/// The real 1017 row keeps the provider's JSON types: numbers per million,
+/// strings per token. A test that built its row from another type would stay
+/// green while the live shape changed under it.
+#[test]
+fn runcrate_1017_fixture_keeps_the_provider_json_types() {
+    let row = runcrate_1017_row();
+    let pricing = &row["pricing"];
+    assert!(pricing["input"].is_number(), "{pricing}");
+    assert!(pricing["output"].is_number(), "{pricing}");
+    assert!(pricing["prompt"].is_string(), "{pricing}");
+    assert!(pricing["completion"].is_string(), "{pricing}");
+    assert_eq!(pricing["input"], json!(0.1029));
+    assert_eq!(pricing["output"], json!(0.3087));
+    assert_eq!(pricing["prompt"], json!("0.0000001029"));
+    assert_eq!(pricing["completion"], json!("0.0000003087"));
+}
+
+/// A present marker decides before the price spellings are read, so a
+/// wrong-typed price does not erase the provider's own free marker.
+#[test]
+fn runcrate_free_tier_marker_wins_over_wrong_typed_prices() {
+    let mut row = runcrate_1017_row();
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_tier".into(), json!(true));
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_allowance".into(), json!({"paused": false}));
+    row["pricing"]
+        .as_object_mut()
+        .unwrap()
+        .insert("input".into(), json!("0"));
+    let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// The shared zero reader stays permissive for every other adapter: their
+/// catalogs publish the same value as a number or a string.
+#[test]
+fn shared_zero_reader_accepts_a_quoted_zero_for_other_adapters() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "quoted-zero", "pricing": {"input_cost": "0", "output_cost": "0"}}]}),
+        &adapter("respan"),
+    );
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
 /// A marker of the wrong type stays `unknown` even when pricing exists:
 /// only a boolean marker is `free_tier` evidence.
 #[test]
