@@ -1613,9 +1613,87 @@ fn price_evidence_owner(bytes: &[u8], start: usize) -> bool {
         return false;
     }
     let key = &bytes[key_start + 1..key_end];
+    // A key with no escape is compared as written. serde_json decodes the
+    // escapes of a key before an adapter reads its value, so `in\u0070ut`
+    // names the price key `input`; comparing raw bytes would miss it and leave
+    // a tiny positive price as the binary zero the type reads as free.
+    if !key.contains(&b'\\') {
+        return PRICE_EVIDENCE_KEYS
+            .iter()
+            .any(|candidate| candidate.as_bytes() == key);
+    }
+    let Some(decoded) = decode_json_key(key) else {
+        return false;
+    };
     PRICE_EVIDENCE_KEYS
         .iter()
-        .any(|candidate| candidate.as_bytes() == key)
+        .any(|candidate| candidate.as_bytes() == decoded.as_slice())
+}
+
+/// Decode the JSON string escapes of a key token. Every escape serde_json
+/// accepts is decoded, including a `\uXXXX` surrogate pair; a truncated or
+/// invalid escape returns `None`, which is not price evidence. The number then
+/// keeps its spelling, the body stays for serde_json to reject, and the scan
+/// fails before it can change any leg state.
+fn decode_json_key(key: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(key.len());
+    let mut at = 0;
+    while at < key.len() {
+        let byte = key[at];
+        if byte != b'\\' {
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        at += 1;
+        let escape = *key.get(at)?;
+        at += 1;
+        match escape {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let unit = json_hex4(key, at)?;
+                at += 4;
+                let scalar = if (0xD800..0xDC00).contains(&unit) {
+                    // A high surrogate must pair with a following low
+                    // surrogate; anything else is not a JSON string.
+                    if key.get(at..at + 2)? != b"\\u" {
+                        return None;
+                    }
+                    at += 2;
+                    let low = json_hex4(key, at)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return None;
+                    }
+                    at += 4;
+                    0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00)
+                } else if (0xDC00..0xE000).contains(&unit) {
+                    return None;
+                } else {
+                    unit
+                };
+                out.extend_from_slice(char::from_u32(scalar)?.to_string().as_bytes());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Read the four hex digits of a `\uXXXX` escape body.
+fn json_hex4(key: &[u8], at: usize) -> Option<u32> {
+    let hex = key.get(at..at + 4)?;
+    let mut code = 0u32;
+    for byte in hex {
+        code = code * 16 + (*byte as char).to_digit(16)?;
+    }
+    Some(code)
 }
 
 /// Rewrite only the price-evidence JSON number spellings binary conversion
@@ -2063,5 +2141,25 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    /// The key decoder must accept exactly the escapes serde_json accepts, so
+    /// an escaped price key is price evidence and an invalid escape is not.
+    #[test]
+    fn json_key_decoding_matches_the_json_string_rules() {
+        assert_eq!(decode_json_key(b"input"), Some(b"input".to_vec()));
+        assert_eq!(decode_json_key(br"in\u0070ut"), Some(b"input".to_vec()));
+        assert_eq!(decode_json_key(br#"a\/b"#), Some(b"a/b".to_vec()));
+        assert_eq!(decode_json_key(br#"q\"k"#), Some(b"q\"k".to_vec()));
+        assert_eq!(
+            decode_json_key(br"\ud83d\ude00"),
+            serde_json::from_str::<String>(r#""\ud83d\ude00""#)
+                .ok()
+                .map(String::into_bytes)
+        );
+        assert_eq!(decode_json_key(br"in\u007"), None);
+        assert_eq!(decode_json_key(br"in\qut"), None);
+        assert_eq!(decode_json_key(br"\ud83d"), None);
+        assert_eq!(decode_json_key(br"\ude00"), None);
     }
 }

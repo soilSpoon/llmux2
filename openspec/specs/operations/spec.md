@@ -1059,6 +1059,13 @@ end at a JSON value delimiter (`,`, `}`, `]`, or whitespace) is malformed
 JSON and SHALL NOT be rewritten into a valid spelling; a catalog whose
 numbers are invalid is not evidence, and the scan SHALL fail rather than
 revive or park a leg on a malformed price.
+A JSON object key names the field it spells: an escape in the key spelling
+(`\uXXXX`, `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) SHALL be decoded
+before the key is compared to the price-evidence field list, so an escaped
+price key is the same price evidence as its plain spelling. A key whose escape
+is truncated or invalid is not price evidence: its number SHALL keep its
+spelling, the body SHALL stay for the JSON reader to reject, and the scan
+SHALL fail without changing any leg state.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
