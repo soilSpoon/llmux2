@@ -2147,3 +2147,132 @@ billing = "free"
     );
     assert_ne!(other.reason, Some(ParkReason::SubscriptionOnly));
 }
+
+/// Tiny nonzero scalar prices must not look like a free recovery. Positive
+/// tiny evidence keeps a `paid_now` park because the row is billed; negative
+/// tiny evidence keeps it because the row is unknown. Valid zero evidence is
+/// the control that does revive the leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr358_tiny_decimal_scalar_prices_do_not_revive_a_paid_now_leg() {
+    use llmux_testkit::TestServer;
+
+    let positive_normal =
+        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+    let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal.clone()));
+    let route_body = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let scan = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "kenari"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let parked_paid_now = || {
+        let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+        let row = state.leg("serving-leg").expect("serving-leg row");
+        row.state == LegState::Parked && row.reason == Some(ParkReason::PaidNow)
+    };
+
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(parked_paid_now(), "the ordinary positive price must park");
+
+    let cases = [
+        (
+            "positive tiny numeric and string prices",
+            r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":1e-999,"prompt":"1e-999"}}]}"#,
+        ),
+        (
+            "negative tiny numeric and string prices",
+            r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":-1e-999,"prompt":"-1e-999"}}]}"#,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, catalog) in cases {
+        *body.lock().unwrap() = positive_normal.clone();
+        let out = scan();
+        assert!(
+            out.status.success(),
+            "{name} repark: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        *body.lock().unwrap() = catalog.to_owned();
+        let out = scan();
+        assert!(
+            out.status.success(),
+            "{name} scan: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !parked_paid_now() {
+            failures.push(format!("{name}: the paid_now park did not survive"));
+        }
+    }
+
+    *body.lock().unwrap() = r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0,"output":0,"prompt":"0","completion":"0","cache_read":0,"cache_write":"0"}}]}"#.to_owned();
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "zero control: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    assert_eq!(
+        state.leg("serving-leg").expect("serving-leg row").state,
+        LegState::Active,
+        "zero control must revive the leg"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}

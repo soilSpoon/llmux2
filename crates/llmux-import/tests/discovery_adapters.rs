@@ -57,6 +57,18 @@ fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::Catalo
         .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
 }
 
+/// Classify one Kenari row without serializing its pricing through
+/// `serde_json::json!`: the raw decimal exponent spelling is the behavior
+/// under test.
+fn kenari_verdict_for_raw_pricing(pricing: &str) -> CatalogVerdict {
+    let body = format!(r#"{{"data":[{{"id":"hy4-flash","pricing":{pricing}}}]}}"#);
+    let body: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("raw catalog must be valid JSON: {error}\n{body}"));
+    let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+    assert_eq!(rows.len(), 1, "{body}");
+    rows[0].verdict
+}
+
 #[test]
 fn provider_table_covers_every_connected_provider() {
     for provider in PROVIDERS {
@@ -318,6 +330,75 @@ fn kenari_price_fields_can_veto_free_but_never_create_free() {
         assert_eq!(rows.len(), 1, "{name}: {rows:?}");
         assert_eq!(rows[0].verdict, expected, "{name}: {rows:?}");
     }
+}
+
+/// A decimal exponent too small for binary `f64` is still the nonzero price
+/// the catalog published. Every scalar summary field keeps the decimal sign:
+/// positive tiny values veto `free`, negative tiny values are invalid, and a
+/// mantissa of zero remains valid zero evidence.
+#[test]
+fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
+    let keys = [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ];
+    let mut failures = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let magnitude = if index % 2 == 0 { "1e-999" } else { "1e-324" };
+        let cases = [
+            (
+                "number positive",
+                magnitude.to_owned(),
+                CatalogVerdict::Billed,
+            ),
+            (
+                "string positive",
+                format!(r#""{magnitude}""#),
+                CatalogVerdict::Billed,
+            ),
+            (
+                "number negative",
+                format!("-{magnitude}"),
+                CatalogVerdict::Unknown,
+            ),
+            (
+                "string negative",
+                format!(r#""-{magnitude}""#),
+                CatalogVerdict::Unknown,
+            ),
+        ];
+        for (shape, value, expected) in cases {
+            let pricing = format!(r#"{{"free":true,"{key}":{value}}}"#);
+            let actual = kenari_verdict_for_raw_pricing(&pricing);
+            if actual != expected {
+                failures.push(format!(
+                    "{key} {shape}: verdict={actual:?} expected={expected:?}"
+                ));
+            }
+        }
+    }
+    for (name, pricing, expected) in [
+        (
+            "true decimal zero control",
+            r#"{"free":true,"input":0e0,"output":-0,"prompt":"0e0","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
+            CatalogVerdict::Free,
+        ),
+        (
+            "overflowing string control",
+            r#"{"free":true,"input":"1e999"}"#,
+            CatalogVerdict::Unknown,
+        ),
+    ] {
+        let actual = kenari_verdict_for_raw_pricing(pricing);
+        if actual != expected {
+            failures.push(format!("{name}: verdict={actual:?} expected={expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Correction (Chief of Staff 00507f7c): 100milionseek is an account-level
