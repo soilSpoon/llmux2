@@ -1157,6 +1157,13 @@ pub fn partial_catalog_note(provider: &str, url: &str) -> String {
     )
 }
 
+fn empty_catalog_note(provider: &str, url: &str) -> String {
+    format!(
+        "discovery: provider {provider} host {} returned an empty catalog; verdict unknown",
+        url_host(url)
+    )
+}
+
 /// Where a free offer's end date came from in provider metadata: the
 /// instant plus the field it was read from, so a report can say both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1465,7 +1472,11 @@ pub async fn scan_catalog(
     if catalog_page_is_incomplete(&body) {
         return Ok((Vec::new(), Some(partial_catalog_note(provider, url))));
     }
-    let rows = with_adoption_state(classify_catalog(&body, adapter), known);
+    let catalog_rows = classify_catalog(&body, adapter);
+    if catalog_rows.is_empty() {
+        return Ok((Vec::new(), Some(empty_catalog_note(provider, url))));
+    }
+    let rows = with_adoption_state(catalog_rows, known);
     // The rows the 402 answers demote, by id: the balance marker and the
     // park reason are read from this set alone, so a row the catalog itself
     // bills never carries them.

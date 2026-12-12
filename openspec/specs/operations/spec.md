@@ -1026,6 +1026,12 @@ provider's own signal, and the balance evidence the operator gives with
 (`isFree`, `is_free`, `free_tier` with its allowance not paused,
 `pricing.free`), input and output cost both zero, a `tier` of `free`, or
 `allowFree` with both token rates zero and the row not a decision model.
+For the `pricing.free` signal, the free flag is the free signal: a
+positive scalar price field (`input`, `output`, `prompt`, `completion`,
+`cache_read`, `cache_write`) SHALL make the row `billed` even when the free
+flag is true. Missing or zero prices SHALL NOT create a `free` verdict
+without that flag, and a negative or malformed price SHALL make the row
+`unknown` unless the provider explicitly marks it billed.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
@@ -1076,8 +1082,12 @@ deployments and atomically replace the scan's leg-state path with the next
 runtime leg state. The replacement SHALL use the same writer lock as gateway
 park updates: the scan reads the latest file after acquiring that lock and
 writes before releasing it, while the catalog request stays outside the lock.
-The scan SHALL never delete a leg row. A configured free
-upstream id absent from that successful complete-catalog read SHALL be
+The scan SHALL never delete a leg row. A successful complete-catalog read
+contains at least one usable model row with a nonempty string id. A known
+catalog envelope whose rows are empty, or whose rows yield no usable string
+id, is unreadable rather than evidence that the provider lists nothing. A
+configured free upstream id absent from that successful complete-catalog
+read SHALL be
 written `parked` with `reason = "gone"`; a later catalog row for the same
 exact upstream id SHALL recover it. A row differing only by the free
 marker (`:free` or `-free`) is a different catalog row: it SHALL NOT keep
@@ -1238,6 +1248,13 @@ own pagination metadata says another page exists
 THEN a writing scan fails as an unreadable or partial catalog and leaves
 every prior leg row unchanged, even when the configured exact id is absent
 from the first page.
+
+#### Scenario: An empty catalog is not removal evidence
+
+WHEN a successful catalog response has a known model-list envelope but no
+usable model rows
+THEN a writing scan fails as an unreadable catalog and leaves every prior
+leg row unchanged, even when configured exact ids are absent.
 
 #### Scenario: A row without a free end states no expiry fact
 
