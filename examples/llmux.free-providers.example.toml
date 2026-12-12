@@ -138,21 +138,21 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "explabs-qwen4-35b-a3b-uncensored"
-capabilities = { stream = true, max_context = 1048576 }
+name = "explabs-gpt-6.3-astra"
+capabilities = { stream = true, max_context = 1050000 }
 
 [[models.deployments]]
-id = "explabs-qwen4-35b-a3b-uncensored"
+id = "explabs-gpt-6.3-astra"
 credential = "explabs-key"
 base_url = "https://api.experientiallabs.ai/v1"
-upstream_model = "qwen4-35b-a3b-uncensored:free"
+upstream_model = "gpt-6.3-astra:free"
 billing = "free"
 shared_quota = "experiential-free-launch"
 priority = 0
 timeout_ms = 60000
 # No provider end date is published for the free launch: use a short
 # conservative expiry and let the daily scan extend it while it remains listed.
-expires_at = 2026-12-14T00:00:00Z
+expires_at = 2026-12-15T00:00:00Z
 
 [[models]]
 name = "deepseek-v4.1-flash"
@@ -492,6 +492,20 @@ id = "freemodel-gpt-6.2-astra"
 credential = "freemodel-key"
 base_url = "https://freemodel.in/v1"
 upstream_model = "gpt-6.2-astra"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-gpt-6-luna"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-gpt-6-luna"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "gpt-6-luna"
 billing = "free"
 shared_quota = "freemodel-free"
 priority = 0

@@ -3486,7 +3486,7 @@ billing = "billed"
         let expected = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
-            "explabs-qwen4-35b-a3b-uncensored",
+            "explabs-gpt-6.3-astra",
             "packet-deepseek-v4.1-flash",
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
@@ -3511,6 +3511,7 @@ billing = "billed"
             "nvidia-nemotron-3-nano-omni",
             "nvidia-inkling-2-small",
             "freemodel-gpt-6.2-astra",
+            "freemodel-gpt-6-luna",
             "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
@@ -3526,7 +3527,7 @@ billing = "billed"
                 .iter()
                 .filter(|dep| !dep.id.starts_with("morph-"))
                 .count(),
-            31,
+            32,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3558,8 +3559,8 @@ billing = "billed"
                 // The XPLabs free launch has no provider end date; use the
                 // scan tracker's short conservative expiry instead of an
                 // open-ended promotional lane.
-                "explabs-qwen4-35b-a3b-uncensored" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_206_400)), "{}", dep.id)
+                "explabs-gpt-6.3-astra" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_292_800)), "{}", dep.id)
                 }
                 // NVIDIA announced deprecation on 2026-12-14 and shutdown at
                 // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
@@ -3612,9 +3613,10 @@ billing = "billed"
         }
         let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
         assert_eq!(deepseek.deployments.len(), 2);
-        assert!(!seen.contains("freemodel-gpt-6-luna"));
+        assert!(seen.contains("freemodel-gpt-6-luna"));
         for (id, upstream) in [
             ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
+            ("freemodel-gpt-6-luna", "gpt-6-luna"),
             ("freemodel-grok-4.7", "grok-4.7"),
             ("explabs-gpt-6-luna", "gpt-6-luna:free"),
             ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
