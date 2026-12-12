@@ -2503,3 +2503,121 @@ billing = "free"
     assert_ne!(row.reason, Some(ParkReason::Expired));
     assert_eq!(row.free_until, None, "0e0 states no free end");
 }
+
+/// A JSON key escape is decoded by serde before the Kenari reader sees it, so
+/// an escaped `input` key must be the same price evidence as its plain
+/// spelling. A tiny positive price is billed evidence and must keep the
+/// `paid_now` park. An escaped non-price key is still metadata: its `0e0`
+/// states no date and must not park a free leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr358_escaped_price_key_underflow_does_not_revive_paid_now_leg() {
+    use llmux_testkit::TestServer;
+
+    let positive_normal =
+        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+    let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal));
+    let route_body = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let scan = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "kenari"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let parked_paid_now = || {
+        let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+        let row = state.leg("serving-leg").expect("serving-leg row");
+        row.state == LegState::Parked && row.reason == Some(ParkReason::PaidNow)
+    };
+
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(parked_paid_now(), "the ordinary positive price must park");
+
+    *body.lock().unwrap() =
+        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"in\u0070ut":1e-999}}]}"#.to_owned();
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "escaped price scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        parked_paid_now(),
+        "an escaped price key must not revive the paid_now leg"
+    );
+
+    *body.lock().unwrap() =
+        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0,"output":0,"expiration_d\u0061te":0e0}}]}"#.to_owned();
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "escaped metadata scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let row = state.leg("serving-leg").expect("serving-leg row");
+    assert_eq!(
+        row.state,
+        LegState::Active,
+        "a zero-price free row revives the leg"
+    );
+    assert_ne!(row.reason, Some(ParkReason::Expired));
+    assert_eq!(
+        row.free_until, None,
+        "an escaped 0e0 metadata key states no free end"
+    );
+}

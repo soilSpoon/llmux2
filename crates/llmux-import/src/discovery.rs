@@ -1995,4 +1995,71 @@ mod tests {
         assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
         assert!(serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err());
     }
+
+    #[test]
+    fn escaped_price_key_keeps_the_same_sign_evidence_as_its_plain_spelling() {
+        // serde_json decodes a key's escapes before an adapter reads the
+        // value, so `in\u0070ut` is the price key `input`. The rewrite must
+        // read the same name, or the tiny positive price stays binary zero
+        // and the row reads free while its plain spelling reads billed.
+        let plain =
+            br#"{"data":[{"id":"m","pricing":{"free":true,"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+        let escaped =
+            br#"{"data":[{"id":"m","pricing":{"free":true,"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+        let plain_out = preserve_json_decimal_signs(plain);
+        let escaped_out = preserve_json_decimal_signs(escaped);
+        let normalized = String::from_utf8(escaped_out)
+            .unwrap()
+            .replace(r#""in\u0070ut""#, r#""input""#)
+            .replace(r#""outp\u0075t""#, r#""output""#);
+        assert_eq!(
+            normalized.as_bytes(),
+            plain_out.as_slice(),
+            "an escaped price key must rewrite its number like the plain key"
+        );
+        // The same name and the same rewritten numbers mean the same verdict.
+        let table = provider_table();
+        let adapter = &table["kenari"];
+        let plain_body: Value = serde_json::from_slice(&plain_out).unwrap();
+        let escaped_body: Value =
+            serde_json::from_slice(&preserve_json_decimal_signs(escaped)).unwrap();
+        let plain_rows = classify_catalog(&plain_body, adapter);
+        let escaped_rows = classify_catalog(&escaped_body, adapter);
+        assert_eq!(plain_rows.len(), 1);
+        assert_eq!(escaped_rows.len(), 1);
+        assert_eq!(
+            escaped_rows[0].verdict, plain_rows[0].verdict,
+            "an escaped price key must not change the row verdict"
+        );
+    }
+
+    #[test]
+    fn escaped_non_price_key_keeps_its_bytes() {
+        // The decoded name is metadata, not a price, so its number keeps its
+        // spelling and its existing typed reading.
+        let raw = br#"{"expiration_d\u0061te":0e0,"retire\u0073_on":0e999}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        let raw = br#"{"expiration_d\u0061te":0e0}"#;
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(free_until_from_metadata(&body), None);
+    }
+
+    #[test]
+    fn invalid_or_truncated_key_escape_is_not_price_evidence() {
+        // A key escape serde_json rejects is not a price key. The number keeps
+        // its spelling and the body stays for serde_json to reject, so the
+        // scan fails before it can change any leg state.
+        let cases: &[&[u8]] = &[
+            br#"{"pricing":{"in\u007":1e-999,"output":0}}"#,
+            br#"{"pricing":{"in\qut":1e-999,"output":0}}"#,
+            br#"{"pricing":{"in\uZZZZut":1e-999,"output":0}}"#,
+        ];
+        for raw in cases {
+            assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec(), "{raw:?}");
+            assert!(
+                serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err(),
+                "{raw:?}"
+            );
+        }
+    }
 }
