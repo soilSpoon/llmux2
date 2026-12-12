@@ -503,7 +503,7 @@ pub enum AdapterKind {
     BoolFlag,
     /// `free_tier == true` and `free_allowance.paused != true`.
     FreeTierAllowance,
-    /// `pricing.free == true`.
+    /// `pricing.free == true`, unless a positive scalar price vetoes it.
     PricingFree,
     /// Input and output cost are both present and zero.
     CostZero,
@@ -600,7 +600,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "kenari",
             ProviderAdapter {
-                url: "https://kenari.id/api/v1/models",
+                url: "https://kenari.id/v1/models",
                 kind: PricingFree,
                 free_suffix: "",
                 flag: "",
@@ -856,6 +856,55 @@ fn zero(value: Option<&Value>) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceEvidence {
+    None,
+    Positive,
+    Invalid,
+}
+
+fn price_value(value: &Value) -> PriceEvidence {
+    let price = match value {
+        Value::Null => return PriceEvidence::None,
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match price {
+        Some(price) if !price.is_finite() => PriceEvidence::Invalid,
+        Some(price) if price > 0.0 => PriceEvidence::Positive,
+        Some(price) if price < 0.0 => PriceEvidence::Invalid,
+        Some(_) => PriceEvidence::None,
+        None => PriceEvidence::Invalid,
+    }
+}
+
+fn pricing_cost_evidence(pricing: Option<&Value>) -> PriceEvidence {
+    let mut invalid = false;
+    let Some(pricing) = pricing else {
+        return PriceEvidence::None;
+    };
+    for key in [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ] {
+        match pricing.get(key).map(price_value) {
+            Some(PriceEvidence::Positive) => return PriceEvidence::Positive,
+            Some(PriceEvidence::Invalid) => invalid = true,
+            _ => {}
+        }
+    }
+    if invalid {
+        PriceEvidence::Invalid
+    } else {
+        PriceEvidence::None
+    }
+}
+
 /// Model rows of any known envelope: `data` (OpenRouter, Kilo, Respan,
 /// OrcaRouter, Iteracompute), `models` (CanTrust, Apinex), or a bare list.
 /// `None` only when the body is not one of those shapes; an empty list is
@@ -922,11 +971,17 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             Some(false) => CatalogVerdict::Billed,
             None => CatalogVerdict::Unknown,
         },
-        AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
-            Some(true) => CatalogVerdict::Free,
-            Some(false) => CatalogVerdict::Billed,
-            _ => CatalogVerdict::Unknown,
-        },
+        AdapterKind::PricingFree => {
+            let pricing = row.get("pricing");
+            let free = truthy(pricing.and_then(|p| p.get("free")));
+            match (free, pricing_cost_evidence(pricing)) {
+                (_, PriceEvidence::Positive) => CatalogVerdict::Billed,
+                (Some(false), _) => CatalogVerdict::Billed,
+                (_, PriceEvidence::Invalid) => CatalogVerdict::Unknown,
+                (Some(true), _) => CatalogVerdict::Free,
+                _ => CatalogVerdict::Unknown,
+            }
+        }
         AdapterKind::CostZero => {
             let pricing = row.get("pricing");
             let input = pricing.and_then(|p| p.get("input_cost"));
