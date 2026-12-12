@@ -646,13 +646,9 @@ async fn pr289_exact_free_id_scan_429_changes_no_leg() {
     );
 
     let outcome_file = dir.path().join("openrouter-skip.outcome");
-    let out = scan_exact_free_id_provider(
-        "openrouter",
-        url,
-        &config,
-        &interval_args(&outcome_file),
-    )
-    .await;
+    let out =
+        scan_exact_free_id_provider("openrouter", url, &config, &interval_args(&outcome_file))
+            .await;
     assert!(
         out.status.success(),
         "a fresh read time skips the retry: {}",

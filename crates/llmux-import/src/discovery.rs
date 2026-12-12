@@ -1519,9 +1519,9 @@ pub async fn scan_experlabs(
     key: Option<&str>,
     known: &[String],
 ) -> Result<Vec<ScanRow>, ScanError> {
-    let html = fetch_text(client, page_url).await.map_err(|e| {
-        ScanError::ProviderRead(format!("scan-free experlabs: {e}"))
-    })?;
+    let html = fetch_text(client, page_url)
+        .await
+        .map_err(|e| ScanError::ProviderRead(format!("scan-free experlabs: {e}")))?;
     let catalog = fetch_json(
         client,
         &format!("{}/models", probe_base.trim_end_matches('/')),
