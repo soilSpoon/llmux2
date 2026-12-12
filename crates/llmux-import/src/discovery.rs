@@ -1560,13 +1560,65 @@ fn json_number_end(bytes: &[u8], start: usize) -> usize {
     at
 }
 
-/// Rewrite only the JSON number spellings binary conversion cannot represent
-/// faithfully. A nonzero decimal that underflows to zero becomes the least
-/// significant nonzero sign evidence the classifier needs; a nonzero decimal
-/// that overflows becomes its quoted spelling so price readers classify it as
-/// invalid rather than positive. A zero mantissa with an exponent is canonical
-/// zero because the exponent cannot change zero. Ordinary numbers are copied
-/// byte for byte.
+/// The leaf key names whose value the adapters read as price evidence: the
+/// per-million and per-token prices, cache prices, the shared cost-zero pair,
+/// and the allow-free-zero-cost dollar rates. A number under any other key is
+/// metadata, and its existing typed reading must not change.
+const PRICE_EVIDENCE_KEYS: &[&str] = &[
+    "input",
+    "output",
+    "prompt",
+    "completion",
+    "cache_read",
+    "cache_write",
+    "input_cost",
+    "output_cost",
+    "dollarsPer1M",
+    "outputDollarsPer1M",
+];
+
+/// Whether the number at `start` is the direct value of a price-evidence
+/// key. Looks back over the `"key" :` that immediately owns the number, so a
+/// rewrite never reaches a date, tier, or other metadata field.
+fn price_evidence_owner(bytes: &[u8], start: usize) -> bool {
+    let mut at = start;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at == 0 || bytes[at - 1] != b':' {
+        return false;
+    }
+    at -= 1;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at == 0 || bytes[at - 1] != b'"' {
+        return false;
+    }
+    let key_end = at - 1;
+    let mut key_start = key_end;
+    while key_start > 0 {
+        key_start -= 1;
+        if bytes[key_start] == b'"' && (key_start == 0 || bytes[key_start - 1] != b'\\') {
+            break;
+        }
+    }
+    if key_start >= key_end {
+        return false;
+    }
+    let key = &bytes[key_start + 1..key_end];
+    PRICE_EVIDENCE_KEYS
+        .iter()
+        .any(|candidate| candidate.as_bytes() == key)
+}
+
+/// Rewrite only the price-evidence JSON number spellings binary conversion
+/// cannot represent faithfully. A nonzero decimal that underflows to zero
+/// becomes the least significant nonzero sign evidence the classifier needs;
+/// a nonzero decimal that overflows becomes its quoted spelling so price
+/// readers classify it as invalid rather than positive. A zero mantissa is
+/// zero at every exponent in binary, so it is copied unchanged. Ordinary
+/// numbers are copied byte for byte.
 fn rewrite_json_number(token: &[u8]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(token) else {
         return token.to_vec();
@@ -1574,24 +1626,20 @@ fn rewrite_json_number(token: &[u8]) -> Vec<u8> {
     let Some(sign) = decimal_sign(text) else {
         return token.to_vec();
     };
-    if sign == DecimalSign::Zero && (text.contains('e') || text.contains('E')) {
-        return if text.starts_with('-') {
-            b"-0".to_vec()
-        } else {
-            b"0".to_vec()
-        };
+    if sign == DecimalSign::Zero {
+        return token.to_vec();
     }
     let Ok(number) = text.parse::<f64>() else {
         return token.to_vec();
     };
-    if sign != DecimalSign::Zero && number == 0.0 {
+    if number == 0.0 {
         return if sign == DecimalSign::Negative {
             b"-1e-308".to_vec()
         } else {
             b"1e-308".to_vec()
         };
     }
-    if sign != DecimalSign::Zero && !number.is_finite() {
+    if !number.is_finite() {
         let mut quoted = Vec::with_capacity(token.len() + 2);
         quoted.push(b'"');
         quoted.extend_from_slice(token);
@@ -1601,9 +1649,11 @@ fn rewrite_json_number(token: &[u8]) -> Vec<u8> {
     token.to_vec()
 }
 
-/// Preserve decimal signs at the catalog boundary before serde_json reduces
-/// numbers to binary floating point. Digits inside strings are already
-/// preserved and are never rewritten.
+/// Preserve decimal signs of price evidence at the catalog boundary before
+/// serde_json reduces numbers to binary floating point. Only a number that is
+/// the value of a price-evidence key, and that ends at a JSON value delimiter,
+/// may be rewritten: a malformed spelling stays malformed so the body fails
+/// JSON parsing, and unrelated metadata keeps its existing typed reading.
 fn preserve_json_decimal_signs(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -1632,7 +1682,13 @@ fn preserve_json_decimal_signs(bytes: &[u8]) -> Vec<u8> {
         if byte == b'-' || byte.is_ascii_digit() {
             let end = json_number_end(bytes, at);
             if end > at {
-                out.extend_from_slice(&rewrite_json_number(&bytes[at..end]));
+                let terminated = matches!(bytes.get(end), None | Some(b',' | b'}' | b']'))
+                    || bytes.get(end).is_some_and(u8::is_ascii_whitespace);
+                if terminated && price_evidence_owner(bytes, at) {
+                    out.extend_from_slice(&rewrite_json_number(&bytes[at..end]));
+                } else {
+                    out.extend_from_slice(&bytes[at..end]);
+                }
                 at = end;
                 continue;
             }

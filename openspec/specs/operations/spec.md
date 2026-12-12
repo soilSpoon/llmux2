@@ -1042,6 +1042,19 @@ price spellings SHALL use the same decimal-sign rule. The shared permissive
 zero reader used by other adapters SHALL use the same mantissa rule only to
 decide whether an accepted decimal spelling is zero, without changing that
 adapter's treatment of nonzero or invalid evidence.
+That sign-preserving rewrite SHALL apply only to price evidence. The fields
+are the leaf keys the adapters read: per-million `pricing.input` and
+`pricing.output`, per-token `pricing.prompt` and `pricing.completion`,
+`pricing.cache_read` and `pricing.cache_write`, the shared cost-zero
+`pricing.input_cost` and `pricing.output_cost`, and the allow-free-zero-cost
+`dollarsPer1M` and `outputDollarsPer1M`. A decimal spelling under any other
+key SHALL keep its existing typed reading: a zero mantissa stays binary zero
+(never integer `0` that a date reader would see as 1970), and a nonzero
+overflow is not rewritten into a quoted string. A numeric token that does not
+end at a JSON value delimiter (`,`, `}`, `]`, or whitespace) is malformed
+JSON and SHALL NOT be rewritten into a valid spelling; a catalog whose
+numbers are invalid is not evidence, and the scan SHALL fail rather than
+revive or park a leg on a malformed price.
 For Kenari, `pricing.free` and those six scalar summary fields are the
 classification contract. Top-level `pricing_lines[]` entries and nested
 `pricing.tiers` SHALL NOT be independent evidence for a `free` or `billed`
