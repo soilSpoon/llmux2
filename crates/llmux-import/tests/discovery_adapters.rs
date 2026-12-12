@@ -283,6 +283,16 @@ fn kenari_price_fields_can_veto_free_but_never_create_free() {
             CatalogVerdict::Unknown,
         ),
         (
+            "nonfinite-input",
+            json!({"data": [{"id": "nonfinite-input", "pricing": {"free": true, "input": "NaN", "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "boolean-input",
+            json!({"data": [{"id": "boolean-input", "pricing": {"free": true, "input": true, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
             "zero-prices-without-free-marker",
             json!({"data": [{"id": "zero-prices-without-free-marker", "pricing": {"input": 0, "output": 0}}]}),
             CatalogVerdict::Unknown,
