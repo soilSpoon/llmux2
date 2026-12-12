@@ -15,9 +15,12 @@ Description=Discover free-model changes across every connected llmux2 provider
 # GETs only: zero model calls, so a run cannot spend quota or bill an
 # account. Provider read times live in scan-read.toml: the timer may
 # fire every few minutes, but a provider is read at most once per
-# --scan-min-interval. A provider whose scan fails fails the unit (the
-# remaining providers still run), so the failure is visible in the
-# journal instead of silently serving stale state. The active slot config
+# --scan-min-interval. Each scan writes a small outcome file. A provider
+# whose catalog is unreadable fails the unit only when no connected
+# provider scan completed or is still fresh; the failure itself stays
+# visible in the journal and a partial cycle says so. A usage or
+# operational scan failure still fails the unit rather than silently
+# serving stale state. The active slot config
 # decides which catalogues are connected; unconnected providers are skipped,
 # and a connected private catalogue uses the api_key already configured for
 # one of its deployments. An optional %h/llmux2/scan-keys/<provider> file
@@ -26,7 +29,7 @@ Description=Discover free-model changes across every connected llmux2 provider
 [Service]
 Type=oneshot
 WorkingDirectory=%h/llmux2
-ExecStart=/bin/bash -c 'slot=$$(grep -o "\\"slot\\": *\\"[ab]\\"" %h/llmux2/active.json 2>/dev/null | head -n 1 | cut -d\\" -f 4); case "$$slot" in a|b) ;; *) echo "llmux2-discovery: active.json does not record slot a or b" >&2; exit 1;; esac; config="%h/llmux2/llmux-$$slot.toml"; if [ ! -f "$$config" ]; then echo "llmux2-discovery: active slot config $$config is missing" >&2; exit 1; fi; failed=0; for provider in openrouter numes orcarouter kilo iteracompute runcrate kenari respan cantrust apinex 100milionseek; do key_args=(); keyfile="%h/llmux2/scan-keys/$$provider"; if [ -f "$$keyfile" ]; then key_args=(--scan-key-file "$$keyfile"); fi; %h/llmux2/bin/llmux-import --scan-free $$provider $${key_args[@]+"$${key_args[@]}"} --scan-config "$$config" --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml || failed=1; done; exit $$failed'
+ExecStart=/bin/bash -c 'slot=$$(grep -o "\\"slot\\": *\\"[ab]\\"" %h/llmux2/active.json 2>/dev/null | head -n 1 | cut -d\\" -f 4); case "$$slot" in a|b) ;; *) echo "llmux2-discovery: active.json does not record slot a or b" >&2; exit 1;; esac; config="%h/llmux2/llmux-$$slot.toml"; if [ ! -f "$$config" ]; then echo "llmux2-discovery: active slot config $$config is missing" >&2; exit 1; fi; outcomes="%h/llmux2/scan-outcomes"; mkdir -p "$$outcomes" || exit 1; covered=0; catalog_failed=0; operational_failed=0; for provider in openrouter numes orcarouter kilo iteracompute runcrate kenari respan cantrust apinex 100milionseek; do key_args=(); keyfile="%h/llmux2/scan-keys/$$provider"; if [ -f "$$keyfile" ]; then key_args=(--scan-key-file "$$keyfile"); fi; outcome_file="$$outcomes/$$provider"; rm -f "$$outcome_file"; scan_failed=0; %h/llmux2/bin/llmux-import --scan-free $$provider $${key_args[@]+"$${key_args[@]}"} --scan-config "$$config" --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml --scan-outcome-file "$$outcome_file" || scan_failed=1; outcome=$$(cat "$$outcome_file" 2>/dev/null); case "$$outcome" in skipped-unconfigured) [ $$scan_failed -eq 0 ] || operational_failed=1 ;; completed|skipped-interval) if [ $$scan_failed -eq 0 ]; then covered=1; else operational_failed=1; fi ;; catalog-unreadable) if [ $$scan_failed -eq 1 ]; then catalog_failed=1; else operational_failed=1; fi ;; *) operational_failed=1 ;; esac; done; if [ $$operational_failed -eq 1 ]; then exit 1; fi; if [ $$catalog_failed -eq 1 ] && [ $$covered -eq 0 ]; then exit 1; fi; if [ $$catalog_failed -eq 1 ]; then echo "llmux2-discovery: partial catalog scan failure; successful or fresh provider scans continued" >&2; fi; exit 0'
 TimeoutStartSec=1800
 MemoryMax=256M
 UMask=0077

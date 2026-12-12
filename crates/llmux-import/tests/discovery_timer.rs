@@ -247,6 +247,7 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
         "vendor/alpha:free",
         None,
     );
+    let outcome_file = dir.path().join("numes.outcome");
     let out = run_scan(vec![
         "--scan-free".into(),
         "numes".into(),
@@ -254,6 +255,8 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
         format!("{}/api/v1/models", server.url()),
         "--scan-config".into(),
         config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
     ])
     .await;
     assert!(
@@ -264,6 +267,10 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("no configured deployments"), "{stdout}");
     assert_eq!(hits.load(Ordering::Relaxed), 0, "no catalog read");
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-unconfigured"
+    );
 }
 
 /// A connected key-only catalog already has its account credential in the
@@ -605,16 +612,22 @@ async fn pr289_exact_free_id_scan_429_changes_no_leg() {
         "{\"error\":\"rate limited\"}".into(),
     );
     let last_read = dir.path().join("scan-read.toml");
-    let out = scan_exact_free_id_provider(
-        "openrouter",
-        url,
-        &config,
-        &[
+    let outcome_file = dir.path().join("openrouter-429.outcome");
+    let interval_args = |outcome_file: &Path| -> Vec<String> {
+        vec![
             "--scan-min-interval".into(),
             "900".into(),
             "--scan-last-read".into(),
             last_read.display().to_string(),
-        ],
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ]
+    };
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        url.clone(),
+        &config,
+        &interval_args(&outcome_file),
     )
     .await;
     assert!(!out.status.success(), "a 429 read is not a successful scan");
@@ -627,6 +640,33 @@ async fn pr289_exact_free_id_scan_429_changes_no_leg() {
     assert!(std::fs::read_to_string(&last_read)
         .expect("429 read time")
         .contains("openrouter"));
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "catalog-unreadable"
+    );
+
+    let outcome_file = dir.path().join("openrouter-skip.outcome");
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        url,
+        &config,
+        &interval_args(&outcome_file),
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "a fresh read time skips the retry: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("not read"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-interval"
+    );
 }
 
 /// A catalog envelope that says there is another page is not a complete

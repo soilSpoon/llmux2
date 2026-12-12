@@ -36,6 +36,7 @@ fn run() -> Result<(), String> {
     let mut scan_config = None;
     let mut scan_min_interval: Option<u64> = None;
     let mut scan_last_read: Option<PathBuf> = None;
+    let mut scan_outcome_file = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -127,10 +128,11 @@ fn run() -> Result<(), String> {
             Some("--leg-state") => &mut scan_leg_state,
             Some("--scan-config") => &mut scan_config,
             Some("--scan-last-read") => &mut scan_last_read,
+            Some("--scan-outcome-file") => &mut scan_outcome_file,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -156,6 +158,7 @@ fn run() -> Result<(), String> {
                         min_interval: secs,
                         last_read: path,
                     }),
+                outcome_file: scan_outcome_file,
             },
         );
     }
@@ -232,6 +235,22 @@ struct ScanFreeOptions {
     leg_state_file: Option<PathBuf>,
     config_file: Option<PathBuf>,
     interval: Option<ScanInterval>,
+    outcome_file: Option<PathBuf>,
+}
+
+/// The one machine-readable result a scheduled scan leaves for its caller.
+/// A write failure is reported but does not rewrite the scan result: the
+/// caller treats the missing outcome as an operational failure.
+fn write_scan_outcome(path: Option<&std::path::Path>, outcome: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(error) = fs::write(path, outcome) {
+        eprintln!(
+            "llmux-import: --scan-outcome-file {}: {error}",
+            path.display()
+        );
+    }
 }
 
 fn scan_free_candidates(
@@ -248,6 +267,7 @@ fn scan_free_candidates(
         leg_state_file,
         config_file,
         interval,
+        outcome_file,
     } = options;
     let credential = credential
         .as_deref()
@@ -270,6 +290,7 @@ fn scan_free_candidates(
     {
         if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
             println!("scan-free {provider}: last read under {min_interval}s ago; not read");
+            write_scan_outcome(outcome_file.as_deref(), "skipped-interval");
             return Ok(());
         }
     }
@@ -345,6 +366,7 @@ fn scan_free_candidates(
             "scan-free {provider}: no configured deployments in {}; catalog not read",
             config_path.display()
         );
+        write_scan_outcome(outcome_file.as_deref(), "skipped-unconfigured");
         return Ok(());
     }
     // Catalog metadata is shared within a service, so any configured api_key
@@ -442,6 +464,9 @@ fn scan_free_candidates(
         match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
             Ok(reported) => reported,
             Err(err) => {
+                if err.is_provider_read() {
+                    write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
+                }
                 // A 429 is a read the provider refused, not a read that never
                 // happened: record it, so the five-minute timer keeps to the
                 // fifteen-minute minimum instead of retrying every tick.
@@ -449,11 +474,11 @@ fn scan_free_candidates(
                     last_read: path, ..
                 }) = interval.as_ref()
                 {
-                    if discovery::is_rate_limited(&err) {
+                    if discovery::is_rate_limited(err.message()) {
                         discovery::record_scan_read(path, provider, SystemTime::now())?;
                     }
                 }
-                return Err(err);
+                return Err(err.to_string());
             }
         };
     // The catalog read completed when `run_reported` did, whether its rows
@@ -467,6 +492,7 @@ fn scan_free_candidates(
         discovery::record_scan_read(path, provider, SystemTime::now())?;
     }
     if let Some(note) = unreadable {
+        write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
         if scan_state_file.is_some() && scan_config.is_some() {
             return Err(note);
         }
@@ -541,6 +567,7 @@ fn scan_free_candidates(
             eprintln!("leg state: {change:?}");
         }
     }
+    write_scan_outcome(outcome_file.as_deref(), "completed");
     Ok(())
 }
 

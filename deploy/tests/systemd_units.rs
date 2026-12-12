@@ -235,6 +235,7 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
         "--scan-config",
         "--scan-min-interval",
         "--scan-last-read",
+        "--scan-outcome-file",
     ] {
         assert!(
             command.contains(flag),
