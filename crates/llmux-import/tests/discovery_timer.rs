@@ -864,7 +864,7 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
     // An incomplete catalog carries no price fact: `unknown` keeps the
     // current state instead of parking a free leg on absent evidence.
     *body.lock().unwrap() = json!({"object": "list", "data": [{"id": RUNCRATE_1017}]}).to_string();
-    let out = scan_exact_free_id_provider("runcrate", url, &config, &[]).await;
+    let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
     assert!(
         out.status.success(),
         "{}",
@@ -889,8 +889,8 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
         json!({"input": 0, "output": 0, "prompt": 0, "completion": "0"}),
         json!({"input": 0, "output": 0, "prompt": 0.0000001029, "completion": "0.0000003087"}),
     ] {
-        *body.lock().unwrap() = json!({"object": "list", "data": [runcrate_row_with_pricing(wrong)]})
-            .to_string();
+        *body.lock().unwrap() =
+            json!({"object": "list", "data": [runcrate_row_with_pricing(wrong)]}).to_string();
         let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
         assert!(
             out.status.success(),
