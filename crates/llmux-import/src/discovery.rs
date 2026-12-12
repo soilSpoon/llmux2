@@ -990,11 +990,20 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             None => {
                 let pricing = row.get("pricing");
                 let million = price_pair_verdict(
-                    typed_price_reading(pricing.and_then(|p| p.get("input")), PriceJsonKind::Number),
-                    typed_price_reading(pricing.and_then(|p| p.get("output")), PriceJsonKind::Number),
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("input")),
+                        PriceJsonKind::Number,
+                    ),
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("output")),
+                        PriceJsonKind::Number,
+                    ),
                 );
                 let token = price_pair_verdict(
-                    typed_price_reading(pricing.and_then(|p| p.get("prompt")), PriceJsonKind::Text),
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("prompt")),
+                        PriceJsonKind::Text,
+                    ),
                     typed_price_reading(
                         pricing.and_then(|p| p.get("completion")),
                         PriceJsonKind::Text,
