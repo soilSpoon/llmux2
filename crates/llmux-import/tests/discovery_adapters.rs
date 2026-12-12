@@ -456,6 +456,38 @@ fn an_empty_catalog_is_a_known_shape_with_no_rows() {
 }
 
 #[test]
+fn an_empty_string_id_is_not_a_usable_catalog_row() {
+    let body = json!({"data": [{"id": ""}]});
+    assert!(discovery::is_catalog_shape(&body));
+    for provider in PROVIDERS {
+        assert!(
+            discovery::classify_catalog(&body, &adapter(provider)).is_empty(),
+            "{provider}: empty id gave usable rows"
+        );
+    }
+}
+
+#[test]
+fn a_whitespace_only_id_is_not_a_usable_catalog_row() {
+    let body = json!({"data": [{"id": " \t\n"}]});
+    assert!(discovery::is_catalog_shape(&body));
+    for provider in PROVIDERS {
+        assert!(
+            discovery::classify_catalog(&body, &adapter(provider)).is_empty(),
+            "{provider}: whitespace-only id gave usable rows"
+        );
+    }
+}
+
+#[test]
+fn an_id_with_non_whitespace_is_preserved_exactly() {
+    let body = json!({"data": [{"id": "  exact/id  ", "pricing": {"free": true}}]});
+    let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+    assert_eq!(rows.len(), 1, "got {rows:?}");
+    assert_eq!(rows[0].id, "  exact/id  ");
+}
+
+#[test]
 fn unknown_shape_log_line_names_provider_host_and_keys_but_not_the_body() {
     let line = discovery::unknown_shape_note(
         "kenari",

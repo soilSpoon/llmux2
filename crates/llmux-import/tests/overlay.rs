@@ -1069,6 +1069,57 @@ async fn an_empty_catalog_read_changes_no_leg() {
     );
 }
 
+async fn assert_malformed_id_catalog_changes_no_leg(body: &'static str) {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || async move { body }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    let config = dir.path().join("llmux.toml");
+    let before = state_before_the_scan();
+    std::fs::write(&leg_state, &before).unwrap();
+    std::fs::write(&config, config_two_providers(dir.path())).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "a catalog without a usable id must not end as a successful scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&leg_state).unwrap(),
+        before,
+        "the state file is not rewritten"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("returned an empty catalog"),
+        "the scan says the catalog has no usable row: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_string_id_catalog_read_changes_no_leg() {
+    assert_malformed_id_catalog_changes_no_leg(r#"{"data":[{"id":""}]}"#).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whitespace_only_id_catalog_read_changes_no_leg() {
+    assert_malformed_id_catalog_changes_no_leg(r#"{"data":[{"id":" \t\n"}]}"#).await;
+}
+
 /// A leg the operator routes as billed stays active when the catalog
 /// agrees that it costs money: the scan only parks a free leg that
 /// started billing.
