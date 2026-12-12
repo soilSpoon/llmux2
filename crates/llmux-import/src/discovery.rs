@@ -1901,14 +1901,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_boundary_preserves_extreme_decimal_signs() {
-        let raw = br#"{"escaped":"1e-999 \" 2e-999","positive":1e-999,"negative":-1e-324,"zero":0e999,"overflow":1e999,"ordinary":0.1}"#;
+    fn catalog_boundary_preserves_price_decimal_signs() {
+        let raw = br#"{"escaped":"1e-999 \" 2e-999","pricing":{"input":1e-999,"output":-1e-324,"prompt":"0e999","completion":"0"},"zero":0e999,"ordinary":0.1}"#;
         let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
         assert_eq!(body["escaped"].as_str(), Some("1e-999 \" 2e-999"));
-        assert!(body["positive"].as_f64().unwrap() > 0.0);
-        assert!(body["negative"].as_f64().unwrap() < 0.0);
+        assert!(body["pricing"]["input"].as_f64().unwrap() > 0.0);
+        assert!(body["pricing"]["output"].as_f64().unwrap() < 0.0);
         assert_eq!(body["zero"].as_f64(), Some(0.0));
-        assert_eq!(body["overflow"].as_str(), Some("1e999"));
         assert_eq!(body["ordinary"].as_f64(), Some(0.1));
+    }
+
+    #[test]
+    fn non_price_metadata_is_not_rewritten() {
+        // A zero mantissa is already binary zero at every exponent. Rewriting
+        // it to an integer `0` would let a date reader see 1970 and park a
+        // free leg as expired on metadata that stated no date.
+        let raw = br#"{"expiration_date":0e0,"retires_on":0e999,"tier":"free"}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(free_until_from_metadata(&body), None);
+        // An overflowing non-price number keeps its spelling instead of
+        // becoming the quoted string a typed reader would read differently.
+        let raw = br#"{"tier":1e999}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+    }
+
+    #[test]
+    fn price_overflow_is_quoted_for_the_typed_reader() {
+        let raw = br#"{"pricing":{"input":1e999,"output":0}}"#;
+        let text = String::from_utf8(preserve_json_decimal_signs(raw)).unwrap();
+        assert!(text.contains(r#""input":"1e999""#), "{text}");
+    }
+
+    #[test]
+    fn malformed_number_is_not_turned_into_valid_json() {
+        // `0e1.0` is invalid JSON. Accepting the `0e1` prefix and rewriting it
+        // to `0` leaves `0.0`, which silently reads as a zero (free) price.
+        let raw = br#"{"pricing":{"input":0e1.0,"output":0}}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        assert!(serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err());
     }
 }

@@ -1072,3 +1072,133 @@ async fn pr355_tiny_decimal_exponent_prices_do_not_revive_paid_now_legs() {
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
+
+/// The 1017 row with caller-supplied raw fields, so a test keeps an unparseable
+/// or exponent spelling the way the provider would have sent it.
+fn runcrate_catalog_with_raw_fields(fields: &str) -> String {
+    format!(r#"{{"object":"list","data":[{{"id":"{RUNCRATE_1017}",{fields}}}]}}"#)
+}
+
+/// A malformed number spelling is not price evidence. `0e1.0` is invalid JSON;
+/// the parked `paid_now` legs must stay parked because the scan fails before
+/// it writes any leg state, not revive on a truncated `0e1` prefix read as 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr355_malformed_number_price_does_not_revive_paid_now_legs() {
+    let positive_normal = runcrate_catalog_with_raw_pricing(
+        r#"{"input":0.1029,"output":0.3087,"prompt":"0.0000001029","completion":"0.0000003087"}"#,
+    );
+    let body = Arc::new(Mutex::new(positive_normal));
+    let route_body = Arc::clone(&body);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let body = Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = runcrate_marker_config(&dir, &state_path);
+    let url = format!("{}/api/v1/models", server.url());
+
+    let scan = || scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]);
+    let parked_count = || {
+        let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+        RUNCRATE_1017_LEGS
+            .iter()
+            .filter(|id| {
+                state.leg(id).is_some_and(|row| {
+                    row.state == llmux_types::LegState::Parked
+                        && row.reason == Some(llmux_types::ParkReason::PaidNow)
+                })
+            })
+            .count()
+    };
+
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(parked_count(), RUNCRATE_1017_LEGS.len());
+
+    *body.lock().unwrap() = runcrate_catalog_with_raw_fields(
+        r#""pricing":{"input":0e1.0,"output":0,"prompt":"0","completion":"0"}"#,
+    );
+    let out = scan().await;
+    assert!(
+        !out.status.success(),
+        "a malformed catalog number must be no evidence: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        parked_count(),
+        RUNCRATE_1017_LEGS.len(),
+        "a failed scan must leave the parked legs unchanged"
+    );
+}
+
+/// A zero-mantissa exponent in non-price metadata states no date. `0e0` is
+/// binary zero at every exponent, so it must not become integer `0` (1970);
+/// a free leg stays active, not parked expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr355_zero_exponent_expiration_does_not_park_a_free_leg() {
+    let free_pricing = r#""pricing":{"input":0,"output":0,"prompt":"0","completion":"0"}"#;
+    let body = Arc::new(Mutex::new(runcrate_catalog_with_raw_fields(free_pricing)));
+    let route_body = Arc::clone(&body);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let body = Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = runcrate_marker_config(&dir, &state_path);
+    let url = format!("{}/api/v1/models", server.url());
+
+    let scan = || scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]);
+
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "free seed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        assert_eq!(
+            state.leg(id).expect(id).state,
+            llmux_types::LegState::Active,
+            "free seed must keep {id} active"
+        );
+    }
+
+    *body.lock().unwrap() =
+        runcrate_catalog_with_raw_fields(&format!(r#"{free_pricing},"expiration_date":0e0"#));
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "expiration scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        let row = state.leg(id).expect(id);
+        assert_eq!(
+            row.state,
+            llmux_types::LegState::Active,
+            "0e0 is not a date and must not park {id}"
+        );
+        assert_ne!(row.reason, Some(llmux_types::ParkReason::Expired), "{id}");
+        assert_eq!(row.free_until, None, "0e0 states no free end for {id}");
+    }
+}
