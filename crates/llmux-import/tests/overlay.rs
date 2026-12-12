@@ -1680,9 +1680,8 @@ billing = "free"
     assert_eq!(row.reason, None);
 }
 
-/// An unrecognized read does not park anything; this test pins that a
-/// failed read stays a failure while a recognized empty catalog can prove
-/// absence.
+/// An unrecognized read does not park anything; its completed read time is
+/// still recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecognized_catalog_read_records_the_scan_time() {
     use llmux_testkit::TestServer;
@@ -1911,7 +1910,8 @@ fn a_billed_verdict_clears_a_prior_correction_to_free_candidate() {
 
 /// Kenari and 100milionseek serve deployments on hosts different from their
 /// catalog URLs. The scan's service matching must include those reviewed
-/// serving hosts, or an empty catalog cannot park the affected deployment.
+/// serving hosts, or a catalog that omits them cannot park the affected
+/// deployment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
     use llmux_testkit::TestServer;
