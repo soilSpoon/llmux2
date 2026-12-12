@@ -1026,6 +1026,46 @@ provider's own signal, and the balance evidence the operator gives with
 (`isFree`, `is_free`, `free_tier` with its allowance not paused,
 `pricing.free`), input and output cost both zero, a `tier` of `free`, or
 `allowFree` with both token rates zero and the row not a decision model.
+For the Runcrate free-tier allowance adapter, a present marker remains
+decisive. When the marker is absent, the scan SHALL read both price
+spellings on the row: per-million `pricing.input` and `pricing.output` as
+JSON numbers, and per-token `pricing.prompt` and `pricing.completion` as
+JSON strings. All four prices present with that JSON type, finite,
+nonnegative, and zero SHALL be `free`; all four present with that JSON
+type, finite, and nonnegative with at least one positive price SHALL be
+`billed`; any missing, wrong-typed, unparseable, negative, or non-finite
+price SHALL be `unknown`. A syntactically valid nonzero decimal price SHALL
+keep its mathematical sign even when conversion to binary floating point
+underflows: positive tiny nonzero decimal evidence is positive/billed
+evidence, negative tiny nonzero decimal evidence is negative/unknown
+evidence, and a decimal mantissa of zero remains zero at every exponent.
+Numeric catalog spellings SHALL have that sign preserved at the scan boundary
+before binary floating-point conversion; quoted decimal price spellings SHALL
+use the same decimal-sign rule. The shared permissive zero reader used by
+other adapters SHALL NOT be narrowed by this Runcrate rule; for the decimal
+spellings it accepts, the same mantissa rule SHALL decide whether the
+spelling is zero, without changing that adapter's treatment of nonzero or
+invalid evidence.
+That sign-preserving rewrite SHALL apply only to price evidence. The fields
+are the leaf keys the adapters read: per-million `pricing.input` and
+`pricing.output`, per-token `pricing.prompt` and `pricing.completion`,
+`pricing.cache_read` and `pricing.cache_write`, the shared cost-zero
+`pricing.input_cost` and `pricing.output_cost`, and the allow-free-zero-cost
+`dollarsPer1M` and `outputDollarsPer1M`. A decimal spelling under any other
+key SHALL keep its existing typed reading: a zero mantissa stays binary zero
+(never integer `0` that a date reader would see as 1970), and a nonzero
+overflow is not rewritten into a quoted string. A numeric token that does not
+end at a JSON value delimiter (`,`, `}`, `]`, or whitespace) is malformed
+JSON and SHALL NOT be rewritten into a valid spelling; a catalog whose
+numbers are invalid is not evidence, and the scan SHALL fail rather than
+revive or park a leg on a malformed price.
+A JSON object key names the field it spells: an escape in the key spelling
+(`\uXXXX`, `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) SHALL be decoded
+before the key is compared to the price-evidence field list, so an escaped
+price key is the same price evidence as its plain spelling. A key whose escape
+is truncated or invalid is not price evidence: its number SHALL keep its
+spelling, the body SHALL stay for the JSON reader to reject, and the scan
+SHALL fail without changing any leg state.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL

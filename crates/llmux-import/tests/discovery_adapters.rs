@@ -57,6 +57,49 @@ fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::Catalo
         .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
 }
 
+fn runcrate_1017_row() -> Value {
+    catalog("runcrate-1017-20261212")["data"][0].clone()
+}
+
+fn runcrate_zero_price_row() -> Value {
+    let mut row = runcrate_1017_row();
+    let pricing = row["pricing"].as_object_mut().unwrap();
+    pricing.insert("prompt".into(), json!("0"));
+    pricing.insert("completion".into(), json!("0"));
+    pricing.insert("input".into(), json!(0));
+    pricing.insert("output".into(), json!(0));
+    row
+}
+
+fn runcrate_row_without_price(field: &str) -> Value {
+    let mut row = runcrate_zero_price_row();
+    row["pricing"].as_object_mut().unwrap().remove(field);
+    row
+}
+
+fn runcrate_row_with_price(field: &str, value: Value) -> Value {
+    let mut row = runcrate_zero_price_row();
+    row["pricing"]
+        .as_object_mut()
+        .unwrap()
+        .insert(field.into(), value);
+    row
+}
+
+/// Classify one markerless 1017 row without serializing its pricing through
+/// `serde_json::json!`: the raw decimal exponent spelling is the behavior
+/// under test.
+fn runcrate_verdict_for_raw_pricing(pricing: &str) -> CatalogVerdict {
+    let body = format!(
+        r#"{{"data":[{{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","pricing":{pricing}}}]}}"#
+    );
+    let body: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("raw catalog must be valid JSON: {error}\n{body}"));
+    let rows = discovery::classify_catalog(&body, &adapter("runcrate"));
+    assert_eq!(rows.len(), 1, "{body}");
+    rows[0].verdict
+}
+
 #[test]
 fn provider_table_covers_every_connected_provider() {
     for provider in PROVIDERS {
@@ -162,6 +205,262 @@ fn runcrate_free_tier_yields_free_ids_and_a_paused_allowance_does_not() {
         row(&rows("runcrate"), "zai-org/paused-example").verdict,
         CatalogVerdict::Billed
     );
+}
+
+/// The 2026-12-12 Runcrate catalog dropped the `free_tier` marker and kept
+/// a positive price on the same 1017 id. A free leg on that id must read
+/// `billed` so the overlay parks it; `unknown` would leave it serving.
+#[test]
+fn runcrate_absent_free_tier_marker_is_billed_at_a_positive_price() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [runcrate_1017_row()]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
+}
+
+/// Both price pairs at zero without the marker is the free offer returning:
+/// the same fact the overlay revives a `paid_now` park on.
+#[test]
+fn runcrate_absent_free_tier_marker_is_free_at_a_zero_price() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [runcrate_zero_price_row()]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// An incomplete catalog is not price evidence: the leg keeps its state.
+#[test]
+fn runcrate_absent_free_tier_marker_is_unknown_without_both_prices() {
+    for row in [
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {}}),
+        runcrate_row_without_price("input"),
+        runcrate_row_without_price("output"),
+        runcrate_row_without_price("prompt"),
+        runcrate_row_without_price("completion"),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{row}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{row}");
+    }
+}
+
+/// Invalid prices are not evidence of a free recovery or of billing: the leg
+/// keeps its state until the catalog carries a finite nonnegative pair.
+#[test]
+fn runcrate_bad_price_evidence_is_unknown_not_free_recovery() {
+    for (case, row) in [
+        ("missing numeric input", runcrate_row_without_price("input")),
+        (
+            "missing token completion",
+            runcrate_row_without_price("completion"),
+        ),
+        (
+            "unparseable numeric input",
+            runcrate_row_with_price("input", json!("abc")),
+        ),
+        (
+            "unparseable token prompt",
+            runcrate_row_with_price("prompt", json!("abc")),
+        ),
+        (
+            "negative numeric output",
+            runcrate_row_with_price("output", json!(-0.1)),
+        ),
+        (
+            "negative token completion",
+            runcrate_row_with_price("completion", json!("-0.0000001")),
+        ),
+        (
+            "NaN token prompt",
+            runcrate_row_with_price("prompt", json!("NaN")),
+        ),
+        (
+            "non-finite numeric input",
+            runcrate_row_with_price("input", json!("1e999")),
+        ),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{case}: {row}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}: {row}");
+    }
+}
+
+/// A decimal exponent too small for binary `f64` is still the nonzero price
+/// the catalog published. These rows exercise the string fields, whose spelling
+/// survives JSON parsing; the loopback scan test covers numeric fields at the
+/// catalog boundary. Positive tiny values are billing evidence, negative tiny
+/// values are invalid, and only a mantissa of zero is free-price evidence.
+#[test]
+fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
+    let cases = [
+        (
+            "tiny positive string prompt",
+            r#"{"input":0,"output":0,"prompt":"1e-999","completion":"0"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny positive string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"1e-324"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny negative string prompt",
+            r#"{"input":0,"output":0,"prompt":"-1e-999","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "tiny negative string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"-1e-324"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "true decimal zero control",
+            r#"{"input":0,"output":-0,"prompt":"0e999","completion":"-0.0"}"#,
+            CatalogVerdict::Free,
+        ),
+        (
+            "overflowing string control",
+            r#"{"input":0,"output":0,"prompt":"1e999","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, pricing, expected)| {
+            let actual = runcrate_verdict_for_raw_pricing(pricing);
+            (actual != *expected)
+                .then(|| format!("{name}: verdict={actual:?} expected={expected:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The shared permissive zero reader uses the same decimal-sign rule for a
+/// quoted price. Numeric catalog spellings are covered at the scan boundary.
+#[test]
+fn shared_zero_reader_treats_tiny_decimal_exponents_as_nonzero() {
+    let body: Value = serde_json::from_str(
+        r#"{"data":[{"id":"tiny","pricing":{"input_cost":"1e-999","output_cost":0}}]}"#,
+    )
+    .unwrap();
+    let rows = discovery::classify_catalog(&body, &adapter("respan"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
+}
+
+/// The provider publishes per-million prices as JSON numbers and per-token
+/// prices as JSON strings. A field of the other JSON type is not the price
+/// the provider meant, so the markerless row carries no evidence: `unknown`,
+/// never `free` or `billed`, and the leg keeps its state.
+#[test]
+fn runcrate_markerless_wrong_price_type_is_unknown() {
+    for (case, row) in [
+        (
+            "review example: numeric per-token prompt",
+            json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"input": 0, "output": 0, "prompt": 0, "completion": "0"}}),
+        ),
+        (
+            "quoted per-million input",
+            runcrate_row_with_price("input", json!("0")),
+        ),
+        (
+            "quoted positive per-million input",
+            runcrate_row_with_price("input", json!("0.1029")),
+        ),
+        (
+            "quoted per-million output",
+            runcrate_row_with_price("output", json!("0")),
+        ),
+        (
+            "quoted positive per-million output",
+            runcrate_row_with_price("output", json!("0.3087")),
+        ),
+        (
+            "numeric per-token prompt",
+            runcrate_row_with_price("prompt", json!(0)),
+        ),
+        (
+            "numeric positive per-token prompt",
+            runcrate_row_with_price("prompt", json!(0.0000001029)),
+        ),
+        (
+            "numeric per-token completion",
+            runcrate_row_with_price("completion", json!(0)),
+        ),
+        (
+            "numeric positive per-token completion",
+            runcrate_row_with_price("completion", json!(0.0000003087)),
+        ),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{case}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}");
+    }
+}
+
+/// The real 1017 row keeps the provider's JSON types: numbers per million,
+/// strings per token. A test that built its row from another type would stay
+/// green while the live shape changed under it.
+#[test]
+fn runcrate_1017_fixture_keeps_the_provider_json_types() {
+    let row = runcrate_1017_row();
+    let pricing = &row["pricing"];
+    assert!(pricing["input"].is_number(), "{pricing}");
+    assert!(pricing["output"].is_number(), "{pricing}");
+    assert!(pricing["prompt"].is_string(), "{pricing}");
+    assert!(pricing["completion"].is_string(), "{pricing}");
+    assert_eq!(pricing["input"], json!(0.1029));
+    assert_eq!(pricing["output"], json!(0.3087));
+    assert_eq!(pricing["prompt"], json!("0.0000001029"));
+    assert_eq!(pricing["completion"], json!("0.0000003087"));
+}
+
+/// A present marker decides before the price spellings are read, so a
+/// wrong-typed price does not erase the provider's own free marker.
+#[test]
+fn runcrate_free_tier_marker_wins_over_wrong_typed_prices() {
+    let mut row = runcrate_1017_row();
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_tier".into(), json!(true));
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_allowance".into(), json!({"paused": false}));
+    row["pricing"]
+        .as_object_mut()
+        .unwrap()
+        .insert("input".into(), json!("0"));
+    let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// The shared zero reader stays permissive for every other adapter: their
+/// catalogs publish the same value as a number or a string.
+#[test]
+fn shared_zero_reader_accepts_a_quoted_zero_for_other_adapters() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "quoted-zero", "pricing": {"input_cost": "0", "output_cost": "0"}}]}),
+        &adapter("respan"),
+    );
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// A marker of the wrong type stays `unknown` even when pricing exists:
+/// only a boolean marker is `free_tier` evidence.
+#[test]
+fn runcrate_malformed_free_tier_is_unknown_even_with_prices() {
+    let mut row = runcrate_zero_price_row();
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_tier".into(), json!("true"));
+    let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Unknown);
 }
 
 #[test]
