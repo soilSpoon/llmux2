@@ -889,3 +889,46 @@ observed_at = 2026-01-01T00:00:00Z
         "the healthy provider in the same cycle still reconciles"
     );
 }
+
+/// Production's current state file holds zero Kenari rows and the 404 scan
+/// stops before the state merge. With no prior file, the same 404 must not
+/// create one or merge an empty catalog: absence of a readable catalog is
+/// not evidence that there are no legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kenari_404_without_a_prior_state_file_creates_no_leg_row() {
+    let server = TestServer::start(Router::new().route(
+        "/kenari-models",
+        get(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {"message": "not found"}})),
+            )
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    assert!(!state_path.exists(), "fixture starts with no state file");
+    let config = kenari_openrouter_config(&dir, &state_path);
+    let outcome_file = dir.path().join("kenari.outcome");
+    let out = scan_exact_free_id_provider(
+        "kenari",
+        format!("{}/kenari-models", server.url()),
+        &config,
+        &[
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(!out.status.success(), "a 404 is not a successful scan");
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "catalog-unreadable"
+    );
+    assert!(
+        !state_path.exists(),
+        "a 404 read must not create a leg-state file or merge an empty catalog"
+    );
+}
