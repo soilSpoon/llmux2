@@ -991,7 +991,7 @@ impl Window {
             },
             limit: self.max,
             used,
-            remaining: self.max.saturating_sub(used),
+            remaining: self.ceiling().saturating_sub(used),
             reset_in_ms: reset.map(|at| (at.duration_since(now).as_millis() as u64).max(1)),
         }
     }
@@ -2495,6 +2495,46 @@ mod tests {
         assert!(
             idle.admit_with_reason(2_000, false).is_ok(),
             "a billed binding reads the same window as soft when idle"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_window_snapshot_reports_usable_remaining() {
+        let window = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            park_at_percent: 90,
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let snapshot = || {
+            limits
+                .window_snapshots(Instant::now())
+                .into_iter()
+                .find(|window| window.unit == "tokens" && window.span_secs == 86_400)
+                .expect("fixed token window")
+        };
+
+        let _permit = limits.admit(900).expect("exactly the park level fits");
+        assert_eq!(
+            limits.admit_with_reason(1, false).err(),
+            Some(AdmissionDenial::FixedTokens),
+            "the park level is the admission ceiling"
+        );
+        let parked = snapshot();
+        assert_eq!(
+            (parked.limit, parked.used, parked.remaining),
+            (1_000, 900, 0)
+        );
+        let reset = parked.reset_in_ms.expect("a used window reports its reset");
+        assert!(
+            (1..=86_400_000).contains(&reset),
+            "reset_in_ms should sit inside the fixed window, got {reset}"
         );
     }
 
