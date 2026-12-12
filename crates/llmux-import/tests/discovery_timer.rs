@@ -775,10 +775,13 @@ key = "file:{}"
 /// incomplete row with no pricing leaves their state alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs() {
-    let body = Arc::new(Mutex::new(json!({"object": "list", "data": [{
-        "id": RUNCRATE_1017,
-        "pricing": {"input": 0.1029, "output": 0.3087}
-    }]})));
+    let body = Arc::new(Mutex::new(
+        json!({"object": "list", "data": [{
+            "id": RUNCRATE_1017,
+            "pricing": {"input": 0.1029, "output": 0.3087}
+        }]})
+        .to_string(),
+    ));
     let route_body = Arc::clone(&body);
     let server = TestServer::start(Router::new().route(
         "/api/v1/models",
@@ -829,7 +832,8 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
         "free_tier": true,
         "free_allowance": {"paused": false},
         "pricing": {"input": 0.1029, "output": 0.3087}
-    }]});
+    }]})
+    .to_string();
     let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
     assert!(
         out.status.success(),
@@ -845,7 +849,7 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
 
     // An incomplete catalog carries no price fact: `unknown` keeps the
     // current state instead of parking a free leg on absent evidence.
-    *body.lock().unwrap() = json!({"object": "list", "data": [{"id": RUNCRATE_1017}]});
+    *body.lock().unwrap() = json!({"object": "list", "data": [{"id": RUNCRATE_1017}]}).to_string();
     let out = scan_exact_free_id_provider("runcrate", url, &config, &[]).await;
     assert!(
         out.status.success(),
