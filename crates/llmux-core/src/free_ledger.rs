@@ -41,6 +41,20 @@ pub struct Ledger {
     /// When the offer stops being free; the ledger does not park on it
     /// (`expired` is the discovery loop's park) but the doctor shows it.
     pub free_until: Option<SystemTime>,
+    /// What the account must have for the offer to apply, and whether it
+    /// does. An account-level fact on the account's row: never a model
+    /// fact. With a requirement and no confirmation the cap is not
+    /// enforced (`cap` reads 0, fail closed like an unpublished cap).
+    pub account_requirement: Option<String>,
+    pub account_eligible: Option<bool>,
+    /// Whether the account must check in every day for that day's
+    /// allowance; the field on the ledger spec, kept so the state is
+    /// recomputed rather than stored.
+    daily_checkin_required: bool,
+    /// The start of the day (window) the last confirmed check-in belongs
+    /// to, as epoch seconds. `None` means not checked in for the current
+    /// window. Compared with `window_start` on every read.
+    checked_in_window: Mutex<Option<u64>>,
     /// Units consumed in the current window, seeded from the state file's
     /// `used` so a restart does not forget the day's spend.
     used: AtomicU64,
@@ -75,6 +89,15 @@ pub struct Ledger {
 /// A leg's park slot: epoch nanos of the park's end, 0 for none.
 pub type ParkSlot = Arc<AtomicU64>;
 
+/// Whether the account checked in for the ledger's current day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckinState {
+    /// The account must check in and has not for this day.
+    Required,
+    /// The account checked in for this day.
+    Confirmed,
+}
+
 impl Ledger {
     pub fn new(
         scope: impl Into<String>,
@@ -82,17 +105,20 @@ impl Ledger {
         used: u64,
         recheck: Duration,
     ) -> Self {
-        Self::at(scope, ledger, used, recheck, None, SystemTime::now())
+        Self::at(scope, ledger, used, recheck, None, None, SystemTime::now())
     }
 
     /// `window_start` is when the window that `used` belongs to started;
-    /// `None` means it is not known and `now` is taken.
+    /// `None` means it is not known and `now` is taken. `checked_in_window`
+    /// is the window the account's last confirmed check-in belongs to;
+    /// `None` when it has not checked in for the open window.
     pub fn at(
         scope: impl Into<String>,
         ledger: &llmux_types::FreeQuotaLedger,
         used: u64,
         recheck: Duration,
         window_start: Option<u64>,
+        checked_in_window: Option<u64>,
         now: SystemTime,
     ) -> Self {
         let window_start_known = window_start.is_some();
@@ -100,12 +126,20 @@ impl Ledger {
             now.duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs())
         });
+        // An offer the account is not confirmed to qualify for is not
+        // enforced: the requirement is the account's to confirm, and an
+        // unconfirmed one is treated like an unpublished cap.
+        let qualifies = Self::qualifies(&ledger.account_requirement, ledger.account_eligible);
         Self {
             scope: scope.into(),
-            cap: ledger.cap,
+            cap: if qualifies { ledger.cap } else { 0 },
             unit: ledger.unit,
             reset: ledger.reset.clone(),
             free_until: ledger.free_until,
+            account_requirement: ledger.account_requirement.clone(),
+            account_eligible: ledger.account_eligible,
+            daily_checkin_required: ledger.daily_checkin_required,
+            checked_in_window: Mutex::new(checked_in_window),
             used: AtomicU64::new(used),
             window_start: Mutex::new(secs),
             recheck,
@@ -114,6 +148,22 @@ impl Ledger {
             reasons: Mutex::new(Vec::new()),
             parked_window: Mutex::new(Vec::new()),
             parked_until: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether the account is confirmed to qualify for the offer this
+    /// ledger meters: no requirement was stated, or the account meets it.
+    /// A requirement without a confirmation, or with a refusal, leaves the
+    /// account without the offer.
+    pub fn account_qualifies(&self) -> bool {
+        Self::qualifies(&self.account_requirement, self.account_eligible)
+    }
+
+    fn qualifies(requirement: &Option<String>, eligible: Option<bool>) -> bool {
+        match (requirement, eligible) {
+            (None, _) => true,
+            (Some(_), Some(true)) => true,
+            (Some(_), _) => false,
         }
     }
 
@@ -132,6 +182,49 @@ impl Ledger {
         begin
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs())
+    }
+
+    /// Whether the account must still check in for the current window:
+    /// the ledger requires a daily check-in, the account qualifies, and no
+    /// check-in was confirmed for the window that is open now.
+    pub fn needs_checkin(&self) -> bool {
+        if !self.daily_checkin_required || self.cap == 0 {
+            return false;
+        }
+        let start = *self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.checked_in_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_none_or(|checked| checked != start)
+    }
+
+    /// Confirm the account's check-in for the current window and release
+    /// every covered leg parked for the check-in.
+    pub fn confirm_checkin(&self) {
+        let start = *self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *self
+            .checked_in_window
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(start);
+        self.release_reason(ParkReason::CheckinRequired);
+    }
+
+    /// Clear the check-in park of every covered leg, whatever its end.
+    fn release_reason(&self, reason: ParkReason) {
+        let covered = self.covered.lock().unwrap_or_else(|err| err.into_inner());
+        let mut reasons = self.reasons.lock().unwrap_or_else(|err| err.into_inner());
+        for ((slot, _), stored) in covered.iter().zip(reasons.iter_mut()) {
+            if *stored == Some(reason) {
+                slot.store(0, Ordering::Relaxed);
+                *stored = None;
+            }
+        }
     }
 
     /// Register `slot` as the park slot of leg `id`, metered by this ledger.
@@ -346,6 +439,19 @@ impl Ledger {
         &self.reset
     }
 
+    /// The scope this ledger meters (credential id or shared-quota family).
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// The start of the open window, as epoch seconds.
+    pub fn window_start(&self) -> u64 {
+        *self
+            .window_start
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Advance the ledger to `now`. When a reset instant has passed since
     /// the window started, usage starts over, the new window begins at
     /// that reset, and every covered leg whose park ended at a reset that
@@ -504,6 +610,15 @@ pub struct LedgerRow {
     /// The next reset from `now`, when there is one.
     pub next_reset: Option<SystemTime>,
     pub free_until: Option<SystemTime>,
+    /// What the account must have for the offer to apply, when it must.
+    pub account_requirement: Option<String>,
+    /// Whether the account meets it; `None` when not confirmed, in which
+    /// case the cap is not enforced.
+    pub account_eligible: Option<bool>,
+    /// Whether the account still owes today's check-in (`Some(Required)`)
+    /// or made it (`Some(Confirmed)`); `None` when the ledger does not
+    /// require one.
+    pub checkin_state: Option<CheckinState>,
     /// Whether the legs on this ledger must be parked now.
     pub past_threshold: bool,
 }
@@ -519,6 +634,15 @@ impl Ledger {
             percent: self.percent(),
             next_reset: self.reset.next_reset(now),
             free_until: self.free_until,
+            account_requirement: self.account_requirement.clone(),
+            account_eligible: self.account_eligible,
+            checkin_state: self.daily_checkin_required.then(|| {
+                if self.needs_checkin() {
+                    CheckinState::Required
+                } else {
+                    CheckinState::Confirmed
+                }
+            }),
             past_threshold: self.at_park(),
         }
     }
@@ -536,6 +660,9 @@ mod tests {
                 unit,
                 reset,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
+                daily_checkin_required: false,
             },
             0,
             RECHECK,
@@ -599,6 +726,7 @@ mod tests {
             0,
             RECHECK,
             None,
+            None,
             dec(10),
         );
         let row = once.row(dec(10));
@@ -660,7 +788,65 @@ mod tests {
             unit,
             reset,
             free_until: None,
+            account_requirement: None,
+            account_eligible: None,
+            daily_checkin_required: false,
         }
+    }
+
+    /// Apinex: the free daily tokens open only for accounts with $7 or
+    /// more in top-ups. That is the account's fact, on the account's ledger
+    /// row. Until the account is confirmed eligible the cap is not enforced
+    /// and nothing is counted (fail closed, like an unpublished cap); a
+    /// confirmed account is metered as usual; a confirmed-ineligible one is
+    /// not.
+    #[test]
+    fn an_unconfirmed_account_requirement_enforces_no_cap() {
+        let mut apinex = spec(25_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        apinex.account_requirement = Some("Apinex: $7 or more in top-ups".into());
+        apinex.account_eligible = None;
+        let unconfirmed = Ledger::at("apinex", &apinex, 0, RECHECK, None, None, dec(0));
+        assert_eq!(unconfirmed.cap, 0);
+        assert_eq!(
+            unconfirmed.charge(LedgerUnit::Tokens, 1_000_000),
+            Charge::NoCap
+        );
+        assert_eq!(unconfirmed.used(), 0);
+        let row = unconfirmed.row(dec(1));
+        assert_eq!(row.account_eligible, None);
+        assert_eq!(
+            row.account_requirement.as_deref(),
+            Some("Apinex: $7 or more in top-ups")
+        );
+        // Confirmed eligible: the cap applies and 90% parks.
+        apinex.account_eligible = Some(true);
+        let eligible = Ledger::at("apinex", &apinex, 0, RECHECK, None, None, dec(0));
+        assert_eq!(eligible.cap, 25_000_000);
+        assert!(eligible.charge_and_park(23_000_000, dec(1)));
+        assert_eq!(eligible.row(dec(1)).account_eligible, Some(true));
+        // Confirmed not eligible: no free offer for this account.
+        apinex.account_eligible = Some(false);
+        let ineligible = Ledger::at("apinex", &apinex, 0, RECHECK, None, None, dec(0));
+        assert_eq!(ineligible.cap, 0);
+    }
+
+    /// A ledger row without a requirement is unaffected.
+    #[test]
+    fn a_ledger_without_an_account_requirement_keeps_its_cap() {
+        let plain = Ledger::at(
+            "100milionseek",
+            &spec(100_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(0),
+        );
+        assert_eq!(plain.cap, 100_000_000);
+        assert_eq!(plain.row(dec(1)).account_requirement, None);
+        // 100milionseek: 100M tokens a day, park at 90%.
+        assert!(!plain.charge_and_park(89_000_000, dec(1)));
+        assert!(plain.charge_and_park(1_000_000, dec(1)));
     }
 
     #[test]
@@ -670,6 +856,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
+            None,
             None,
             dec(10),
         );
@@ -695,6 +882,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
+            None,
             None,
             dec(10),
         );
@@ -737,6 +925,7 @@ mod tests {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| since.as_secs()),
             ),
+            None,
             now,
         );
         let slot = Arc::new(AtomicU64::new(0));
@@ -773,6 +962,7 @@ mod tests {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| since.as_secs()),
             ),
+            None,
             dec(1),
         );
         let slot = Arc::new(AtomicU64::new(0));
@@ -805,6 +995,7 @@ mod tests {
             95,
             RECHECK,
             Some(epoch_secs(dec(0))),
+            None,
             now,
         );
         let slot = Arc::new(AtomicU64::new(0));
@@ -830,6 +1021,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             95,
             RECHECK,
+            None,
             None,
             now,
         );
@@ -864,6 +1056,7 @@ mod tests {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| since.as_secs()),
             ),
+            None,
             now,
         );
         let slot = Arc::new(AtomicU64::new(0));
@@ -890,6 +1083,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
+            None,
             None,
             dec(10),
         );
@@ -944,6 +1138,7 @@ mod tests {
             &spec(100, LedgerUnit::Tokens, LedgerReset::DailyUtc),
             0,
             RECHECK,
+            None,
             None,
             dec(10),
         );
@@ -1009,10 +1204,51 @@ mod tests {
             0,
             RECHECK,
             None,
+            None,
             now,
         );
         fixed.charge(LedgerUnit::Requests, 100);
         assert!(!fixed.tick(dec(24 * 30)));
         assert_eq!(fixed.used(), 100);
+    }
+
+    /// Apinex: an account without a subscription must check in each day
+    /// for that day's free allowance to be active (reset 00:00 UTC). The
+    /// check-in is an account fact on the account's ledger row. A ledger
+    /// that requires it parks its legs until the check-in is confirmed:
+    /// not eligible means no free offer at all, eligible without today's
+    /// check-in means parked, eligible and checked in means free.
+    #[test]
+    fn a_ledger_that_needs_a_daily_check_in_parks_until_it_is_confirmed() {
+        let mut apinex = spec(25_000_000, LedgerUnit::Tokens, LedgerReset::DailyUtc);
+        apinex.account_requirement = Some("Apinex: $7 or more in top-ups".into());
+        apinex.daily_checkin_required = true;
+        // No account eligibility: no free offer, nothing to check in to.
+        apinex.account_eligible = Some(false);
+        let ineligible = Ledger::at("apinex", &apinex, 0, RECHECK, None, None, dec(0));
+        assert_eq!(ineligible.cap, 0);
+        assert!(!ineligible.needs_checkin());
+        // Eligible, not checked in today: parked, cap known but held.
+        apinex.account_eligible = Some(true);
+        let unconfirmed = Ledger::at("apinex", &apinex, 0, RECHECK, None, None, dec(0));
+        assert_eq!(unconfirmed.cap, 25_000_000);
+        assert!(unconfirmed.needs_checkin());
+        assert_eq!(
+            unconfirmed.row(dec(1)).checkin_state,
+            Some(CheckinState::Required)
+        );
+        // Eligible and checked in: free.
+        unconfirmed.confirm_checkin();
+        assert!(!unconfirmed.needs_checkin());
+        assert_eq!(
+            unconfirmed.row(dec(1)).checkin_state,
+            Some(CheckinState::Confirmed)
+        );
+        // A new UTC day needs a new check-in.
+        assert!(unconfirmed.tick(dec(24)));
+        assert!(
+            unconfirmed.needs_checkin(),
+            "a new day needs a new check-in"
+        );
     }
 }

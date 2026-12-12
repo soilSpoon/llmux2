@@ -6,6 +6,8 @@ mod autoclaw;
 pub mod client_version;
 mod devin;
 mod error;
+pub mod known_tiers;
+pub use known_tiers::CatalogVerdict;
 pub mod leg_state;
 mod model;
 mod nous;

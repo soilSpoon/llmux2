@@ -828,7 +828,12 @@ free-only traffic; when runtime admission otherwise permits it, free-only
 routing SHALL rank it after otherwise comparable free legs whose allowance
 is stated, regardless of configured priority. The unknown-allowance list
 remains the operator's cue to add the missing cap or drop the `free` mark.
-Any other name, including one that
+A free-limit ledger row with an `account_requirement` is stronger than an
+unknown allowance: until that row confirms `account_eligible = true`, the
+account has no confirmed free offer. Free-only routing and `/v1/models`
+SHALL treat the ledger's free legs as no free supply rather than as
+last-resort unknown-allowance supply; a leg with no ledger row follows the
+ordinary stated/unknown-allowance rule. Any other name, including one that
 would only reach the catch-all, SHALL get the unknown-model 404
 `model_not_found` before any upstream call, so the requestable set matches
 what `/v1/models` can ever advertise and recomputes on every config load.
@@ -855,6 +860,13 @@ allowance has a 1000-token context and another free leg with no stated
 allowance has a 10000-token context
 THEN the request fails over to the wider unknown-allowance leg instead of
 failing at the narrower stated leg, with or without middle-out allowed.
+
+#### Scenario: Unconfirmed account requirement is not last-resort free supply
+
+WHEN a free leg is metered by a ledger row that states an
+`account_requirement` and that row has no confirmed `account_eligible = true`
+THEN free-only routing does not call the leg, even when no confirmed free
+sibling remains, and a confirmed account makes the leg free supply again.
 
 The same rule SHALL cover the retry hint. A free leg with no stated
 allowance is a recovery candidate by the same runtime rules as any other

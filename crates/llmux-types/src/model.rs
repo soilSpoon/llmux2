@@ -56,10 +56,11 @@ impl Default for QuotaSpec {
 
 impl QuotaSpec {
     /// The `max` a fixed window stops admitting at, given its full cap. A
-    /// positive cap with a positive percentage never parks at zero: a
-    /// one-cent window at 90 percent rounds up to one cent, since the
-    /// percentage is a floor to leave room and not a way to close a window
-    /// that still has room.
+    /// positive cap never parks at zero, whatever the percentage: a
+    /// one-cent window at 90 percent rounds up to one cent, and a window at
+    /// 0 percent parks one unit short of nothing, since the percentage is a
+    /// floor to leave room and not a way to close a window that still has
+    /// room. A zero cap parks at zero.
     pub fn park_at(&self, max: u32) -> u64 {
         let percent = u64::from(self.park_at_percent.min(100));
         let scaled = u64::from(max) * percent;
@@ -514,11 +515,19 @@ mod tests {
 
     #[test]
     fn park_at_percent_zero_still_parks_at_one_while_the_cap_is_positive() {
+        // The floor holds for every percentage, including one that scales
+        // the cap to nothing: a positive cap always keeps room for the
+        // last unit.
         let spec = QuotaSpec {
             park_at_percent: 0,
             ..QuotaSpec::default()
         };
         assert_eq!(spec.park_at(500), 1, "the park point is never zero");
+        assert_eq!(
+            spec.park_at(100),
+            1,
+            "zero percent of a positive cap is one unit, not none"
+        );
         assert_eq!(spec.park_at(0), 0, "a zero cap parks at zero");
     }
 

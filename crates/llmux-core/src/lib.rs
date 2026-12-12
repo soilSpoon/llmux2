@@ -15,7 +15,7 @@ mod tests;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -141,27 +141,46 @@ impl RouteTrace {
 
 type HttpClient = llmux_types::HttpClient;
 
-/// What a built attempt sends: the upstream request and the credential it
-/// carries. The credential travels with the request so the request log masks
-/// an error body with the secrets that were on the wire.
+/// What a built attempt sends: the upstream request, the credential it
+/// carries, and the sensitive header values on the wire. Both travel with
+/// the request so the request log masks an error body with the secrets that
+/// were actually sent: the credential's own material, and the sensitive
+/// headers a deployment authenticates with when it has no credential
+/// (`auth = "none"` with an `Authorization` header in `headers`).
 struct BuiltRequest {
     upstream: Request<Bytes>,
     auth: AuthMaterial,
-    /// The sensitive header values the adapter actually put on the wire,
-    /// as strings: the deployment's static credential headers (an
-    /// `Authorization` or key header on an `auth = "none"` leg). Read from
-    /// the built request, not the config, so an adapter that adds or
-    /// overwrites a header is still covered.
-    sent_secrets: Vec<String>,
+    /// The sensitive header values the adapter actually put on the wire.
+    /// Read from the built request, not the config, so an adapter that adds
+    /// or overwrites a header is still covered.
+    sent_secrets: Vec<HeaderValue>,
 }
 
-/// The secrets the sent request carried, for redaction from a rejected
-/// send's summary: the credential's own material and the sensitive header
-/// values that were on the wire.
-fn sent_secrets_for_log<'a>(auth: &'a AuthMaterial, sent_secrets: &'a [String]) -> Vec<&'a str> {
-    let mut secrets = request_log::auth_secrets(auth);
-    secrets.extend(sent_secrets.iter().map(String::as_str));
-    secrets
+/// The secrets an attempt put on the wire: its credential's material and
+/// the sensitive header values of the built request. Kept with the attempt
+/// so the request log redacts with what was sent, never a fresh read.
+struct SentSecrets {
+    auth: AuthMaterial,
+    headers: Vec<HeaderValue>,
+}
+
+impl Default for SentSecrets {
+    fn default() -> Self {
+        Self {
+            auth: AuthMaterial::None,
+            headers: Vec::new(),
+        }
+    }
+}
+
+impl SentSecrets {
+    /// The redaction list for text bound for the request log: each value
+    /// whole and, for `<scheme> <token>`, as the bare token.
+    fn secrets(&self) -> Vec<&str> {
+        let mut secrets = request_log::auth_secrets(&self.auth);
+        secrets.extend(request_log::header_secrets(&self.headers));
+        secrets
+    }
 }
 
 struct Binding {
@@ -727,11 +746,9 @@ impl CreditLedgers {
 /// An owned subscription's shared request windows and concurrency gate.
 type AccountGuard = (Vec<Arc<Window>>, Arc<Gate>);
 
-/// The named shared constraint tables deployments can bind with `shared_quota`.
-#[derive(Clone, Copy)]
 /// Config-wide lookups every binding's limits are built against: the
-/// shared quota groups, and the routes that have a free binding (whose
-/// route-local windows are hard ceilings for all their bindings).
+/// shared quota groups.
+#[derive(Clone, Copy)]
 struct SharedQuotaGroups<'a> {
     quotas: &'a HashMap<Arc<str>, QuotaSpec>,
     credits: &'a HashMap<Arc<str>, llmux_config::CreditPool>,
@@ -986,9 +1003,6 @@ impl Executor {
         Self::with_credit_ledgers(cfg, registry, credentials, request_log, None)
     }
 
-    /// Like [`Executor::new`], but credit reservations for pools whose input
-    /// did not change are carried over from `ledgers`. A server that rebuilds
-    /// the executor on reload passes the same `CreditLedgers` each time.
     pub fn with_credit_ledgers(
         cfg: Arc<RuntimeConfig>,
         registry: &ProviderRegistry,
@@ -1186,6 +1200,7 @@ impl Executor {
                     row.used,
                     cfg.server.ledger_recheck,
                     row.window_start,
+                    row.checked_in_window,
                     SystemTime::now(),
                 ))
             })
@@ -1366,17 +1381,36 @@ impl Executor {
     /// Whether a free leg's allowance is stated well enough to rank it in
     /// the stated tier for free-only traffic: a token or priced spend cap
     /// counted on the leg, its credential, or its shared group, or a credit
-    /// pool with a budget the leg draws on, and no expiry already passed.
+    /// pool with a budget the leg draws on, no expiry already passed, and,
+    /// on a leg a ledger meters, an account confirmed to qualify for the offer.
     pub fn free_allowance_known(&self, idx: DeploymentIdx, now: SystemTime) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         dep.billing == Billing::Free
             && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             && self.free_allowance_stated_for(dep)
+            // A leg a ledger meters lends free-only traffic an allowance
+            // only while the account is confirmed to meet the offer's
+            // terms: an unconfirmed, or refused, account has no free
+            // offer to lend, whatever the leg's config says.
+            && self
+                .ledger_of(dep.id.as_ref())
+                .is_none_or(|ledger| ledger.account_qualifies())
     }
 
     fn free_allowance_stated_for(&self, dep: &Deployment) -> bool {
         free_allowance_stated_for(&self.cfg, dep)
+    }
+
+    /// Whether a free leg's ledger confirms that its account qualifies for
+    /// the offer. A leg without a ledger has no account requirement to
+    /// confirm; a non-free leg does not use the free-offer check.
+    pub fn free_account_qualifies(&self, idx: DeploymentIdx) -> bool {
+        let dep = &self.cfg.deployments[index(idx)];
+        dep.billing != Billing::Free
+            || self
+                .ledger_of(dep.id.as_ref())
+                .is_none_or(|ledger| ledger.account_qualifies())
     }
 
     /// stale-upstream, context-fit, cooldown, quota, credit, concurrency, and
@@ -1710,10 +1744,31 @@ impl Executor {
     /// park is timed to that same reset and lapses with it, which is the
     /// leg's recovery. Returns how many ledgers started a new window.
     pub fn ledger_tick(&self, now: SystemTime) -> usize {
-        self.ledgers
+        let moved = self
+            .ledgers
             .iter()
             .filter(|ledger| ledger.tick(now))
-            .count()
+            .count();
+        // A ledger whose account owes today's check-in parks its legs until
+        // the check-in is confirmed. The park has no end of its own: one
+        // that ended at the day's midnight would let the legs out after
+        // midnight and before the first tick of the new day, while that
+        // day's check-in is still owed. Each tick parks them again while it
+        // is, and only the check-in releases them.
+        for ledger in self.ledgers.iter() {
+            if ledger.needs_checkin() {
+                ledger.park_all(ParkReason::CheckinRequired, None, ledger.window_start());
+            }
+        }
+        moved
+    }
+
+    /// Confirm the account's check-in for the ledger's current day and
+    /// release the legs parked for it. `None` for an unknown scope.
+    pub fn confirm_checkin(&self, scope: &str) -> Option<bool> {
+        let ledger = self.ledgers.iter().find(|ledger| ledger.scope() == scope)?;
+        ledger.confirm_checkin();
+        Some(ledger.needs_checkin())
     }
 
     /// Whether the credential is disabled in routing; `None` for unknown ids.
@@ -2061,18 +2116,7 @@ impl Executor {
             .headers()
             .values()
             .filter(|value| value.is_sensitive())
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| {
-                // The whole value, and the token of a `<scheme> <token>`
-                // pair, as `header_secret` lists them.
-                let token = value
-                    .split_once(' ')
-                    .filter(|(scheme, token)| !scheme.is_empty() && !token.is_empty())
-                    .map(|(_, token)| token);
-                std::iter::once(value).chain(token)
-            })
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
+            .cloned()
             .collect();
         Ok(BuiltRequest {
             upstream,
@@ -2112,9 +2156,13 @@ impl Executor {
     ) -> Result<GatewayResponse, GatewayError> {
         let BuiltRequest {
             upstream,
-            auth: sent_auth,
+            auth,
             sent_secrets,
         } = built;
+        let sent = SentSecrets {
+            auth,
+            headers: sent_secrets,
+        };
         trace.upstream_request_id = None;
         trace.current_leg_status = None;
         let response = match binding.adapter.invoke(req, dep).await {
@@ -2178,7 +2226,7 @@ impl Executor {
                                 error_detail: request_log::upstream_error_detail(&error),
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
-                                    &sent_secrets_for_log(&sent_auth, &sent_secrets),
+                                    &sent.secrets(),
                                 ),
                                 upstream_request_id: trace
                                     .upstream_request_id

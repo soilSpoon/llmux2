@@ -318,46 +318,13 @@ pub(crate) fn model_denied(deny: &[String], model: &str) -> bool {
 /// Whether a restricted key may request `model`. An empty `models` list
 /// allows every name; a `blocked` match always wins.
 pub(crate) fn allows_model(policy: &KeyPolicy, model: &str) -> bool {
-    (policy.models.is_empty()
-        || policy
-            .models
-            .iter()
-            .any(|pattern| glob_match(pattern, model)))
-        && !policy
-            .blocked
-            .iter()
-            .any(|pattern| glob_match(pattern, model))
+    policy.allows(model)
 }
 
-/// Glob: `*` spans any run (including `/`), `?` one character, other
-/// characters literal. Case-sensitive: model ids keep their case end to end.
-/// The `*` arm must run before literal equality so a `*` in the text does not
-/// consume the pattern's star without recording a backtrack point.
+/// Glob matching is the config's, so the catalog and every tool that reads
+/// the inventory agree on what a policy's lists admit.
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0, 0);
-    let (mut star, mut star_t) = (usize::MAX, 0);
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == '*' {
-            star = p;
-            star_t = t;
-            p += 1;
-        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if star != usize::MAX {
-            p = star + 1;
-            star_t += 1;
-            t = star_t;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
+    llmux_config::glob_match(pattern, text)
 }
 
 #[cfg(test)]
@@ -393,6 +360,7 @@ mod tests {
             remote_images: remote,
             max_image_bytes,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
             char_filters: Box::new([]),

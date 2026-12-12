@@ -133,6 +133,24 @@ explicitly keyless and uses no operator credential. `examples/llmux.example.toml
 remains free of these expiring offers, so the quickstart does not require keys for
 capacity it does not use.
 
+## Fixture candidates whose free class is not settled (WO-SUPPLY-REPAIR N)
+
+Candidates to put in a fixture, recorded on 2026-12-05. Each one is present
+on a configured provider but its free class is **unverified**, so it stays
+`unknown`: it is not advertised, not put in `KNOWN_MODEL_TIERS`, and no
+config here enables it. The production config is not changed by this list.
+
+| Candidate | Where it is seen | What is known | What is **unverified** | Why it is not free supply yet |
+| --- | --- | --- | --- | --- |
+| `gemma-4-26b-a4b-it`, `gemma-4-31b-it` | Google AI Studio (5 keys); OpenRouter `:free` (key off); Respan | OpenRouter prices the `:free` ids at zero; Respan prices gemma at cost 0 but the leg is billed | Google AI Studio's free tier for these ids | No Google gemma leg exists; the free signal of the other two hosts is not a settled class for this provider. |
+| `gpt-oss-120b`, `gpt-oss-20b` | Runcrate (`free_tier = true`, registered billed); Groq `/models`; Cloudflare (daily allowance spent) | Runcrate's own metadata says `free_tier = true` | Groq's free-plan limits for these ids; Runcrate's per-key allowance | Runcrate leg is billed while its metadata says free: a billing disagreement in the other direction, which no table row settles. Cloudflare allowance is spent. |
+| `gemini-3.1-pro-preview` | Google AI Studio (5 keys); Apinex `free/gemini-3.1-pro` | Apinex `allowFree = false`: subscription-only, settled | Google AI Studio's free tier for this id | The Apinex leg is subscription-only (`KNOWN_MODEL_TIERS`), so it is not free supply. Google's tier is unknown. |
+
+A candidate moves out of this table when a real answer from the provider
+settles its class: a free verdict with its allowance stated goes to the
+config; a paid or subscription-only verdict goes to `KNOWN_MODEL_TIERS`.
+One probe per candidate, never an automatic adoption.
+
 ## Import gaps → replacements
 
 The dry-run counts are **group totals**, not per-provider counts: 43 bridge legs,

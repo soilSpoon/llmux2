@@ -13,6 +13,13 @@
 //!   disabled credential, expired) — supply that is connected but hidden.
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
+//! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
+//!   the class its provider's metadata states for the model. Registered
+//!   free, it is advertised as free supply and can only answer a billing
+//!   error; registered billed, free-only routing never chooses it.
+//! - `ADVERTISED_NO_FREE_LEG`: a model name a free-only key's list
+//!   advertises that has no free leg for it. A name the key may serve on a
+//!   billed leg through `billed_allow` has supply and is not named.
 //!
 //! The exit code is 2 when any row is not `SERVING_200`, so a cron job can
 //! fail loudly; 0 when everything served, 1 for usage or input errors.
@@ -55,8 +62,17 @@ pub fn run(options: &DoctorOptions) -> Result<Report, String> {
     let inventory = ConfigInventory::load(&options.config)
         .map_err(|err| format!("loading config inventory failed: {err}"))?;
     let now = match options.now.as_deref() {
-        Some(text) => OffsetDateTime::parse(text, &Rfc3339)
-            .map_err(|err| format!("--now must be RFC 3339: {err}"))?,
+        Some(text) => {
+            let parsed = OffsetDateTime::parse(text, &Rfc3339)
+                .map_err(|err| format!("--now must be RFC 3339: {err}"))?;
+            // Rows compare an unexpired leg against the reference time in
+            // nanoseconds since the epoch, which a time before 1970 cannot
+            // give: a usage error, not a panic.
+            if parsed.unix_timestamp() < 0 {
+                return Err("--now must be on or after 1970-01-01T00:00:00Z".to_owned());
+            }
+            parsed
+        }
         None => OffsetDateTime::now_utc(),
     };
     let log_path = options
@@ -93,6 +109,15 @@ pub enum Status {
     Zero200Err,
     #[serde(rename = "ZERO_200_IDLE")]
     Zero200Idle,
+    /// A name a free-only key's catalog offers that has no free leg a
+    /// free-only request could use: the advertisement promises supply the
+    /// configuration does not have.
+    #[serde(rename = "ADVERTISED_NO_FREE_LEG")]
+    AdvertisedNoFreeLeg,
+    /// A leg's `billing` contradicts the class its provider's metadata
+    /// states for the model: supply advertised or hidden on a wrong word.
+    #[serde(rename = "BILLING_DISAGREES_WITH_PROVIDER")]
+    BillingDisagreesWithProvider,
 }
 
 #[derive(Debug, Serialize)]
@@ -228,6 +253,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 .push(dep);
         }
     }
+    let disagreements = inventory.billing_disagreements();
     let rows: Vec<Row> = groups
         .into_iter()
         .map(
@@ -266,7 +292,15 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                         })
                 });
                 let free_marked = deployments.iter().any(|dep| dep.billing == Billing::Free);
-                let status = if count_200_24h > 0 {
+                // A wrong billing word is a config fault whatever the traffic
+                // was: the traffic statuses would call it healthy, idle or
+                // erroneous and hide the cause.
+                let billing_disagrees = disagreements
+                    .iter()
+                    .any(|row| ids.iter().any(|id| id == row.deployment.as_ref()));
+                let status = if billing_disagrees {
+                    Status::BillingDisagreesWithProvider
+                } else if count_200_24h > 0 {
                     Status::Serving200
                 } else if free_marked && !free_only_eligible {
                     // Free supply that free-only traffic cannot reach is hidden
@@ -293,10 +327,44 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
             },
         )
         .collect();
+    // A name a free-only key's list advertises with no free leg for it
+    // promises supply the configuration does not have, so the doctor gives
+    // the name a row of its own. The inventory computes the set the same
+    // way the server's catalog offers names.
+    let advertised: Vec<Row> = inventory
+        .advertised_without_free_leg_at(
+            UNIX_EPOCH
+                + std::time::Duration::from_nanos(
+                    now.unix_timestamp_nanos()
+                        .try_into()
+                        .expect("the report's time is after 1970 and before 2262"),
+                ),
+        )
+        .into_iter()
+        .map(|model| Row {
+            provider: "-".to_owned(),
+            credential_scope: "-".to_owned(),
+            billing_mode: "-",
+            model: model.name.to_string(),
+            deployments: model
+                .deployments
+                .iter()
+                .map(|dep| dep.to_string())
+                .collect(),
+            count_200_24h: 0,
+            error_count_24h: 0,
+            free_only_eligible: false,
+            last_error_class: None,
+            status: Status::AdvertisedNoFreeLeg,
+        })
+        .collect();
     let unhealthy = rows
         .iter()
+        .chain(advertised.iter())
         .filter(|row| row.status != Status::Serving200)
         .count();
+    let mut rows = rows;
+    rows.extend(advertised);
     Report {
         source: "llmux2",
         unhealthy,
@@ -351,5 +419,39 @@ mod tests {
             .expect("the deployment has an error recorded");
         assert_eq!(last.class, "server");
         assert_eq!(last.ts_ms, 3000);
+    }
+    /// `--now` before 1970 is a usage error, not a panic: the report's
+    /// reference time cannot be before the epoch.
+    #[test]
+    fn doctor_rejects_a_time_before_1970_with_a_usage_error() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("llmux.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "paid"
+[[models.deployments]]
+id = "paid-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+"#,
+        )
+        .expect("the config is written");
+        let report = run(&DoctorOptions {
+            config: path,
+            request_log: None,
+            now: Some("1969-12-31T23:59:59Z".to_owned()),
+        });
+        assert!(
+            report.is_err(),
+            "a time before 1970 is a usage error, not a panic: {report:?}"
+        );
     }
 }

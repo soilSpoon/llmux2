@@ -470,6 +470,7 @@ async fn fixture_full_billing_cooldown(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
             char_filters: Box::new([]),
@@ -2490,6 +2491,7 @@ async fn fixture_shared_group_credit(
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
             leg_state_poll_interval: None,
             char_filters: Box::new([]),
@@ -3392,6 +3394,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
             remote_images: llmux_config::RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck: Duration::from_secs(6 * 3600),
         },
         routing: llmux_config::RoutingConfig {
@@ -7245,6 +7248,65 @@ async fn fixture_with_leg_state(
     fixture_with_leg_state_full(leg_state, credential_disabled, [None; 3]).await
 }
 
+/// The leg-state fixture with `billing[i]` dep i's billing and `quota` the
+/// allowance every leg states, so free-only traffic can rely on it.
+async fn fixture_with_leg_state_billing(
+    leg_state: llmux_types::LegStateFile,
+    credential_disabled: &[&str],
+    billing: [Billing; 3],
+    quota: llmux_types::QuotaSpec,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        quota.clone(),
+        quota.clone(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        billing,
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.credential_disabled = credential_disabled
+        .iter()
+        .map(|id| Arc::from(*id))
+        .collect();
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+        (
+            Arc::from("first"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
+            }) as Arc<dyn CredentialSource>,
+        ),
+        (
+            Arc::from("second"),
+            Arc::new(Credential {
+                refreshes: AtomicUsize::new(0),
+                fail: false,
+                stale: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                label: std::sync::OnceLock::new(),
+            }),
+        ),
+    ]);
+    let executor =
+        Executor::with_leg_state(cfg, &registry, &credentials, None, None, Some(leg_state))
+            .unwrap();
+    (executor, adapter, server)
+}
+
 /// The leg-state fixture with every leg marked free: row `free_until` is
 /// a free offer's end, so the expiry gate applies only to these legs.
 async fn fixture_with_free_leg_state(
@@ -7734,9 +7796,13 @@ fn ledger_file(cap: u64, unit: llmux_types::LedgerUnit, used: u64) -> llmux_type
                 unit,
                 reset: llmux_types::LedgerReset::DailyUtc,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
+                daily_checkin_required: false,
             },
             used,
             window_start: None,
+            checked_in_window: None,
         }],
     }
 }
@@ -8846,6 +8912,152 @@ async fn a_503_on_a_free_leg_leaves_a_healthy_legs_billing_and_free_only_unchang
     assert_eq!(routed.deployment.as_ref(), "dep2");
 }
 
+/// An account whose requirement is not confirmed, or that is confirmed not
+/// to meet it, has no free offer: its legs are hidden from free-only
+/// traffic rather than kept as last-resort unknown-allowance supply. A
+/// confirmed account, and a leg with no ledger, are free supply as before.
+#[tokio::test]
+async fn an_unconfirmed_account_requirement_hides_its_free_legs_from_free_only_traffic() {
+    let allowance = llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    };
+    for eligible in [None, Some(false)] {
+        let mut file = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
+        file.ledger[0].ledger.account_requirement = Some("$7 or more in top-ups".into());
+        file.ledger[0].ledger.account_eligible = eligible;
+        let (executor, adapter, _server) =
+            fixture_with_leg_state_billing(file, &[], [Billing::Free; 3], allowance.clone()).await;
+        // dep0 and dep1 are on credential "first", metered by the ledger;
+        // dep2 is on credential "second", with no ledger.
+        let known = |idx: u32| executor.free_allowance_known(DeploymentIdx(idx), SystemTime::now());
+        assert!(
+            !known(0),
+            "an account without a confirmed offer lends no free allowance (eligible = {eligible:?})"
+        );
+        assert!(
+            !known(1),
+            "both legs of the credential hide (eligible = {eligible:?})"
+        );
+        assert!(known(2), "a leg with no ledger is free supply as today");
+        let response = executor
+            .execute(GatewayRequest {
+                free_only: true,
+                owned_subscription: false,
+                ..request()
+            })
+            .await
+            .unwrap();
+        let calls: Vec<String> = adapter
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(dep, _)| dep.to_string())
+            .collect();
+        assert_eq!(
+            response.deployment.as_ref(),
+            "dep2",
+            "free-only traffic must not reach an unconfirmed account's legs (eligible = {eligible:?}): {calls:?}"
+        );
+        assert_eq!(
+            calls,
+            ["dep2"],
+            "the hidden legs are not tried (eligible = {eligible:?})"
+        );
+    }
+    // With no confirmed free sibling the unconfirmed legs are still not
+    // last-resort supply: free-only traffic gets no upstream call.
+    let mut unconfirmed_only = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
+    unconfirmed_only.ledger[0].ledger.account_requirement = Some("$7 or more in top-ups".into());
+    unconfirmed_only.ledger[0].ledger.account_eligible = None;
+    let (executor, adapter, _server) = fixture_with_leg_state_billing(
+        unconfirmed_only,
+        &[],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        allowance.clone(),
+    )
+    .await;
+    let err = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .map(|_response| ())
+        .unwrap_err();
+    let no_attempt = match &err {
+        GatewayError::AllCandidatesExhausted { attempts, .. } => *attempts == 0,
+        _ => false,
+    };
+    assert!(
+        no_attempt,
+        "the unconfirmed account's legs are refused before any attempt: {err:?}"
+    );
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "an unconfirmed account is never unknown-allowance last-resort supply"
+    );
+
+    // Confirmed eligible: free supply again.
+    let mut confirmed = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
+    confirmed.ledger[0].ledger.account_requirement = Some("$7 or more in top-ups".into());
+    confirmed.ledger[0].ledger.account_eligible = Some(true);
+    let (executor, _adapter, _server) =
+        fixture_with_leg_state_billing(confirmed, &[], [Billing::Free; 3], allowance).await;
+    assert!(executor.free_allowance_known(DeploymentIdx(0), SystemTime::now()));
+    assert!(executor.free_allowance_known(DeploymentIdx(1), SystemTime::now()));
+}
+
+/// Between midnight and the first ledger tick (up to the tick's interval,
+/// 60 s) the check-in park's old end, the midnight that ended the day it
+/// was set in, has passed, but the new day's check-in is still owed: the
+/// leg stays closed until the check-in, whatever a park's end says. The
+/// tick that parked the legs ran two days ago, so that midnight is over,
+/// and no tick has run since.
+#[tokio::test]
+async fn a_request_after_midnight_before_the_first_tick_still_requires_todays_check_in() {
+    let now = SystemTime::now();
+    let two_days_ago = now - Duration::from_secs(2 * 86_400);
+    let two_days_ago_secs = two_days_ago
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or_default();
+    let mut file = ledger_file(25_000_000, llmux_types::LedgerUnit::Tokens, 0);
+    file.ledger[0].ledger.account_requirement = Some("$7 or more in top-ups".into());
+    file.ledger[0].ledger.account_eligible = Some(true);
+    file.ledger[0].ledger.daily_checkin_required = true;
+    file.ledger[0].window_start = Some(two_days_ago_secs);
+    file.ledger[0].checked_in_window = None;
+    let (executor, _adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    // A tick two days ago parks the legs for the check-in.
+    executor.ledger_tick(two_days_ago);
+    assert!(
+        executor.budget_parked_until("dep0", two_days_ago).is_some(),
+        "the tick set the check-in park"
+    );
+    // The midnight after that tick is over now, and no tick has run since:
+    // the day's check-in is still owed, so the leg stays closed.
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a request after midnight and before the first tick must still require today's check-in"
+    );
+    // The check-in opens it, with no tick in between.
+    executor.confirm_checkin("first");
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "today's check-in releases the leg"
+    );
+}
+
+/// The leg-state expiry row the auth-retry tests sync into the executor.
 fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
     let now = SystemTime::now();
     llmux_types::LegStateFile {

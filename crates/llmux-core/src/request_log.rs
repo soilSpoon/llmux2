@@ -739,6 +739,18 @@ pub fn auth_secrets(material: &AuthMaterial) -> Vec<&str> {
     secrets
 }
 
+/// The secrets of sensitive header values that were sent on the wire, for
+/// redaction from log-bound text: the values a deployment carries in its
+/// `headers` (an `Authorization` or key header on an `auth = "none"` leg),
+/// as distinct from a named credential's `AuthMaterial`.
+pub fn header_secrets(values: &[http::HeaderValue]) -> Vec<&str> {
+    let mut secrets = Vec::new();
+    for value in values {
+        header_secret(&mut secrets, value);
+    }
+    secrets
+}
+
 /// The credential headers as an account key: `(name, value)` pairs in a
 /// fixed order by name, then value. Two deployments whose keys are equal
 /// authenticate as the same upstream account even when both have no named

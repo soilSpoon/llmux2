@@ -865,6 +865,13 @@ impl ProviderAdapter for OpenAiCompat {
         self.version_tracker.clone()
     }
 
+    fn with_version_tracker(
+        self: Arc<Self>,
+        tracker: Arc<dyn llmux_types::ClientVersionTracker>,
+    ) -> Arc<dyn ProviderAdapter> {
+        Arc::new(Self::with_version_tracker(self.kind.0.clone(), tracker))
+    }
+
     fn supports(&self, inbound: InboundFormat) -> Support {
         match inbound {
             InboundFormat::OpenAiChat => Support::Passthrough,
@@ -1509,6 +1516,17 @@ fn classify_error_details(
             reset_at: quota_reset(now, false, false, wait_raw)
                 .or_else(|| Some(next_utc_midnight(now))),
         },
+        // DeepAI Code refuses a client it cannot attest (`machine_required`,
+        // `check_in_refused`). The key is valid and no lane value repairs
+        // it: the gateway does not imitate the app's check-in or its proof
+        // headers, so the leg parks until someone decides, with no retry and
+        // the key untouched.
+        _status
+            if matches!(code, "machine_required" | "check_in_refused")
+                || matches!(kind, "machine_required" | "check_in_refused") =>
+        {
+            UpstreamError::NotProvisioned
+        }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
         // 403 `theos_*` refusal. A fully spent balance belongs to the
@@ -3334,19 +3352,34 @@ mod tests {
             UpstreamError::DeploymentQuotaExhausted { reset_at: Some(reset) }
                 if reset == now + Duration::from_secs(100)
         ));
-        // An account refusal on the same status stays a credential problem, so
-        // the leg parks instead of looking like a quota that refills.
-        assert!(matches!(
-            classify_error(
-                StatusCode::FORBIDDEN,
-                &HeaderMap::new(),
-                Bytes::from_static(
-                    br#"{"error":{"code":"machine_required","message":"Restart DeepAI Code."}}"#
-                ),
-                now
-            ),
-            UpstreamError::Auth { refreshable: false }
-        ));
+    }
+
+    /// A refusal DeepAI Code ties to the client's machine or check-in
+    /// (`machine_required`, `check_in_refused`) is not repaired by a lane
+    /// value. The gateway does not imitate the app's check-in or its proof
+    /// headers, so the leg parks for a person to decide: no retry, no
+    /// version refresh, and the key stays enabled. It is not an auth
+    /// failure, which would disable a key that is valid.
+    #[test]
+    fn deepai_code_machine_and_check_in_refusals_park_the_leg_without_a_retry() {
+        let now = SystemTime::UNIX_EPOCH;
+        for status in [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED] {
+            for body in [
+                r#"{"error":{"code":"machine_required","message":"Restart DeepAI Code."}}"#,
+                r#"{"error":{"type":"check_in_refused","message":"Check in again."}}"#,
+            ] {
+                let error = classify_error(
+                    status,
+                    &HeaderMap::new(),
+                    Bytes::from_static(body.as_bytes()),
+                    now,
+                );
+                assert!(
+                    matches!(error, UpstreamError::NotProvisioned),
+                    "{status} {body}: {error:?}"
+                );
+            }
+        }
     }
 
     /// DeepAI Code started refusing old client lanes on 2026-12-03 with

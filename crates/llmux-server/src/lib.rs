@@ -145,9 +145,9 @@ mod ledger {
 }
 
 /// Feed the DeepAI Code client-version tracker reads. Both values are
-/// unset until an operator confirms the public source, and the tracker then
-/// quietly skips every refresh: the adapter keeps sending the deployment's
-/// own lane header. Never a model endpoint.
+/// unset until an operator names a public source; the tracker then reads
+/// the public release feed instead (see [`deepai_code_tracker`]). Never a
+/// model endpoint.
 pub struct DeepAiCodeFeed {
     pub url: Option<String>,
     pub field_path: Option<String>,
@@ -171,24 +171,44 @@ impl DeepAiCodeFeed {
 
 /// Where the tracker keeps its last observed value. Beside the request log
 /// when one is configured, so the two travel together.
-fn deepai_code_state_path() -> std::path::PathBuf {
-    std::env::var("LLMUX_CLIENT_VERSION_STATE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("deepai_code_version.json")
+fn deepai_code_state_path(config: &RuntimeConfig) -> std::path::PathBuf {
+    // The config's directory first; the environment still places the file
+    // when the config does not, so a deployment that cannot carry a config
+    // field keeps its path.
+    let dir = config.server.client_version_state_dir.clone().or_else(|| {
+        std::env::var_os("LLMUX_CLIENT_VERSION_STATE_DIR").map(std::path::PathBuf::from)
+    });
+    dir.unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("deepai_code.json")
 }
 
 type DeepAiCodeTracker = Arc<llmux_providers::version_tracker::FileClientVersionTracker>;
 
-fn deepai_code_tracker(feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
+/// The DeepAI Code tracker reads the public release feed (electron-updater's
+/// `latest-mac.yml`): it names the app version, and a new version's bundle
+/// carries the lane. No credential, no model call, nothing hard-coded. A
+/// JSON feed named in the environment (`DeepAiCodeFeed`) takes the place of
+/// the release feed. Other providers have the same interface
+/// (`VersionSource`) with no source wired.
+fn deepai_code_tracker(config: &RuntimeConfig, feed: DeepAiCodeFeed) -> DeepAiCodeTracker {
+    let source = match feed {
+        // The environment names no complete feed: the release feed.
+        DeepAiCodeFeed {
+            url: Some(url),
+            field_path: Some(field_path),
+        } => llmux_providers::version_tracker::VersionSource::Feed {
+            url: Some(url),
+            field_path: Some(field_path),
+        },
+        _ => llmux_providers::version_tracker::VersionSource::Lane {
+            feed: provider::DEEPAI_CODE_RELEASE_FEED.into(),
+        },
+    };
     Arc::new(
         llmux_providers::version_tracker::FileClientVersionTracker::new(
             provider::DEEPAI_CODE_LANE_HEADER,
-            deepai_code_state_path(),
-            llmux_providers::version_tracker::FeedSpec {
-                url: feed.url,
-                field_path: feed.field_path,
-            },
+            deepai_code_state_path(config),
+            source,
         ),
     )
 }
@@ -231,7 +251,7 @@ pub fn validate_startup(mut config: RuntimeConfig) -> Result<(), Box<dyn Error +
     let registry = provider_registry(
         DevinAcpConfig::from_env(),
         &config.acp_agents,
-        deepai_code_tracker(DeepAiCodeFeed::from_env()),
+        deepai_code_tracker(&config, DeepAiCodeFeed::from_env()),
     );
     let sources = static_sources(&mut config)?;
     let credentials = sources
@@ -275,7 +295,7 @@ async fn app_with(
     // One tracker instance serves both the daily poller and the adapter
     // that stamps the lane header: two instances over one state file leave
     // the adapter on a stale value until its own refresh.
-    let tracker = deepai_code_tracker(DeepAiCodeFeed::from_env());
+    let tracker = deepai_code_tracker(&config, DeepAiCodeFeed::from_env());
     let (router, state) = app_with_state(config, config_path, devin, Some(tracker.clone())).await?;
     // Always running, so guards added later by `/admin/reload` are polled
     // too; with no guards configured it only waits for the reload wake-up.
@@ -301,28 +321,27 @@ mod version_tracker {
     /// file another process (a scheduled job) replaced. Returns the line to
     /// log, if any.
     pub(super) async fn tick(tracker: &DeepAiCodeTracker) -> Option<String> {
-        let line = if tracker.feed().is_configured() {
-            // The daily poll runs outside any request deadline, so a feed
-            // that never answers must not hold the poller (and the state
-            // reload after it) forever.
-            const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-            let refreshed = match tokio::time::timeout(FEED_TIMEOUT, tracker.refresh()).await {
-                Ok(result) => result,
-                Err(_) => Err(TrackerError::Unavailable),
-            };
-            match refreshed {
-                Ok(Some(value)) => Some(format!(
-                    "llmux-server: deepai_code lane version {value} observed"
-                )),
-                Ok(None) => None,
-                Err(TrackerError::Unavailable) => Some(
-                    "llmux-server: deepai_code lane version feed unreadable; keeping the last known value"
-                        .to_owned(),
-                ),
-                Err(TrackerError::Unconfigured) => None,
-            }
-        } else {
-            None
+        // The daily poll runs outside any request deadline, so a feed or
+        // bundle that never answers must not hold the poller forever. The
+        // release bundle is fetched only when the app version changed (see
+        // `refresh_lane`); otherwise the poll is one small GET. An
+        // unconfigured source answers `Unconfigured` at once, so the poll
+        // is quiet and nothing is read.
+        const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+        let refreshed = match tokio::time::timeout(FEED_TIMEOUT, tracker.refresh()).await {
+            Ok(result) => result,
+            Err(_) => Err(TrackerError::Unavailable),
+        };
+        let line = match refreshed {
+            Ok(Some(value)) => Some(format!(
+                "llmux-server: deepai_code lane version {value} observed"
+            )),
+            Ok(None) => None,
+            Err(TrackerError::Unavailable) => Some(
+                "llmux-server: deepai_code lane version source unreadable; keeping the last known value"
+                    .to_owned(),
+            ),
+            Err(TrackerError::Unconfigured) => None,
         };
         tracker.reload();
         line
@@ -342,14 +361,25 @@ mod version_tracker {
     #[cfg(test)]
     mod tests {
         use super::tick;
-        use llmux_providers::version_tracker::{FeedSpec, FileClientVersionTracker};
+        use llmux_providers::version_tracker::{FeedSpec, FileClientVersionTracker, VersionSource};
         use llmux_types::ClientVersionTracker as _;
 
         fn tracker(path: std::path::PathBuf, feed: FeedSpec) -> super::DeepAiCodeTracker {
             std::sync::Arc::new(FileClientVersionTracker::new(
                 llmux_types::provider::DEEPAI_CODE_LANE_HEADER,
                 path,
-                feed,
+                VersionSource::from(feed),
+            ))
+        }
+
+        fn lane_tracker(
+            path: std::path::PathBuf,
+            feed: impl Into<String>,
+        ) -> super::DeepAiCodeTracker {
+            std::sync::Arc::new(FileClientVersionTracker::new(
+                llmux_types::provider::DEEPAI_CODE_LANE_HEADER,
+                path,
+                VersionSource::Lane { feed: feed.into() },
             ))
         }
 
@@ -373,14 +403,12 @@ mod version_tracker {
                 },
             );
             // A value an earlier run left behind is still what is sent.
-            llmux_providers::version_tracker::FileClientVersionTracker::persist_for_test(
-                &path, "8",
-            );
+            FileClientVersionTracker::persist_for_test(&path, "8");
             tracker.reload();
             assert_eq!(
                 tick(&tracker).await.as_deref(),
                 Some(
-                    "llmux-server: deepai_code lane version feed unreadable; keeping the last known value"
+                    "llmux-server: deepai_code lane version source unreadable; keeping the last known value"
                 )
             );
             assert_eq!(tracker.current().as_deref(), Some("8"));
@@ -401,6 +429,59 @@ mod version_tracker {
                     url: Some(format!("{}/feed", server.url())),
                     field_path: Some("lane".into()),
                 },
+            );
+            assert_eq!(
+                tick(&tracker).await.as_deref(),
+                Some("llmux-server: deepai_code lane version 9 observed")
+            );
+            assert_eq!(tracker.current().as_deref(), Some("9"));
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_release_feed_is_reported_and_the_last_value_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("v.json");
+            let tracker = lane_tracker(path.clone(), "http://127.0.0.1:9/latest-mac.yml");
+            // A value an earlier run left behind is still what is sent.
+            FileClientVersionTracker::persist_for_test(&path, "8");
+            tracker.reload();
+            assert_eq!(
+                tick(&tracker).await.as_deref(),
+                Some(
+                    "llmux-server: deepai_code lane version source unreadable; keeping the last known value"
+                )
+            );
+            assert_eq!(tracker.current().as_deref(), Some("8"));
+        }
+
+        #[tokio::test]
+        async fn a_new_release_lane_is_observed_and_reported() {
+            use axum::response::IntoResponse;
+            let server = llmux_testkit::TestServer::start(
+                axum::Router::new()
+                    .route(
+                        "/latest-mac.yml",
+                        axum::routing::get(|| async {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "text/yaml")],
+                                "version: 0.3.56\nfiles:\n  - url: DeepAI-Code-0.3.56.dmg\n",
+                            )
+                                .into_response()
+                        }),
+                    )
+                    .route(
+                        "/DeepAI-Code-0.3.56.dmg",
+                        axum::routing::get(|| async {
+                            axum::body::Bytes::from_static(br#"..."X-DeepAI-Code-Theos":"9"..."#)
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let tracker = lane_tracker(
+                dir.path().join("v.json"),
+                format!("{}/latest-mac.yml", server.url()),
             );
             assert_eq!(
                 tick(&tracker).await.as_deref(),
@@ -495,7 +576,8 @@ async fn app_with_state(
     devin: DevinAcpConfig,
     tracker: Option<DeepAiCodeTracker>,
 ) -> Result<(Router, Arc<AppState>), Box<dyn Error + Send + Sync>> {
-    let tracker = tracker.unwrap_or_else(|| deepai_code_tracker(DeepAiCodeFeed::from_env()));
+    let tracker =
+        tracker.unwrap_or_else(|| deepai_code_tracker(&config, DeepAiCodeFeed::from_env()));
     let catalog = Arc::new(catalog::Catalog::new(devin.clone()));
     let spool = SpoolStore::open(
         &config.server.request_body_spool_dir,
@@ -822,6 +904,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
                 && dep.billing.eligible(true, owned_subscription)
+                && active.executor.free_account_qualifies(idx)
                 && active.executor.deployment_available(
                     idx,
                     InboundFormat::OpenAiChat,
@@ -1206,15 +1289,20 @@ async fn route_request(
     };
 
     // Outside the key's billed exceptions, a name without eligible free or
-    // opted-in subscription capacity is unknown to a free-only key. The
-    // refusal is logged so unserved demand stays visible.
+    // opted-in subscription capacity is unknown to a free-only key. A free
+    // leg whose account is not confirmed to qualify lends no allowance, so a
+    // model offered only by such legs is unknown too: 404, like a name with
+    // no leg, rather than a retryable 429 for a model the catalog never
+    // listed. Runtime parking still leaves the model offered, and the
+    // executor answers a parked model.
     if key_free_only
         && !billed_allowed
-        && !active.config.has_structural_offered_leg(
+        && !active.config.has_offered_leg_with_account(
             &model,
             SystemTime::now(),
             |id| active.executor.credential_admin_enabled(id),
             owned_subscription,
+            |idx| active.executor.free_account_qualifies(idx),
         )
     {
         let error = GatewayError::UnknownModel;
@@ -1795,6 +1883,65 @@ priority = 0
         let after = matched_key(&headers, &reordered, InboundFormat::OpenAiChat)
             .map(|matched| matched.fingerprint);
         assert_eq!(before, after);
+    }
+
+    /// `server.client_version_state_dir` places the tracker's state file:
+    /// started with the directory set, the gateway reads the value that
+    /// directory's file holds, not a file in the working directory.
+    #[tokio::test]
+    async fn a_configured_state_dir_places_the_tracker_state_and_enables_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("tracker");
+        let key = dir.path().join("client-key");
+        fs::write(&key, "client-key\n").unwrap();
+        // The value an earlier run recorded in the configured directory.
+        std::fs::create_dir_all(&state_dir).unwrap();
+        llmux_providers::version_tracker::FileClientVersionTracker::persist_for_test(
+            &state_dir.join("deepai_code.json"),
+            "8",
+        );
+        let config_text = format!(
+            r#"
+[server]
+client_keys = ["file:{}"]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "d"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "m"
+"#,
+            key.display()
+        );
+        let mut config = RuntimeConfig::parse(&config_text).expect("the config loads");
+        config.server.client_version_state_dir = Some(state_dir.clone());
+        let (_router, state) = app_with_state(
+            config,
+            None,
+            DevinAcpConfig {
+                binary: dir.path().join("devin"),
+                home: dir.path().to_owned(),
+                turn_timeout: Duration::from_secs(10),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let tracker = state.tracker.clone();
+        assert_eq!(
+            tracker.state_path(),
+            state_dir.join("deepai_code.json"),
+            "the state file is the configured directory's"
+        );
+        assert_eq!(
+            llmux_types::ClientVersionTracker::current(&*tracker).as_deref(),
+            Some("8"),
+            "the value the configured directory's file holds is the one sent"
+        );
     }
 }
 
