@@ -697,6 +697,18 @@ state = "active"
 observed_at = 2026-12-01T00:00:00Z
 "#;
 
+fn runcrate_1017_row() -> serde_json::Value {
+    let path = format!(
+        "{}/tests/fixtures/discovery/runcrate-1017-20261212.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let catalog: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("{path}: not JSON: {e}"));
+    catalog["data"][0].clone()
+}
+
 /// The active config the 2026-12-12 inventory describes: three Runcrate
 /// free legs on the same 1017 upstream, one Experiential Labs leg on another
 /// host, and one unrelated provider row already in the leg state file.
@@ -776,11 +788,7 @@ key = "file:{}"
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs() {
     let body = Arc::new(Mutex::new(
-        json!({"object": "list", "data": [{
-            "id": RUNCRATE_1017,
-            "pricing": {"input": 0.1029, "output": 0.3087}
-        }]})
-        .to_string(),
+        json!({"object": "list", "data": [runcrate_1017_row()]}).to_string(),
     ));
     let route_body = Arc::clone(&body);
     let server = TestServer::start(Router::new().route(
@@ -827,13 +835,11 @@ async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs(
     );
 
     // The free marker returns on the same id: the legs revive.
-    *body.lock().unwrap() = json!({"object": "list", "data": [{
-        "id": RUNCRATE_1017,
-        "free_tier": true,
-        "free_allowance": {"paused": false},
-        "pricing": {"input": 0.1029, "output": 0.3087}
-    }]})
-    .to_string();
+    let mut free_row = runcrate_1017_row();
+    let free_object = free_row.as_object_mut().unwrap();
+    free_object.insert("free_tier".into(), json!(true));
+    free_object.insert("free_allowance".into(), json!({"paused": false}));
+    *body.lock().unwrap() = json!({"object": "list", "data": [free_row]}).to_string();
     let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
     assert!(
         out.status.success(),

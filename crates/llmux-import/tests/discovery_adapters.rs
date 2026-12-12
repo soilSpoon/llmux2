@@ -57,6 +57,35 @@ fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::Catalo
         .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
 }
 
+fn runcrate_1017_row() -> Value {
+    catalog("runcrate-1017-20261212")["data"][0].clone()
+}
+
+fn runcrate_zero_price_row() -> Value {
+    let mut row = runcrate_1017_row();
+    let pricing = row["pricing"].as_object_mut().unwrap();
+    pricing.insert("prompt".into(), json!("0"));
+    pricing.insert("completion".into(), json!("0"));
+    pricing.insert("input".into(), json!(0));
+    pricing.insert("output".into(), json!(0));
+    row
+}
+
+fn runcrate_row_without_price(field: &str) -> Value {
+    let mut row = runcrate_zero_price_row();
+    row["pricing"].as_object_mut().unwrap().remove(field);
+    row
+}
+
+fn runcrate_row_with_price(field: &str, value: Value) -> Value {
+    let mut row = runcrate_zero_price_row();
+    row["pricing"]
+        .as_object_mut()
+        .unwrap()
+        .insert(field.into(), value);
+    row
+}
+
 #[test]
 fn provider_table_covers_every_connected_provider() {
     for provider in PROVIDERS {
@@ -170,25 +199,19 @@ fn runcrate_free_tier_yields_free_ids_and_a_paused_allowance_does_not() {
 #[test]
 fn runcrate_absent_free_tier_marker_is_billed_at_a_positive_price() {
     let rows = discovery::classify_catalog(
-        &json!({"data": [{
-            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "pricing": {"input": 0.1029, "output": 0.3087}
-        }]}),
+        &json!({"data": [runcrate_1017_row()]}),
         &adapter("runcrate"),
     );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
 }
 
-/// Both prices at zero without the marker is the free offer returning:
+/// Both price pairs at zero without the marker is the free offer returning:
 /// the same fact the overlay revives a `paid_now` park on.
 #[test]
 fn runcrate_absent_free_tier_marker_is_free_at_a_zero_price() {
     let rows = discovery::classify_catalog(
-        &json!({"data": [{
-            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "pricing": {"input": 0, "output": 0}
-        }]}),
+        &json!({"data": [runcrate_zero_price_row()]}),
         &adapter("runcrate"),
     );
     assert_eq!(rows.len(), 1);
@@ -201,8 +224,10 @@ fn runcrate_absent_free_tier_marker_is_unknown_without_both_prices() {
     for row in [
         json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
         json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {}}),
-        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"input": 0.1029}}),
-        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"output": 0.3087}}),
+        runcrate_row_without_price("input"),
+        runcrate_row_without_price("output"),
+        runcrate_row_without_price("prompt"),
+        runcrate_row_without_price("completion"),
     ] {
         let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
         assert_eq!(rows.len(), 1, "{row}");
@@ -210,18 +235,56 @@ fn runcrate_absent_free_tier_marker_is_unknown_without_both_prices() {
     }
 }
 
+/// Invalid prices are not evidence of a free recovery or of billing: the leg
+/// keeps its state until the catalog carries a finite nonnegative pair.
+#[test]
+fn runcrate_bad_price_evidence_is_unknown_not_free_recovery() {
+    for (case, row) in [
+        ("missing numeric input", runcrate_row_without_price("input")),
+        (
+            "missing token completion",
+            runcrate_row_without_price("completion"),
+        ),
+        (
+            "unparseable numeric input",
+            runcrate_row_with_price("input", json!("abc")),
+        ),
+        (
+            "unparseable token prompt",
+            runcrate_row_with_price("prompt", json!("abc")),
+        ),
+        (
+            "negative numeric output",
+            runcrate_row_with_price("output", json!(-0.1)),
+        ),
+        (
+            "negative token completion",
+            runcrate_row_with_price("completion", json!("-0.0000001")),
+        ),
+        (
+            "NaN token prompt",
+            runcrate_row_with_price("prompt", json!("NaN")),
+        ),
+        (
+            "non-finite numeric input",
+            runcrate_row_with_price("input", json!("1e999")),
+        ),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{case}: {row}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}: {row}");
+    }
+}
+
 /// A marker of the wrong type stays `unknown` even when pricing exists:
 /// only a boolean marker is `free_tier` evidence.
 #[test]
 fn runcrate_malformed_free_tier_is_unknown_even_with_prices() {
-    let rows = discovery::classify_catalog(
-        &json!({"data": [{
-            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "free_tier": "true",
-            "pricing": {"input": 0, "output": 0}
-        }]}),
-        &adapter("runcrate"),
-    );
+    let mut row = runcrate_zero_price_row();
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_tier".into(), json!("true"));
+    let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].verdict, CatalogVerdict::Unknown);
 }
