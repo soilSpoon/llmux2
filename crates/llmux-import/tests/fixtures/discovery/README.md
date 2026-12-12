@@ -13,6 +13,7 @@ Tests load them through `adapter_from_fixture`; keep ids stable.
 | `iteracompute.json` | `GET https://api.iteracompute.com/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
 | `cantrust.json` | `GET https://api.cantrustai.xyz/api/models` (public, no key), rows trimmed | yes, 2026-12-04 |
 | `runcrate.json` | `GET https://api.runcrate.ai/v1/models` (public, no key), rows trimmed | yes, 2026-12-04; one invented row `zai-org/paused-example` with `free_allowance.paused=true` (not seen live) |
+| `runcrate-1017-20261212.json` | `GET https://api.runcrate.ai/v1/models` (public, no key), one untrimmed 1017 row | yes, 2026-12-12 |
 | `numes.json` | **shape unverified**: `api.numes.ai/api/v1/models` answers 401 without a key; OpenRouter-compatible shape assumed | no |
 | `kenari.json` | **shape unverified**: signal `pricing.free` per work order section C; envelope assumed OpenAI-style | no |
 | `100milionseek.json` | **shape unverified**: account daily free quota (100,000,000 tokens per account per day, 00:00 UTC, 5 concurrent) per Chief of Staff correction 00507f7c; every row is free, `quota_multiplier` is the deduction rate; host could not be resolved | no |
