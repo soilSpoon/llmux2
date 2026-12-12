@@ -1000,10 +1000,7 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
                     ),
                 );
                 let token = price_pair_verdict(
-                    typed_price_reading(
-                        pricing.and_then(|p| p.get("prompt")),
-                        PriceJsonKind::Text,
-                    ),
+                    typed_price_reading(pricing.and_then(|p| p.get("prompt")), PriceJsonKind::Text),
                     typed_price_reading(
                         pricing.and_then(|p| p.get("completion")),
                         PriceJsonKind::Text,
