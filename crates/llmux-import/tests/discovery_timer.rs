@@ -1202,3 +1202,67 @@ async fn pr355_zero_exponent_expiration_does_not_park_a_free_leg() {
         assert_eq!(row.free_until, None, "0e0 states no free end for {id}");
     }
 }
+
+/// A JSON key escape is decoded by serde before the adapter reads a price, so
+/// an escaped `input` key must be the same price evidence as its plain
+/// spelling. The tiny positive price is billed evidence: the parked `paid_now`
+/// legs must stay parked, not revive through the zero the rewrite skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr355_escaped_price_key_underflow_does_not_revive_paid_legs() {
+    let positive_normal = runcrate_catalog_with_raw_pricing(
+        r#"{"input":0.1029,"output":0.3087,"prompt":"0.0000001029","completion":"0.0000003087"}"#,
+    );
+    let body = Arc::new(Mutex::new(positive_normal));
+    let route_body = Arc::clone(&body);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let body = Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = runcrate_marker_config(&dir, &state_path);
+    let url = format!("{}/api/v1/models", server.url());
+
+    let scan = || scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]);
+    let parked_count = || {
+        let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+        RUNCRATE_1017_LEGS
+            .iter()
+            .filter(|id| {
+                state.leg(id).is_some_and(|row| {
+                    row.state == llmux_types::LegState::Parked
+                        && row.reason == Some(llmux_types::ParkReason::PaidNow)
+                })
+            })
+            .count()
+    };
+
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(parked_count(), RUNCRATE_1017_LEGS.len());
+
+    *body.lock().unwrap() = runcrate_catalog_with_raw_pricing(
+        r#"{"in\u0070ut":1e-999,"output":0,"prompt":"0","completion":"0"}"#,
+    );
+    let out = scan().await;
+    assert!(
+        out.status.success(),
+        "escaped price scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        parked_count(),
+        RUNCRATE_1017_LEGS.len(),
+        "an escaped price key must not revive the paid_now legs"
+    );
+}
