@@ -333,9 +333,10 @@ fn kenari_price_fields_can_veto_free_but_never_create_free() {
 }
 
 /// A decimal exponent too small for binary `f64` is still the nonzero price
-/// the catalog published. Every scalar summary field keeps the decimal sign:
-/// positive tiny values veto `free`, negative tiny values are invalid, and a
-/// mantissa of zero remains valid zero evidence.
+/// the catalog published. These rows exercise quoted prices, whose spelling
+/// survives JSON parsing; the loopback scan test covers numeric prices at the
+/// catalog boundary. Positive tiny values veto `free`, negative tiny values
+/// are invalid, and a mantissa of zero remains valid zero evidence.
 #[test]
 fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
     let keys = [
@@ -351,19 +352,9 @@ fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
         let magnitude = if index % 2 == 0 { "1e-999" } else { "1e-324" };
         let cases = [
             (
-                "number positive",
-                magnitude.to_owned(),
-                CatalogVerdict::Billed,
-            ),
-            (
                 "string positive",
                 format!(r#""{magnitude}""#),
                 CatalogVerdict::Billed,
-            ),
-            (
-                "number negative",
-                format!("-{magnitude}"),
-                CatalogVerdict::Unknown,
             ),
             (
                 "string negative",
@@ -384,7 +375,7 @@ fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
     for (name, pricing, expected) in [
         (
             "true decimal zero control",
-            r#"{"free":true,"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
+            r#"{"free":true,"input":0,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
             CatalogVerdict::Free,
         ),
         (
@@ -401,12 +392,12 @@ fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The shared permissive zero reader uses the same decimal-sign boundary for
-/// the adapters that do not type prices as strictly as Kenari.
+/// The shared permissive zero reader uses the same decimal-sign rule for a
+/// quoted price. Numeric catalog spellings are covered at the scan boundary.
 #[test]
 fn shared_zero_reader_treats_tiny_decimal_exponents_as_nonzero() {
     let body: Value = serde_json::from_str(
-        r#"{"data":[{"id":"tiny","pricing":{"input_cost":1e-999,"output_cost":0}}]}"#,
+        r#"{"data":[{"id":"tiny","pricing":{"input_cost":"1e-999","output_cost":0}}]}"#,
     )
     .unwrap();
     let rows = discovery::classify_catalog(&body, &adapter("respan"));

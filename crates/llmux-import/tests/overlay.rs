@@ -2230,16 +2230,42 @@ billing = "free"
     );
     assert!(parked_paid_now(), "the ordinary positive price must park");
 
-    let cases = [
-        (
-            "positive tiny numeric and string prices",
-            r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":1e-999,"prompt":"1e-999"}}]}"#,
+    let catalog =
+        |pricing: String| format!(r#"{{"data":[{{"id":"hy4-flash","pricing":{pricing}}}]}}"#);
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for (index, key) in [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let magnitude = if index % 2 == 0 { "1e-999" } else { "1e-324" };
+        for (sign, label) in [("", "positive"), ("-", "negative")] {
+            cases.push((
+                format!("{label} tiny numeric {key}"),
+                catalog(format!(r#"{{"free":true,"{key}":{sign}{magnitude}}}"#)),
+            ));
+        }
+    }
+    cases.push((
+        "positive tiny string prices".to_owned(),
+        catalog(
+            r#"{"free":true,"input":"1e-999","output":"1e-324","prompt":"1e-999","completion":"1e-324","cache_read":"1e-999","cache_write":"1e-324"}"#
+                .to_owned(),
         ),
-        (
-            "negative tiny numeric and string prices",
-            r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":-1e-999,"prompt":"-1e-999"}}]}"#,
+    ));
+    cases.push((
+        "negative tiny string prices".to_owned(),
+        catalog(
+            r#"{"free":true,"input":"-1e-999","output":"-1e-324","prompt":"-1e-999","completion":"-1e-324","cache_read":"-1e-999","cache_write":"-1e-324"}"#
+                .to_owned(),
         ),
-    ];
+    ));
     let mut failures = Vec::new();
     for (name, catalog) in cases {
         *body.lock().unwrap() = positive_normal.clone();
@@ -2249,7 +2275,11 @@ billing = "free"
             "{name} repark: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        *body.lock().unwrap() = catalog.to_owned();
+        assert!(
+            parked_paid_now(),
+            "{name}: the ordinary positive repark failed"
+        );
+        *body.lock().unwrap() = catalog;
         let out = scan();
         assert!(
             out.status.success(),
@@ -2261,7 +2291,7 @@ billing = "free"
         }
     }
 
-    *body.lock().unwrap() = r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0,"output":0,"prompt":"0","completion":"0","cache_read":0,"cache_write":"0"}}]}"#.to_owned();
+    *body.lock().unwrap() = r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}}]}"#.to_owned();
     let out = scan();
     assert!(
         out.status.success(),

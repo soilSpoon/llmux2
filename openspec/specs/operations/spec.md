@@ -1031,7 +1031,17 @@ positive scalar price field (`input`, `output`, `prompt`, `completion`,
 `cache_read`, `cache_write`) SHALL make the row `billed` even when the free
 flag is true. Missing or zero prices SHALL NOT create a `free` verdict
 without that flag, and a negative or malformed price SHALL make the row
-`unknown` unless the provider explicitly marks it billed.
+`unknown` unless the provider explicitly marks it billed. A syntactically
+valid nonzero decimal price SHALL keep its mathematical sign even when
+conversion to binary floating point underflows: positive tiny nonzero decimal
+evidence is positive/billed evidence, negative tiny nonzero decimal evidence
+is negative/unknown evidence, and a decimal mantissa of zero remains zero at
+every exponent. Numeric catalog spellings SHALL have that sign preserved at
+the scan boundary before binary floating-point conversion; quoted decimal
+price spellings SHALL use the same decimal-sign rule. The shared permissive
+zero reader used by other adapters SHALL use the same mantissa rule only to
+decide whether an accepted decimal spelling is zero, without changing that
+adapter's treatment of nonzero or invalid evidence.
 For Kenari, `pricing.free` and those six scalar summary fields are the
 classification contract. Top-level `pricing_lines[]` entries and nested
 `pricing.tiers` SHALL NOT be independent evidence for a `free` or `billed`
