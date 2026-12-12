@@ -164,6 +164,68 @@ fn runcrate_free_tier_yields_free_ids_and_a_paused_allowance_does_not() {
     );
 }
 
+/// The 2026-12-12 Runcrate catalog dropped the `free_tier` marker and kept
+/// a positive price on the same 1017 id. A free leg on that id must read
+/// `billed` so the overlay parks it; `unknown` would leave it serving.
+#[test]
+fn runcrate_absent_free_tier_marker_is_billed_at_a_positive_price() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{
+            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "pricing": {"input": 0.1029, "output": 0.3087}
+        }]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
+}
+
+/// Both prices at zero without the marker is the free offer returning:
+/// the same fact the overlay revives a `paid_now` park on.
+#[test]
+fn runcrate_absent_free_tier_marker_is_free_at_a_zero_price() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{
+            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "pricing": {"input": 0, "output": 0}
+        }]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// An incomplete catalog is not price evidence: the leg keeps its state.
+#[test]
+fn runcrate_absent_free_tier_marker_is_unknown_without_both_prices() {
+    for row in [
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {}}),
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"input": 0.1029}}),
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"output": 0.3087}}),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{row}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{row}");
+    }
+}
+
+/// A marker of the wrong type stays `unknown` even when pricing exists:
+/// only a boolean marker is `free_tier` evidence.
+#[test]
+fn runcrate_malformed_free_tier_is_unknown_even_with_prices() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{
+            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "free_tier": "true",
+            "pricing": {"input": 0, "output": 0}
+        }]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Unknown);
+}
+
 #[test]
 fn respan_free_requires_both_costs_zero() {
     assert_eq!(

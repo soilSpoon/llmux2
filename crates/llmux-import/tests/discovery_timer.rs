@@ -684,3 +684,182 @@ async fn pr289_exact_free_id_paginated_catalog_changes_no_leg() {
     );
     assert_eq!(std::fs::read(&state_path).unwrap(), before);
 }
+
+const RUNCRATE_1017: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+const RUNCRATE_1017_LEGS: [&str; 3] = [
+    "runcrate-deepseek-v4-1-flash-1017-free",
+    "base1017-fast-runcrate-deepseek-v4-1-flash-1017-free",
+    "base1017-ultrafast-runcrate-deepseek-v4-1-flash-1017-free",
+];
+const RUNCRATE_OTHER_PROVIDER_ROW: &str = r#"[[leg]]
+id = "other-provider-free-leg"
+state = "active"
+observed_at = 2026-12-01T00:00:00Z
+"#;
+
+/// The active config the 2026-12-12 inventory describes: three Runcrate
+/// free legs on the same 1017 upstream, one Experiential Labs leg on another
+/// host, and one unrelated provider row already in the leg state file.
+fn runcrate_marker_config(dir: &tempfile::TempDir, state_path: &Path) -> PathBuf {
+    let client_key = dir.path().join("client.key");
+    let provider_key = dir.path().join("provider.key");
+    std::fs::write(&client_key, "synthetic-client-key").unwrap();
+    std::fs::write(&provider_key, "synthetic-provider-key").unwrap();
+    let deployments = [
+        (
+            RUNCRATE_1017_LEGS[0],
+            "https://api.runcrate.ai/v1",
+            RUNCRATE_1017,
+        ),
+        (
+            RUNCRATE_1017_LEGS[1],
+            "https://api.runcrate.ai/v1",
+            RUNCRATE_1017,
+        ),
+        (
+            RUNCRATE_1017_LEGS[2],
+            "https://api.runcrate.ai/v1",
+            RUNCRATE_1017,
+        ),
+        (
+            "runcrate-deepseek-v4.1-flash-0",
+            "https://api.experientiallabs.ai/v1",
+            "deepseek-v4.1-flash",
+        ),
+    ]
+    .iter()
+    .map(|(id, base_url, upstream_model)| {
+        format!(
+            r#"[[models]]
+name = "{id}"
+[[models.deployments]]
+id = "{id}"
+credential = "scan-key"
+base_url = "{base_url}"
+upstream_model = "{upstream_model}"
+billing = "free"
+"#
+        )
+    })
+    .collect::<String>();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["file:{}"]
+leg_state_path = "{}"
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+{deployments}"#,
+            client_key.display(),
+            state_path.display(),
+            provider_key.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// The real 2026-12-12 shape drops the free marker and keeps only a positive
+/// price on the 1017 id. The three free legs must park as `paid_now`; the
+/// Experiential Labs leg on another host and the unrelated provider row must
+/// stay untouched. A zero price or `free_tier: true` revives the legs, and an
+/// incomplete row with no pricing leaves their state alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr289_runcrate_absent_free_tier_marker_parks_and_revives_the_1017_legs() {
+    let body = Arc::new(Mutex::new(json!({"object": "list", "data": [{
+        "id": RUNCRATE_1017,
+        "pricing": {"input": 0.1029, "output": 0.3087}
+    }]})));
+    let route_body = Arc::clone(&body);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let body = Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, RUNCRATE_OTHER_PROVIDER_ROW).unwrap();
+    let config = runcrate_marker_config(&dir, &state_path);
+    let before = llmux_types::LegStateFile::parse(RUNCRATE_OTHER_PROVIDER_ROW)
+        .unwrap()
+        .0;
+    let url = format!("{}/api/v1/models", server.url());
+
+    // Today's catalog: no marker, positive price. The price evidence parks
+    // the three free legs and says nothing about the other service.
+    let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Parked, "{id}");
+        assert_eq!(row.reason, Some(llmux_types::ParkReason::PaidNow), "{id}");
+    }
+    assert_eq!(
+        state.leg("runcrate-deepseek-v4.1-flash-0"),
+        None,
+        "a leg on another service host is outside this scan"
+    );
+    assert_eq!(
+        state.leg("other-provider-free-leg"),
+        before.leg("other-provider-free-leg"),
+        "an unrelated provider row is not this scan's evidence"
+    );
+
+    // The free marker returns on the same id: the legs revive.
+    *body.lock().unwrap() = json!({"object": "list", "data": [{
+        "id": RUNCRATE_1017,
+        "free_tier": true,
+        "free_allowance": {"paused": false},
+        "pricing": {"input": 0.1029, "output": 0.3087}
+    }]});
+    let out = scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Active, "{id}");
+        assert_eq!(row.reason, None, "{id}");
+    }
+
+    // An incomplete catalog carries no price fact: `unknown` keeps the
+    // current state instead of parking a free leg on absent evidence.
+    *body.lock().unwrap() = json!({"object": "list", "data": [{"id": RUNCRATE_1017}]});
+    let out = scan_exact_free_id_provider("runcrate", url, &config, &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    for id in RUNCRATE_1017_LEGS {
+        let row = state.leg(id).expect(id);
+        assert_eq!(row.state, llmux_types::LegState::Active, "{id}");
+        assert_eq!(row.reason, None, "{id}");
+    }
+    assert_eq!(
+        state.leg("other-provider-free-leg"),
+        before.leg("other-provider-free-leg")
+    );
+}
