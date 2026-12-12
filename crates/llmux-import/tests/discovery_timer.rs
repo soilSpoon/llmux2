@@ -784,10 +784,15 @@ observed_at = 2026-01-01T00:00:00Z
     let config = kenari_openrouter_config(&dir, &state_path);
     let outcome_file = dir.path().join("kenari.outcome");
     let kenari_url = format!("{}/kenari-models", server.url());
-    let out = scan_exact_free_id_provider("kenari", kenari_url.clone(), &config, &[
-        "--scan-outcome-file".into(),
-        outcome_file.display().to_string(),
-    ])
+    let out = scan_exact_free_id_provider(
+        "kenari",
+        kenari_url.clone(),
+        &config,
+        &[
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ],
+    )
     .await;
     assert!(
         !out.status.success(),
@@ -843,10 +848,7 @@ observed_at = 2026-01-01T00:00:00Z
         "the failed Kenari read keeps its prior row"
     );
     assert_eq!(
-        state
-            .leg("openrouter-leg")
-            .expect("openrouter row")
-            .state,
+        state.leg("openrouter-leg").expect("openrouter row").state,
         llmux_types::LegState::Active,
         "the healthy provider in the same cycle still reconciles"
     );
