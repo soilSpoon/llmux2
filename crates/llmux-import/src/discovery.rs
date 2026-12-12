@@ -911,16 +911,35 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             Some(false) => CatalogVerdict::Billed,
             None => CatalogVerdict::Unknown,
         },
-        AdapterKind::FreeTierAllowance => match truthy(row.get("free_tier")) {
-            Some(true)
-                if truthy(row.get("free_allowance").and_then(|a| a.get("paused")))
-                    == Some(true) =>
-            {
-                CatalogVerdict::Billed
+        AdapterKind::FreeTierAllowance => match row.get("free_tier") {
+            // A marker that is present speaks for itself; a marker of the
+            // wrong type is not evidence, even when a price exists.
+            Some(_) => match truthy(row.get("free_tier")) {
+                Some(true)
+                    if truthy(row.get("free_allowance").and_then(|a| a.get("paused")))
+                        == Some(true) =>
+                {
+                    CatalogVerdict::Billed
+                }
+                Some(true) => CatalogVerdict::Free,
+                Some(false) => CatalogVerdict::Billed,
+                None => CatalogVerdict::Unknown,
+            },
+            // The provider removed the marker (2026-12-12) and left the
+            // price pair as the only signal: both zero is the free offer,
+            // both nonzero is billing, and half a pair is no evidence.
+            None => {
+                let pricing = row.get("pricing");
+                let input = pricing.and_then(|p| p.get("input"));
+                let output = pricing.and_then(|p| p.get("output"));
+                if input.is_some() && output.is_some() && zero(input) && zero(output) {
+                    CatalogVerdict::Free
+                } else if input.is_some() && output.is_some() {
+                    CatalogVerdict::Billed
+                } else {
+                    CatalogVerdict::Unknown
+                }
             }
-            Some(true) => CatalogVerdict::Free,
-            Some(false) => CatalogVerdict::Billed,
-            None => CatalogVerdict::Unknown,
         },
         AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
             Some(true) => CatalogVerdict::Free,
