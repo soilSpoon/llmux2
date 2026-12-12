@@ -84,6 +84,13 @@ async fn call(
 }
 
 async fn gateway() -> (TestServer, HttpClient) {
+    let (gateway, client, _upstream) = gateway_with_upstream().await;
+    (gateway, client)
+}
+
+/// Same gateway, but the upstream test server outlives the returned tuple so
+/// a test can route a real request through it before reading admin state.
+async fn gateway_with_upstream() -> (TestServer, HttpClient, TestServer) {
     env();
     let upstream = upstream().await;
     let router = llmux_server::app(RuntimeConfig::parse(&config(&upstream.url())).unwrap())
@@ -91,7 +98,7 @@ async fn gateway() -> (TestServer, HttpClient) {
         .unwrap();
     let gateway = TestServer::start(router).await.unwrap();
     let client = Client::builder(TokioExecutor::new()).build_http();
-    (gateway, client)
+    (gateway, client, upstream)
 }
 
 #[tokio::test]
@@ -204,7 +211,7 @@ async fn deployments_report_expiry() {
 /// tracks windows internally but reports only a generic cooldown.
 #[tokio::test]
 async fn deployments_report_quota_windows_and_credential() {
-    let (gateway, client) = gateway().await;
+    let (gateway, client, _upstream) = gateway_with_upstream().await;
 
     let (status, body) = call(
         &client,
