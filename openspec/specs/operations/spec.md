@@ -1032,6 +1032,13 @@ positive scalar price field (`input`, `output`, `prompt`, `completion`,
 flag is true. Missing or zero prices SHALL NOT create a `free` verdict
 without that flag, and a negative or malformed price SHALL make the row
 `unknown` unless the provider explicitly marks it billed.
+For Kenari, `pricing.free` and those six scalar summary fields are the
+classification contract. Top-level `pricing_lines[]` entries and nested
+`pricing.tiers` SHALL NOT be independent evidence for a `free` or `billed`
+verdict in this scan. In the observed public catalog they duplicate the
+scalar summary or describe metered tier detail. When scalar summary evidence
+is absent or
+inconsistent, the conservative scalar rules above decide the row.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
@@ -1083,8 +1090,11 @@ runtime leg state. The replacement SHALL use the same writer lock as gateway
 park updates: the scan reads the latest file after acquiring that lock and
 writes before releasing it, while the catalog request stays outside the lock.
 The scan SHALL never delete a leg row. A successful complete-catalog read
-contains at least one usable model row with a nonempty string id. A known
-catalog envelope whose rows are empty, or whose rows yield no usable string
+contains at least one usable model row whose id is a string with at least
+one non-whitespace character. Whitespace-only ids are unusable. Identity
+matching is exact and does not normalize whitespace. The scan preserves the
+catalog string unchanged, and only an exactly equal upstream id matches it.
+A known catalog envelope whose rows are empty, or whose rows yield no usable
 id, is unreadable rather than evidence that the provider lists nothing. A
 configured free upstream id absent from that successful complete-catalog
 read SHALL be

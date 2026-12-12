@@ -921,12 +921,16 @@ fn model_rows(body: &Value) -> Option<Vec<&Value>> {
     }
 }
 
-/// Rows that carry a string `id`; a row without one is skipped.
+/// Rows that carry a usable string `id`; a row without one is skipped.
 fn catalog_rows(body: &Value) -> Option<Vec<&Value>> {
     let rows = model_rows(body)?;
     Some(
         rows.into_iter()
-            .filter(|row| row.get("id").is_some_and(Value::is_string))
+            .filter(|row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.chars().any(|c| !c.is_whitespace()))
+            })
             .collect(),
     )
 }
