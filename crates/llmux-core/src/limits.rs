@@ -2507,7 +2507,7 @@ mod tests {
             rpm: Some(2),
             ..QuotaSpec::default()
         };
-        let limits = DeploymentLimits::new(spec);
+        let limits = Arc::new(DeploymentLimits::new(spec));
         let rpm_snapshot = |now| {
             limits
                 .window_snapshots(now)
