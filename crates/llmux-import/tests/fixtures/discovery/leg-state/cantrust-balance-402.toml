@@ -6,5 +6,5 @@
 id = "tencent/hy3"
 state = "parked"
 reason = "balance_402"
-parked_until = 2026-12-12T00:00:00Z
+parked_until = 2999-01-01T00:00:00Z
 observed_at = 2026-12-05T00:00:00Z
