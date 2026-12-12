@@ -867,7 +867,7 @@ fn price_reading(value: Option<&Value>) -> PriceReading {
     };
     match number {
         Some(number) if !number.is_finite() || number < 0.0 => PriceReading::Invalid,
-        Some(number) if number == 0.0 => PriceReading::Zero,
+        Some(0.0) => PriceReading::Zero,
         Some(_) => PriceReading::Positive,
         None => PriceReading::Invalid,
     }
