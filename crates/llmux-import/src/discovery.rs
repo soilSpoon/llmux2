@@ -865,6 +865,10 @@ fn price_reading(value: Option<&Value>) -> PriceReading {
         Value::String(text) => text.trim().parse::<f64>().ok(),
         _ => None,
     };
+    reading_of(number)
+}
+
+fn reading_of(number: Option<f64>) -> PriceReading {
     match number {
         Some(number) if !number.is_finite() || number < 0.0 => PriceReading::Invalid,
         Some(0.0) => PriceReading::Zero,
@@ -873,12 +877,34 @@ fn price_reading(value: Option<&Value>) -> PriceReading {
     }
 }
 
+/// Which JSON type a price field must carry. The Runcrate catalog spells the
+/// per-million prices as numbers and the per-token prices as strings; a field
+/// of any other type is not the price the provider published, so it is no
+/// evidence about that row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceJsonKind {
+    Number,
+    Text,
+}
+
+fn typed_price_reading(value: Option<&Value>, kind: PriceJsonKind) -> PriceReading {
+    let Some(value) = value else {
+        return PriceReading::Missing;
+    };
+    let number = match (value, kind) {
+        (Value::Number(number), PriceJsonKind::Number) => number.as_f64(),
+        (Value::String(text), PriceJsonKind::Text) => text.trim().parse::<f64>().ok(),
+        _ => return PriceReading::Invalid,
+    };
+    reading_of(number)
+}
+
 fn zero(value: Option<&Value>) -> bool {
     price_reading(value) == PriceReading::Zero
 }
 
-fn price_pair_verdict(input: Option<&Value>, output: Option<&Value>) -> CatalogVerdict {
-    match (price_reading(input), price_reading(output)) {
+fn price_pair_verdict(input: PriceReading, output: PriceReading) -> CatalogVerdict {
+    match (input, output) {
         (PriceReading::Zero, PriceReading::Zero) => CatalogVerdict::Free,
         (
             PriceReading::Zero | PriceReading::Positive,
@@ -964,12 +990,15 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             None => {
                 let pricing = row.get("pricing");
                 let million = price_pair_verdict(
-                    pricing.and_then(|p| p.get("input")),
-                    pricing.and_then(|p| p.get("output")),
+                    typed_price_reading(pricing.and_then(|p| p.get("input")), PriceJsonKind::Number),
+                    typed_price_reading(pricing.and_then(|p| p.get("output")), PriceJsonKind::Number),
                 );
                 let token = price_pair_verdict(
-                    pricing.and_then(|p| p.get("prompt")),
-                    pricing.and_then(|p| p.get("completion")),
+                    typed_price_reading(pricing.and_then(|p| p.get("prompt")), PriceJsonKind::Text),
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("completion")),
+                        PriceJsonKind::Text,
+                    ),
                 );
                 if million == CatalogVerdict::Unknown || token == CatalogVerdict::Unknown {
                     CatalogVerdict::Unknown

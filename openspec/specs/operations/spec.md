@@ -1028,12 +1028,14 @@ provider's own signal, and the balance evidence the operator gives with
 `allowFree` with both token rates zero and the row not a decision model.
 For the Runcrate free-tier allowance adapter, a present marker remains
 decisive. When the marker is absent, the scan SHALL read both price
-spellings on the row: numeric per-million `pricing.input` and
-`pricing.output`, and string per-token `pricing.prompt` and
-`pricing.completion`. All four prices present, finite, nonnegative, and
-zero SHALL be `free`; all four present, finite, and nonnegative with at
-least one positive price SHALL be `billed`; any missing, unparseable,
-negative, or non-finite price SHALL be `unknown`.
+spellings on the row: per-million `pricing.input` and `pricing.output` as
+JSON numbers, and per-token `pricing.prompt` and `pricing.completion` as
+JSON strings. All four prices present with that JSON type, finite,
+nonnegative, and zero SHALL be `free`; all four present with that JSON
+type, finite, and nonnegative with at least one positive price SHALL be
+`billed`; any missing, wrong-typed, unparseable, negative, or non-finite
+price SHALL be `unknown`. The shared permissive zero reader used by other
+adapters SHALL NOT be narrowed by this Runcrate rule.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
