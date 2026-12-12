@@ -848,11 +848,43 @@ fn truthy(value: Option<&Value>) -> Option<bool> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceReading {
+    Missing,
+    Invalid,
+    Zero,
+    Positive,
+}
+
+fn price_reading(value: Option<&Value>) -> PriceReading {
+    let Some(value) = value else {
+        return PriceReading::Missing;
+    };
+    let number = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match number {
+        Some(number) if !number.is_finite() || number < 0.0 => PriceReading::Invalid,
+        Some(number) if number == 0.0 => PriceReading::Zero,
+        Some(_) => PriceReading::Positive,
+        None => PriceReading::Invalid,
+    }
+}
+
 fn zero(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>() == Ok(0.0),
-        _ => false,
+    price_reading(value) == PriceReading::Zero
+}
+
+fn price_pair_verdict(input: Option<&Value>, output: Option<&Value>) -> CatalogVerdict {
+    match (price_reading(input), price_reading(output)) {
+        (PriceReading::Zero, PriceReading::Zero) => CatalogVerdict::Free,
+        (
+            PriceReading::Zero | PriceReading::Positive,
+            PriceReading::Zero | PriceReading::Positive,
+        ) => CatalogVerdict::Billed,
+        _ => CatalogVerdict::Unknown,
     }
 }
 
@@ -926,18 +958,25 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
                 None => CatalogVerdict::Unknown,
             },
             // The provider removed the marker (2026-12-12) and left the
-            // price pair as the only signal: both zero is the free offer,
-            // both nonzero is billing, and half a pair is no evidence.
+            // price pairs as the only signal: both zero is the free offer,
+            // any valid positive price is billing, and missing or invalid
+            // evidence is unknown.
             None => {
                 let pricing = row.get("pricing");
-                let input = pricing.and_then(|p| p.get("input"));
-                let output = pricing.and_then(|p| p.get("output"));
-                if input.is_some() && output.is_some() && zero(input) && zero(output) {
-                    CatalogVerdict::Free
-                } else if input.is_some() && output.is_some() {
-                    CatalogVerdict::Billed
-                } else {
+                let million = price_pair_verdict(
+                    pricing.and_then(|p| p.get("input")),
+                    pricing.and_then(|p| p.get("output")),
+                );
+                let token = price_pair_verdict(
+                    pricing.and_then(|p| p.get("prompt")),
+                    pricing.and_then(|p| p.get("completion")),
+                );
+                if million == CatalogVerdict::Unknown || token == CatalogVerdict::Unknown {
                     CatalogVerdict::Unknown
+                } else if million == CatalogVerdict::Free && token == CatalogVerdict::Free {
+                    CatalogVerdict::Free
+                } else {
+                    CatalogVerdict::Billed
                 }
             }
         },

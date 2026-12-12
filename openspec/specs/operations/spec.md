@@ -1026,6 +1026,14 @@ provider's own signal, and the balance evidence the operator gives with
 (`isFree`, `is_free`, `free_tier` with its allowance not paused,
 `pricing.free`), input and output cost both zero, a `tier` of `free`, or
 `allowFree` with both token rates zero and the row not a decision model.
+For the Runcrate free-tier allowance adapter, a present marker remains
+decisive. When the marker is absent, the scan SHALL read both price
+spellings on the row: numeric per-million `pricing.input` and
+`pricing.output`, and string per-token `pricing.prompt` and
+`pricing.completion`. All four prices present, finite, nonnegative, and
+zero SHALL be `free`; all four present, finite, and nonnegative with at
+least one positive price SHALL be `billed`; any missing, unparseable,
+negative, or non-finite price SHALL be `unknown`.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
