@@ -384,7 +384,7 @@ fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
     for (name, pricing, expected) in [
         (
             "true decimal zero control",
-            r#"{"free":true,"input":0e0,"output":-0,"prompt":"0e0","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
+            r#"{"free":true,"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
             CatalogVerdict::Free,
         ),
         (
@@ -399,6 +399,19 @@ fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The shared permissive zero reader uses the same decimal-sign boundary for
+/// the adapters that do not type prices as strictly as Kenari.
+#[test]
+fn shared_zero_reader_treats_tiny_decimal_exponents_as_nonzero() {
+    let body: Value = serde_json::from_str(
+        r#"{"data":[{"id":"tiny","pricing":{"input_cost":1e-999,"output_cost":0}}]}"#,
+    )
+    .unwrap();
+    let rows = discovery::classify_catalog(&body, &adapter("respan"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
 }
 
 /// Correction (Chief of Staff 00507f7c): 100milionseek is an account-level
