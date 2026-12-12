@@ -1034,8 +1034,18 @@ JSON strings. All four prices present with that JSON type, finite,
 nonnegative, and zero SHALL be `free`; all four present with that JSON
 type, finite, and nonnegative with at least one positive price SHALL be
 `billed`; any missing, wrong-typed, unparseable, negative, or non-finite
-price SHALL be `unknown`. The shared permissive zero reader used by other
-adapters SHALL NOT be narrowed by this Runcrate rule.
+price SHALL be `unknown`. A syntactically valid nonzero decimal price SHALL
+keep its mathematical sign even when conversion to binary floating point
+underflows: positive tiny nonzero decimal evidence is positive/billed
+evidence, negative tiny nonzero decimal evidence is negative/unknown
+evidence, and a decimal mantissa of zero remains zero at every exponent.
+Numeric catalog spellings SHALL have that sign preserved at the scan boundary
+before binary floating-point conversion; quoted decimal price spellings SHALL
+use the same decimal-sign rule. The shared permissive zero reader used by
+other adapters SHALL NOT be narrowed by this Runcrate rule; for the decimal
+spellings it accepts, the same mantissa rule SHALL decide whether the
+spelling is zero, without changing that adapter's treatment of nonzero or
+invalid evidence.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL

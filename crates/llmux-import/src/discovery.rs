@@ -856,16 +856,107 @@ enum PriceReading {
     Positive,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecimalSign {
+    Negative,
+    Zero,
+    Positive,
+}
+
+/// The sign of a decimal number spelling, using only its mantissa. The
+/// exponent changes magnitude, never sign, and a mantissa of zero is zero at
+/// every exponent. `None` means the spelling is not one decimal number.
+fn decimal_sign(text: &str) -> Option<DecimalSign> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let negative = match bytes.first() {
+        Some(b'-') => {
+            at = 1;
+            true
+        }
+        Some(b'+') => {
+            at = 1;
+            false
+        }
+        _ => false,
+    };
+    let mut digits = 0usize;
+    let mut nonzero = false;
+    while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+        nonzero |= bytes[at] != b'0';
+        digits += 1;
+        at += 1;
+    }
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            nonzero |= bytes[at] != b'0';
+            digits += 1;
+            at += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == exponent_start {
+            return None;
+        }
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    if !nonzero {
+        return Some(DecimalSign::Zero);
+    }
+    Some(if negative {
+        DecimalSign::Negative
+    } else {
+        DecimalSign::Positive
+    })
+}
+
+/// Read a decimal string's sign from its preserved spelling. The binary
+/// conversion is still the finite/overflow boundary, but a nonzero mantissa
+/// does not become zero merely because the exponent underflows `f64`.
+fn reading_of_decimal(text: &str) -> PriceReading {
+    let Some(sign) = decimal_sign(text) else {
+        return PriceReading::Invalid;
+    };
+    if sign == DecimalSign::Zero {
+        return PriceReading::Zero;
+    }
+    if !text
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|number| number.is_finite())
+    {
+        return PriceReading::Invalid;
+    }
+    match sign {
+        DecimalSign::Negative => PriceReading::Invalid,
+        DecimalSign::Zero => PriceReading::Zero,
+        DecimalSign::Positive => PriceReading::Positive,
+    }
+}
+
 fn price_reading(value: Option<&Value>) -> PriceReading {
     let Some(value) = value else {
         return PriceReading::Missing;
     };
-    let number = match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    };
-    reading_of(number)
+    match value {
+        Value::Number(number) => reading_of(number.as_f64()),
+        Value::String(text) => reading_of_decimal(text.trim()),
+        _ => PriceReading::Invalid,
+    }
 }
 
 fn reading_of(number: Option<f64>) -> PriceReading {
@@ -891,12 +982,11 @@ fn typed_price_reading(value: Option<&Value>, kind: PriceJsonKind) -> PriceReadi
     let Some(value) = value else {
         return PriceReading::Missing;
     };
-    let number = match (value, kind) {
-        (Value::Number(number), PriceJsonKind::Number) => number.as_f64(),
-        (Value::String(text), PriceJsonKind::Text) => text.trim().parse::<f64>().ok(),
-        _ => return PriceReading::Invalid,
-    };
-    reading_of(number)
+    match (value, kind) {
+        (Value::Number(number), PriceJsonKind::Number) => reading_of(number.as_f64()),
+        (Value::String(text), PriceJsonKind::Text) => reading_of_decimal(text.trim()),
+        _ => PriceReading::Invalid,
+    }
 }
 
 fn zero(value: Option<&Value>) -> bool {
@@ -1432,6 +1522,133 @@ impl ScanPlan {
     }
 }
 
+/// End of the JSON number token starting at `start`, or `start` when the
+/// bytes do not begin with the JSON number grammar. The caller copies invalid
+/// bytes unchanged so serde_json remains the JSON validator.
+fn json_number_end(bytes: &[u8], start: usize) -> usize {
+    let mut at = start;
+    if bytes.get(at) == Some(&b'-') {
+        at += 1;
+    }
+    match bytes.get(at) {
+        Some(b'0') => at += 1,
+        Some(byte) if byte.is_ascii_digit() => {
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+        }
+        _ => return start,
+    }
+    if bytes.get(at) == Some(&b'.') {
+        let fraction_start = at + 1;
+        at = fraction_start;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == fraction_start {
+            return start;
+        }
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        let exponent_mark = at;
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == exponent_start {
+            return exponent_mark;
+        }
+    }
+    at
+}
+
+/// Rewrite only the JSON number spellings binary conversion cannot represent
+/// faithfully. A nonzero decimal that underflows to zero becomes the least
+/// significant nonzero sign evidence the classifier needs; a nonzero decimal
+/// that overflows becomes its quoted spelling so price readers classify it as
+/// invalid rather than positive. A zero mantissa with an exponent is canonical
+/// zero because the exponent cannot change zero. Ordinary numbers are copied
+/// byte for byte.
+fn rewrite_json_number(token: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(token) else {
+        return token.to_vec();
+    };
+    let Some(sign) = decimal_sign(text) else {
+        return token.to_vec();
+    };
+    if sign == DecimalSign::Zero && (text.contains('e') || text.contains('E')) {
+        return if text.starts_with('-') {
+            b"-0".to_vec()
+        } else {
+            b"0".to_vec()
+        };
+    }
+    let Ok(number) = text.parse::<f64>() else {
+        return token.to_vec();
+    };
+    if sign != DecimalSign::Zero && number == 0.0 {
+        return if sign == DecimalSign::Negative {
+            b"-1e-308".to_vec()
+        } else {
+            b"1e-308".to_vec()
+        };
+    }
+    if sign != DecimalSign::Zero && !number.is_finite() {
+        let mut quoted = Vec::with_capacity(token.len() + 2);
+        quoted.push(b'"');
+        quoted.extend_from_slice(token);
+        quoted.push(b'"');
+        return quoted;
+    }
+    token.to_vec()
+}
+
+/// Preserve decimal signs at the catalog boundary before serde_json reduces
+/// numbers to binary floating point. Digits inside strings are already
+/// preserved and are never rewritten.
+fn preserve_json_decimal_signs(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    let mut in_string = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_string {
+            out.push(byte);
+            at += 1;
+            if byte == b'\\' {
+                if at < bytes.len() {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let end = json_number_end(bytes, at);
+            if end > at {
+                out.extend_from_slice(&rewrite_json_number(&bytes[at..end]));
+                at = end;
+                continue;
+            }
+        }
+        out.push(byte);
+        at += 1;
+    }
+    out
+}
+
 /// Read one provider's model catalog with its real key and decide each row
 /// from the provider's own free signal. A public endpoint is read without
 /// the key; a key-only endpoint refuses to run keyless rather than sending
@@ -1487,6 +1704,7 @@ pub async fn scan_catalog(
         // Keep the form `is_rate_limited` reads: the status ends the line.
         return Err(format!("GET {url}: {}", status.as_u16()));
     }
+    let bytes = preserve_json_decimal_signs(&bytes);
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         format!(
             "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
@@ -1676,4 +1894,21 @@ pub fn record_scan_read(
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_boundary_preserves_extreme_decimal_signs() {
+        let raw = br#"{"escaped":"1e-999 \" 2e-999","positive":1e-999,"negative":-1e-324,"zero":0e999,"overflow":1e999,"ordinary":0.1}"#;
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(body["escaped"].as_str(), Some("1e-999 \" 2e-999"));
+        assert!(body["positive"].as_f64().unwrap() > 0.0);
+        assert!(body["negative"].as_f64().unwrap() < 0.0);
+        assert_eq!(body["zero"].as_f64(), Some(0.0));
+        assert_eq!(body["overflow"].as_str(), Some("1e999"));
+        assert_eq!(body["ordinary"].as_f64(), Some(0.1));
+    }
 }

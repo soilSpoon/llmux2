@@ -291,22 +291,13 @@ fn runcrate_bad_price_evidence_is_unknown_not_free_recovery() {
 }
 
 /// A decimal exponent too small for binary `f64` is still the nonzero price
-/// the catalog published. The sign comes from the decimal representation:
-/// positive tiny values are billing evidence, negative tiny values are invalid,
-/// and only a mantissa of zero is free-price evidence.
+/// the catalog published. These rows exercise the string fields, whose spelling
+/// survives JSON parsing; the loopback scan test covers numeric fields at the
+/// catalog boundary. Positive tiny values are billing evidence, negative tiny
+/// values are invalid, and only a mantissa of zero is free-price evidence.
 #[test]
 fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
     let cases = [
-        (
-            "tiny positive numeric input",
-            r#"{"input":1e-999,"output":0,"prompt":"0","completion":"0"}"#,
-            CatalogVerdict::Billed,
-        ),
-        (
-            "tiny positive numeric output",
-            r#"{"input":0,"output":1e-324,"prompt":"0","completion":"0"}"#,
-            CatalogVerdict::Billed,
-        ),
         (
             "tiny positive string prompt",
             r#"{"input":0,"output":0,"prompt":"1e-999","completion":"0"}"#,
@@ -316,16 +307,6 @@ fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
             "tiny positive string completion",
             r#"{"input":0,"output":0,"prompt":"0","completion":"1e-324"}"#,
             CatalogVerdict::Billed,
-        ),
-        (
-            "tiny negative numeric input",
-            r#"{"input":-1e-999,"output":0,"prompt":"0","completion":"0"}"#,
-            CatalogVerdict::Unknown,
-        ),
-        (
-            "tiny negative numeric output",
-            r#"{"input":0,"output":-1e-324,"prompt":"0","completion":"0"}"#,
-            CatalogVerdict::Unknown,
         ),
         (
             "tiny negative string prompt",
@@ -339,7 +320,7 @@ fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
         ),
         (
             "true decimal zero control",
-            r#"{"input":0e0,"output":-0,"prompt":"0e0","completion":"-0.0"}"#,
+            r#"{"input":0,"output":-0,"prompt":"0e999","completion":"-0.0"}"#,
             CatalogVerdict::Free,
         ),
         (
@@ -352,12 +333,24 @@ fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
         .iter()
         .filter_map(|(name, pricing, expected)| {
             let actual = runcrate_verdict_for_raw_pricing(pricing);
-            (actual != *expected).then(|| {
-                format!("{name}: verdict={actual:?} expected={expected:?}")
-            })
+            (actual != *expected)
+                .then(|| format!("{name}: verdict={actual:?} expected={expected:?}"))
         })
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The shared permissive zero reader uses the same decimal-sign rule for a
+/// quoted price. Numeric catalog spellings are covered at the scan boundary.
+#[test]
+fn shared_zero_reader_treats_tiny_decimal_exponents_as_nonzero() {
+    let body: Value = serde_json::from_str(
+        r#"{"data":[{"id":"tiny","pricing":{"input_cost":"1e-999","output_cost":0}}]}"#,
+    )
+    .unwrap();
+    let rows = discovery::classify_catalog(&body, &adapter("respan"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
 }
 
 /// The provider publishes per-million prices as JSON numbers and per-token

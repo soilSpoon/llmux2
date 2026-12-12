@@ -708,9 +708,7 @@ fn runcrate_row_with_pricing(pricing: serde_json::Value) -> serde_json::Value {
 /// Keep tiny decimal exponents as raw response bytes. Building the fixture
 /// through `serde_json::json!` would convert them to `f64` before the scan.
 fn runcrate_catalog_with_raw_pricing(pricing: &str) -> String {
-    format!(
-        r#"{{"object":"list","data":[{{"id":"{RUNCRATE_1017}","pricing":{pricing}}}]}}"#
-    )
+    format!(r#"{{"object":"list","data":[{{"id":"{RUNCRATE_1017}","pricing":{pricing}}}]}}"#)
 }
 
 fn runcrate_1017_row() -> serde_json::Value {
@@ -974,9 +972,7 @@ async fn pr355_tiny_decimal_exponent_prices_do_not_revive_paid_now_legs() {
     let config = runcrate_marker_config(&dir, &state_path);
     let url = format!("{}/api/v1/models", server.url());
 
-    let scan = || {
-        scan_exact_free_id_provider("runcrate", url.clone(), &config, &[])
-    };
+    let scan = || scan_exact_free_id_provider("runcrate", url.clone(), &config, &[]);
     let parked_count = || {
         let state = llmux_types::LegStateFile::load(&state_path).unwrap();
         RUNCRATE_1017_LEGS
@@ -1000,12 +996,36 @@ async fn pr355_tiny_decimal_exponent_prices_do_not_revive_paid_now_legs() {
 
     let cases = [
         (
-            "positive tiny numeric and string prices",
-            r#"{"input":1e-999,"output":0,"prompt":"1e-999","completion":"0"}"#,
+            "positive tiny numeric input",
+            r#"{"input":1e-999,"output":0,"prompt":"0","completion":"0"}"#,
         ),
         (
-            "negative tiny numeric and string prices",
-            r#"{"input":-1e-999,"output":0,"prompt":"-1e-999","completion":"0"}"#,
+            "positive tiny numeric output",
+            r#"{"input":0,"output":1e-324,"prompt":"0","completion":"0"}"#,
+        ),
+        (
+            "positive tiny string prompt",
+            r#"{"input":0,"output":0,"prompt":"1e-999","completion":"0"}"#,
+        ),
+        (
+            "positive tiny string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"1e-324"}"#,
+        ),
+        (
+            "negative tiny numeric input",
+            r#"{"input":-1e-999,"output":0,"prompt":"0","completion":"0"}"#,
+        ),
+        (
+            "negative tiny numeric output",
+            r#"{"input":0,"output":-1e-324,"prompt":"0","completion":"0"}"#,
+        ),
+        (
+            "negative tiny string prompt",
+            r#"{"input":0,"output":0,"prompt":"-1e-999","completion":"0"}"#,
+        ),
+        (
+            "negative tiny string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"-1e-324"}"#,
         ),
     ];
     let mut failures = Vec::new();
@@ -1034,7 +1054,7 @@ async fn pr355_tiny_decimal_exponent_prices_do_not_revive_paid_now_legs() {
     }
 
     *body.lock().unwrap() = runcrate_catalog_with_raw_pricing(
-        r#"{"input":0,"output":0,"prompt":"0","completion":"0"}"#,
+        r#"{"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0"}"#,
     );
     let out = scan().await;
     assert!(
