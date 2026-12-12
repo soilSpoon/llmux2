@@ -11,7 +11,7 @@
 //! |---|---|---|---|
 //! | deepseek-v4-flash-0731 | apinex (priority 2, rpm 15 shared), dahl (priority 2) | omniroute fallback (priority 1) | none |
 //! | deepseek-v4-flash | none | omniroute fallback, opendesign (priority 1) | `deepseek-v4-flash-0731` -> dahl only |
-//! | hy4-flash | opendesign (priority 0, expires 2026-12-11) | none | none |
+//! | hy4-flash | opendesign (priority 0, expires in the far future) | none | none |
 
 use axum::{
     body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing::post, Json,
@@ -285,7 +285,7 @@ async fn top3_0731_a_refused_free_leg_moves_to_the_other_free_leg_not_the_billed
     {
         let legs = legs().await;
         legs.apinex.answer.store(402, Ordering::Relaxed);
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2999-01-01T00:00:00Z").await;
         let (status, body) = chat(&gateway, "deepseek-v4-flash-0731").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(legs.dahl.calls(), ["deepseek-ai/DeepSeek-V4-Flash-0731"]);
@@ -300,7 +300,7 @@ async fn top3_0731_a_refused_free_leg_moves_to_the_other_free_leg_not_the_billed
     {
         let legs = legs().await;
         legs.apinex.answer.store(422, Ordering::Relaxed);
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2999-01-01T00:00:00Z").await;
         let (status, body) = chat(&gateway, "deepseek-v4-flash-0731").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(legs.apinex.calls(), ["free/deepseek-v4-flash-0731"]);
@@ -317,7 +317,7 @@ async fn top3_0731_a_refused_free_leg_moves_to_the_other_free_leg_not_the_billed
     {
         let legs = legs().await;
         legs.dahl.answer.store(429, Ordering::Relaxed);
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2999-01-01T00:00:00Z").await;
         let (status, body) = chat(&gateway, "deepseek-v4-flash-0731").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
@@ -337,7 +337,7 @@ async fn top3_0731_a_refused_free_leg_moves_to_the_other_free_leg_not_the_billed
         let legs = legs().await;
         legs.apinex.answer.store(402, Ordering::Relaxed);
         legs.dahl.answer.store(429, Ordering::Relaxed);
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2999-01-01T00:00:00Z").await;
         let (status, _body) = chat(&gateway, "deepseek-v4-flash-0731").await;
         assert!(
             status.is_client_error(),
@@ -363,7 +363,7 @@ async fn top3_deepseek_v4_flash_has_one_free_leg_so_a_refusal_ends_the_request_w
     {
         let legs = legs().await;
         legs.dahl.answer.store(429, Ordering::Relaxed);
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2999-01-01T00:00:00Z").await;
         let (status, _body) = chat(&gateway, "deepseek-v4-flash").await;
         assert!(
             status.is_client_error(),
@@ -380,7 +380,7 @@ async fn top3_deepseek_v4_flash_has_one_free_leg_so_a_refusal_ends_the_request_w
     // dahl answers 200: the request is served by the upgrade supply.
     {
         let legs = legs().await;
-        let gateway = gateway(dir.path(), &legs, "2026-12-11T14:59:59Z").await;
+        let gateway = gateway(dir.path(), &legs, "2999-01-01T00:00:00Z").await;
         let (status, body) = chat(&gateway, "deepseek-v4-flash").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(legs.dahl.calls(), ["deepseek-ai/DeepSeek-V4-Flash-0731"]);
