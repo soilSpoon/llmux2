@@ -503,7 +503,7 @@ pub enum AdapterKind {
     BoolFlag,
     /// `free_tier == true` and `free_allowance.paused != true`.
     FreeTierAllowance,
-    /// `pricing.free == true`.
+    /// `pricing.free == true`, unless a positive scalar price vetoes it.
     PricingFree,
     /// Input and output cost are both present and zero.
     CostZero,
@@ -600,7 +600,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "kenari",
             ProviderAdapter {
-                url: "https://kenari.id/api/v1/models",
+                url: "https://kenari.id/v1/models",
                 kind: PricingFree,
                 free_suffix: "",
                 flag: "",
@@ -848,11 +848,171 @@ fn truthy(value: Option<&Value>) -> Option<bool> {
     }
 }
 
-fn zero(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>() == Ok(0.0),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceReading {
+    Missing,
+    Invalid,
+    Zero,
+    Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecimalSign {
+    Negative,
+    Zero,
+    Positive,
+}
+
+/// The sign of a decimal number spelling, using only its mantissa. The
+/// exponent changes magnitude, never sign, and a mantissa of zero is zero at
+/// every exponent. `None` means the spelling is not one decimal number.
+fn decimal_sign(text: &str) -> Option<DecimalSign> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let negative = match bytes.first() {
+        Some(b'-') => {
+            at = 1;
+            true
+        }
+        Some(b'+') => {
+            at = 1;
+            false
+        }
         _ => false,
+    };
+    let mut digits = 0usize;
+    let mut nonzero = false;
+    while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+        nonzero |= bytes[at] != b'0';
+        digits += 1;
+        at += 1;
+    }
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            nonzero |= bytes[at] != b'0';
+            digits += 1;
+            at += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == exponent_start {
+            return None;
+        }
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    if !nonzero {
+        return Some(DecimalSign::Zero);
+    }
+    Some(if negative {
+        DecimalSign::Negative
+    } else {
+        DecimalSign::Positive
+    })
+}
+
+/// Read a decimal string's sign from its preserved spelling. The binary
+/// conversion is still the finite/overflow boundary, but a nonzero mantissa
+/// does not become zero merely because the exponent underflows `f64`.
+fn reading_of_decimal(text: &str) -> PriceReading {
+    let Some(sign) = decimal_sign(text) else {
+        return PriceReading::Invalid;
+    };
+    if sign == DecimalSign::Zero {
+        return PriceReading::Zero;
+    }
+    if !text
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|number| number.is_finite())
+    {
+        return PriceReading::Invalid;
+    }
+    match sign {
+        DecimalSign::Negative => PriceReading::Invalid,
+        DecimalSign::Zero => PriceReading::Zero,
+        DecimalSign::Positive => PriceReading::Positive,
+    }
+}
+
+fn price_reading(value: Option<&Value>) -> PriceReading {
+    let Some(value) = value else {
+        return PriceReading::Missing;
+    };
+    match value {
+        Value::Number(number) => reading_of(number.as_f64()),
+        Value::String(text) => reading_of_decimal(text.trim()),
+        _ => PriceReading::Invalid,
+    }
+}
+
+fn reading_of(number: Option<f64>) -> PriceReading {
+    match number {
+        Some(number) if !number.is_finite() || number < 0.0 => PriceReading::Invalid,
+        Some(0.0) => PriceReading::Zero,
+        Some(_) => PriceReading::Positive,
+        None => PriceReading::Invalid,
+    }
+}
+
+fn zero(value: Option<&Value>) -> bool {
+    price_reading(value) == PriceReading::Zero
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceEvidence {
+    None,
+    Positive,
+    Invalid,
+}
+
+fn price_value(value: &Value) -> PriceEvidence {
+    if matches!(value, Value::Null) {
+        return PriceEvidence::None;
+    }
+    match price_reading(Some(value)) {
+        PriceReading::Missing | PriceReading::Zero => PriceEvidence::None,
+        PriceReading::Positive => PriceEvidence::Positive,
+        PriceReading::Invalid => PriceEvidence::Invalid,
+    }
+}
+
+fn pricing_cost_evidence(pricing: Option<&Value>) -> PriceEvidence {
+    let mut invalid = false;
+    let Some(pricing) = pricing else {
+        return PriceEvidence::None;
+    };
+    for key in [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ] {
+        match pricing.get(key).map(price_value) {
+            Some(PriceEvidence::Positive) => return PriceEvidence::Positive,
+            Some(PriceEvidence::Invalid) => invalid = true,
+            _ => {}
+        }
+    }
+    if invalid {
+        PriceEvidence::Invalid
+    } else {
+        PriceEvidence::None
     }
 }
 
@@ -872,12 +1032,16 @@ fn model_rows(body: &Value) -> Option<Vec<&Value>> {
     }
 }
 
-/// Rows that carry a string `id`; a row without one is skipped.
+/// Rows that carry a usable string `id`; a row without one is skipped.
 fn catalog_rows(body: &Value) -> Option<Vec<&Value>> {
     let rows = model_rows(body)?;
     Some(
         rows.into_iter()
-            .filter(|row| row.get("id").is_some_and(Value::is_string))
+            .filter(|row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.chars().any(|c| !c.is_whitespace()))
+            })
             .collect(),
     )
 }
@@ -922,11 +1086,17 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             Some(false) => CatalogVerdict::Billed,
             None => CatalogVerdict::Unknown,
         },
-        AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
-            Some(true) => CatalogVerdict::Free,
-            Some(false) => CatalogVerdict::Billed,
-            _ => CatalogVerdict::Unknown,
-        },
+        AdapterKind::PricingFree => {
+            let pricing = row.get("pricing");
+            let free = truthy(pricing.and_then(|p| p.get("free")));
+            match (free, pricing_cost_evidence(pricing)) {
+                (_, PriceEvidence::Positive) => CatalogVerdict::Billed,
+                (Some(false), _) => CatalogVerdict::Billed,
+                (_, PriceEvidence::Invalid) => CatalogVerdict::Unknown,
+                (Some(true), _) => CatalogVerdict::Free,
+                _ => CatalogVerdict::Unknown,
+            }
+        }
         AdapterKind::CostZero => {
             let pricing = row.get("pricing");
             let input = pricing.and_then(|p| p.get("input_cost"));
@@ -1098,6 +1268,13 @@ fn catalog_page_is_incomplete(body: &Value) -> bool {
 pub fn partial_catalog_note(provider: &str, url: &str) -> String {
     format!(
         "discovery: provider {provider} host {} returned a partial catalog (pagination continues); verdict unknown",
+        url_host(url)
+    )
+}
+
+fn empty_catalog_note(provider: &str, url: &str) -> String {
+    format!(
+        "discovery: provider {provider} host {} returned an empty catalog; verdict unknown",
         url_host(url)
     )
 }
@@ -1339,6 +1516,267 @@ impl ScanPlan {
     }
 }
 
+/// End of the JSON number token starting at `start`, or `start` when the
+/// bytes do not begin with the JSON number grammar. The caller copies invalid
+/// bytes unchanged so serde_json remains the JSON validator.
+fn json_number_end(bytes: &[u8], start: usize) -> usize {
+    let mut at = start;
+    if bytes.get(at) == Some(&b'-') {
+        at += 1;
+    }
+    match bytes.get(at) {
+        Some(b'0') => at += 1,
+        Some(byte) if byte.is_ascii_digit() => {
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+        }
+        _ => return start,
+    }
+    if bytes.get(at) == Some(&b'.') {
+        let fraction_start = at + 1;
+        at = fraction_start;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == fraction_start {
+            return start;
+        }
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        let exponent_mark = at;
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == exponent_start {
+            return exponent_mark;
+        }
+    }
+    at
+}
+
+/// The leaf key names whose value the adapters read as price evidence: the
+/// per-million and per-token prices, cache prices, the shared cost-zero pair,
+/// and the allow-free-zero-cost dollar rates. A number under any other key is
+/// metadata, and its existing typed reading must not change.
+const PRICE_EVIDENCE_KEYS: &[&str] = &[
+    "input",
+    "output",
+    "prompt",
+    "completion",
+    "cache_read",
+    "cache_write",
+    "input_cost",
+    "output_cost",
+    "dollarsPer1M",
+    "outputDollarsPer1M",
+];
+
+/// Whether the number at `start` is the direct value of a price-evidence
+/// key. Looks back over the `"key" :` that immediately owns the number, so a
+/// rewrite never reaches a date, tier, or other metadata field.
+fn price_evidence_owner(bytes: &[u8], start: usize) -> bool {
+    let mut at = start;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at == 0 || bytes[at - 1] != b':' {
+        return false;
+    }
+    at -= 1;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at == 0 || bytes[at - 1] != b'"' {
+        return false;
+    }
+    let key_end = at - 1;
+    let mut key_start = key_end;
+    while key_start > 0 {
+        key_start -= 1;
+        if bytes[key_start] == b'"' && (key_start == 0 || bytes[key_start - 1] != b'\\') {
+            break;
+        }
+    }
+    if key_start >= key_end {
+        return false;
+    }
+    let key = &bytes[key_start + 1..key_end];
+    // A key with no escape is compared as written. serde_json decodes the
+    // escapes of a key before an adapter reads its value, so `in\u0070ut`
+    // names the price key `input`; comparing raw bytes would miss it and leave
+    // a tiny positive price as the binary zero the type reads as free.
+    if !key.contains(&b'\\') {
+        return PRICE_EVIDENCE_KEYS
+            .iter()
+            .any(|candidate| candidate.as_bytes() == key);
+    }
+    let Some(decoded) = decode_json_key(key) else {
+        return false;
+    };
+    PRICE_EVIDENCE_KEYS
+        .iter()
+        .any(|candidate| candidate.as_bytes() == decoded.as_slice())
+}
+
+/// Decode the JSON string escapes of a key token. Every escape serde_json
+/// accepts is decoded, including a `\uXXXX` surrogate pair; a truncated or
+/// invalid escape returns `None`, which is not price evidence. The number then
+/// keeps its spelling, the body stays for serde_json to reject, and the scan
+/// fails before it can change any leg state.
+fn decode_json_key(key: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(key.len());
+    let mut at = 0;
+    while at < key.len() {
+        let byte = key[at];
+        if byte != b'\\' {
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        at += 1;
+        let escape = *key.get(at)?;
+        at += 1;
+        match escape {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let unit = json_hex4(key, at)?;
+                at += 4;
+                let scalar = if (0xD800..0xDC00).contains(&unit) {
+                    // A high surrogate must pair with a following low
+                    // surrogate; anything else is not a JSON string.
+                    if key.get(at..at + 2)? != b"\\u" {
+                        return None;
+                    }
+                    at += 2;
+                    let low = json_hex4(key, at)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return None;
+                    }
+                    at += 4;
+                    0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00)
+                } else if (0xDC00..0xE000).contains(&unit) {
+                    return None;
+                } else {
+                    unit
+                };
+                out.extend_from_slice(char::from_u32(scalar)?.to_string().as_bytes());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Read the four hex digits of a `\uXXXX` escape body.
+fn json_hex4(key: &[u8], at: usize) -> Option<u32> {
+    let hex = key.get(at..at + 4)?;
+    let mut code = 0u32;
+    for byte in hex {
+        code = code * 16 + (*byte as char).to_digit(16)?;
+    }
+    Some(code)
+}
+
+/// Rewrite only the price-evidence JSON number spellings binary conversion
+/// cannot represent faithfully. A nonzero decimal that underflows to zero
+/// becomes the least significant nonzero sign evidence the classifier needs;
+/// a nonzero decimal that overflows becomes its quoted spelling so price
+/// readers classify it as invalid rather than positive. A zero mantissa is
+/// zero at every exponent in binary, so it is copied unchanged. Ordinary
+/// numbers are copied byte for byte.
+fn rewrite_json_number(token: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(token) else {
+        return token.to_vec();
+    };
+    let Some(sign) = decimal_sign(text) else {
+        return token.to_vec();
+    };
+    if sign == DecimalSign::Zero {
+        return token.to_vec();
+    }
+    let Ok(number) = text.parse::<f64>() else {
+        return token.to_vec();
+    };
+    if number == 0.0 {
+        return if sign == DecimalSign::Negative {
+            b"-1e-308".to_vec()
+        } else {
+            b"1e-308".to_vec()
+        };
+    }
+    if !number.is_finite() {
+        let mut quoted = Vec::with_capacity(token.len() + 2);
+        quoted.push(b'"');
+        quoted.extend_from_slice(token);
+        quoted.push(b'"');
+        return quoted;
+    }
+    token.to_vec()
+}
+
+/// Preserve decimal signs of price evidence at the catalog boundary before
+/// serde_json reduces numbers to binary floating point. Only a number that is
+/// the value of a price-evidence key, and that ends at a JSON value delimiter,
+/// may be rewritten: a malformed spelling stays malformed so the body fails
+/// JSON parsing, and unrelated metadata keeps its existing typed reading.
+fn preserve_json_decimal_signs(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    let mut in_string = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_string {
+            out.push(byte);
+            at += 1;
+            if byte == b'\\' {
+                if at < bytes.len() {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let end = json_number_end(bytes, at);
+            if end > at {
+                let terminated = matches!(bytes.get(end), None | Some(b',' | b'}' | b']'))
+                    || bytes.get(end).is_some_and(u8::is_ascii_whitespace);
+                if terminated && price_evidence_owner(bytes, at) {
+                    out.extend_from_slice(&rewrite_json_number(&bytes[at..end]));
+                } else {
+                    out.extend_from_slice(&bytes[at..end]);
+                }
+                at = end;
+                continue;
+            }
+        }
+        out.push(byte);
+        at += 1;
+    }
+    out
+}
+
 /// Read one provider's model catalog with its real key and decide each row
 /// from the provider's own free signal. A public endpoint is read without
 /// the key; a key-only endpoint refuses to run keyless rather than sending
@@ -1394,6 +1832,7 @@ pub async fn scan_catalog(
         // Keep the form `is_rate_limited` reads: the status ends the line.
         return Err(format!("GET {url}: {}", status.as_u16()));
     }
+    let bytes = preserve_json_decimal_signs(&bytes);
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         format!(
             "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
@@ -1410,7 +1849,11 @@ pub async fn scan_catalog(
     if catalog_page_is_incomplete(&body) {
         return Ok((Vec::new(), Some(partial_catalog_note(provider, url))));
     }
-    let rows = with_adoption_state(classify_catalog(&body, adapter), known);
+    let catalog_rows = classify_catalog(&body, adapter);
+    if catalog_rows.is_empty() {
+        return Ok((Vec::new(), Some(empty_catalog_note(provider, url))));
+    }
+    let rows = with_adoption_state(catalog_rows, known);
     // The rows the 402 answers demote, by id: the balance marker and the
     // park reason are read from this set alone, so a row the catalog itself
     // bills never carries them.
@@ -1583,4 +2026,138 @@ pub fn record_scan_read(
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_boundary_preserves_price_decimal_signs() {
+        let raw = br#"{"escaped":"1e-999 \" 2e-999","pricing":{"input":1e-999,"output":-1e-324,"prompt":"0e999","completion":"0"},"zero":0e999,"ordinary":0.1}"#;
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(body["escaped"].as_str(), Some("1e-999 \" 2e-999"));
+        assert!(body["pricing"]["input"].as_f64().unwrap() > 0.0);
+        assert!(body["pricing"]["output"].as_f64().unwrap() < 0.0);
+        assert_eq!(body["zero"].as_f64(), Some(0.0));
+        assert_eq!(body["ordinary"].as_f64(), Some(0.1));
+    }
+
+    #[test]
+    fn non_price_metadata_is_not_rewritten() {
+        // A zero mantissa is already binary zero at every exponent. Rewriting
+        // it to an integer `0` would let a date reader see 1970 and park a
+        // free leg as expired on metadata that stated no date.
+        let raw = br#"{"expiration_date":0e0,"retires_on":0e999,"tier":"free"}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(free_until_from_metadata(&body), None);
+        // An overflowing non-price number keeps its spelling instead of
+        // becoming the quoted string a typed reader would read differently.
+        let raw = br#"{"tier":1e999}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+    }
+
+    #[test]
+    fn price_overflow_is_quoted_for_the_typed_reader() {
+        let raw = br#"{"pricing":{"input":1e999,"output":0}}"#;
+        let text = String::from_utf8(preserve_json_decimal_signs(raw)).unwrap();
+        assert!(text.contains(r#""input":"1e999""#), "{text}");
+    }
+
+    #[test]
+    fn malformed_number_is_not_turned_into_valid_json() {
+        // `0e1.0` is invalid JSON. Accepting the `0e1` prefix and rewriting it
+        // to `0` leaves `0.0`, which silently reads as a zero (free) price.
+        let raw = br#"{"pricing":{"input":0e1.0,"output":0}}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        assert!(serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err());
+    }
+
+    #[test]
+    fn escaped_price_key_keeps_the_same_sign_evidence_as_its_plain_spelling() {
+        // serde_json decodes a key's escapes before an adapter reads the
+        // value, so `in\u0070ut` is the price key `input`. The rewrite must
+        // read the same name, or the tiny positive price stays binary zero
+        // and the row reads free while its plain spelling reads billed.
+        let plain =
+            br#"{"data":[{"id":"m","pricing":{"free":true,"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+        let escaped =
+            br#"{"data":[{"id":"m","pricing":{"free":true,"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+        let plain_out = preserve_json_decimal_signs(plain);
+        let escaped_out = preserve_json_decimal_signs(escaped);
+        let normalized = String::from_utf8(escaped_out)
+            .unwrap()
+            .replace(r#""in\u0070ut""#, r#""input""#)
+            .replace(r#""outp\u0075t""#, r#""output""#);
+        assert_eq!(
+            normalized.as_bytes(),
+            plain_out.as_slice(),
+            "an escaped price key must rewrite its number like the plain key"
+        );
+        // The same name and the same rewritten numbers mean the same verdict.
+        let table = provider_table();
+        let adapter = &table["kenari"];
+        let plain_body: Value = serde_json::from_slice(&plain_out).unwrap();
+        let escaped_body: Value =
+            serde_json::from_slice(&preserve_json_decimal_signs(escaped)).unwrap();
+        let plain_rows = classify_catalog(&plain_body, adapter);
+        let escaped_rows = classify_catalog(&escaped_body, adapter);
+        assert_eq!(plain_rows.len(), 1);
+        assert_eq!(escaped_rows.len(), 1);
+        assert_eq!(
+            escaped_rows[0].verdict, plain_rows[0].verdict,
+            "an escaped price key must not change the row verdict"
+        );
+    }
+
+    #[test]
+    fn escaped_non_price_key_keeps_its_bytes() {
+        // The decoded name is metadata, not a price, so its number keeps its
+        // spelling and its existing typed reading.
+        let raw = br#"{"expiration_d\u0061te":0e0,"retire\u0073_on":0e999}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        let raw = br#"{"expiration_d\u0061te":0e0}"#;
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(free_until_from_metadata(&body), None);
+    }
+
+    #[test]
+    fn invalid_or_truncated_key_escape_is_not_price_evidence() {
+        // A key escape serde_json rejects is not a price key. The number keeps
+        // its spelling and the body stays for serde_json to reject, so the
+        // scan fails before it can change any leg state.
+        let cases: &[&[u8]] = &[
+            br#"{"pricing":{"in\u007":1e-999,"output":0}}"#,
+            br#"{"pricing":{"in\qut":1e-999,"output":0}}"#,
+            br#"{"pricing":{"in\uZZZZut":1e-999,"output":0}}"#,
+        ];
+        for raw in cases {
+            assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec(), "{raw:?}");
+            assert!(
+                serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// The key decoder must accept exactly the escapes serde_json accepts, so
+    /// an escaped price key is price evidence and an invalid escape is not.
+    #[test]
+    fn json_key_decoding_matches_the_json_string_rules() {
+        assert_eq!(decode_json_key(b"input"), Some(b"input".to_vec()));
+        assert_eq!(decode_json_key(br"in\u0070ut"), Some(b"input".to_vec()));
+        assert_eq!(decode_json_key(br#"a\/b"#), Some(b"a/b".to_vec()));
+        assert_eq!(decode_json_key(br#"q\"k"#), Some(b"q\"k".to_vec()));
+        assert_eq!(
+            decode_json_key(br"\ud83d\ude00"),
+            serde_json::from_str::<String>(r#""\ud83d\ude00""#)
+                .ok()
+                .map(String::into_bytes)
+        );
+        assert_eq!(decode_json_key(br"in\u007"), None);
+        assert_eq!(decode_json_key(br"in\qut"), None);
+        assert_eq!(decode_json_key(br"\ud83d"), None);
+        assert_eq!(decode_json_key(br"\ude00"), None);
+    }
 }

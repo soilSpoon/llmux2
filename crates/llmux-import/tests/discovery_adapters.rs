@@ -57,6 +57,18 @@ fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::Catalo
         .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
 }
 
+/// Classify one Kenari row without serializing its pricing through
+/// `serde_json::json!`: the raw decimal exponent spelling is the behavior
+/// under test.
+fn kenari_verdict_for_raw_pricing(pricing: &str) -> CatalogVerdict {
+    let body = format!(r#"{{"data":[{{"id":"hy4-flash","pricing":{pricing}}}]}}"#);
+    let body: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("raw catalog must be valid JSON: {error}\n{body}"));
+    let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+    assert_eq!(rows.len(), 1, "{body}");
+    rows[0].verdict
+}
+
 #[test]
 fn provider_table_covers_every_connected_provider() {
     for provider in PROVIDERS {
@@ -240,11 +252,157 @@ fn iteracompute_null_is_free_is_unknown_not_free() {
 }
 
 #[test]
-fn kenari_pricing_free_yields_free_ids() {
-    assert_eq!(
-        id_list(&free_ids("kenari")),
-        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
-    );
+fn kenari_catalog_url_is_the_v1_models_endpoint() {
+    assert_eq!(adapter("kenari").url, "https://kenari.id/v1/models");
+}
+
+#[test]
+fn kenari_real_catalog_yields_rows_and_free_ids() {
+    let rows = rows("kenari");
+    assert_eq!(rows.len(), 4, "got {rows:?}");
+    assert_eq!(id_list(&free_ids("kenari")), ["beam-1-0-contributor:free"]);
+    for paid in ["claude-fable-5", "claude-haiku-5-5", "claude-opus-4-7"] {
+        assert_eq!(row(&rows, paid).verdict, CatalogVerdict::Billed);
+    }
+}
+
+#[test]
+fn kenari_price_fields_can_veto_free_but_never_create_free() {
+    let cases = [
+        (
+            "positive-input",
+            json!({"data": [{"id": "positive-input", "pricing": {"free": true, "input": 1, "output": 0}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "positive-string-output",
+            json!({"data": [{"id": "positive-string-output", "pricing": {"free": true, "input": 0, "output": "0.1"}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "positive-without-free-marker",
+            json!({"data": [{"id": "positive-without-free-marker", "pricing": {"input": 1, "output": 1}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "negative-input",
+            json!({"data": [{"id": "negative-input", "pricing": {"free": true, "input": -1, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "malformed-input",
+            json!({"data": [{"id": "malformed-input", "pricing": {"free": true, "input": "sometimes", "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "nonfinite-input",
+            json!({"data": [{"id": "nonfinite-input", "pricing": {"free": true, "input": "NaN", "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "boolean-input",
+            json!({"data": [{"id": "boolean-input", "pricing": {"free": true, "input": true, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "zero-prices-without-free-marker",
+            json!({"data": [{"id": "zero-prices-without-free-marker", "pricing": {"input": 0, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "null-prices-without-free-marker",
+            json!({"data": [{"id": "null-prices-without-free-marker", "pricing": {"input": null, "output": null}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "missing-pricing",
+            json!({"data": [{"id": "missing-pricing"}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "explicit-free-null-prices",
+            json!({"data": [{"id": "explicit-free-null-prices", "pricing": {"free": true, "input": null, "output": null}}]}),
+            CatalogVerdict::Free,
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0].verdict, expected, "{name}: {rows:?}");
+    }
+}
+
+/// A decimal exponent too small for binary `f64` is still the nonzero price
+/// the catalog published. These rows exercise quoted prices, whose spelling
+/// survives JSON parsing; the loopback scan test covers numeric prices at the
+/// catalog boundary. Positive tiny values veto `free`, negative tiny values
+/// are invalid, and a mantissa of zero remains valid zero evidence.
+#[test]
+fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
+    let keys = [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ];
+    let mut failures = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let magnitude = if index % 2 == 0 { "1e-999" } else { "1e-324" };
+        let cases = [
+            (
+                "string positive",
+                format!(r#""{magnitude}""#),
+                CatalogVerdict::Billed,
+            ),
+            (
+                "string negative",
+                format!(r#""-{magnitude}""#),
+                CatalogVerdict::Unknown,
+            ),
+        ];
+        for (shape, value, expected) in cases {
+            let pricing = format!(r#"{{"free":true,"{key}":{value}}}"#);
+            let actual = kenari_verdict_for_raw_pricing(&pricing);
+            if actual != expected {
+                failures.push(format!(
+                    "{key} {shape}: verdict={actual:?} expected={expected:?}"
+                ));
+            }
+        }
+    }
+    for (name, pricing, expected) in [
+        (
+            "true decimal zero control",
+            r#"{"free":true,"input":0,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
+            CatalogVerdict::Free,
+        ),
+        (
+            "overflowing string control",
+            r#"{"free":true,"input":"1e999"}"#,
+            CatalogVerdict::Unknown,
+        ),
+    ] {
+        let actual = kenari_verdict_for_raw_pricing(pricing);
+        if actual != expected {
+            failures.push(format!("{name}: verdict={actual:?} expected={expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The shared permissive zero reader uses the same decimal-sign rule for a
+/// quoted price. Numeric catalog spellings are covered at the scan boundary.
+#[test]
+fn shared_zero_reader_treats_tiny_decimal_exponents_as_nonzero() {
+    let body: Value = serde_json::from_str(
+        r#"{"data":[{"id":"tiny","pricing":{"input_cost":"1e-999","output_cost":0}}]}"#,
+    )
+    .unwrap();
+    let rows = discovery::classify_catalog(&body, &adapter("respan"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
 }
 
 /// Correction (Chief of Staff 00507f7c): 100milionseek is an account-level
@@ -380,6 +538,38 @@ fn an_empty_catalog_is_a_known_shape_with_no_rows() {
             assert!(discovery::classify_catalog(&body, &adapter(provider)).is_empty());
         }
     }
+}
+
+#[test]
+fn an_empty_string_id_is_not_a_usable_catalog_row() {
+    let body = json!({"data": [{"id": ""}]});
+    assert!(discovery::is_catalog_shape(&body));
+    for provider in PROVIDERS {
+        assert!(
+            discovery::classify_catalog(&body, &adapter(provider)).is_empty(),
+            "{provider}: empty id gave usable rows"
+        );
+    }
+}
+
+#[test]
+fn a_whitespace_only_id_is_not_a_usable_catalog_row() {
+    let body = json!({"data": [{"id": " \t\n"}]});
+    assert!(discovery::is_catalog_shape(&body));
+    for provider in PROVIDERS {
+        assert!(
+            discovery::classify_catalog(&body, &adapter(provider)).is_empty(),
+            "{provider}: whitespace-only id gave usable rows"
+        );
+    }
+}
+
+#[test]
+fn an_id_with_non_whitespace_is_preserved_exactly() {
+    let body = json!({"data": [{"id": "  exact/id  ", "pricing": {"free": true}}]});
+    let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+    assert_eq!(rows.len(), 1, "got {rows:?}");
+    assert_eq!(rows[0].id, "  exact/id  ");
 }
 
 #[test]
