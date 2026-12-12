@@ -14,7 +14,7 @@ Tests load them through `adapter_from_fixture`; keep ids stable.
 | `cantrust.json` | `GET https://api.cantrustai.xyz/api/models` (public, no key), rows trimmed | yes, 2026-12-04 |
 | `runcrate.json` | `GET https://api.runcrate.ai/v1/models` (public, no key), rows trimmed | yes, 2026-12-04; one invented row `zai-org/paused-example` with `free_allowance.paused=true` (not seen live) |
 | `numes.json` | **shape unverified**: `api.numes.ai/api/v1/models` answers 401 without a key; OpenRouter-compatible shape assumed | no |
-| `kenari.json` | **shape unverified**: signal `pricing.free` per work order section C; envelope assumed OpenAI-style | no |
+| `kenari.json` | `GET https://kenari.id/v1/models` (public, no key), rows trimmed; sha256 `9e225ba8f24602b48223c293003fc6164167dbe84c4db686e4a880e8b37ba387` | yes, 2026-12-12 |
 | `100milionseek.json` | **shape unverified**: account daily free quota (100,000,000 tokens per account per day, 00:00 UTC, 5 concurrent) per Chief of Staff correction 00507f7c; every row is free, `quota_multiplier` is the deduction rate; host could not be resolved | no |
 
 No fixture was taken with a real key, and no model was called. Model names in

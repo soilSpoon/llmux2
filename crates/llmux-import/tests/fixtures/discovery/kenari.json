@@ -1,27 +1,306 @@
 {
- "object": "list",
- "data": [
-  {
-   "id": "hy4-flash",
-   "pricing": {
-    "free": false,
-    "prompt": "0.000001",
-    "completion": "0.000002"
-   }
-  },
-  {
-   "id": "ernie-5-5-flash-preview:free",
-   "pricing": {
-    "free": true,
-    "prompt": "0",
-    "completion": "0"
-   }
-  },
-  {
-   "id": "glm-4-7-flash:free",
-   "pricing": {
-    "free": true
-   }
-  }
- ]
+  "object": "list",
+  "data": [
+    {
+      "context_length": 1048576,
+      "endpoints": [
+        "chat"
+      ],
+      "id": "beam-1-0-contributor:free",
+      "modalities": {
+        "input": [
+          "text",
+          "file"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "name": "Beam 1.0 Contributor",
+      "object": "model",
+      "owned_by": "reflection",
+      "pricing": {
+        "cache_read": null,
+        "cache_write": null,
+        "currency": "IDR",
+        "free": true,
+        "input": null,
+        "output": null,
+        "tiers": [],
+        "unit": "micro_idr_per_1m_tokens"
+      },
+      "protocols": [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages"
+      ],
+      "reasoning": true,
+      "reasoning_toggle": false,
+      "sunset_at": null,
+      "tool_call": true
+    },
+    {
+      "context_length": 1000000,
+      "endpoints": [
+        "chat"
+      ],
+      "id": "claude-fable-5",
+      "max_output_tokens": 128000,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf",
+          "file"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "name": "Claude Fable 5",
+      "object": "model",
+      "owned_by": "anthropic",
+      "pricing": {
+        "cache_read": 21000000000,
+        "cache_write": 260000000000,
+        "currency": "IDR",
+        "free": false,
+        "input": 210000000000,
+        "output": 1000000000000,
+        "tiers": [],
+        "unit": "micro_idr_per_1m_tokens"
+      },
+      "pricing_lines": [
+        {
+          "billable": "input",
+          "endpoint": "chat",
+          "micro_idr": 210000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "output",
+          "endpoint": "chat",
+          "micro_idr": 1000000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "cache_read",
+          "endpoint": "chat",
+          "micro_idr": 21000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "cache_write",
+          "endpoint": "chat",
+          "micro_idr": 260000000000,
+          "unit": "token_1m",
+          "variant": null
+        }
+      ],
+      "protocols": [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages"
+      ],
+      "reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "reasoning_toggle": false,
+      "sunset_at": null,
+      "supported_reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true
+    },
+    {
+      "context_length": 1000000,
+      "endpoints": [
+        "chat"
+      ],
+      "id": "claude-haiku-5-5",
+      "max_output_tokens": 128000,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf",
+          "file"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "name": "Claude Haiku 5.5",
+      "object": "model",
+      "owned_by": "anthropic",
+      "pricing": {
+        "cache_read": 300000000,
+        "cache_write": 4000000000,
+        "currency": "IDR",
+        "free": false,
+        "input": 3000000000,
+        "output": 15000000000,
+        "tiers": [
+          {
+            "above_input_tokens": 100000,
+            "cache_read": 1500000000,
+            "cache_write": 20000000000,
+            "input": 15000000000,
+            "output": 75000000000
+          }
+        ],
+        "unit": "micro_idr_per_1m_tokens"
+      },
+      "pricing_lines": [
+        {
+          "billable": "input",
+          "endpoint": "chat",
+          "micro_idr": 3000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "output",
+          "endpoint": "chat",
+          "micro_idr": 15000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "cache_read",
+          "endpoint": "chat",
+          "micro_idr": 300000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "cache_write",
+          "endpoint": "chat",
+          "micro_idr": 4000000000,
+          "unit": "token_1m",
+          "variant": null
+        }
+      ],
+      "protocols": [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages"
+      ],
+      "reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "reasoning_toggle": false,
+      "sunset_at": null,
+      "supported_reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true
+    },
+    {
+      "context_length": 1000000,
+      "endpoints": [
+        "chat"
+      ],
+      "id": "claude-opus-4-7",
+      "max_output_tokens": 128000,
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf",
+          "file"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "name": "Claude Opus 4.7",
+      "object": "model",
+      "owned_by": "anthropic",
+      "pricing": {
+        "cache_read": 10000000000,
+        "cache_write": 130000000000,
+        "currency": "IDR",
+        "free": false,
+        "input": 100000000000,
+        "output": 520000000000,
+        "tiers": [],
+        "unit": "micro_idr_per_1m_tokens"
+      },
+      "pricing_lines": [
+        {
+          "billable": "input",
+          "endpoint": "chat",
+          "micro_idr": 100000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "output",
+          "endpoint": "chat",
+          "micro_idr": 520000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "cache_read",
+          "endpoint": "chat",
+          "micro_idr": 10000000000,
+          "unit": "token_1m",
+          "variant": null
+        },
+        {
+          "billable": "cache_write",
+          "endpoint": "chat",
+          "micro_idr": 130000000000,
+          "unit": "token_1m",
+          "variant": null
+        }
+      ],
+      "protocols": [
+        "openai-chat",
+        "openai-responses",
+        "anthropic-messages"
+      ],
+      "reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "reasoning_toggle": false,
+      "sunset_at": null,
+      "supported_reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true
+    }
+  ]
 }

@@ -240,11 +240,74 @@ fn iteracompute_null_is_free_is_unknown_not_free() {
 }
 
 #[test]
-fn kenari_pricing_free_yields_free_ids() {
-    assert_eq!(
-        id_list(&free_ids("kenari")),
-        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
-    );
+fn kenari_catalog_url_is_the_v1_models_endpoint() {
+    assert_eq!(adapter("kenari").url, "https://kenari.id/v1/models");
+}
+
+#[test]
+fn kenari_real_catalog_yields_rows_and_free_ids() {
+    let rows = rows("kenari");
+    assert_eq!(rows.len(), 4, "got {rows:?}");
+    assert_eq!(id_list(&free_ids("kenari")), ["beam-1-0-contributor:free"]);
+    for paid in ["claude-fable-5", "claude-haiku-5-5", "claude-opus-4-7"] {
+        assert_eq!(row(&rows, paid).verdict, CatalogVerdict::Billed);
+    }
+}
+
+#[test]
+fn kenari_price_fields_can_veto_free_but_never_create_free() {
+    let cases = [
+        (
+            "positive-input",
+            json!({"data": [{"id": "positive-input", "pricing": {"free": true, "input": 1, "output": 0}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "positive-string-output",
+            json!({"data": [{"id": "positive-string-output", "pricing": {"free": true, "input": 0, "output": "0.1"}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "positive-without-free-marker",
+            json!({"data": [{"id": "positive-without-free-marker", "pricing": {"input": 1, "output": 1}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "negative-input",
+            json!({"data": [{"id": "negative-input", "pricing": {"free": true, "input": -1, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "malformed-input",
+            json!({"data": [{"id": "malformed-input", "pricing": {"free": true, "input": "sometimes", "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "zero-prices-without-free-marker",
+            json!({"data": [{"id": "zero-prices-without-free-marker", "pricing": {"input": 0, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "null-prices-without-free-marker",
+            json!({"data": [{"id": "null-prices-without-free-marker", "pricing": {"input": null, "output": null}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "missing-pricing",
+            json!({"data": [{"id": "missing-pricing"}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "explicit-free-null-prices",
+            json!({"data": [{"id": "explicit-free-null-prices", "pricing": {"free": true, "input": null, "output": null}}]}),
+            CatalogVerdict::Free,
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0].verdict, expected, "{name}: {rows:?}");
+    }
 }
 
 /// Correction (Chief of Staff 00507f7c): 100milionseek is an account-level

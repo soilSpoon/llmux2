@@ -1025,11 +1025,10 @@ async fn a_catalog_of_unknown_shape_changes_no_leg() {
     );
 }
 
-/// The catalog is a catalog and lists nothing: that is evidence, and the
-/// scanned provider's active leg is parked `gone`. It is the one case in
-/// which an empty result is written; an unreadable catalog is not.
+/// An empty catalog is not proof that every model is gone. A writing scan
+/// fails the read and leaves the runtime state byte-for-byte unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
+async fn an_empty_catalog_read_changes_no_leg() {
     use llmux_testkit::TestServer;
     let server = TestServer::start(axum::Router::new().route(
         "/api/v1/models",
@@ -1040,7 +1039,8 @@ async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
     let dir = tempfile::tempdir().unwrap();
     let leg_state = dir.path().join("llmux-leg-state.toml");
     let config = dir.path().join("llmux.toml");
-    std::fs::write(&leg_state, state_before_the_scan()).unwrap();
+    let before = state_before_the_scan();
+    std::fs::write(&leg_state, &before).unwrap();
     std::fs::write(&config, config_two_providers(dir.path())).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
         .args(["--scan-free", "openrouter"])
@@ -1053,19 +1053,20 @@ async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "{}",
+        !out.status.success(),
+        "an empty catalog must not end as a successful scan: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let after = std::fs::read_to_string(&leg_state).unwrap();
-    let after = llmux_types::LegStateFile::parse(&after).unwrap().0;
-    let or_gemma = after.leg("or-gemma").expect("row");
     assert_eq!(
-        or_gemma.state,
-        LegState::Parked,
-        "the catalog lists nothing"
+        std::fs::read_to_string(&leg_state).unwrap(),
+        before,
+        "the state file is not rewritten"
     );
-    assert_eq!(or_gemma.reason, Some(ParkReason::Gone));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("returned an empty catalog"),
+        "the scan says what came back: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A leg the operator routes as billed stays active when the catalog
@@ -1601,7 +1602,9 @@ name = "m"
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relisted_no_signal_model_recovers_gone_on_a_complete_scan() {
     use llmux_testkit::TestServer;
-    let body = std::sync::Arc::new(std::sync::Mutex::new(r#"{"data":[]}"#.to_string()));
+    let body = std::sync::Arc::new(std::sync::Mutex::new(
+        r#"{"data":[{"id":"unrelated/model"}]}"#.to_string(),
+    ));
     let body_for_route = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
         "/v1/models",
@@ -1922,7 +1925,7 @@ async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
     ] {
         let server = TestServer::start(axum::Router::new().route(
             "/v1/models",
-            axum::routing::get(|| async { r#"{"data":[]}"# }),
+            axum::routing::get(|| async { r#"{"data":[{"id":"unrelated/model"}]}"# }),
         ))
         .await
         .unwrap();
