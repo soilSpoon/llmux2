@@ -14,13 +14,21 @@ use http::{header, request::Builder, HeaderMap, HeaderValue, Request, StatusCode
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{http_client, is_https_or_loopback_http, HttpClient};
 use serde_json::{json, Value};
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::BTreeMap,
+    collections::BTreeSet,
+    time::{Duration, SystemTime},
+};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub mod overlay;
 
 pub const EXPERLABS_PAGE: &str = "https://platform.experientiallabs.ai/models";
 pub const EXPERLABS_API: &str = "https://api.experientiallabs.ai/v1";
+/// The exact upstream spelling whose XPLabs entitlement the metadata-only
+/// scan proves. Spellings that only contain it (`-1017`, `:free` twins)
+/// are different ids and never share this verdict.
+pub const EXPERLABS_BARE_FLASH: &str = "deepseek-v4.1-flash";
 /// `ProbeVerdict::Unknown` payload a catalog scan emits when it found the
 /// id but its adapter has no price or expiry signal to read.
 pub const NO_FREE_SIGNAL_IN_CATALOG: &str = "no free signal in catalog";
@@ -1407,11 +1415,21 @@ pub struct ScanRow {
 }
 
 async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
+    fetch_text_with_key(client, url, None).await
+}
+
+async fn fetch_text_with_key(
+    client: &HttpClient,
+    url: &str,
+    key: Option<&str>,
+) -> Result<String, String> {
     let fetch = async {
-        let request = Request::get(url)
-            .header("user-agent", "llmux-free-scan")
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| e.to_string())?;
+        let request = with_headers(
+            Request::get(url).header("user-agent", "llmux-free-scan"),
+            &HeaderMap::new(),
+            key,
+            Full::new(Bytes::new()),
+        )?;
         let response = client.request(request).await.map_err(|e| e.to_string())?;
         let status = response.status();
         let bytes = Limited::new(response.into_body(), MAX_PAGE_BODY)
@@ -1436,6 +1454,9 @@ pub enum ScanPlan {
     Experlabs {
         page: String,
         base: String,
+        /// Read account and plan metadata only. No promotion probe or
+        /// chat-completion request is made on this path.
+        metadata_only: bool,
     },
     /// One metadata GET classified by the provider's own free signal.
     /// No chat completion is ever sent on this path.
@@ -1472,6 +1493,17 @@ impl ScanPlan {
         matches!(self, Self::Experlabs { .. })
     }
 
+    /// Whether this Experiential scan is the metadata-only entitlement read.
+    pub fn is_experlabs_metadata_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Experlabs {
+                metadata_only: true,
+                ..
+            }
+        )
+    }
+
     pub async fn run(
         &self,
         client: &HttpClient,
@@ -1494,9 +1526,21 @@ impl ScanPlan {
         known: &[String],
     ) -> Result<(Vec<ScanRow>, Option<String>), String> {
         match self {
-            Self::Experlabs { page, base } => scan_experlabs(client, page, base, key, known)
-                .await
-                .map(|rows| (rows, None)),
+            Self::Experlabs {
+                page,
+                base,
+                metadata_only,
+            } => {
+                if *metadata_only {
+                    scan_experlabs_bare_flash_entitlement(client, base, key, known)
+                        .await
+                        .map(|rows| (rows, None))
+                } else {
+                    scan_experlabs(client, page, base, key, known)
+                        .await
+                        .map(|rows| (rows, None))
+                }
+            }
             Self::Catalog {
                 provider,
                 adapter,
@@ -1907,6 +1951,192 @@ pub async fn scan_catalog(
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExperlabsPlanTier {
+    Free,
+    Pro,
+    Max,
+    Ultra,
+}
+
+impl ExperlabsPlanTier {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "free" => Some(Self::Free),
+            "pro" => Some(Self::Pro),
+            "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Pro => "pro",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+}
+
+struct ExperlabsAccountEntitlement {
+    plan: ExperlabsPlanTier,
+    free_core_models: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ExperlabsPlanDiscount {
+    free: f64,
+    pro: f64,
+    max: f64,
+    ultra: f64,
+}
+
+impl ExperlabsPlanDiscount {
+    fn for_plan(self, plan: ExperlabsPlanTier) -> f64 {
+        match plan {
+            ExperlabsPlanTier::Free => self.free,
+            ExperlabsPlanTier::Pro => self.pro,
+            ExperlabsPlanTier::Max => self.max,
+            ExperlabsPlanTier::Ultra => self.ultra,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsCreditsBody {
+    plan_tier: String,
+    free_core_models: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsPlanDiscountsBody {
+    models: Vec<ExperlabsPlanDiscountRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsPlanDiscountRow {
+    slug: String,
+    free: f64,
+    pro: f64,
+    max: f64,
+    ultra: f64,
+}
+
+fn parse_experlabs_account_entitlement(body: &str) -> Result<ExperlabsAccountEntitlement, String> {
+    let body: ExperlabsCreditsBody = serde_json::from_str(body)
+        .map_err(|e| format!("/api/v1/credits: unexpected account metadata: {e}"))?;
+    let plan = ExperlabsPlanTier::parse(&body.plan_tier)
+        .ok_or_else(|| format!("/api/v1/credits: unknown plan_tier {:?}", body.plan_tier))?;
+    Ok(ExperlabsAccountEntitlement {
+        plan,
+        free_core_models: body.free_core_models.into_iter().collect(),
+    })
+}
+
+fn parse_experlabs_plan_discounts(
+    body: &str,
+) -> Result<BTreeMap<String, ExperlabsPlanDiscount>, String> {
+    let body: ExperlabsPlanDiscountsBody = serde_json::from_str(body)
+        .map_err(|e| format!("/api/plan-discounts: unexpected metadata: {e}"))?;
+    Ok(body
+        .models
+        .into_iter()
+        .map(|row| {
+            (
+                row.slug,
+                ExperlabsPlanDiscount {
+                    free: row.free,
+                    pro: row.pro,
+                    max: row.max,
+                    ultra: row.ultra,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Whether the account's own metadata makes `slug` zero marginal cost on
+/// its current plan: direct free-core membership, or a 100% discount for
+/// that exact plan. A discount on another plan says nothing about this key.
+fn experlabs_entitled(
+    slug: &str,
+    account: &ExperlabsAccountEntitlement,
+    discounts: &BTreeMap<String, ExperlabsPlanDiscount>,
+) -> bool {
+    account.free_core_models.contains(slug)
+        || discounts
+            .get(slug)
+            .is_some_and(|discount| discount.for_plan(account.plan) >= 100.0)
+}
+
+fn experlabs_api_root(base: &str) -> Result<&str, String> {
+    // The account metadata read carries Authorization. Apply the same
+    // https-or-loopback boundary as a probe before the key can leave the
+    // process.
+    match base.parse::<Uri>() {
+        Ok(uri) if is_https_or_loopback_http(&uri) => {}
+        _ => {
+            return Err(format!(
+                "Experiential probe base must be https or loopback http: {base}"
+            ));
+        }
+    }
+    base.trim_end_matches('/')
+        .strip_suffix("/v1")
+        .ok_or_else(|| format!("Experiential probe base must end in /v1: {base}"))
+}
+
+/// Read the bare flash entitlement without a chat completion. The account
+/// read is authenticated because `free_core_models` and `plan_tier` belong
+/// to one key; the plan discount table is public metadata. The scan emits
+/// exactly the bare slug: `deepseek-v4.1-flash-1017` and any `:free`
+/// spelling are different upstream ids and do not inherit this verdict.
+pub async fn scan_experlabs_bare_flash_entitlement(
+    client: &HttpClient,
+    probe_base: &str,
+    key: Option<&str>,
+    known: &[String],
+) -> Result<Vec<ScanRow>, String> {
+    let Some(key) = key else {
+        return Err(
+            "--scan-free experlabs --scan-metadata-only needs --scan-key-file or a configured api_key credential"
+                .to_string(),
+        );
+    };
+    let root = experlabs_api_root(probe_base)?;
+    let credits = fetch_text_with_key(client, &format!("{root}/api/v1/credits"), Some(key)).await?;
+    let discounts = fetch_text(client, &format!("{root}/api/plan-discounts")).await?;
+    let account = parse_experlabs_account_entitlement(&credits)?;
+    let discounts = parse_experlabs_plan_discounts(&discounts)?;
+    let free_core = account.free_core_models.contains(EXPERLABS_BARE_FLASH);
+    let discount = discounts
+        .get(EXPERLABS_BARE_FLASH)
+        .map(|discount| discount.for_plan(account.plan));
+    let entitled = experlabs_entitled(EXPERLABS_BARE_FLASH, &account, &discounts);
+    let discount_text = discount
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "missing".to_string());
+    Ok(vec![ScanRow {
+        id: EXPERLABS_BARE_FLASH.to_string(),
+        evidence: format!(
+            "account metadata: plan_tier={} free_core_flash={free_core} current_plan_discount={discount_text}",
+            account.plan.as_str()
+        ),
+        listed: known.iter().any(|id| id == EXPERLABS_BARE_FLASH),
+        verdict: Some(if entitled {
+            ProbeVerdict::Free
+        } else {
+            ProbeVerdict::Billed
+        }),
+        park_reason: None,
+        free_until: None,
+        free_until_source: None,
+        quota_multiplier_milli: None,
+    }])
+}
+
 /// Scan one provider for free-model candidates and verify each against
 /// `key`. `known` marks ids already in the provider's reviewed free map.
 /// The provider's `/models` catalog is read once for free end dates; a
@@ -2033,6 +2263,58 @@ pub fn record_scan_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experlabs_entitlement_uses_exact_slug_and_current_plan() {
+        let account = |plan, models: &[&str]| ExperlabsAccountEntitlement {
+            plan,
+            free_core_models: models.iter().map(|id| id.to_string()).collect(),
+        };
+        let row = |free, pro, max, ultra| ExperlabsPlanDiscount {
+            free,
+            pro,
+            max,
+            ultra,
+        };
+        let mut discounts = BTreeMap::new();
+        discounts.insert(
+            EXPERLABS_BARE_FLASH.to_string(),
+            row(0.0, 50.0, 75.0, 100.0),
+        );
+
+        assert!(!experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Free, &[]),
+            &discounts
+        ));
+        assert!(experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Ultra, &[]),
+            &discounts
+        ));
+        assert!(experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Free, &[EXPERLABS_BARE_FLASH]),
+            &BTreeMap::new()
+        ));
+        assert!(!experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Free, &["deepseek-v4.1-flash-1017"]),
+            &BTreeMap::new()
+        ));
+    }
+
+    #[test]
+    fn experlabs_metadata_parsers_reject_unknown_plan_tiers() {
+        let credits = r#"{"plan_tier":"enterprise","free_core_models":[]}"#;
+        assert!(parse_experlabs_account_entitlement(credits).is_err());
+        assert!(experlabs_api_root("http://example.com/v1").is_err());
+        assert!(experlabs_api_root("https://api.experientiallabs.ai/v1").is_ok());
+        let discounts = r#"{"models":[{"slug":"deepseek-v4.1-flash","free":100.0,"pro":100.0,"max":100.0,"ultra":100.0}]}"#;
+        assert!(parse_experlabs_plan_discounts(discounts)
+            .unwrap()
+            .contains_key(EXPERLABS_BARE_FLASH));
+    }
 
     #[test]
     fn catalog_boundary_preserves_price_decimal_signs() {
