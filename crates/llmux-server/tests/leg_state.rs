@@ -1175,3 +1175,193 @@ async fn a_reload_that_moves_the_leg_state_path_moves_the_poll() {
         "the poll still reads the file named before the reload"
     );
 }
+
+/// An XPLabs upstream that answers 200 as it would after balance recovery or
+/// key regeneration, and records the exact upstream model id every dispatched
+/// request carried. The guard proof is the dispatch count, not another error.
+async fn recovered_xplabs_upstream() -> (TestServer, Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_for_route = Arc::clone(&seen);
+    let server = TestServer::start(
+        Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let seen = Arc::clone(&seen_for_route);
+                async move {
+                    let model = body["model"].as_str().unwrap().to_owned();
+                    seen.lock().unwrap().push(model.clone());
+                    Json(json!({
+                        "id":"ok",
+                        "object":"chat.completion",
+                        "model":model,
+                        "choices":[{"index":0,"message":{"role":"assistant","content":"served"},"finish_reason":"stop"}]
+                    }))
+                }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    (server, seen)
+}
+
+/// A regenerated or re-funded key does not reopen bare XPLabs flash by itself:
+/// the `paid_now` rows park both deployments that send that exact upstream id,
+/// so the request fails before dispatch even though the loopback upstream would
+/// answer 200. The adjacent exact `deepseek-v4.1-flash-1017` leg keeps serving
+/// and is the only one the upstream sees.
+#[tokio::test]
+async fn xplabs_paid_now_park_blocks_a_recovered_key_and_preserves_1017() {
+    env();
+    let (xplabs, seen) = recovered_xplabs_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    let request_log = dir.path().join("requests.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_LEG_STATE_CLIENT"]
+dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
+leg_state_path = "{}"
+request_log = "{}"
+
+[[server.key_policies]]
+key = "env:LLMUX_LEG_STATE_CLIENT"
+free_only = true
+
+[[credentials]]
+id = "xp-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_LEG_STATE_PROVIDER"
+
+[[models]]
+name = "deepseek-v4.1-flash"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "{}/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-fast"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-fast-1"
+credential = "xp-key"
+base_url = "{}/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 1
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-0"
+credential = "xp-key"
+base_url = "{}/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+priority = 0
+billing = "free"
+"#,
+            state_path.display(),
+            request_log.display(),
+            xplabs.url(),
+            xplabs.url(),
+            xplabs.url()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &state_path,
+        format!(
+            "[[leg]]\nid = \"deepseek-v4.1-flash-0\"\nstate = \"parked\"\nreason = \"paid_now\"\nupstream_model = \"deepseek-v4.1-flash\"\n{OBSERVED}\n\
+             [[leg]]\nid = \"deepseek-v4.1-flash-fast-1\"\nstate = \"parked\"\nreason = \"paid_now\"\nupstream_model = \"deepseek-v4.1-flash\"\n{OBSERVED}\n"
+        ),
+    )
+    .unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    for model in ["deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"] {
+        let (status, body) = call(
+            &client,
+            "POST",
+            &format!("{}/v1/chat/completions", gateway.url()),
+            Some("client-key"),
+            Some(json!({"model":model,"messages":[{"role":"user","content":"hi"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{model}: {body}");
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded", "{body}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a recovered upstream key must not reopen the parked bare flash legs: {:?}",
+        seen.lock().unwrap()
+    );
+    assert_eq!(
+        listed_model_ids(&client, &gateway, "client-key").await,
+        vec!["deepseek-v4.1-flash-1017".to_owned()],
+        "the customer list keeps 1017 and hides the parked bare-flash spellings"
+    );
+
+    let mut flash_records = Vec::new();
+    for _ in 0..20 {
+        flash_records = std::fs::read_to_string(&request_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| {
+                row["model"] == "deepseek-v4.1-flash" || row["model"] == "deepseek-v4.1-flash-fast"
+            })
+            .collect();
+        if flash_records.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(flash_records.len(), 2, "{flash_records:?}");
+    for row in &flash_records {
+        assert_eq!(
+            row["error_kind"], "all_candidates_exhausted",
+            "{flash_records:?}"
+        );
+        assert_eq!(row["attempts"], 0, "{flash_records:?}");
+        assert_eq!(
+            row["candidate_selection"]["considered"], 1,
+            "each customer model considers only its own exact leg; no silent substitution: {flash_records:?}"
+        );
+        assert_eq!(
+            row["candidate_selection"]["skip_reasons"],
+            json!({"budget_parked": 1}),
+            "the explicit skip reason is the structural park, not an upstream error: {flash_records:?}"
+        );
+    }
+
+    let (status, body) = call(
+        &client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(
+            json!({"model":"deepseek-v4.1-flash-1017","messages":[{"role":"user","content":"hi"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        ["deepseek-v4.1-flash-1017"],
+        "only the exact 1017 upstream id may be dispatched: {:?}",
+        seen.lock().unwrap()
+    );
+}

@@ -368,6 +368,11 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
     .unwrap();
     std::fs::write(deploy.join("llmux-b.toml"), "# fixture config\n").unwrap();
     std::fs::write(deploy.join("scan-keys/numes"), "synthetic-scan-key\n").unwrap();
+    std::fs::write(
+        deploy.join("scan-keys/experlabs"),
+        "synthetic-xplabs-scan-key\n",
+    )
+    .unwrap();
     let log = root.join("args.log");
     let importer = bin.join("llmux-import");
     std::fs::write(
@@ -395,7 +400,11 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
     );
     let log = std::fs::read_to_string(&log).unwrap();
     let runs: Vec<&str> = log.split("---\n").filter(|run| !run.is_empty()).collect();
-    assert_eq!(runs.len(), 11, "one importer run per catalogue provider");
+    assert_eq!(
+        runs.len(),
+        12,
+        "one importer run per catalogue provider plus the metadata-only Experiential entitlement scan"
+    );
     let numes = runs
         .iter()
         .find(|run| run.starts_with("--scan-free\nnumes\n"))
@@ -426,6 +435,28 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
             deploy.join("scan-read.toml").display()
         ),
         "a provider without a key file must produce exactly the importer argv, with no empty argument"
+    );
+    let experlabs = runs
+        .iter()
+        .find(|run| run.starts_with("--scan-free\nexperlabs\n"))
+        .expect("the Experiential entitlement scan runs on the same timer");
+    assert!(
+        experlabs.contains("--scan-metadata-only"),
+        "the timer must never make a chat-completion probe: {experlabs}"
+    );
+    assert!(
+        experlabs.contains(&format!(
+            "--scan-key-file\n{}",
+            deploy.join("scan-keys/experlabs").display()
+        )),
+        "the Experiential key override reaches only its own scan: {experlabs}"
+    );
+    assert!(
+        experlabs.contains(&format!(
+            "--scan-config\n{}",
+            deploy.join("llmux-b.toml").display()
+        )),
+        "the entitlement scan reads the active config: {experlabs}"
     );
     assert!(
         runs.iter().all(|run| !run.contains("--leg-state")),
