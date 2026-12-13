@@ -20,8 +20,17 @@ const RELEASE_FILES: [&str; 8] = [
     "llmux2-autodeploy",
     "llmux2-reload",
 ];
+const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
+    "llmux2-autodeploy.service",
+    "llmux2-autodeploy.timer",
+    "llmux2-discovery.service",
+    "llmux2-discovery.timer",
+];
+const DISCOVERY_SYSTEMD_UNITS: [&str; 2] = ["llmux2-discovery.service", "llmux2-discovery.timer"];
 
 struct Fixture {
+    base: PathBuf,
+    home: PathBuf,
     root: PathBuf,
     fakebin: PathBuf,
     target: String,
@@ -30,13 +39,28 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_discovery_root(true)
+    }
+
+    fn new_nondefault_root() -> Self {
+        Self::with_discovery_root(false)
+    }
+
+    fn with_discovery_root(default_root: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir().join(format!(
             "llmux2-autodeploy-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).unwrap();
+        let home = base.join("home");
+        let root = if default_root {
+            home.join("llmux2")
+        } else {
+            base.join("deployment")
+        };
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let target = "1".repeat(40);
         let old = "0".repeat(40);
@@ -60,6 +84,8 @@ impl Fixture {
         let fakebin = root.join("fakebin");
         fs::create_dir(&fakebin).unwrap();
         let fixture = Self {
+            base,
+            home,
             root,
             fakebin,
             target,
@@ -68,6 +94,7 @@ impl Fixture {
         fixture.write_api_files();
         fixture.write_release_fixture();
         write_fake_curl(&fixture);
+        write_fake_systemctl(&fixture);
         fixture
     }
 
@@ -118,6 +145,17 @@ impl Fixture {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             files.push(json!({"name":name,"sha256":sha256(&path)}));
         }
+        let package_systemd = package.join("systemd");
+        fs::create_dir(&package_systemd).unwrap();
+        let mut systemd_files = Vec::new();
+        for name in RELEASE_SYSTEMD_UNITS {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("systemd")
+                .join(name);
+            let path = package_systemd.join(name);
+            fs::copy(&source, &path).unwrap();
+            systemd_files.push(json!({"name":name,"sha256":sha256(&path)}));
+        }
         let tarball = self.root.join("release.tar.gz");
         let status = Command::new("tar")
             .arg("-czf")
@@ -139,7 +177,8 @@ impl Fixture {
                 "sha256": sha256(&tarball),
                 "size": fs::metadata(&tarball).unwrap().len()
             },
-            "files": files
+            "files": files,
+            "systemd_files": systemd_files
         });
         fs::write(
             self.root.join("latest.json"),
@@ -172,6 +211,7 @@ impl Fixture {
                 "PATH",
                 format!("{}:{original_path}", self.fakebin.display()),
             )
+            .env("HOME", &self.home)
             .output()
             .unwrap()
     }
@@ -183,11 +223,19 @@ impl Fixture {
     fn state(&self) -> Value {
         serde_json::from_slice(&fs::read(self.root.join("autodeploy-state.json")).unwrap()).unwrap()
     }
+
+    fn user_systemd_dir(&self) -> PathBuf {
+        self.home.join(".config/systemd/user")
+    }
+
+    fn systemctl_calls(&self) -> String {
+        fs::read_to_string(self.home.join("systemctl-calls")).unwrap_or_default()
+    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.base);
     }
 }
 
@@ -366,6 +414,22 @@ exit 0
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn write_fake_systemctl(fixture: &Fixture) {
+    let path = fixture.fakebin.join("systemctl");
+    fs::write(
+        &path,
+        "#!/bin/sh
+printf '%s\n' \"$*\" >> \"$HOME/systemctl-calls\"
+if [ -f \"$HOME/systemctl-fail-enable\" ] && [ \"$*\" = \"--user enable --now llmux2-discovery.timer\" ]; then
+  exit 1
+fi
+exit 0
+",
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 fn write_fake_curl(fixture: &Fixture) {
     let root = fixture.root.display();
     let script = format!(
@@ -447,6 +511,157 @@ fn deploys_exact_candidate_and_records_success() {
         .join(&fixture.target)
         .join("llmux-server")
         .is_file());
+    for unit in DISCOVERY_SYSTEMD_UNITS {
+        let installed = fixture.user_systemd_dir().join(unit);
+        assert!(installed.is_file(), "fresh deploy must install {unit}");
+        assert_eq!(
+            fs::read_to_string(&installed).unwrap(),
+            fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("systemd")
+                    .join(unit)
+            )
+            .unwrap(),
+            "the installed {unit} must be the verified release unit"
+        );
+        assert_eq!(
+            fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{unit} is not a secret, but user units are kept private like the rest of this installation"
+        );
+    }
+    assert_eq!(
+        fixture.systemctl_calls(),
+        "--user daemon-reload\n--user enable --now llmux2-discovery.timer\n",
+        "a fresh deploy installs and enables the discovery timer once"
+    );
+}
+
+#[test]
+fn failed_discovery_activation_retries_after_the_same_bytes_are_in_place() {
+    let fixture = Fixture::new();
+    fs::write(fixture.home.join("systemctl-fail-enable"), "").unwrap();
+
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(1), "{}", lossy(&first.stderr));
+    for unit in DISCOVERY_SYSTEMD_UNITS {
+        assert!(
+            fixture.user_systemd_dir().join(unit).is_file(),
+            "the failed activation already wrote {unit}"
+        );
+    }
+    let first_calls = fixture.systemctl_calls();
+    assert_eq!(
+        first_calls, "--user daemon-reload\n--user enable --now llmux2-discovery.timer\n",
+        "the first attempt reaches activation after both writes"
+    );
+    let mut state = fixture.state();
+    state["failure"]["next_attempt_epoch"] = json!(0);
+    fs::write(
+        fixture.root.join("autodeploy-state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(fixture.home.join("systemctl-fail-enable")).unwrap();
+
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0), "{}", lossy(&second.stderr));
+    assert_eq!(
+        fixture.systemctl_calls(),
+        first_calls.repeat(2),
+        "the retry must activate the timer even when the unit bytes already match"
+    );
+}
+
+#[test]
+fn nondefault_root_does_not_activate_the_default_discovery_timer() {
+    let fixture = Fixture::new_nondefault_root();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    for unit in DISCOVERY_SYSTEMD_UNITS {
+        assert!(
+            !fixture.user_systemd_dir().join(unit).exists(),
+            "a nondefault root must not claim the default user's {unit}"
+        );
+    }
+    assert_eq!(
+        fixture.systemctl_calls(),
+        "",
+        "a nondefault root must not enable the default discovery timer"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("default root"),
+        "the skipped activation is visible to the operator: {combined}"
+    );
+}
+
+#[test]
+fn already_current_release_installs_discovery_units_once_and_keeps_the_timer() {
+    let fixture = Fixture::new();
+    // The first deployment of this change is performed by the prior agent,
+    // which knows the binary tools but not the discovery unit pair. Model the
+    // next poll: the gateway already serves current main and the binaries are
+    // present, while the user-systemd discovery installation is absent.
+    for name in RELEASE_FILES {
+        if name == "llmux2-deploy" {
+            continue;
+        }
+        let path = fixture.root.join("bin").join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(fixture.root.join("build"), &fixture.target).unwrap();
+
+    let first = fixture.run();
+    assert_eq!(first.status.code(), Some(0), "{}", lossy(&first.stderr));
+    assert!(
+        fixture.deploy_calls().is_empty(),
+        "the already-current repair must not repeat the slot transition: {}",
+        fixture.deploy_calls()
+    );
+    for unit in DISCOVERY_SYSTEMD_UNITS {
+        assert_eq!(
+            fs::read_to_string(fixture.user_systemd_dir().join(unit)).unwrap(),
+            fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("systemd")
+                    .join(unit)
+            )
+            .unwrap(),
+            "repair must install the exact {unit}"
+        );
+    }
+    let calls_after_first = fixture.systemctl_calls();
+    assert_eq!(
+        calls_after_first, "--user daemon-reload\n--user enable --now llmux2-discovery.timer\n",
+        "the repair enables the timer exactly once"
+    );
+    let deploy_calls_after_first = fixture.deploy_calls();
+
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0), "{}", lossy(&second.stderr));
+    assert_eq!(
+        fixture.systemctl_calls(),
+        calls_after_first,
+        "reapplying the same release must not install or enable a duplicate timer"
+    );
+    assert_eq!(
+        fixture.deploy_calls(),
+        deploy_calls_after_first,
+        "reapplying the same release must not rerun the deployment"
+    );
+    assert!(
+        fixture
+            .user_systemd_dir()
+            .join("llmux2-discovery.timer")
+            .is_file(),
+        "the discovery timer remains installed"
+    );
 }
 
 #[test]
@@ -1008,6 +1223,36 @@ fn active_listen(root: &Path) -> String {
 
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn arm64_release_packages_and_manifests_the_discovery_units() {
+    // The unit files are operational inputs as much as the binaries are.
+    // They must be inside the tarball and covered by latest.json, or the
+    // autodeploy repair path has no trusted bytes to install.
+    let packaging = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/package-arm64-release.py"),
+    )
+    .unwrap();
+    for unit in RELEASE_SYSTEMD_UNITS {
+        assert!(
+            packaging.contains(&format!("\"{unit}\"")),
+            "package-arm64-release.py must package {unit}"
+        );
+    }
+    assert!(
+        packaging.contains("systemd_files"),
+        "the inner release manifest must carry systemd unit hashes"
+    );
+    let publish = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.github/scripts/publish-autodeploy-release.sh"),
+    )
+    .unwrap();
+    assert!(
+        publish.contains("systemd_files"),
+        "latest.json must propagate the systemd unit hashes"
+    );
 }
 
 #[test]

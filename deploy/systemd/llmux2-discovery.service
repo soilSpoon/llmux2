@@ -1,19 +1,24 @@
 [Unit]
 Description=Discover free-model changes across every connected llmux2 provider
-# Runtime leg state overlay: re-reads each catalogue provider's model
-# catalog and writes parks, recoveries, billing corrections and adoption
-# candidates into the leg state file the running server re-reads on its
+# Runtime leg state overlay: re-reads each provider's catalog or
+# entitlement metadata and writes parks, recoveries, billing corrections and
+# adoption candidates into the leg state file the running server re-reads on its
 # own timer (server.leg_state_poll_interval_secs), so no reload step is
 # needed and a refused reload can never leave stale state serving
 # silently. A change that needs the config itself (a new credential or
 # model) still goes through llmux2-deploy or POST /admin/reload.
 #
 # The importer scans one provider per run (`--scan-free PROVIDER`), so
-# the loop below runs it once per catalogue provider. Each run merges
+# the loop below runs it once per provider. Each run merges
 # only its own provider's legs into the shared leg state file, leaving
-# the other providers' rows as they are. Catalogue scans are metadata
-# GETs only: zero model calls, so a run cannot spend quota or bill an
-# account. Provider read times live in scan-read.toml: the timer may
+# the other providers' rows as they are. Catalogue scans and the metadata-only
+# Experiential entitlement scan are metadata GETs on this timer: zero model
+# calls, so a run cannot spend quota or bill an account. The Experiential
+# verdict applies to every same-account deployment whose exact upstream id is
+# deepseek-v4.1-flash, regardless of customer-facing model name; if that
+# entitlement cannot be established, the scan closes those legs before the
+# unit failure is visible in the journal. Provider read times
+# live in scan-read.toml: the timer may
 # fire every few minutes, but a provider is read at most once per
 # --scan-min-interval. A provider whose scan fails fails the unit (the
 # remaining providers still run), so the failure is visible in the
@@ -26,7 +31,7 @@ Description=Discover free-model changes across every connected llmux2 provider
 [Service]
 Type=oneshot
 WorkingDirectory=%h/llmux2
-ExecStart=/bin/bash -c 'slot=$$(grep -o "\\"slot\\": *\\"[ab]\\"" %h/llmux2/active.json 2>/dev/null | head -n 1 | cut -d\\" -f 4); case "$$slot" in a|b) ;; *) echo "llmux2-discovery: active.json does not record slot a or b" >&2; exit 1;; esac; config="%h/llmux2/llmux-$$slot.toml"; if [ ! -f "$$config" ]; then echo "llmux2-discovery: active slot config $$config is missing" >&2; exit 1; fi; failed=0; for provider in openrouter numes orcarouter kilo iteracompute runcrate kenari respan cantrust apinex 100milionseek; do key_args=(); keyfile="%h/llmux2/scan-keys/$$provider"; if [ -f "$$keyfile" ]; then key_args=(--scan-key-file "$$keyfile"); fi; %h/llmux2/bin/llmux-import --scan-free $$provider $${key_args[@]+"$${key_args[@]}"} --scan-config "$$config" --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml || failed=1; done; exit $$failed'
+ExecStart=/bin/bash -c 'slot=$$(grep -o "\\"slot\\": *\\"[ab]\\"" %h/llmux2/active.json 2>/dev/null | head -n 1 | cut -d\\" -f 4); case "$$slot" in a|b) ;; *) echo "llmux2-discovery: active.json does not record slot a or b" >&2; exit 1;; esac; config="%h/llmux2/llmux-$$slot.toml"; if [ ! -f "$$config" ]; then echo "llmux2-discovery: active slot config $$config is missing" >&2; exit 1; fi; failed=0; for provider in openrouter numes orcarouter kilo iteracompute runcrate kenari respan cantrust apinex 100milionseek experlabs; do key_args=(); extra_args=(); if [ "$$provider" = experlabs ]; then extra_args=(--scan-metadata-only); fi; keyfile="%h/llmux2/scan-keys/$$provider"; if [ -f "$$keyfile" ]; then key_args=(--scan-key-file "$$keyfile"); fi; %h/llmux2/bin/llmux-import --scan-free $$provider $${key_args[@]+"$${key_args[@]}"} $${extra_args[@]+"$${extra_args[@]}"} --scan-config "$$config" --scan-min-interval 900 --scan-last-read %h/llmux2/scan-read.toml || failed=1; done; exit $$failed'
 TimeoutStartSec=1800
 MemoryMax=256M
 UMask=0077

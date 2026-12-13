@@ -1,5 +1,6 @@
 use llmux_config::CreditPool;
 use llmux_types::{FixedUnit, LimitObservation, PricePerMtok, QuotaSpec, SubscriptionGuard};
+use serde::Serialize;
 
 use crate::request_log::TokenUsage;
 use std::{
@@ -320,6 +321,16 @@ impl DeploymentLimits {
     pub fn inflight(&self) -> Option<u32> {
         self.concurrent
             .map(|_| self.route.inflight.load(Ordering::Relaxed))
+    }
+
+    /// Read-only view of every window bound to this deployment: route-local,
+    /// credential-wide and named `shared_quota` windows alike. Shared windows
+    /// appear on each deployment that draws on them, which is their real scope.
+    pub fn window_snapshots(&self, now: Instant) -> Vec<WindowSnapshot> {
+        self.windows
+            .iter()
+            .map(|window| window.snapshot(now))
+            .collect()
     }
 
     /// Headroom left under the request-per-minute and concurrency limits.
@@ -844,6 +855,20 @@ struct Usage {
     total: u64,
 }
 
+/// One quota window as the operator surface reports it: the configured
+/// ceiling, what a window has spent, what is left, and when the oldest charge
+/// leaves the sliding window.
+#[derive(Serialize, Clone)]
+pub(crate) struct WindowSnapshot {
+    pub span_secs: u64,
+    pub unit: &'static str,
+    pub limit: u64,
+    pub used: u64,
+    pub remaining: u64,
+    /// Milliseconds until the oldest charge expires; `None` when unused.
+    pub reset_in_ms: Option<u64>,
+}
+
 struct FixedUsage {
     /// The window `total` belongs to, in spans since the anchor; when the
     /// clock crosses into another window the count resets wholesale.
@@ -952,6 +977,25 @@ impl WindowGuard<'_> {
 }
 
 impl Window {
+    /// A read-only snapshot of this window for the admin quota view.
+    fn snapshot(&self, now: Instant) -> WindowSnapshot {
+        let guard = self.lock(now);
+        let used = guard.total();
+        let reset = (used > 0).then(|| self.free_at(&guard, used, now));
+        WindowSnapshot {
+            span_secs: self.span.as_secs(),
+            unit: match self.unit {
+                Unit::Requests => "requests",
+                Unit::Tokens => "tokens",
+                Unit::UsdCents(_) => "usd_cents_micro",
+            },
+            limit: self.max,
+            used,
+            remaining: self.ceiling().saturating_sub(used),
+            reset_in_ms: reset.map(|at| (at.duration_since(now).as_millis() as u64).max(1)),
+        }
+    }
+
     /// The level admission stops at: the park level while it is below the
     /// cap, so a parked allowance never creeps toward billing; the cap
     /// itself for a window without a park level.
@@ -2452,5 +2496,87 @@ mod tests {
             idle.admit_with_reason(2_000, false).is_ok(),
             "a billed binding reads the same window as soft when idle"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_window_snapshot_reports_usable_remaining() {
+        let window = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            park_at_percent: 90,
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let snapshot = || {
+            limits
+                .window_snapshots(Instant::now())
+                .into_iter()
+                .find(|window| window.unit == "tokens" && window.span_secs == 86_400)
+                .expect("fixed token window")
+        };
+
+        let _permit = limits.admit(900).expect("exactly the park level fits");
+        assert_eq!(
+            limits.admit_with_reason(1, false).err(),
+            Some(AdmissionDenial::FixedTokens),
+            "the park level is the admission ceiling"
+        );
+        let parked = snapshot();
+        assert_eq!(
+            (parked.limit, parked.used, parked.remaining),
+            (1_000, 900, 0)
+        );
+        let reset = parked.reset_in_ms.expect("a used window reports its reset");
+        assert!(
+            (1..=86_400_000).contains(&reset),
+            "reset_in_ms should sit inside the fixed window, got {reset}"
+        );
+    }
+
+    /// The admin quota view must report a window's ceiling, live spend,
+    /// remaining headroom and, once used, when it resets; an unused window
+    /// has no reset. This is the value the operator surface serializes.
+    #[tokio::test(start_paused = true)]
+    async fn window_snapshot_reports_limit_used_remaining_and_reset() {
+        let spec = QuotaSpec {
+            rpm: Some(2),
+            ..QuotaSpec::default()
+        };
+        let limits = Arc::new(DeploymentLimits::new(spec));
+        let rpm_snapshot = |now| {
+            limits
+                .window_snapshots(now)
+                .into_iter()
+                .find(|window| window.unit == "requests" && window.span_secs == 60)
+                .expect("requests-per-minute window")
+        };
+
+        let fresh = rpm_snapshot(Instant::now());
+        assert_eq!((fresh.limit, fresh.used, fresh.remaining), (2, 0, 2));
+        assert_eq!(fresh.reset_in_ms, None, "an unused window has no reset");
+
+        let permit = limits
+            .admit_with_reason(0, false)
+            .expect("the first request fits");
+        let used = rpm_snapshot(Instant::now());
+        assert_eq!((used.limit, used.used, used.remaining), (2, 1, 1));
+        let reset = used.reset_in_ms.expect("a used window reports its reset");
+        assert!(
+            (1..=60_000).contains(&reset),
+            "reset_in_ms should sit inside the minute window, got {reset}"
+        );
+
+        // The charge leaves the sliding window after one span: the view is
+        // full again and reports no pending reset.
+        drop(permit);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let expired = rpm_snapshot(Instant::now());
+        assert_eq!((expired.limit, expired.used, expired.remaining), (2, 0, 2));
+        assert_eq!(expired.reset_in_ms, None);
     }
 }

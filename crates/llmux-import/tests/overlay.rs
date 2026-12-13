@@ -31,6 +31,7 @@ fn scan_row(id: &str, verdict: ProbeVerdict) -> ScanRow {
         park_reason: None,
         free_until: None,
         free_until_source: None,
+        quota_multiplier_milli: None,
     }
 }
 
@@ -2092,4 +2093,297 @@ billing = "free"
         "one key's 402 is not the other key's"
     );
     assert_ne!(other.reason, Some(ParkReason::SubscriptionOnly));
+}
+
+/// Loopback XPLabs metadata for the bare-flash entitlement scan. `entitled`
+/// stands for the catalog row's current-plan discount; the chat counter must
+/// stay at zero because entitlement evidence is metadata, never a probe.
+async fn xplabs_entitlement_fixture() -> (
+    llmux_testkit::TestServer,
+    std::sync::Arc<std::sync::Mutex<bool>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use axum::{response::Json, routing::get, routing::post};
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let entitled = Arc::new(Mutex::new(false));
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let credit_auth = Arc::new(Mutex::new(Vec::new()));
+
+    let entitled_for_discounts = Arc::clone(&entitled);
+    let chat_for_probe = Arc::clone(&chat_calls);
+    let auth_for_credits = Arc::clone(&credit_auth);
+    let server = llmux_testkit::TestServer::start(
+        axum::Router::new()
+            .route(
+                "/models",
+                get(|| async { r#"{"promotion":"no current free promotion"}"# }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async {
+                    r#"{"data":[{"id":"deepseek-v4.1-flash"},{"id":"deepseek-v4.1-flash-1017"}]}"#
+                }),
+            )
+            .route(
+                "/api/v1/credits",
+                get(move |headers: axum::http::HeaderMap| {
+                    let auth_for_credits = Arc::clone(&auth_for_credits);
+                    async move {
+                        let authorization = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        auth_for_credits.lock().unwrap().push(authorization);
+                        Json(json!({
+                            "data": {
+                                "plan": {
+                                    "tier": "free",
+                                    "free_core": {
+                                        "models": [
+                                            {"slug": "clef"},
+                                            {"slug": "deepseek-v4.1-flash-1017"},
+                                            {"slug": "gpt-6-luna"},
+                                            {"slug": "jev-latest"}
+                                        ]
+                                    }
+                                },
+                                "included_models": [],
+                                "continue_on_credits": false,
+                                "total_credits": 1.0,
+                                "total_usage": 1.003299744
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/plan-discounts",
+                get(move || {
+                    let entitled = Arc::clone(&entitled_for_discounts);
+                    async move {
+                        let flash_free = if *entitled.lock().unwrap() { 100.0 } else { 0.0 };
+                        Json(json!({
+                            "models": [
+                                {"slug":"deepseek-v4.1-flash","free":flash_free,"pro":50.0,"max":75.0,"ultra":100.0},
+                                {"slug":"deepseek-v4.1-flash-1017","free":0.0,"pro":100.0,"max":100.0,"ultra":100.0}
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let chat_calls = Arc::clone(&chat_for_probe);
+                    async move {
+                        chat_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"id":"probe","object":"chat.completion","choices":[]}))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    (server, entitled, chat_calls, credit_auth)
+}
+
+/// The bare XPLabs flash upstream is not hard-free merely because the importer
+/// once reviewed it: it serves only while the account's metadata says this plan
+/// receives it at zero marginal cost. The normal and fast deployments share the
+/// exact bare upstream id, so one evidence row must park and recover both;
+/// `deepseek-v4.1-flash-1017` is a different exact id and must never be caught
+/// by that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xplabs_bare_flash_follows_entitlement_loss_and_return_without_a_probe() {
+    use std::sync::atomic::Ordering;
+
+    let (server, entitled, chat_calls, credit_auth) = xplabs_entitlement_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let scan_key = dir.path().join("scan-key");
+    std::fs::write(&scan_key, "synthetic-xplabs-scan\n").unwrap();
+    let provider_key = dir.path().join("provider-key");
+    std::fs::write(&provider_key, "synthetic-xplabs-provider\n").unwrap();
+    let keyref = format!("file:{}", provider_key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "xp-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "deepseek-v4.1-flash"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-fast"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-fast-1"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 1
+billing = "free"
+
+[[models]]
+name = "experlabs/deepseek-v4.1-flash"
+[[models.deployments]]
+id = "experlabs-deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "gpt-6-luna"
+[[models.deployments]]
+id = "gpt-6-luna-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "gpt-6-luna"
+priority = 0
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+
+    let run_scan = |use_scan_key_file: bool| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+        command
+            .args(["--scan-free", "experlabs"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/models", server.url()))
+            .arg("--scan-probe-base")
+            .arg(format!("{}/v1", server.url()))
+            .arg("--scan-metadata-only");
+        if use_scan_key_file {
+            command.arg("--scan-key-file").arg(&scan_key);
+        }
+        let out = command
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    fn flash_rows(file: &LegStateFile) -> Vec<&LegRow> {
+        [
+            "deepseek-v4.1-flash-0",
+            "deepseek-v4.1-flash-fast-1",
+            "experlabs-deepseek-v4.1-flash-0",
+        ]
+        .iter()
+        .map(|id| {
+            file.leg(id)
+                .unwrap_or_else(|| panic!("missing row for {id}"))
+        })
+        .collect()
+    }
+    let assert_1017_not_parked = |file: &LegStateFile| {
+        let row = file.leg("deepseek-v4.1-flash-1017-0");
+        assert!(
+            row.is_none_or(|row| row.state != LegState::Parked),
+            "1017 must never inherit the bare flash entitlement decision: {row:?}"
+        );
+    };
+
+    // Entitlement absent from the start: every exact bare-flash leg parks as
+    // paid_now, with no probe and no effect on 1017.
+    run_scan(true);
+    let initial = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&initial) {
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    }
+    assert_1017_not_parked(&initial);
+    assert_ne!(
+        initial.leg("gpt-6-luna-0").map(|row| row.state),
+        Some(LegState::Parked),
+        "a model the account metadata directly includes stays out of the flash park"
+    );
+
+    // The catalog/entitlement evidence returns: the same exact legs recover,
+    // whatever customer-facing name they carry; no `:free` twin or model rewrite
+    // is involved.
+    *entitled.lock().unwrap() = true;
+    run_scan(false);
+    let restored = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&restored) {
+        assert_eq!(row.state, LegState::Active, "{row:?}");
+        assert_eq!(row.reason, None, "{row:?}");
+    }
+    assert_1017_not_parked(&restored);
+
+    // Losing the entitlement parks the same legs again.
+    *entitled.lock().unwrap() = false;
+    run_scan(true);
+    let lost = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&lost) {
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    }
+    assert_1017_not_parked(&lost);
+    assert_eq!(
+        lost.leg("experlabs-deepseek-v4.1-flash-0")
+            .map(|row| row.state),
+        Some(LegState::Parked),
+        "an adjacent alias of the same upstream spelling is inside this guard"
+    );
+
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "entitlement evidence must be metadata only; no chat-completion probe"
+    );
+    assert_eq!(
+        credit_auth.lock().unwrap().as_slice(),
+        [
+            "Bearer synthetic-xplabs-scan",
+            "Bearer synthetic-xplabs-provider",
+            "Bearer synthetic-xplabs-scan"
+        ],
+        "an explicit scan key wins, and without one the scan uses the target leg's configured credential"
+    );
 }
