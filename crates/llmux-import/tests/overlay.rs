@@ -2295,13 +2295,17 @@ billing = "free"
         );
     };
     fn flash_rows(file: &LegStateFile) -> Vec<&LegRow> {
-        ["deepseek-v4.1-flash-0", "deepseek-v4.1-flash-fast-1"]
-            .iter()
-            .map(|id| {
-                file.leg(id)
-                    .unwrap_or_else(|| panic!("missing row for {id}"))
-            })
-            .collect()
+        [
+            "deepseek-v4.1-flash-0",
+            "deepseek-v4.1-flash-fast-1",
+            "experlabs-deepseek-v4.1-flash-0",
+        ]
+        .iter()
+        .map(|id| {
+            file.leg(id)
+                .unwrap_or_else(|| panic!("missing row for {id}"))
+        })
+        .collect()
     }
     let assert_1017_not_parked = |file: &LegStateFile| {
         let row = file.leg("deepseek-v4.1-flash-1017-0");
@@ -2311,7 +2315,7 @@ billing = "free"
         );
     };
 
-    // Entitlement absent from the start: both exact bare-flash legs park as
+    // Entitlement absent from the start: every exact bare-flash leg parks as
     // paid_now, with no probe and no effect on 1017.
     run_scan(true);
     let initial = LegStateFile::load(&leg_state).unwrap();
@@ -2326,8 +2330,9 @@ billing = "free"
         "a model the account metadata directly includes stays out of the flash park"
     );
 
-    // The catalog/entitlement evidence returns: the same exact legs recover;
-    // no `:free` twin or model rewrite is involved.
+    // The catalog/entitlement evidence returns: the same exact legs recover,
+    // whatever customer-facing name they carry; no `:free` twin or model rewrite
+    // is involved.
     *entitled.lock().unwrap() = true;
     run_scan(false);
     let restored = LegStateFile::load(&leg_state).unwrap();
@@ -2346,11 +2351,11 @@ billing = "free"
         assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
     }
     assert_1017_not_parked(&lost);
-    assert_ne!(
+    assert_eq!(
         lost.leg("experlabs-deepseek-v4.1-flash-0")
             .map(|row| row.state),
         Some(LegState::Parked),
-        "an adjacent alias of the same upstream spelling stays outside this guard"
+        "an adjacent alias of the same upstream spelling is inside this guard"
     );
 
     assert_eq!(

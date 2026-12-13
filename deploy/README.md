@@ -468,6 +468,12 @@ TOML from `active.json` and runs `llmux-import --scan-free PROVIDER
 --scan-config <active-slot-toml>` once per provider. The Experiential run
 adds `--scan-metadata-only`: it reads account and plan metadata for the exact
 `deepseek-v4.1-flash` entitlement and never probes chat completions. The
+verdict applies structurally to every deployment on that account and host
+that still sends exact upstream `deepseek-v4.1-flash`, whatever
+customer-facing model name it has; exact `deepseek-v4.1-flash-1017` and
+other services stay outside. If the scan cannot establish the entitlement,
+it writes the same in-scope legs `paid_now` before failing visibly, so an
+outage does not leave paid upstream dispatch open. The
 scan uses that config's effective state path (`server.leg_state_path`, defaulting to
 `llmux-leg-state.toml` beside the config). The timer is short so a park is
 reflected in minutes, but each connected provider's `/models` is read at most

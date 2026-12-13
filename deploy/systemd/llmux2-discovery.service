@@ -13,7 +13,11 @@ Description=Discover free-model changes across every connected llmux2 provider
 # only its own provider's legs into the shared leg state file, leaving
 # the other providers' rows as they are. Catalogue scans and the metadata-only
 # Experiential entitlement scan are metadata GETs on this timer: zero model
-# calls, so a run cannot spend quota or bill an account. Provider read times
+# calls, so a run cannot spend quota or bill an account. The Experiential
+# verdict applies to every same-account deployment whose exact upstream id is
+# deepseek-v4.1-flash, regardless of customer-facing model name; if that
+# entitlement cannot be established, the scan closes those legs before the
+# unit failure is visible in the journal. Provider read times
 # live in scan-read.toml: the timer may
 # fire every few minutes, but a provider is read at most once per
 # --scan-min-interval. A provider whose scan fails fails the unit (the

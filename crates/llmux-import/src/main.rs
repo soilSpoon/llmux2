@@ -299,13 +299,6 @@ fn scan_free_candidates(
             None => Ok(default.to_string()),
         }
     };
-    let explicit_key = key_file
-        .map(|path| {
-            fs::read_to_string(&path)
-                .map_err(|_| "could not read --scan-key-file".to_string())
-                .map(|key| key.trim().to_string())
-        })
-        .transpose()?;
     let (mut scan, known) = match provider {
         "experlabs" | "xplabs" => {
             let page = url_of(page_url, discovery::EXPERLABS_PAGE)?;
@@ -371,6 +364,41 @@ fn scan_free_candidates(
         );
         return Ok(());
     }
+    // `--leg-state` remains an explicit override. With the gateway config,
+    // the scan otherwise uses the same effective path the server reads:
+    // server.leg_state_path when set, or the config's sibling default.
+    let scan_state_file = leg_state_file.clone().or_else(|| {
+        config_file.as_deref().and_then(|config_path| {
+            scan_config
+                .as_ref()
+                .map(|config| config.leg_state_path(Some(config_path)))
+        })
+    });
+    let explicit_key = match key_file
+        .map(|path| {
+            fs::read_to_string(&path)
+                .map_err(|_| "could not read --scan-key-file".to_string())
+                .map(|key| key.trim().to_string())
+        })
+        .transpose()
+    {
+        Ok(key) => key,
+        Err(err) => {
+            if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
+                scan.is_experlabs_metadata_only(),
+                scan_config.as_ref(),
+                scan_state_file.as_deref(),
+                &scan_hosts,
+                credential.as_deref(),
+                &err,
+            ) {
+                return Err(format!(
+                    "{err}; fail-closed leg-state write failed: {close_err}"
+                ));
+            }
+            return Err(err);
+        }
+    };
     // Catalog metadata is shared within a service, so any configured api_key
     // credential for that service can read a key-only catalog. Experlabs
     // entitlement metadata is account-specific: a configured target
@@ -388,9 +416,7 @@ fn scan_free_candidates(
             .as_ref()
             .is_some_and(|targets| targets.is_empty())
     {
-        println!(
-            "scan experlabs: no normal or fast bare-flash target deployment; nothing to reconcile"
-        );
+        println!("scan experlabs: no bare-flash target deployment; nothing to reconcile");
         return Ok(());
     }
     if scan.is_experlabs_metadata_only() && credential.is_none() {
@@ -401,10 +427,21 @@ fn scan_free_candidates(
                 .map(|dep| dep.credential.as_ref())
                 .collect();
             if credentials.len() > 1 {
-                return Err(
-                    "--scan-free experlabs --scan-metadata-only needs --scan-credential when its bare-flash target legs use more than one credential"
-                        .to_string(),
-                );
+                let err = "--scan-free experlabs --scan-metadata-only needs --scan-credential when its bare-flash target legs use more than one credential"
+                    .to_string();
+                if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
+                    true,
+                    scan_config.as_ref(),
+                    scan_state_file.as_deref(),
+                    &scan_hosts,
+                    credential.as_deref(),
+                    &err,
+                ) {
+                    return Err(format!(
+                        "{err}; fail-closed leg-state write failed: {close_err}"
+                    ));
+                }
+                return Err(err);
             }
         }
     }
@@ -456,16 +493,6 @@ fn scan_free_candidates(
             "--scan-free {provider} needs --scan-key-file or a configured api_key credential: its catalog is not public"
         ));
     }
-    // `--leg-state` remains an explicit override. With the gateway config,
-    // the scan otherwise uses the same effective path the server reads:
-    // server.leg_state_path when set, or the config's sibling default.
-    let scan_state_file = leg_state_file.clone().or_else(|| {
-        config_file.as_deref().and_then(|config_path| {
-            scan_config
-                .as_ref()
-                .map(|config| config.leg_state_path(Some(config_path)))
-        })
-    });
     // The leg state file when it was read and parsed; kept so the unmatched
     // park rows can be named after the scan.
     let mut leg_state: Option<llmux_types::LegStateFile> = None;
@@ -527,6 +554,18 @@ fn scan_free_candidates(
                     if discovery::is_rate_limited(&err) {
                         discovery::record_scan_read(path, provider, SystemTime::now())?;
                     }
+                }
+                if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
+                    scan.is_experlabs_metadata_only(),
+                    scan_config.as_ref(),
+                    scan_state_file.as_deref(),
+                    &scan_hosts,
+                    credential.as_deref(),
+                    &err,
+                ) {
+                    return Err(format!(
+                        "{err}; fail-closed leg-state write failed: {close_err}"
+                    ));
                 }
                 return Err(err);
             }
@@ -604,7 +643,7 @@ fn scan_free_candidates(
             configured_legs(config, &scan_hosts, credential.as_deref(), shared_verdicts)?;
         if scan.is_experlabs_metadata_only() {
             let targets = experlabs_bare_flash_target_ids(config, &scan_hosts);
-            configured.retain(|leg| targets.iter().any(|id| id == &leg.id));
+            configured.retain(|leg| targets.iter().any(|id| id == &leg.id) && leg.probe_scope);
         }
         let partial_catalog = scan.is_partial_catalog();
         let diff = llmux_types::LegStateFile::replace_locked(state_path, |previous| {
@@ -675,31 +714,26 @@ fn deployment_on_service_hosts(dep: &llmux_types::Deployment, service_hosts: &[&
         .is_some_and(|host| service_hosts.contains(&host))
 }
 
-/// The deployment ids the bare-flash entitlement verdict may touch: only
-/// deployments of the two customer-facing normal and fast model names that
-/// still send the exact bare upstream slug from the Experiential host.
-/// Aliases of the same slug are operational supply of other model names and
-/// stay outside this guard.
+/// The deployment ids the bare-flash entitlement verdict may touch. The
+/// shape is structural, not a list of customer-facing names: any deployment
+/// on the scanned Experiential service that still sends the exact bare
+/// upstream slug is the same paid capacity, whether its model is canonical,
+/// fast, an alias, or a name added after this guard. Exact
+/// `deepseek-v4.1-flash-1017`, other upstream ids, and other services stay
+/// outside because they are not that capacity.
 fn experlabs_bare_flash_target_ids(
     config: &llmux_config::RuntimeConfig,
     service_hosts: &[&str],
 ) -> Vec<String> {
-    let mut ids = Vec::new();
-    for model in config.models.iter().filter(|model| {
-        matches!(
-            model.name.as_ref(),
-            "deepseek-v4.1-flash" | "deepseek-v4.1-flash-fast"
-        )
-    }) {
-        for idx in model.deployments.iter() {
-            let dep = &config.deployments[idx.0 as usize];
-            if dep.upstream_model.as_ref() == llmux_import::discovery::EXPERLABS_BARE_FLASH
+    let mut ids: Vec<String> = config
+        .deployments
+        .iter()
+        .filter(|dep| {
+            dep.upstream_model.as_ref() == llmux_import::discovery::EXPERLABS_BARE_FLASH
                 && deployment_on_service_hosts(dep, service_hosts)
-            {
-                ids.push(dep.id.to_string());
-            }
-        }
-    }
+        })
+        .map(|dep| dep.id.to_string())
+        .collect();
     ids.sort();
     ids.dedup();
     ids
@@ -727,6 +761,84 @@ fn configured_legs(
             shared_verdicts,
         })
         .collect())
+}
+
+/// Run the fail-closed write when this scan has enough operator context to
+/// know which legs it owns. Missing config or state-path context keeps the
+/// original scan error unchanged; there is nowhere trustworthy to write.
+fn maybe_experlabs_bare_flash_fail_closed(
+    metadata_only: bool,
+    config: Option<&llmux_config::RuntimeConfig>,
+    state_path: Option<&std::path::Path>,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
+    cause: &str,
+) -> Result<bool, String> {
+    if !metadata_only {
+        return Ok(false);
+    }
+    let (Some(config), Some(state_path)) = (config, state_path) else {
+        return Ok(false);
+    };
+    experlabs_bare_flash_fail_closed(config, service_hosts, scan_credential, state_path, cause)
+}
+
+/// Fail closed when the metadata-only Experiential scan cannot establish
+/// whether exact bare flash is free. The scan still fails afterward so the
+/// journal shows the outage; these rows only stop unpaid dispatches while
+/// the account verdict is unknown. The row is scoped to the credential whose
+/// account the scan selected (`probe_scope`); when no credential was needed
+/// because the target set has one credential, that is every target. When the
+/// account is ambiguous, no positive evidence exists for any target, so all
+/// structural targets close rather than borrowing one account's verdict.
+fn experlabs_bare_flash_fail_closed(
+    config: &llmux_config::RuntimeConfig,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
+    state_path: &std::path::Path,
+    cause: &str,
+) -> Result<bool, String> {
+    let targets = experlabs_bare_flash_target_ids(config, service_hosts);
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    let mut configured = configured_legs(config, service_hosts, scan_credential, false)?;
+    configured.retain(|leg| targets.iter().any(|id| id == &leg.id) && leg.probe_scope);
+    if configured.is_empty() {
+        return Ok(false);
+    }
+    let rows = vec![llmux_import::discovery::ScanRow {
+        id: llmux_import::discovery::EXPERLABS_BARE_FLASH.to_string(),
+        evidence: format!("free entitlement not established: {cause}"),
+        listed: false,
+        verdict: Some(llmux_import::discovery::ProbeVerdict::Billed),
+        park_reason: None,
+        free_until: None,
+        free_until_source: None,
+        quota_multiplier_milli: None,
+    }];
+    let count = configured.len();
+    let diff = llmux_types::LegStateFile::replace_locked(state_path, |previous| {
+        llmux_import::discovery::overlay::reconcile_partial_with_diff(
+            &configured,
+            &rows,
+            &previous,
+            SystemTime::now(),
+        )
+    })
+    .map_err(|e| {
+        format!(
+            "could not fail closed in leg state {}: {e}",
+            state_path.display()
+        )
+    })?;
+    for change in &diff {
+        eprintln!("leg state: {change:?}");
+    }
+    eprintln!(
+        "scan experlabs: free entitlement not established; parked {count} bare-flash target deployment(s) fail-closed"
+    );
+    Ok(true)
 }
 
 /// One upstream model id per line; blank lines and `#` comments are

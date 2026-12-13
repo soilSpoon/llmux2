@@ -1200,30 +1200,41 @@ that mode the scan SHALL NOT read the promotion-marker page and SHALL
 NOT make a probe or chat-completion call. It SHALL read the authenticated
 `/api/v1/credits` account metadata and the public `/api/plan-discounts`
 metadata. A missing key, an unreadable response, or an unrecognized
-shape SHALL fail the scan closed without changing leg state. The scan
-SHALL emit exactly one row, for the exact upstream id
-`deepseek-v4.1-flash`; `deepseek-v4.1-flash-1017`, a `:free` spelling,
-and every other near-match are different ids and SHALL NOT inherit the
-row. The row is `free` only when that exact slug is in the account's
-`free_core_models` or when its exact plan-discount row gives the
-account's current `plan_tier` a 100% discount; otherwise it is `billed`.
-A discount for another plan or another slug is not evidence.
+shape SHALL fail the scan. When the scan has the gateway config and the
+effective leg-state path, it SHALL first close the in-scope bare-flash
+targets as `paid_now`; an unestablished entitlement SHALL NOT leave those
+legs dispatchable merely because their previous row was active or absent.
+Without that config and path there is nowhere trustworthy to write, so
+the original scan failure is unchanged. The scan SHALL emit exactly one
+row, for the exact upstream id `deepseek-v4.1-flash`;
+`deepseek-v4.1-flash-1017`, a `:free` spelling, and every other
+near-match are different ids and SHALL NOT inherit the row. The row is
+`free` only when that exact slug is in the account's `free_core_models`
+or when its exact plan-discount row gives the account's current
+`plan_tier` a 100% discount; otherwise it is `billed`. A discount for
+another plan or another slug is not evidence.
 
-With `--scan-config`, the metadata-only row SHALL reconcile only the
-configured deployments of the customer-facing `deepseek-v4.1-flash` and
-`deepseek-v4.1-flash-fast` models that still send exact upstream id
-`deepseek-v4.1-flash` on the scanned Experiential host. Aliases and
-unrelated deployments that happen to send the same upstream id, the
-exact `deepseek-v4.1-flash-1017` leg, and every other provider's rows
-SHALL remain outside the scan write. When no such target deployment is
-configured, the scan SHALL succeed without reading account metadata or
-writing an adoption candidate. Entitlement belongs to one account:
-when those target deployments use more than one credential and the
-operator did not name one with `--scan-credential`, the scan SHALL fail
-closed rather than apply one account's verdict to another. A `billed`
-verdict parks those two target deployments `paid_now`; a later `free`
-verdict recovers them through the ordinary overlay recovery rule. The
-scan SHALL NOT rewrite an upstream id or substitute a `:free` spelling.
+With `--scan-config`, the metadata-only row SHALL reconcile every
+configured deployment that sends exact upstream id
+`deepseek-v4.1-flash` on the scanned Experiential host, regardless of
+the customer-facing model name. The target set is structural, so a
+canonical name, an operational alias, or a later alias added to the
+config is treated alike. The exact `deepseek-v4.1-flash-1017` leg,
+every other upstream id, same-spelling deployments on another service,
+and every other provider's rows SHALL remain outside the scan write.
+When no such target deployment is configured, the scan SHALL succeed
+without reading account metadata or writing an adoption candidate.
+Entitlement belongs to one account: when the operator names a
+`--scan-credential`, only target deployments using that credential
+SHALL receive its verdict. When target deployments use more than one
+credential and the operator did not name one, no account has positive
+evidence from that run; the scan SHALL fail and close every structural
+target rather than apply one account's verdict to another or leave the
+legs dispatchable. A `billed` or fail-closed verdict parks those target
+deployments `paid_now`; a later successful `free` verdict recovers the
+same account's deployments through the ordinary overlay recovery rule.
+The scan SHALL NOT rewrite an upstream id or substitute a `:free`
+spelling.
 
 The probe carries the key in the Authorization header; the probe base
 SHALL be https or loopback http (any other scheme/host SHALL fail the
@@ -1287,10 +1298,28 @@ THEN the leg is not written `gone` on that evidence alone.
 WHEN a metadata-only Experiential scan first reads no exact
 `deepseek-v4.1-flash` entitlement and a later scan reads the exact
 entitlement restored
-THEN the normal and fast bare-flash deployments are parked `paid_now`
-while it is absent and recover when it returns, the scan sends no chat
-completion, and exact `deepseek-v4.1-flash-1017` plus same-upstream
-aliases stay unchanged.
+THEN every deployment that sends exact upstream `deepseek-v4.1-flash`
+on that host, including same-upstream aliases under other customer-facing
+names, is parked `paid_now` while it is absent and recovers when it
+returns; the scan sends no chat completion, and exact
+`deepseek-v4.1-flash-1017` stays unchanged.
+
+#### Scenario: Bare-flash entitlement cannot be established
+
+WHEN the account-metadata read or scan key is unavailable during a
+metadata-only Experiential scan that has the gateway config and leg-state
+path
+THEN the scan fails for operator visibility, the structural bare-flash
+targets in the scanned credential scope are written `paid_now` before the
+failure returns, and a later successful free scan recovers them.
+
+#### Scenario: Bare-flash entitlement does not cross an account boundary
+
+WHEN two credentials serve exact upstream `deepseek-v4.1-flash` on the
+scanned Experiential host and the operator names one credential
+THEN the verdict changes only that credential's target deployments; when
+the operator names none, the scan fails and closes every structural target
+because none of the accounts has positive free evidence from the run.
 
 #### Scenario: A retired model version is not reassigned
 

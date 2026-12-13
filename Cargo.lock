@@ -1020,6 +1020,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "llmux-config",
+ "llmux-server",
  "llmux-testkit",
  "llmux-types",
  "serde",
