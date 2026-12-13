@@ -1199,8 +1199,11 @@ code in any error field — SHALL be `unknown` (a parked leg), never
 that mode the scan SHALL NOT read the promotion-marker page and SHALL
 NOT make a probe or chat-completion call. It SHALL read the authenticated
 `/api/v1/credits` account metadata and the public `/api/plan-discounts`
-metadata. A missing key, an unreadable response, or an unrecognized
-shape SHALL fail the scan. When the scan has the gateway config and the
+metadata. The account reader SHALL interpret the plan tier at
+`data.plan.tier` and the free-core model slugs at
+`data.plan.free_core.models[].slug`. A missing key, an unreadable
+response, or an unrecognized shape SHALL fail the scan. When the scan has
+the gateway config and the
 effective leg-state path, it SHALL first close the in-scope bare-flash
 targets as `paid_now`; an unestablished entitlement SHALL NOT leave those
 legs dispatchable merely because their previous row was active or absent.
@@ -1209,10 +1212,12 @@ the original scan failure is unchanged. The scan SHALL emit exactly one
 row, for the exact upstream id `deepseek-v4.1-flash`;
 `deepseek-v4.1-flash-1017`, a `:free` spelling, and every other
 near-match are different ids and SHALL NOT inherit the row. The row is
-`free` only when that exact slug is in the account's `free_core_models`
-or when its exact plan-discount row gives the account's current
-`plan_tier` a 100% discount; otherwise it is `billed`. A discount for
-another plan or another slug is not evidence.
+`free` only when that exact slug is one of the account's
+`data.plan.free_core.models[].slug` values or when its exact
+plan-discount row gives the account's `data.plan.tier` a 100% discount;
+otherwise it is `billed`. A discount for another plan or another slug is
+not evidence. The retired flat `plan_tier`/`free_core_models` fixture
+shape is not a compatibility contract.
 
 With `--scan-config`, the metadata-only row SHALL reconcile every
 configured deployment that sends exact upstream id

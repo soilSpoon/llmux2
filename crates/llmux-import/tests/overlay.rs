@@ -2141,10 +2141,23 @@ async fn xplabs_entitlement_fixture() -> (
                             .to_owned();
                         auth_for_credits.lock().unwrap().push(authorization);
                         Json(json!({
-                            "plan_tier": "free",
-                            "free_core_models": ["deepseek-v4.1-flash-1017", "gpt-6-luna"],
-                            "included_models": [],
-                            "continue_on_credits": false
+                            "data": {
+                                "plan": {
+                                    "tier": "free",
+                                    "free_core": {
+                                        "models": [
+                                            {"slug": "clef"},
+                                            {"slug": "deepseek-v4.1-flash-1017"},
+                                            {"slug": "gpt-6-luna"},
+                                            {"slug": "jev-latest"}
+                                        ]
+                                    }
+                                },
+                                "included_models": [],
+                                "continue_on_credits": false,
+                                "total_credits": 1.0,
+                                "total_usage": 1.003299744
+                            }
                         }))
                     }
                 }),
