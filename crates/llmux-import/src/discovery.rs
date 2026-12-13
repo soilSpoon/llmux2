@@ -2304,10 +2304,85 @@ mod tests {
         ));
     }
 
+    fn nested_credits_body(tier: &str, slugs: &[&str]) -> String {
+        let models: Vec<_> = slugs
+            .iter()
+            .map(|slug| json!({ "slug": *slug }))
+            .collect();
+        json!({
+            "data": {
+                "plan": {
+                    "tier": tier,
+                    "free_core": { "models": models }
+                },
+                "included_models": [],
+                "continue_on_credits": false,
+                "total_credits": 1.0,
+                "total_usage": 1.003299744
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn experlabs_credits_parser_reads_nested_account_shape() {
+        let account = parse_experlabs_account_entitlement(&nested_credits_body(
+            "free",
+            &[
+                "clef",
+                "deepseek-v4.1-flash-1017",
+                "gpt-6-luna",
+                "jev-latest",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(account.plan, ExperlabsPlanTier::Free);
+        for slug in [
+            "clef",
+            "deepseek-v4.1-flash-1017",
+            "gpt-6-luna",
+            "jev-latest",
+        ] {
+            assert!(
+                account.free_core_models.contains(slug),
+                "missing nested free-core slug {slug}"
+            );
+        }
+        assert!(!account.free_core_models.contains(EXPERLABS_BARE_FLASH));
+
+        let account = parse_experlabs_account_entitlement(&nested_credits_body(
+            "free",
+            &["clef", EXPERLABS_BARE_FLASH],
+        ))
+        .unwrap();
+        assert!(experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account,
+            &BTreeMap::new()
+        ));
+    }
+
+    #[test]
+    fn experlabs_credits_parser_rejects_retired_flat_and_damaged_shapes() {
+        for body in [
+            r#"{"plan_tier":"free","free_core_models":[]}"#,
+            r#"{"data":{"plan":"#,
+            r#"{"data":{}}"#,
+            r#"{"data":{"plan":{"free_core":{"models":[]}}}}"#,
+            r#"{"data":{"plan":{"tier":"free"}}}"#,
+            r#"{"data":{"plan":{"tier":"free","free_core":{"models":[{}]}}}}"#,
+        ] {
+            assert!(
+                parse_experlabs_account_entitlement(body).is_err(),
+                "damaged or retired flat shape must not parse: {body}"
+            );
+        }
+    }
+
     #[test]
     fn experlabs_metadata_parsers_reject_unknown_plan_tiers() {
-        let credits = r#"{"plan_tier":"enterprise","free_core_models":[]}"#;
-        assert!(parse_experlabs_account_entitlement(credits).is_err());
+        let credits = nested_credits_body("enterprise", &[]);
+        assert!(parse_experlabs_account_entitlement(&credits).is_err());
         assert!(experlabs_api_root("http://example.com/v1").is_err());
         assert!(experlabs_api_root("https://api.experientiallabs.ai/v1").is_ok());
         let discounts = r#"{"models":[{"slug":"deepseek-v4.1-flash","free":100.0,"pro":100.0,"max":100.0,"ultra":100.0}]}"#;

@@ -44,20 +44,64 @@ const BARE_MODELS: [(&str, &str); 6] = [
 
 type GuardHttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>;
 
+const OTHER_PROVIDER_ROW: &str = r#"[[leg]]
+id = "other-provider-free-leg"
+state = "active"
+observed_at = 2026-12-01T00:00:00Z
+"#;
+
+#[derive(Clone, Copy)]
+enum CreditsFixtureMode {
+    Valid,
+    Outage,
+    MalformedJson,
+    MissingNestedFields,
+    UnknownPlanTier,
+}
+
+fn credits_body(tier: &str, include_bare_flash: bool) -> String {
+    let mut slugs = vec![
+        "clef",
+        "deepseek-v4.1-flash-1017",
+        "gpt-6-luna",
+        "jev-latest",
+    ];
+    if include_bare_flash {
+        slugs.push(BARE_UPSTREAM);
+    }
+    let models: Vec<_> = slugs
+        .into_iter()
+        .map(|slug| json!({ "slug": slug }))
+        .collect();
+    json!({
+        "data": {
+            "plan": {
+                "tier": tier,
+                "free_core": { "models": models }
+            },
+            "included_models": [],
+            "continue_on_credits": false,
+            "total_credits": 1.0,
+            "total_usage": 1.003299744
+        }
+    })
+    .to_string()
+}
+
 async fn xplabs_dispatch_fixture() -> (
     TestServer,
     Arc<Mutex<bool>>,
-    Arc<Mutex<bool>>,
+    Arc<Mutex<CreditsFixtureMode>>,
     Arc<AtomicUsize>,
     Arc<Mutex<Vec<String>>>,
 ) {
     let entitled = Arc::new(Mutex::new(false));
-    let credits_ok = Arc::new(Mutex::new(true));
+    let credits_mode = Arc::new(Mutex::new(CreditsFixtureMode::Valid));
     let chat_calls = Arc::new(AtomicUsize::new(0));
     let seen_upstream = Arc::new(Mutex::new(Vec::new()));
 
-    let entitled_for_discounts = Arc::clone(&entitled);
-    let credits_ok_for_route = Arc::clone(&credits_ok);
+    let entitled_for_credits = Arc::clone(&entitled);
+    let credits_mode_for_route = Arc::clone(&credits_mode);
     let chat_for_probe = Arc::clone(&chat_calls);
     let seen_for_chat = Arc::clone(&seen_upstream);
     let server = TestServer::start(
@@ -75,41 +119,53 @@ async fn xplabs_dispatch_fixture() -> (
             .route(
                 "/api/v1/credits",
                 get(move || {
-                    let credits_ok = Arc::clone(&credits_ok_for_route);
+                    let credits_mode = Arc::clone(&credits_mode_for_route);
+                    let entitled = Arc::clone(&entitled_for_credits);
                     async move {
-                        if *credits_ok.lock().unwrap() {
-                            (
-                                StatusCode::OK,
-                                Json(json!({
-                                    "plan_tier": "free",
-                                    "free_core_models": ["deepseek-v4.1-flash-1017", "gpt-6-luna"],
-                                    "included_models": [],
-                                    "continue_on_credits": false
-                                })),
-                            )
-                        } else {
-                            (
+                        let mode = *credits_mode.lock().unwrap();
+                        let entitled = *entitled.lock().unwrap();
+                        let (status, body) = match mode {
+                            CreditsFixtureMode::Valid => {
+                                (StatusCode::OK, credits_body("free", entitled))
+                            }
+                            CreditsFixtureMode::Outage => (
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(json!({"error":"synthetic metadata outage"})),
-                            )
-                        }
+                                json!({"error":"synthetic metadata outage"}).to_string(),
+                            ),
+                            CreditsFixtureMode::MalformedJson => (
+                                StatusCode::OK,
+                                r#"{"data":{"plan":"#.to_string(),
+                            ),
+                            CreditsFixtureMode::MissingNestedFields => (
+                                StatusCode::OK,
+                                json!({
+                                    "data": {
+                                        "plan": {
+                                            "tier": "free",
+                                            "free_core": { "models": [{}] }
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            CreditsFixtureMode::UnknownPlanTier => {
+                                (StatusCode::OK, credits_body("enterprise", entitled))
+                            }
+                        };
+                        (status, body)
                     }
                 }),
             )
             .route(
                 "/api/plan-discounts",
-                get(move || {
-                    let entitled = Arc::clone(&entitled_for_discounts);
-                    async move {
-                        let flash_free = if *entitled.lock().unwrap() { 100.0 } else { 0.0 };
-                        Json(json!({
-                            "models": [
-                                {"slug":"deepseek-v4.1-flash","free":flash_free,"pro":50.0,"max":75.0,"ultra":100.0},
-                                {"slug":"deepseek-v4.1-flash-1017","free":0.0,"pro":100.0,"max":100.0,"ultra":100.0},
-                                {"slug":"gpt-6-luna","free":100.0,"pro":100.0,"max":100.0,"ultra":100.0}
-                            ]
-                        }))
-                    }
+                get(|| async {
+                    Json(json!({
+                        "models": [
+                            {"slug":"deepseek-v4.1-flash","free":0.0,"pro":50.0,"max":75.0,"ultra":100.0},
+                            {"slug":"deepseek-v4.1-flash-1017","free":0.0,"pro":100.0,"max":100.0,"ultra":100.0},
+                            {"slug":"gpt-6-luna","free":100.0,"pro":100.0,"max":100.0,"ultra":100.0}
+                        ]
+                    }))
                 }),
             )
             .route(
@@ -133,7 +189,7 @@ async fn xplabs_dispatch_fixture() -> (
     )
     .await
     .unwrap();
-    (server, entitled, credits_ok, chat_calls, seen_upstream)
+    (server, entitled, credits_mode, chat_calls, seen_upstream)
 }
 
 fn bare_model_config(
@@ -200,6 +256,16 @@ base_url = "{base_url}"
 upstream_model = "gpt-6-luna"
 priority = 0
 billing = "free"
+
+[[models]]
+name = "other-host-deepseek-v4.1-flash"
+[[models.deployments]]
+id = "other-host-deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://xplabs-copy.invalid/v1"
+upstream_model = "{BARE_UPSTREAM}"
+priority = 0
+billing = "free"
 "#,
         leg_state_path.display(),
         request_log.display(),
@@ -232,7 +298,7 @@ fn write_guard_layout(fixture_url: &str) -> GuardLayout {
     let general_client_keyref = format!("file:{}", general_client_key.display());
     let admin_keyref = format!("file:{}", admin_key.display());
     let leg_state = dir.path().join("llmux-leg-state.toml");
-    std::fs::write(&leg_state, "").unwrap();
+    std::fs::write(&leg_state, OTHER_PROVIDER_ROW).unwrap();
     let request_log = dir.path().join("requests.jsonl");
     let scan_config = dir.path().join("scan-llmux.toml");
     std::fs::write(
@@ -452,6 +518,15 @@ fn assert_scan_rows(leg_state: &std::path::Path, state: LegState, reason: Option
             "{preserved} must not inherit the bare-flash verdict"
         );
     }
+    assert!(
+        file.leg("other-host-deepseek-v4.1-flash-0").is_none(),
+        "the same upstream spelling on another host must stay outside this scan: {file:?}"
+    );
+    assert_eq!(
+        file.leg("other-provider-free-leg").map(|row| row.state),
+        Some(LegState::Active),
+        "an unrelated provider row must survive the Experiential verdict: {file:?}"
+    );
 }
 
 /// The account-level entitlement verdict covers every deployment that sends
@@ -460,7 +535,7 @@ fn assert_scan_rows(leg_state: &std::path::Path, state: LegState, reason: Option
 /// represented by `futurelab/deepseek-v4.1-flash`; it is not a hard-coded id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn xplabs_bare_flash_guard_blocks_every_same_upstream_alias_end_to_end() {
-    let (xplabs, entitled, _credits_ok, chat_calls, seen_upstream) =
+    let (xplabs, entitled, _credits_mode, chat_calls, seen_upstream) =
         xplabs_dispatch_fixture().await;
     let layout = write_guard_layout(&xplabs.url());
     run_metadata_scan(
@@ -624,9 +699,9 @@ async fn xplabs_bare_flash_guard_blocks_every_same_upstream_alias_end_to_end() {
 /// park; silence never reopens the legs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn xplabs_metadata_scan_not_established_parks_same_upstream_structurally() {
-    let (xplabs, entitled, credits_ok, _chat_calls, _seen_upstream) =
+    let (xplabs, entitled, credits_mode, _chat_calls, _seen_upstream) =
         xplabs_dispatch_fixture().await;
-    *credits_ok.lock().unwrap() = false;
+    *credits_mode.lock().unwrap() = CreditsFixtureMode::Outage;
     let layout = write_guard_layout(&xplabs.url());
 
     let out = metadata_scan_output(
@@ -647,7 +722,7 @@ async fn xplabs_metadata_scan_not_established_parks_same_upstream_structurally()
         Some(ParkReason::PaidNow),
     );
 
-    *credits_ok.lock().unwrap() = true;
+    *credits_mode.lock().unwrap() = CreditsFixtureMode::Valid;
     *entitled.lock().unwrap() = true;
     run_metadata_scan(
         &xplabs.url(),
@@ -677,6 +752,83 @@ async fn xplabs_metadata_scan_not_established_parks_same_upstream_structurally()
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xplabs_credits_shape_damage_parks_without_dispatch() {
+    let (xplabs, entitled, credits_mode, chat_calls, _seen_upstream) =
+        xplabs_dispatch_fixture().await;
+    *entitled.lock().unwrap() = true;
+    let layout = write_guard_layout(&xplabs.url());
+    run_metadata_scan(
+        &xplabs.url(),
+        &layout.scan_key,
+        &layout.leg_state,
+        &layout.scan_config,
+    );
+    assert_scan_rows(&layout.leg_state, LegState::Active, None);
+    let router = llmux_server::app_with_path(
+        RuntimeConfig::load(&layout.runtime_config).unwrap(),
+        Some(layout.runtime_config.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let both_keys = [
+        ("free", "free-client-key"),
+        ("general", "general-client-key"),
+    ];
+
+    for mode in [
+        CreditsFixtureMode::MalformedJson,
+        CreditsFixtureMode::MissingNestedFields,
+        CreditsFixtureMode::UnknownPlanTier,
+    ] {
+        *credits_mode.lock().unwrap() = mode;
+        let out = metadata_scan_output(
+            &xplabs.url(),
+            &layout.scan_key,
+            &layout.leg_state,
+            &layout.scan_config,
+        );
+        assert!(
+            !out.status.success(),
+            "a damaged credits shape must remain a visible scan failure; stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_scan_rows(
+            &layout.leg_state,
+            LegState::Parked,
+            Some(ParkReason::PaidNow),
+        );
+        reload_gateway(&client, &gateway).await;
+        chat_calls.store(0, Ordering::SeqCst);
+        let outcomes = exercise_bare_models(&client, &gateway, &both_keys).await;
+        assert_eq!(
+            chat_calls.load(Ordering::SeqCst),
+            0,
+            "damaged credits metadata dispatched bare upstream calls; outcomes: {outcomes:?}"
+        );
+        assert_bare_requests_blocked(&outcomes, "damaged credits metadata");
+
+        *credits_mode.lock().unwrap() = CreditsFixtureMode::Valid;
+        run_metadata_scan(
+            &xplabs.url(),
+            &layout.scan_key,
+            &layout.leg_state,
+            &layout.scan_config,
+        );
+        assert_scan_rows(&layout.leg_state, LegState::Active, None);
+        reload_gateway(&client, &gateway).await;
+    }
+
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "metadata scans must not become chat-completion probes"
+    );
+}
+
 /// Entitlement evidence belongs to one Experiential account. Naming
 /// `xp-key` must not park or recover the same upstream spelling on
 /// `xp-other`; when the account is ambiguous and no credential is named,
@@ -684,7 +836,7 @@ async fn xplabs_metadata_scan_not_established_parks_same_upstream_structurally()
 /// none of the accounts has positive free evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn xplabs_entitlement_verdict_stays_inside_the_scanned_credential() {
-    let (xplabs, _entitled, _credits_ok, _chat_calls, _seen_upstream) =
+    let (xplabs, _entitled, _credits_mode, _chat_calls, _seen_upstream) =
         xplabs_dispatch_fixture().await;
     let layout = write_guard_layout(&xplabs.url());
     let other_key = layout.leg_state.with_file_name("other-provider-key");
