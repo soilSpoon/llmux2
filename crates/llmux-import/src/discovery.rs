@@ -1951,7 +1951,8 @@ pub async fn scan_catalog(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum ExperlabsPlanTier {
     Free,
     Pro,
@@ -1960,16 +1961,6 @@ enum ExperlabsPlanTier {
 }
 
 impl ExperlabsPlanTier {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "free" => Some(Self::Free),
-            "pro" => Some(Self::Pro),
-            "max" => Some(Self::Max),
-            "ultra" => Some(Self::Ultra),
-            _ => None,
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Free => "free",
@@ -2006,8 +1997,28 @@ impl ExperlabsPlanDiscount {
 
 #[derive(serde::Deserialize)]
 struct ExperlabsCreditsBody {
-    plan_tier: String,
-    free_core_models: Vec<String>,
+    data: ExperlabsCreditsData,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsCreditsData {
+    plan: ExperlabsCreditsPlan,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsCreditsPlan {
+    tier: ExperlabsPlanTier,
+    free_core: ExperlabsFreeCore,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsFreeCore {
+    models: Vec<ExperlabsFreeCoreModel>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsFreeCoreModel {
+    slug: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -2027,11 +2038,15 @@ struct ExperlabsPlanDiscountRow {
 fn parse_experlabs_account_entitlement(body: &str) -> Result<ExperlabsAccountEntitlement, String> {
     let body: ExperlabsCreditsBody = serde_json::from_str(body)
         .map_err(|e| format!("/api/v1/credits: unexpected account metadata: {e}"))?;
-    let plan = ExperlabsPlanTier::parse(&body.plan_tier)
-        .ok_or_else(|| format!("/api/v1/credits: unknown plan_tier {:?}", body.plan_tier))?;
+    let plan = body.data.plan;
     Ok(ExperlabsAccountEntitlement {
-        plan,
-        free_core_models: body.free_core_models.into_iter().collect(),
+        plan: plan.tier,
+        free_core_models: plan
+            .free_core
+            .models
+            .into_iter()
+            .map(|model| model.slug)
+            .collect(),
     })
 }
 
@@ -2305,10 +2320,7 @@ mod tests {
     }
 
     fn nested_credits_body(tier: &str, slugs: &[&str]) -> String {
-        let models: Vec<_> = slugs
-            .iter()
-            .map(|slug| json!({ "slug": *slug }))
-            .collect();
+        let models: Vec<_> = slugs.iter().map(|slug| json!({ "slug": *slug })).collect();
         json!({
             "data": {
                 "plan": {
