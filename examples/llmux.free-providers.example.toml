@@ -152,7 +152,7 @@ priority = 0
 timeout_ms = 60000
 # No provider end date is published for the free launch: use a short
 # conservative expiry and let the daily scan extend it while it remains listed.
-expires_at = 2026-12-15T00:00:00Z
+expires_at = 2026-12-16T00:00:00Z
 
 [[models]]
 name = "deepseek-v4.1-flash"
@@ -220,20 +220,6 @@ id = "opencode-big-pickle"
 auth = "none"
 provider = "opencode"
 upstream_model = "big-pickle"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-seaglass-alpha-free"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-seaglass-alpha-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "seaglass-alpha-free"
 billing = "free"
 shared_quota = "opencode-free"
 priority = 0

@@ -3491,7 +3491,6 @@ billing = "billed"
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
             "opencode-big-pickle",
-            "opencode-seaglass-alpha-free",
             "opencode-iceman-free",
             "opencode-deepseek-v4.1-flash-free",
             "opencode-hy4-flash-free",
@@ -3527,7 +3526,7 @@ billing = "billed"
                 .iter()
                 .filter(|dep| !dep.id.starts_with("morph-"))
                 .count(),
-            32,
+            31,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3560,7 +3559,7 @@ billing = "billed"
                 // scan tracker's short conservative expiry instead of an
                 // open-ended promotional lane.
                 "explabs-gpt-6.3-astra" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_292_800)), "{}", dep.id)
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
                 }
                 // NVIDIA announced deprecation on 2026-12-14 and shutdown at
                 // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
