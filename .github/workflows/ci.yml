@@ -26,3 +26,5 @@ jobs:
         run: cargo test --locked --workspace --doc
       - name: Test dashboard browser logic
         run: node --test crates/llmux-server/tests/dashboard.cjs
+      - name: Lint supply billing and advertised names
+        run: cargo xtask supply-lint examples/llmux.example.toml examples/llmux.free-providers.example.toml examples/llmux.raon.example.toml

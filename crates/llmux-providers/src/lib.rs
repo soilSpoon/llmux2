@@ -19,6 +19,7 @@ pub mod opencode;
 mod responses;
 mod sse;
 mod truncate;
+pub mod version_lane;
 pub mod version_tracker;
 mod xai;
 

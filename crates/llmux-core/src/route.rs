@@ -20,10 +20,10 @@ use crate::request_log;
 use crate::stats::SkipReason;
 use crate::BuiltRequest;
 use crate::GatewayError;
+use crate::SentSecrets;
 use llmux_types::{
-    AuthError, AuthMaterial, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx,
-    ErrorKind, GatewayRequest, GatewayResponse, ParkReason, SpooledBody, Support, TrackerError,
-    UpstreamError,
+    AuthError, Billing, BuildError, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    GatewayRequest, GatewayResponse, ParkReason, SpooledBody, Support, TrackerError, UpstreamError,
 };
 use std::{
     collections::HashSet,
@@ -160,15 +160,12 @@ struct Attempt<'a> {
     /// apart from a request the gateway could not build at all.
     built: Option<Result<Result<BuiltRequest, BuildError>, tokio::time::error::Elapsed>>,
     attempt_request: Option<GatewayRequest>,
-    /// The credential the request was built with, i.e. the one sent. Kept
-    /// so the request log masks an error body with the secrets that were
-    /// actually on the wire, even if the credential expires or rotates
+    /// The secrets the request was sent with: the credential it was built
+    /// with and the sensitive header values the adapter put on the wire.
+    /// Kept so the request log masks an error body with the secrets that
+    /// were actually on the wire, even if the credential expires or rotates
     /// before the answer is summarised.
-    sent_auth: AuthMaterial,
-    /// The sensitive header values the built request carried on the wire,
-    /// as the adapter built them (it may add or overwrite a header the
-    /// deployment's config does not list).
-    sent_headers: Vec<String>,
+    sent: SentSecrets,
     attempt_deadline: Instant,
     result: Result<GatewayResponse, GatewayError>,
     /// When this leg's free offer ends, config or leg state row (see
@@ -233,6 +230,7 @@ impl Executor {
                 || self
                     .leg_expiry(dep)
                     .is_some_and(|end| SystemTime::now() >= end)
+                || self.unqualified_free_account(plan, dep, index(idx))
                 || credit_needs_operator_input(binding)
             {
                 continue;
@@ -459,10 +457,26 @@ impl Executor {
         if !plan.billing_eligible(dep.billing) {
             return Some(Prefiltered("free_only_billed"));
         }
+        // An unconfirmed or refused account requirement is not an unknown
+        // allowance: the account has no confirmed free offer at all, so the
+        // leg is hidden rather than kept as unknown-allowance supply.
+        if self.unqualified_free_account(plan, dep, idx) {
+            return Some(Prefiltered("free_account_unqualified"));
+        }
         if state.terminal_quota_until.is_some() && blocked_by_terminal_quota(dep) {
             return Some(Prefiltered("terminal_quota_billed"));
         }
         None
+    }
+
+    /// Whether free-only traffic cannot use this leg because its ledger
+    /// does not confirm the account's offer. Unlike an unknown allowance,
+    /// which main ranks as last-resort free supply, an unqualified account
+    /// is no free supply until the operator confirms it.
+    fn unqualified_free_account(&self, plan: &Plan<'_>, dep: &Deployment, idx: usize) -> bool {
+        plan.req.free_only
+            && dep.billing == Billing::Free
+            && !self.free_account_qualifies(DeploymentIdx(idx as u32))
     }
 
     /// Drives one candidate through the machine until it is skipped, lands
@@ -490,8 +504,7 @@ impl Executor {
             permit: None,
             built: None,
             attempt_request: None,
-            sent_auth: AuthMaterial::None,
-            sent_headers: Vec::new(),
+            sent: SentSecrets::default(),
             attempt_deadline: plan.deadline,
             result: Err(GatewayError::Internal),
             expiry: self.leg_expiry(dep),
@@ -685,11 +698,13 @@ impl Executor {
             Self::build_request(request, attempt.dep, attempt.binding),
         )
         .await;
-        // The credential the request was built with is the one on the wire;
-        // keep it for the log's redaction.
+        // The credential and sensitive headers the request was built with
+        // are the ones on the wire; keep them for the log's redaction.
         if let Ok(Ok(built)) = &built {
-            attempt.sent_auth = built.auth.clone();
-            attempt.sent_headers.clone_from(&built.sent_secrets);
+            attempt.sent = SentSecrets {
+                auth: built.auth.clone(),
+                headers: built.sent_secrets.clone(),
+            };
         }
         attempt.built = Some(built);
         Ok(Event::Built(match &attempt.built {
@@ -1206,9 +1221,7 @@ fn contains(body: &Bytes, secret: &str) -> bool {
 /// built with, never a fresh read: a credential that expired or rotated
 /// since the send must not let the sent token through unmasked.
 fn attempt_secrets<'a>(attempt: &'a Attempt<'_>) -> Vec<&'a str> {
-    let mut secrets = request_log::auth_secrets(&attempt.sent_auth);
-    secrets.extend(attempt.sent_headers.iter().map(String::as_str));
-    secrets
+    attempt.sent.secrets()
 }
 
 impl Executor {
@@ -1269,6 +1282,7 @@ impl Executor {
                         .leg_expiry(dep)
                         .is_none_or(|end| SystemTime::now() < end)
                     && !self.devin_upstream_missing(dep)
+                    && !self.unqualified_free_account(plan, dep, *idx)
             })
             // A leg kept out by another pool's credit denial on the same
             // account scope cannot serve this request; its own unused credit

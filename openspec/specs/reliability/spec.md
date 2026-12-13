@@ -437,10 +437,12 @@ what is masked.
 The secrets SHALL also include every sensitive header value on the request
 that was sent: a deployment with no credential (`auth = "none"`) MAY carry
 its key as a static `Authorization` or key header, and the config loader
-marks every deployment header value sensitive. The gateway SHALL mask the
-values of the deployment's static credential headers (`Authorization`,
-`api-key`, `x-api-key`), and the leg recorded when a rejected send is
-repaired and resent SHALL be masked the same way.
+marks every deployment header value sensitive. The gateway SHALL read these
+values from the built request rather than from the config, so an adapter
+that adds or overwrites a header is still covered, and the leg recorded
+when a rejected send is repaired and resent SHALL be masked the same way.
+It SHALL mask the values of the deployment's static credential headers
+(`Authorization`, `api-key`, `x-api-key`).
 
 #### Scenario: Key sent as a deployment header
 

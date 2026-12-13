@@ -12,8 +12,9 @@ pub use model_identity::{
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
-    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, FixedUnit, NousState,
-    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
+    CatalogVerdict, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
+    DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -79,6 +80,12 @@ pub struct ServerConfig {
     /// Where the runtime leg state file lives. `None` means
     /// `llmux-leg-state.toml` next to the active config file.
     pub leg_state_path: Option<PathBuf>,
+    /// Where client-version trackers keep their state, one file per tracked
+    /// provider (`deepai_code.json`). Set, the gateway tracks the lane value
+    /// DeepAI Code insists on (`X-DeepAI-Code-Theos`) instead of sending the
+    /// deployment header's configured value, and a 426 re-reads it once.
+    /// `None` sends the configured header, as before.
+    pub client_version_state_dir: Option<PathBuf>,
     /// How often a credential parked by a balance 402 is re-checked by the
     /// free-limit ledger: the park lasts this long and then releases the
     /// legs for one attempt.
@@ -288,6 +295,286 @@ pub struct ConfigInventory {
     /// one of them states an allowance.
     pub budgeted_credit_pools: HashSet<Arc<str>>,
     pub models: Vec<ModelInventory>,
+    /// The `models`/`blocked` glob lists of every free-only key policy.
+    /// The catalog offers a free-only key exactly the allowed names that
+    /// are not blocked and have a free leg; tools that read only the
+    /// inventory (the doctor) need the lists to recompute that offer.
+    pub free_only_policies: Vec<FreeOnlyListPolicy>,
+    /// The global `server.deny` list: a name it matches is not in the
+    /// catalog, whatever a key's list says.
+    pub deny: Vec<String>,
+    /// The `[[model_upgrades]]` pairs, request name to supply name and the
+    /// supply deployments each pair opens. Supply a pair routes a request to
+    /// counts as supply for the request's name, as in the server's catalog;
+    /// `supply_deployments` is `None` only when the pair opens every
+    /// deployment of its supply model, as the runtime loader resolves an
+    /// omitted list.
+    pub model_upgrades: Vec<ModelUpgradeInventory>,
+}
+
+/// One `[[model_upgrades]]` pair as the inventory reads it.
+pub struct ModelUpgradeInventory {
+    /// The exact request model name.
+    pub request: String,
+    /// The exact supply model name.
+    pub supply: String,
+    /// The supply deployments the pair opens, by id. `None` opens every
+    /// deployment of the supply model.
+    pub supply_deployments: Option<Vec<Arc<str>>>,
+}
+
+/// A leg whose `billing` contradicts the class its provider's own metadata
+/// states for its model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BillingDisagreement {
+    pub deployment: Arc<str>,
+    /// The provider key of the metadata table (`apinex`, `kenari`, ...).
+    pub provider: &'static str,
+    pub upstream_model: Arc<str>,
+    /// What the provider's metadata says the model is.
+    pub verdict: CatalogVerdict,
+    /// What the config registers the leg as.
+    pub billing: Billing,
+}
+
+/// A model name a free-only key's list advertises that has no leg the key
+/// could use without the list naming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvertisedWithoutFreeLeg {
+    pub name: Arc<str>,
+    pub deployments: Vec<Arc<str>>,
+}
+
+impl ConfigInventory {
+    /// Every leg whose `billing` contradicts the class
+    /// [`llmux_types::known_tiers`] settles for its provider and upstream
+    /// id: free capacity that is not free, which free-only routing chooses
+    /// and skips, or free capacity registered billed, which it never
+    /// chooses. A model no row settles is never named: an unknown class is
+    /// not a contradiction.
+    pub fn billing_disagreements(&self) -> Vec<BillingDisagreement> {
+        self.models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .filter_map(|dep| {
+                let verdict = llmux_types::known_tiers::billing_disagreement(
+                    &dep.base_url,
+                    &dep.upstream_model,
+                    dep.billing,
+                )?;
+                Some(BillingDisagreement {
+                    deployment: Arc::clone(&dep.id),
+                    provider: llmux_types::known_tiers::provider_for_base_url(&dep.base_url)
+                        .unwrap_or("-"),
+                    upstream_model: Arc::clone(&dep.upstream_model),
+                    verdict,
+                    billing: dep.billing,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a leg is supply a free-only request could use, as far as
+    /// the config can tell: eligible for the key, not fallback, not a
+    /// catch-all, on a credential the config does not disable, not expired,
+    /// and — when marked `free` — stating an allowance (free-only traffic
+    /// skips a free leg whose allowance is unknown). Included and owned
+    /// subscription capacity has its own plan or guard ceiling. A runtime
+    /// park or cooldown is not visible here; the server's catalog applies it.
+    fn is_free_leg(
+        &self,
+        dep: &DeploymentInventory,
+        now: SystemTime,
+        owned_subscription: bool,
+    ) -> bool {
+        dep.billing.eligible(true, owned_subscription)
+            && !dep.fallback
+            && dep.upstream_model.as_ref() != "*"
+            && self
+                .credentials
+                .get(dep.credential.as_deref().unwrap_or_default())
+                .is_none_or(|credential| !credential.disabled)
+            && dep.effective_expiry().is_none_or(|end| now < end)
+            && (dep.billing != Billing::Free || self.free_leg_states_an_allowance(dep))
+    }
+
+    /// Every model name a free-only key's list advertises that has no leg
+    /// the key could use, as the server's `/v1/models` decides it. It
+    /// follows the server's `/v1/models`: a name the global `server.deny`
+    /// list matches is not offered, whatever the key's list says; an empty
+    /// `models` list offers only the names that have a free leg, so it
+    /// advertises nothing without one; a `models` entry (exact or glob)
+    /// offers the name. Free supply is a free or included leg, or the one an
+    /// approved `[[model_upgrades]]` pair routes the name to. A name in
+    /// `billed_allow` is supply the key may use on purpose, so it is not
+    /// reported while an allowed billed leg is unexpired; once every one has
+    /// expired it is, like any other name with no usable leg.
+    pub fn advertised_without_free_leg(&self) -> Vec<AdvertisedWithoutFreeLeg> {
+        self.advertised_without_free_leg_at(SystemTime::now())
+    }
+
+    /// [`Self::advertised_without_free_leg`] at `now`, for a report that
+    /// names its reference time.
+    pub fn advertised_without_free_leg_at(&self, now: SystemTime) -> Vec<AdvertisedWithoutFreeLeg> {
+        self.models
+            .iter()
+            .filter(|model| {
+                if self.denied(&model.name) {
+                    return false;
+                }
+                self.free_only_policies.iter().any(|policy| {
+                    policy.allows(&model.name)
+                        && !policy.models.is_empty()
+                        && !self.has_free_supply(&model.name, now, policy.owned_subscription)
+                        && !(policy
+                            .billed_allow
+                            .iter()
+                            .any(|id| id.as_str() == &*model.name)
+                            && self.has_usable_billed_supply(&model.name, now))
+                })
+            })
+            .map(|model| AdvertisedWithoutFreeLeg {
+                name: Arc::clone(&model.name),
+                deployments: model
+                    .deployments
+                    .iter()
+                    .map(|dep| Arc::clone(&dep.id))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Whether the global `server.deny` list hides `name`.
+    fn denied(&self, name: &str) -> bool {
+        self.deny.iter().any(|pattern| glob_match(pattern, name))
+    }
+
+    /// The deployments of `supply` that `selected` opens: every deployment
+    /// when the pair names none, otherwise only the ones it names.
+    fn upgrade_supply_legs<'a>(
+        &'a self,
+        supply: &'a str,
+        selected: Option<&'a [Arc<str>]>,
+    ) -> impl Iterator<Item = &'a DeploymentInventory> + 'a {
+        self.models
+            .iter()
+            .find(|model| model.name.as_ref() == supply)
+            .into_iter()
+            .flat_map(|model| model.deployments.iter())
+            .filter(move |dep| {
+                selected.is_none_or(|ids| ids.iter().any(|id| id.as_ref() == dep.id.as_ref()))
+            })
+    }
+
+    /// Whether a free-only request for `name` has free supply at `now`: a
+    /// free leg of the name, or of a name an approved upgrade pair routes
+    /// it to, that is usable as far as the config can tell. Owned
+    /// subscription legs count only for a key that opted into them.
+    fn has_free_supply(&self, name: &str, now: SystemTime, owned_subscription: bool) -> bool {
+        let free_leg = self
+            .models
+            .iter()
+            .find(|model| model.name.as_ref() == name)
+            .is_some_and(|model| {
+                model
+                    .deployments
+                    .iter()
+                    .any(|dep| self.is_free_leg(dep, now, owned_subscription))
+            });
+        free_leg
+            || self
+                .model_upgrades
+                .iter()
+                .filter(|upgrade| upgrade.request == name)
+                // One hop, as the server routes it: only the supply legs the
+                // pair opens, never every deployment of the supply model.
+                .any(|upgrade| {
+                    self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref())
+                        .any(|dep| self.is_free_leg(dep, now, owned_subscription))
+                })
+    }
+
+    /// Whether `name` or the one-hop upgrade supply it routes to has an
+    /// unexpired billed leg, matching the server's candidate set for a
+    /// `billed_allow` exception.
+    fn has_usable_billed_supply(&self, name: &str, now: SystemTime) -> bool {
+        let usable = |dep: &DeploymentInventory| {
+            dep.billing == Billing::Billed && dep.effective_expiry().is_none_or(|end| now < end)
+        };
+        self.models
+            .iter()
+            .find(|model| model.name.as_ref() == name)
+            .is_some_and(|model| model.deployments.iter().any(usable))
+            || self
+                .model_upgrades
+                .iter()
+                .filter(|upgrade| upgrade.request == name)
+                .any(|upgrade| {
+                    self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref())
+                        .any(usable)
+                })
+    }
+}
+
+/// The part of a free-only key's policy that decides which model names
+/// its catalog offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FreeOnlyListPolicy {
+    pub models: Vec<String>,
+    pub blocked: Vec<String>,
+    /// Exact names the key may serve on a billed leg (`billed_allow`): the
+    /// one way a free-only key uses a billed leg on purpose.
+    pub billed_allow: Vec<String>,
+    /// Whether this free-only key opted into `owned_subscription` legs.
+    pub owned_subscription: bool,
+}
+
+impl KeyPolicy {
+    /// Whether the policy's lists admit `model`: an empty `models` list
+    /// allows every name; a `blocked` match always wins. Glob syntax is
+    /// the server's (`*` spans any run, `?` one character).
+    pub fn allows(&self, model: &str) -> bool {
+        (self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model)))
+            && !self.blocked.iter().any(|p| glob_match(p, model))
+    }
+}
+
+impl FreeOnlyListPolicy {
+    pub fn allows(&self, model: &str) -> bool {
+        (self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model)))
+            && !self.blocked.iter().any(|p| glob_match(p, model))
+    }
+}
+
+/// Glob: `*` spans any run (including `/`), `?` one character, other
+/// characters literal. Case-sensitive: model ids keep their case end to end.
+/// The `*` arm must run before literal equality so a `*` in the text does
+/// not consume the pattern's star without recording a backtrack point.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let (mut star, mut star_t) = (usize::MAX, 0);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = p;
+            star_t = t;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 pub struct CredentialInventory {
@@ -447,7 +734,7 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
     ) -> bool {
-        self.has_structural_leg(name, now, live_enabled, false)
+        self.has_structural_leg(name, now, live_enabled, false, |_| true)
     }
 
     /// Exact deployments plus explicitly configured upgrade supply. The
@@ -502,7 +789,31 @@ impl RuntimeConfig {
         live_enabled: impl Fn(&str) -> bool,
         owned_subscription: bool,
     ) -> bool {
-        self.has_structural_leg(name, now, live_enabled, owned_subscription)
+        self.has_structural_leg(name, now, live_enabled, owned_subscription, |_| true)
+    }
+
+    /// Whether `name` is offered to this request and at least one offering
+    /// leg's account meets the offer's terms. A free leg a ledger meters
+    /// lends free-only traffic an allowance only while the account qualifies,
+    /// so a model whose only free legs are unconfirmed is unknown (404), not
+    /// a retryable 429 that a later request could succeed on. Runtime parking
+    /// is not part of this test: a parked but otherwise offered model stays
+    /// offered and the executor answers it.
+    pub fn has_offered_leg_with_account(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+        owned_subscription: bool,
+        account_qualifies: impl Fn(DeploymentIdx) -> bool,
+    ) -> bool {
+        self.has_structural_leg(
+            name,
+            now,
+            live_enabled,
+            owned_subscription,
+            account_qualifies,
+        )
     }
 
     fn has_structural_leg(
@@ -511,6 +822,7 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
         owned_subscription: bool,
+        account_qualifies: impl Fn(DeploymentIdx) -> bool,
     ) -> bool {
         // The catch-all is never a lookup name, so it can never count.
         self.model_names.get(name).is_some_and(|&index| {
@@ -521,6 +833,7 @@ impl RuntimeConfig {
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+                    && account_qualifies(idx)
             })
         })
     }
@@ -646,6 +959,7 @@ struct RawServer {
     remote_images: RemoteImages,
     max_image_bytes: Option<u64>,
     leg_state_path: Option<PathBuf>,
+    client_version_state_dir: Option<PathBuf>,
     ledger_recheck_secs: Option<u64>,
     leg_state_poll_interval_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
@@ -682,6 +996,7 @@ impl Default for RawServer {
             remote_images: RemoteImages::Allow,
             max_image_bytes: None,
             leg_state_path: None,
+            client_version_state_dir: None,
             ledger_recheck_secs: None,
             leg_state_poll_interval_secs: None,
             key_policies: Vec::new(),
@@ -953,6 +1268,7 @@ impl RawConfig {
             shared_quotas: raw_shared_quotas,
             credit_pools: raw_credit_pools,
             models,
+            model_upgrades,
             ..
         } = self;
         let mut credential_inventories = HashMap::new();
@@ -1106,10 +1422,32 @@ impl RawConfig {
         }
         Ok(ConfigInventory {
             request_log: server.request_log,
+            deny: server.deny,
+            model_upgrades: model_upgrades
+                .into_iter()
+                .map(|upgrade| ModelUpgradeInventory {
+                    request: upgrade.request,
+                    supply: upgrade.supply,
+                    supply_deployments: upgrade
+                        .supply_deployments
+                        .map(|ids| ids.into_iter().map(Arc::from).collect()),
+                })
+                .collect(),
             credentials: credential_inventories,
             shared_quotas,
             budgeted_credit_pools,
             models: inventory_models,
+            free_only_policies: server
+                .key_policies
+                .iter()
+                .filter(|policy| policy.free_only.unwrap_or(false))
+                .map(|policy| FreeOnlyListPolicy {
+                    models: policy.models.clone().unwrap_or_default(),
+                    blocked: policy.blocked.clone().unwrap_or_default(),
+                    billed_allow: policy.billed_allow.clone().unwrap_or_default(),
+                    owned_subscription: policy.owned_subscription.unwrap_or(false),
+                })
+                .collect(),
         })
     }
 }
@@ -2096,6 +2434,7 @@ impl RawConfig {
                 request_body_memory_bytes,
                 request_body_spool_dir: server.request_body_spool_dir,
                 leg_state_path: server.leg_state_path,
+                client_version_state_dir: server.client_version_state_dir,
                 char_filters,
                 ledger_recheck: Duration::from_secs(
                     server
@@ -5190,6 +5529,487 @@ billing = "billed"
         assert!(
             !config.has_structural_offered_leg("paid-model", now, |_| false, false),
             "a billed leg still makes no free offer"
+        );
+    }
+
+    /// The production shape of WO-SUPPLY-REPAIR L: a leg whose `billing`
+    /// says free while the provider's own metadata says the model needs a
+    /// subscription. It was the only free leg of its model, so the name was
+    /// advertised and every free-only request skipped it (534 requests).
+    #[test]
+    fn a_leg_whose_billing_contradicts_the_provider_metadata_is_named() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "gemini-3.1-pro-preview"
+[[models.deployments]]
+id = "apinex-free-gemini"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/gemini-3.1-pro"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "agrees-billed"
+[[models.deployments]]
+id = "apinex-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/hy4"
+billing = "billed"
+
+[[models]]
+name = "unknown-signal"
+[[models.deployments]]
+id = "elsewhere"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "free/anything"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        let names: Vec<_> = disagreements
+            .iter()
+            .map(|row| (row.deployment.as_ref(), row.verdict, row.billing))
+            .collect();
+        assert_eq!(
+            names,
+            [(
+                "apinex-free-gemini",
+                CatalogVerdict::SubscriptionOnly,
+                Billing::Free
+            )],
+            "a leg the table does not know, and a leg that agrees with it, are not named"
+        );
+        let row = &disagreements[0];
+        assert_eq!(row.provider, "apinex");
+        assert_eq!(row.upstream_model.as_ref(), "free/gemini-3.1-pro");
+    }
+
+    /// The same rule for a model the provider metadata calls paid: a leg
+    /// registered free would be advertised as free supply and can only
+    /// answer a billing error.
+    #[test]
+    fn a_paid_model_registered_free_is_named() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "hy4-flash"
+[[models.deployments]]
+id = "kenari-hy4-flash-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        assert_eq!(disagreements.len(), 1, "{disagreements:?}");
+        assert_eq!(
+            disagreements[0].deployment.as_ref(),
+            "kenari-hy4-flash-free"
+        );
+        assert_eq!(disagreements[0].verdict, CatalogVerdict::Billed);
+        assert_eq!(disagreements[0].billing, Billing::Free);
+    }
+
+    /// A free leg that states no allowance is skipped by free-only traffic,
+    /// as the server's catalog and the doctor count it. A name whose only
+    /// free leg is such a leg is advertised by its list with no supply.
+    #[test]
+    fn a_free_leg_without_a_stated_allowance_is_not_a_free_leg() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["no-allowance"]
+free_only = true
+
+[[models]]
+name = "no-allowance"
+[[models.deployments]]
+id = "no-allowance-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "no-allowance-upstream"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["no-allowance"]);
+    }
+
+    /// A leg the provider table knows no class for is never a disagreement:
+    /// an unknown signal is not a contradiction.
+    #[test]
+    fn an_unknown_provider_signal_is_not_a_disagreement() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "gemma"
+[[models.deployments]]
+id = "google-gemma"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+upstream_model = "gemma-4-26b-a4b-it"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        assert!(inventory.billing_disagreements().is_empty());
+    }
+    /// A name the global `server.deny` list hides is not in the catalog,
+    /// whatever a key's list says: the doctor must not report it as a name
+    /// advertised without supply.
+    #[test]
+    fn a_name_the_global_deny_list_hides_is_not_reported_as_advertised() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+deny = ["denied-model"]
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["denied-model"]
+free_only = true
+
+[[models]]
+name = "denied-model"
+[[models.deployments]]
+id = "denied-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "denied-upstream"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "a denied name is not advertised: {advertised:?}"
+        );
+    }
+
+    /// Supply an approved upgrade brings in counts as supply: a name whose
+    /// only way to serve a free-only request is the free leg its
+    /// `[[model_upgrades]]` pair routes it to is offered by the catalog,
+    /// so the doctor must not name it.
+    #[test]
+    fn an_upgrade_only_or_included_leg_counts_as_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["muse-spark-1.2"]
+free_only = true
+
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "muse-12-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.2"
+billing = "billed"
+
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "muse-13-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "upgrade supply is supply: {advertised:?}"
+        );
+    }
+
+    /// `supply_deployments` opens only the supply legs it names, exactly as
+    /// the server resolves the pair. A free leg of the supply model the
+    /// operator did not select is not supply, so the doctor still names the
+    /// request model; selecting it is supply, and the doctor stays quiet.
+    #[test]
+    fn only_the_supply_deployments_a_pair_names_count_as_supply() {
+        let config = |selected: &str| {
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["req"]
+free_only = true
+
+[[models]]
+name = "req"
+[[models.deployments]]
+id = "req-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "req"
+billing = "billed"
+
+[[models]]
+name = "supply"
+[[models.deployments]]
+id = "supply-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+[[models.deployments]]
+id = "supply-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+
+[[model_upgrades]]
+request = "req"
+supply = "supply"
+supply_deployments = ["{selected}"]
+"#
+            )
+        };
+        let unselected = ConfigInventory::parse(&config("supply-billed")).expect("it loads");
+        let advertised = unselected.advertised_without_free_leg();
+        assert_eq!(
+            advertised
+                .iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["req"],
+            "the free supply leg this pair does not select is not supply"
+        );
+        let selected = ConfigInventory::parse(&config("supply-free")).expect("it loads");
+        assert!(
+            selected.advertised_without_free_leg().is_empty(),
+            "the selected free supply leg is supply"
+        );
+    }
+
+    /// The same rule for a `billed_allow` exception: only the billed supply
+    /// legs the pair names keep the name from being reported.
+    #[test]
+    fn only_the_selected_billed_supply_leg_counts_for_an_allow_exception() {
+        let config = |selected: &str| {
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid-only"]
+billed_allow = ["paid-only"]
+free_only = true
+
+[[models]]
+name = "paid-only"
+
+[[models]]
+name = "supply"
+[[models.deployments]]
+id = "supply-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+[[models.deployments]]
+id = "supply-billed-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+
+[[model_upgrades]]
+request = "paid-only"
+supply = "supply"
+supply_deployments = ["{selected}"]
+"#
+            )
+        };
+        let unselected =
+            ConfigInventory::parse(&config("supply-billed-expired")).expect("it loads");
+        let advertised = unselected.advertised_without_free_leg();
+        assert_eq!(
+            advertised
+                .iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["paid-only"],
+            "an expired billed leg the pair does select cannot serve the exception, and the
+             unexpired one it does not select must not be counted in its place"
+        );
+        let selected = ConfigInventory::parse(&config("supply-billed")).expect("it loads");
+        assert!(
+            selected.advertised_without_free_leg().is_empty(),
+            "the selected unexpired billed supply leg serves the exception"
+        );
+    }
+
+    /// A billed leg the key is allowed to use on purpose (`billed_allow`)
+    /// is still supply when it is the only leg and it has expired: the
+    /// catalog shows the name, and a request can only fail, so the doctor
+    /// names it.
+    #[test]
+    fn an_expired_only_billed_leg_with_an_allow_exception_is_still_reported() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid-only"]
+billed_allow = ["paid-only"]
+free_only = true
+
+[[models]]
+name = "paid-only"
+[[models.deployments]]
+id = "paid-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["paid-only"],
+            "a name whose every allowed billed leg has expired is advertised without usable supply"
+        );
+    }
+
+    /// A free-only key that opted into owned subscriptions can use an owned
+    /// leg, so the inventory's catalog check must count that leg as supply
+    /// just as the server's catalog does.
+    #[test]
+    fn an_opted_in_owned_subscription_counts_as_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["owned-only"]
+free_only = true
+owned_subscription = true
+
+[[credentials]]
+id = "sub"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_KEY"
+
+[[models]]
+name = "owned-only"
+[[models.deployments]]
+id = "owned-leg"
+credential = "sub"
+base_url = "https://example.com/v1"
+upstream_model = "owned-upstream"
+billing = "owned_subscription"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "an opted-in owned subscription is supply: {advertised:?}"
+        );
+    }
+
+    /// When a free-only key deliberately allows a billed name, an unexpired
+    /// billed leg of the approved upgrade supply is just as much supply as an
+    /// exact billed leg. An expired exact leg must not hide it.
+    #[test]
+    fn an_expired_exact_billed_leg_does_not_mask_an_unexpired_billed_upgrade() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid"]
+billed_allow = ["paid"]
+free_only = true
+
+[[models]]
+name = "paid"
+[[models.deployments]]
+id = "paid-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+
+[[models]]
+name = "paid-plus"
+[[models.deployments]]
+id = "paid-plus-live"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-plus-upstream"
+billing = "billed"
+expires_at = 2099-01-01T00:00:00Z
+
+[[model_upgrades]]
+request = "paid"
+supply = "paid-plus"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "the live upgrade is allowed billed supply: {advertised:?}"
         );
     }
 }
