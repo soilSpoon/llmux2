@@ -34,6 +34,7 @@ fn run() -> Result<(), String> {
     let mut scan_configured = None;
     let mut scan_leg_state = None;
     let mut scan_config = None;
+    let mut scan_metadata_only = false;
     let mut scan_min_interval: Option<u64> = None;
     let mut scan_last_read: Option<PathBuf> = None;
     let mut verify_free = None;
@@ -53,6 +54,13 @@ fn run() -> Result<(), String> {
                 return Err("duplicate argument".into());
             }
             morph_ultra = true;
+            continue;
+        }
+        if arg == "--scan-metadata-only" {
+            if scan_metadata_only {
+                return Err("duplicate argument".into());
+            }
+            scan_metadata_only = true;
             continue;
         }
         if arg == "--verify-free-probe-budget" {
@@ -130,7 +138,7 @@ fn run() -> Result<(), String> {
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -150,6 +158,7 @@ fn run() -> Result<(), String> {
                 configured_file: scan_configured,
                 leg_state_file: scan_leg_state,
                 config_file: scan_config,
+                metadata_only: scan_metadata_only,
                 interval: scan_min_interval
                     .zip(scan_last_read)
                     .map(|(secs, path)| ScanInterval {
@@ -231,6 +240,7 @@ struct ScanFreeOptions {
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
     config_file: Option<PathBuf>,
+    metadata_only: bool,
     interval: Option<ScanInterval>,
 }
 
@@ -239,6 +249,12 @@ fn scan_free_candidates(
     options: ScanFreeOptions,
 ) -> Result<(), String> {
     use llmux_import::discovery;
+    if options.metadata_only && provider != std::path::Path::new("experlabs") {
+        return Err(format!(
+            "--scan-metadata-only is only valid with --scan-free experlabs, not {}",
+            provider.display()
+        ));
+    }
     let ScanFreeOptions {
         page_url,
         probe_base,
@@ -247,6 +263,7 @@ fn scan_free_candidates(
         configured_file,
         leg_state_file,
         config_file,
+        metadata_only,
         interval,
     } = options;
     let credential = credential
@@ -296,7 +313,14 @@ fn scan_free_candidates(
             let known: Vec<String> = llmux_import::xplabs_free_ids()
                 .map(|id| id.to_string())
                 .collect();
-            (discovery::ScanPlan::Experlabs { page, base }, known)
+            (
+                discovery::ScanPlan::Experlabs {
+                    page,
+                    base,
+                    metadata_only,
+                },
+                known,
+            )
         }
         // Every other provider is read from its model catalog by the
         // provider's own free signal; `--scan-page-url` overrides the
@@ -349,9 +373,60 @@ fn scan_free_candidates(
     }
     // Catalog metadata is shared within a service, so any configured api_key
     // credential for that service can read a key-only catalog. Experlabs
-    // probes are account-specific and still require an explicit
-    // --scan-credential scope.
+    // entitlement metadata is account-specific: a configured target
+    // credential may supply its key, but one account's verdict must not cross
+    // a credential boundary.
+    let experlabs_targets = if scan.is_experlabs_metadata_only() {
+        scan_config
+            .as_ref()
+            .map(|config| experlabs_bare_flash_target_ids(config, &scan_hosts))
+    } else {
+        None
+    };
+    if scan.is_experlabs_metadata_only()
+        && experlabs_targets
+            .as_ref()
+            .is_some_and(|targets| targets.is_empty())
+    {
+        println!(
+            "scan experlabs: no normal or fast bare-flash target deployment; nothing to reconcile"
+        );
+        return Ok(());
+    }
+    if scan.is_experlabs_metadata_only() && credential.is_none() {
+        if let Some(targets) = experlabs_targets.as_ref() {
+            let credentials: std::collections::BTreeSet<&str> = service_deployments
+                .iter()
+                .filter(|dep| targets.iter().any(|id| id.as_str() == dep.id.as_ref()))
+                .map(|dep| dep.credential.as_ref())
+                .collect();
+            if credentials.len() > 1 {
+                return Err(
+                    "--scan-free experlabs --scan-metadata-only needs --scan-credential when its bare-flash target legs use more than one credential"
+                        .to_string(),
+                );
+            }
+        }
+    }
     let key = explicit_key.or_else(|| {
+        if scan.is_experlabs_metadata_only() {
+            let config = scan_config.as_ref()?;
+            let targets = experlabs_targets.as_ref()?;
+            return service_deployments
+                .iter()
+                .filter(|dep| targets.iter().any(|id| id.as_str() == dep.id.as_ref()))
+                .filter(|dep| {
+                    credential
+                        .as_deref()
+                        .is_none_or(|credential| dep.credential.as_ref() == credential)
+                })
+                .find_map(|dep| {
+                    config
+                        .api_keys
+                        .get(dep.credential.as_ref())
+                        .map(|key| key.key.to_string())
+                });
+        }
         if !matches!(scan, discovery::ScanPlan::Catalog { .. }) {
             return None;
         }
@@ -525,8 +600,12 @@ fn scan_free_candidates(
         // service can serve deployments on a host other than its catalog
         // URL (Kenari, 100milionseek): match those too.
         let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
-        let configured =
+        let mut configured =
             configured_legs(config, &scan_hosts, credential.as_deref(), shared_verdicts)?;
+        if scan.is_experlabs_metadata_only() {
+            let targets = experlabs_bare_flash_target_ids(config, &scan_hosts);
+            configured.retain(|leg| targets.iter().any(|id| id == &leg.id));
+        }
         let partial_catalog = scan.is_partial_catalog();
         let diff = llmux_types::LegStateFile::replace_locked(state_path, |previous| {
             let now = std::time::SystemTime::now();
@@ -594,6 +673,36 @@ fn deployment_on_service_hosts(dep: &llmux_types::Deployment, service_hosts: &[&
     dep.base_url
         .host()
         .is_some_and(|host| service_hosts.contains(&host))
+}
+
+/// The deployment ids the bare-flash entitlement verdict may touch: only
+/// deployments of the two customer-facing normal and fast model names that
+/// still send the exact bare upstream slug from the Experiential host.
+/// Aliases of the same slug are operational supply of other model names and
+/// stay outside this guard.
+fn experlabs_bare_flash_target_ids(
+    config: &llmux_config::RuntimeConfig,
+    service_hosts: &[&str],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for model in config.models.iter().filter(|model| {
+        matches!(
+            model.name.as_ref(),
+            "deepseek-v4.1-flash" | "deepseek-v4.1-flash-fast"
+        )
+    }) {
+        for idx in model.deployments.iter() {
+            let dep = &config.deployments[idx.0 as usize];
+            if dep.upstream_model.as_ref() == llmux_import::discovery::EXPERLABS_BARE_FLASH
+                && deployment_on_service_hosts(dep, service_hosts)
+            {
+                ids.push(dep.id.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// The configured legs of the gateway's config that belong to the scanned
