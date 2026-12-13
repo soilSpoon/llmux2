@@ -502,6 +502,12 @@ fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
     park_lanes().lane(path).auth_write_pending(key)
 }
 
+/// Whether an auth clear for this credential is waiting to be written.
+fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
+    let key = auth_pending_key("", Some(credential));
+    park_lanes().lane(path).auth_clear_pending(&key)
+}
+
 /// A queued park row with the number of writes it has lost. A row gets
 /// one retry: the second loss is reported.
 struct QueuedPark {
@@ -549,6 +555,10 @@ struct ParkLane {
     /// uses this to tell "not committed yet" apart from "committed, then
     /// removed".
     auth_pending: Mutex<HashMap<String, usize>>,
+    /// Auth clears queued or being written, by credential key. A poll uses
+    /// this to keep an admin re-enable in force while the rows it clears are
+    /// still in the file.
+    auth_clear_pending: Mutex<HashMap<String, usize>>,
     /// The next queue sequence number. Numbers are lane-wide, not per
     /// credential, so a clear can fence every row submitted before it.
     next_seq: AtomicU64,
@@ -570,6 +580,7 @@ impl ParkLanes {
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
                 auth_pending: Mutex::new(HashMap::new()),
+                auth_clear_pending: Mutex::new(HashMap::new()),
                 next_seq: AtomicU64::new(1),
                 auth_cleared: Mutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -589,19 +600,21 @@ impl ParkLane {
             ParkOperation::Row(row) => auth_pending_key_for_row(row),
             ParkOperation::ClearAuth(_) => None,
         };
-        // Count the auth row before it can be written. The drain task may
-        // receive, write and untrack it before a later increment runs; an
-        // untrack of a count that does not exist is a no-op, and the later
-        // increment would leave the key pending forever, so a poll would
-        // never release a park the operator cleared. The count is rolled
-        // back when the send fails and the row will never be written.
+        let clear_key = match &operation {
+            ParkOperation::Row(_) => None,
+            ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
+        };
+        // Count each auth operation before it can be written. The drain task
+        // may receive, write and untrack it before a later increment runs;
+        // an untrack of a count that does not exist is a no-op, and the
+        // later increment would leave the key pending forever. The count is
+        // rolled back when the send fails and the operation never reaches the
+        // writer.
         if let Some(key) = &pending_key {
-            *self
-                .auth_pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .entry(key.clone())
-                .or_insert(0) += 1;
+            Self::count_pending(&self.auth_pending, key);
+        }
+        if let Some(key) = &clear_key {
+            Self::count_pending(&self.auth_clear_pending, key);
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.sender.try_send(QueuedPark {
@@ -610,7 +623,10 @@ impl ParkLane {
             attempts: 0,
         }) {
             if let Some(key) = &pending_key {
-                self.untrack_auth_key(key);
+                Self::untrack_pending(&self.auth_pending, key);
+            }
+            if let Some(key) = &clear_key {
+                Self::untrack_pending(&self.auth_clear_pending, key);
             }
             let (id, reason) = match err {
                 tokio::sync::mpsc::error::TrySendError::Full(queued) => (
@@ -644,11 +660,16 @@ impl ParkLane {
         true
     }
 
-    fn untrack_auth_key(&self, key: &str) {
-        let mut pending = self
-            .auth_pending
+    fn count_pending(pending: &Mutex<HashMap<String, usize>>, key: &str) {
+        *pending
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(key.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    fn untrack_pending(pending: &Mutex<HashMap<String, usize>>, key: &str) {
+        let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(count) = pending.get_mut(key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -657,14 +678,18 @@ impl ParkLane {
         }
     }
 
-    fn untrack_auth_row(&self, operation: &ParkOperation) {
-        let ParkOperation::Row(row) = operation else {
-            return;
-        };
-        let Some(key) = auth_pending_key_for_row(row) else {
-            return;
-        };
-        self.untrack_auth_key(&key);
+    fn untrack_auth_operation(&self, operation: &ParkOperation) {
+        match operation {
+            ParkOperation::Row(row) => {
+                if let Some(key) = auth_pending_key_for_row(row) {
+                    Self::untrack_pending(&self.auth_pending, &key);
+                }
+            }
+            ParkOperation::ClearAuth(credential) => {
+                let key = auth_pending_key("", Some(credential));
+                Self::untrack_pending(&self.auth_clear_pending, &key);
+            }
+        }
     }
 
     fn auth_cleared_at(&self, key: &str) -> Option<u64> {
@@ -687,6 +712,14 @@ impl ParkLane {
 
     fn auth_write_pending(&self, key: &str) -> bool {
         self.auth_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .is_some_and(|count| *count > 0)
+    }
+
+    fn auth_clear_pending(&self, key: &str) -> bool {
+        self.auth_clear_pending
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .get(key)
@@ -741,7 +774,7 @@ impl ParkLane {
                     attempts: queued.attempts + 1,
                 };
                 if self.sender.try_send(retry).is_err() {
-                    self.untrack_auth_row(&queued.operation);
+                    self.untrack_auth_operation(&queued.operation);
                     self.report_loss(
                         path,
                         &id,
@@ -750,7 +783,7 @@ impl ParkLane {
                     );
                 }
             } else {
-                self.untrack_auth_row(&queued.operation);
+                self.untrack_auth_operation(&queued.operation);
                 self.report_loss(
                     path,
                     &id,
@@ -787,7 +820,7 @@ impl ParkLane {
             match writer.write_batch(&batch) {
                 Ok(()) => {
                     for queued in &batch {
-                        self.untrack_auth_row(&queued.operation);
+                        self.untrack_auth_operation(&queued.operation);
                     }
                 }
                 Err(err) => self.requeue_or_report(&path, batch, &err),
@@ -1920,11 +1953,18 @@ impl Executor {
                 parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
             let dep = &self.cfg.deployments[idx];
             let credential = dep.credential.as_ref();
+            let clear_pending = self
+                .leg_state_path
+                .as_ref()
+                .is_some_and(|path| auth_clear_pending(path, credential));
             // An auth row belongs to the credential it names: one that
             // names another credential parks nothing on this leg. Current
             // files keep it in `[[auth]]`; rows in `[[leg]]` are the older
-            // spelling and are read for rollback compatibility.
+            // spelling and are read for rollback compatibility. While the
+            // credential's clear is still queued, a row the poll can still
+            // read is stale input: the admin re-enable stays in force.
             let own_legacy_auth_row = legacy_auth_row
+                && !clear_pending
                 && row
                     .is_none_or(|row| row.credential.as_deref().is_none_or(|id| id == credential));
             let legacy_auth_until = if own_legacy_auth_row {
@@ -1932,18 +1972,21 @@ impl Executor {
             } else {
                 0
             };
-            let auth_until = file
-                .auth
-                .iter()
-                .find(|auth| auth.id == id)
-                .filter(|auth| {
-                    auth.credential
-                        .as_deref()
-                        .is_none_or(|row| row == credential)
-                })
-                .map_or(legacy_auth_until, |auth| {
-                    legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
-                });
+            let auth_until = if clear_pending {
+                0
+            } else {
+                file.auth
+                    .iter()
+                    .find(|auth| auth.id == id)
+                    .filter(|auth| {
+                        auth.credential
+                            .as_deref()
+                            .is_none_or(|row| row == credential)
+                    })
+                    .map_or(legacy_auth_until, |auth| {
+                        legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
+                    })
+            };
             // The file's auth park and the runtime's share the auth slot:
             // an auth row that left the file, or that names another
             // credential now, releases the leg. Dropping the row is the

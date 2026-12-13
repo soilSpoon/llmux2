@@ -9355,6 +9355,54 @@ async fn an_admin_re_enable_clears_an_auth_park() {
     );
 }
 
+/// A state-file poll can read an auth row while the asynchronous clear for
+/// that row is still queued. The admin re-enable must stay in force: the
+/// stale row must not reinstall the park while its clear is pending.
+#[tokio::test]
+async fn a_state_file_poll_does_not_reinstall_an_auth_clear_that_is_still_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let path = state_file(&dir);
+    executor.set_leg_state_path(path.clone());
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(until), SystemTime::now());
+    row.credential = Some("first".into());
+    llmux_types::LegStateFile::extend_auth_park_all(&path, vec![row]).unwrap();
+    let stale = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&stale);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    let lock = hold_state_lock(&path);
+    assert!(executor.set_credential_disabled("first", false));
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the admin re-enable ends the in-memory park"
+    );
+    executor.sync_leg_state(&stale);
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a stale row whose clear is still queued must not reinstall the park"
+    );
+    drop(lock);
+    super::park_writes_idle(&path).await;
+    let cleared = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(cleared.auth.is_empty(), "{cleared:?}");
+    executor.sync_leg_state(&cleared);
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 /// An auth park row names the credential whose key was refused. A
 /// redeploy that puts a different credential on the same leg id must not
 /// inherit the park: the new credential never failed. A row without the
