@@ -9403,6 +9403,111 @@ async fn a_state_file_poll_does_not_reinstall_an_auth_clear_that_is_still_queued
     assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
+/// The same boundary after the clear has committed. The input was read
+/// before the person's re-enable, and it is applied only after the writer
+/// finished, with no clear pending any more. The snapshot is known to be
+/// older than the file, so it must not reinstall the cleared park.
+#[tokio::test]
+async fn a_post_commit_stale_snapshot_does_not_reinstall_an_auth_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let path = state_file(&dir);
+    executor.set_leg_state_path(path.clone());
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(until), SystemTime::now());
+    row.credential = Some("first".into());
+    llmux_types::LegStateFile::extend_auth_park_all(&path, vec![row]).unwrap();
+    let stale = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&stale);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    let lock = hold_state_lock(&path);
+    assert!(executor.set_credential_disabled("first", false));
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the admin re-enable ends the in-memory park before the file write"
+    );
+    drop(lock);
+    super::park_writes_idle(&path).await;
+    let cleared = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(cleared.auth.is_empty(), "{cleared:?}");
+
+    executor.sync_leg_state(&stale);
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a pre-clear snapshot applied after the clear commit must not reinstall the park"
+    );
+    executor.sync_leg_state(&cleared);
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the committed empty file keeps the re-enabled leg open"
+    );
+}
+
+/// The reverse post-commit boundary: the poll read the empty file before a
+/// fatal auth answer, and applies that snapshot only after the answer's rows
+/// have committed. The committed park is the newer decision and must not be
+/// reopened, or a refused credential would route again until the next poll.
+#[tokio::test]
+async fn a_post_commit_stale_snapshot_does_not_reopen_an_auth_park() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(path.clone());
+    let stale = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(stale.auth.is_empty(), "{stale:?}");
+
+    let lock = hold_state_lock(&path);
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the fatal auth answer closes the credential's first leg in memory"
+    );
+    drop(lock);
+    super::park_writes_idle(&path).await;
+    let committed = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        committed.auth.iter().any(|row| row.id.as_str() == "dep0"),
+        "the auth row committed before the stale snapshot is applied: {committed:?}"
+    );
+
+    executor.sync_leg_state(&stale);
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a pre-park snapshot applied after the park commit must not reopen the leg"
+    );
+    executor.sync_leg_state(&committed);
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the committed auth rows keep the credential closed"
+    );
+}
+
 /// An auth park row names the credential whose key was refused. A
 /// redeploy that puts a different credential on the same leg id must not
 /// inherit the park: the new credential never failed. A row without the
@@ -9477,8 +9582,11 @@ async fn removing_an_auth_row_releases_the_leg() {
     wait_for_park_row(&state_file(&dir), "dep1").await;
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Parked));
-    // The operator removes both rows.
+    // The operator removes both rows. A poll applies the file it read, so
+    // the removal is on disk before the next read: an input that disagrees
+    // with the file would describe a state no reader produced.
     let emptied = llmux_types::LegStateFile::default();
+    std::fs::write(state_file(&dir), emptied.to_toml()).unwrap();
     executor.sync_leg_state(&emptied);
     assert!(
         executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
@@ -9741,6 +9849,74 @@ async fn a_queued_auth_write_does_not_recreate_a_cleared_park() {
         ids,
         ["dep1"],
         "the row before the clear must not reappear; the row after it is new: {file:?}"
+    );
+}
+
+/// A failed write is retried behind the rows queued after the failed
+/// batch, so the retried clear is written after a newer auth row. That
+/// newer row is a fresh refusal, not one the clear was submitted to end.
+/// The retried clear must keep it: erasing it would lose the file's record
+/// of a refused credential, and a restart would route it again.
+#[test]
+fn a_retried_auth_clear_does_not_erase_a_newer_auth_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let lane = park_lanes().lane(&path);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = true;
+    let mut receiver = lane
+        .receiver
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+        .unwrap();
+    let writer = BalanceSpentWriter {
+        path: path.clone(),
+        lanes: park_lanes(),
+    };
+
+    assert!(lane.submit(&path, ParkOperation::ClearAuth("first".into())));
+    let clear = receiver.try_recv().unwrap();
+
+    // The newer row is queued while the clear is out of the queue and its
+    // write fails: the drain reads it before the retried clear.
+    let lock = hold_state_lock(&path);
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    assert!(lane.submit(
+        &path,
+        ParkOperation::Row((
+            "dep0".into(),
+            "model".into(),
+            ParkReason::Auth,
+            Some(until),
+            Some("first".into()),
+        )),
+    ));
+    let err = writer
+        .write_batch(std::slice::from_ref(&clear))
+        .unwrap_err();
+    drop(lock);
+    lane.requeue_or_report(&path, vec![clear], &err);
+    assert!(
+        auth_clear_pending(&path, "first"),
+        "the failed clear is still pending before its retry"
+    );
+
+    lane.drain(path.clone(), receiver);
+
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.auth
+            .iter()
+            .any(|row| row.id.as_str() == "dep0" && row.credential.as_deref() == Some("first")),
+        "a newer auth row must survive the retried clear: {file:?}"
+    );
+    assert!(
+        !auth_clear_pending(&path, "first"),
+        "the committed clear must not stay pending"
+    );
+    assert!(
+        !auth_write_pending(&path, &auth_pending_key("dep0", Some("first"))),
+        "the committed row must not stay pending"
     );
 }
 

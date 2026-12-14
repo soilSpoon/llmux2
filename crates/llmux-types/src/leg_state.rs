@@ -752,6 +752,21 @@ fn park_lock_within(path: &std::path::Path, wait: Duration) -> std::io::Result<s
     }
 }
 
+/// Take the leg state file's writer lock for one read-and-apply step, so a
+/// commit cannot land between the read and the apply. Returns `Ok(None)`
+/// when a writer (or another reader applying) holds it: the caller then
+/// keeps the snapshot it already has, and the lane's pending counts cover
+/// the writes that are in flight. One attempt, so a poll never waits on a
+/// writer.
+#[doc(hidden)]
+pub fn leg_state_read_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    match park_lock_within(path, Duration::ZERO) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Where the writer lock of the leg state file at `path` lives.
 fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_owned();

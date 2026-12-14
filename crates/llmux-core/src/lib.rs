@@ -938,10 +938,17 @@ impl BalanceSpentWriter {
     }
 
     /// The file work of [`record`](Self::record), on a blocking thread:
-    /// every operation of the batch in queue order. Contiguous rows share
-    /// one write when possible; a clear is flushed after the rows before
-    /// it and before the rows after it. On a failure the caller retries
-    /// the batch once; every operation is idempotent.
+    /// every operation of the batch in the lane's sequence order, which is
+    /// the order its rows were submitted in. Contiguous rows share one
+    /// write when possible; a clear is flushed after the rows before it and
+    /// before the rows after it. The order is restored here, not read off
+    /// the batch: a failed write puts its rows back on the queue behind
+    /// rows submitted after it, so a batch can arrive later than the lane's
+    /// sequence. Applying the batch in sequence order keeps the file's
+    /// operations in the order they were decided: a retried clear is
+    /// written before the newer auth row it was submitted ahead of, instead
+    /// of after it, where it would erase that row. On a failure the caller
+    /// retries the batch once; every operation is idempotent.
     fn write_batch(&self, batch: &[QueuedPark]) -> std::io::Result<()> {
         fn flush(
             path: &std::path::Path,
@@ -958,9 +965,11 @@ impl BalanceSpentWriter {
         }
 
         let lane = self.lanes.lane(&self.path);
+        let mut ordered: Vec<&QueuedPark> = batch.iter().collect();
+        ordered.sort_by_key(|queued| queued.seq);
         let mut leg_rows = Vec::new();
         let mut auth_rows = Vec::new();
-        for queued in batch {
+        for queued in ordered {
             match &queued.operation {
                 ParkOperation::Row((id, upstream_model, reason, until, credential)) => {
                     if *reason == ParkReason::Auth {
@@ -1944,6 +1953,27 @@ impl Executor {
     /// (a ledger is read at build; a candidate is not a park). Returns how
     /// many legs changed.
     pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
+        // A poll reads the file and then applies it, in two steps. A write
+        // that commits between them is a newer decision than this snapshot,
+        // so this input may be older than the file: applying it would
+        // reinstall an auth park an admin re-enable cleared, or erase an
+        // auth park a refusal just committed. The writer holds the file's
+        // lock through its commit, so read the file again under that lock
+        // and apply the state no commit can be newer than. When the lock is
+        // held (a writer committing, or another read-and-apply), the writes
+        // in flight are counted pending, and the pending checks below
+        // suppress this snapshot's auth input as they did before.
+        let read_lock = match self.leg_state_path.as_deref() {
+            Some(path) => llmux_types::leg_state::leg_state_read_lock(path)
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let fresh = match (&read_lock, self.leg_state_path.as_deref()) {
+            (Some(_), Some(path)) => LegStateFile::read_strict(path).ok().map(|(file, _)| file),
+            _ => None,
+        };
+        let file = fresh.as_ref().unwrap_or(file);
         let mut changed = 0;
         for (idx, binding) in self.bindings.iter().enumerate() {
             let id = self.cfg.deployments[idx].id.as_ref();
