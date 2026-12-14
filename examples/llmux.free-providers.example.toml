@@ -65,10 +65,6 @@ tpm = 250000
 tpd = 900000
 
 [[shared_quotas]]
-name = "experiential-free-launch"
-rpm = 10
-
-[[shared_quotas]]
 name = "packet-token-factory"
 rpm = 20
 
@@ -136,23 +132,6 @@ billing = "free"
 shared_quota = "experiential-free-core"
 priority = 0
 timeout_ms = 60000
-
-[[models]]
-name = "explabs-gpt-6.3-astra"
-capabilities = { stream = true, max_context = 1050000 }
-
-[[models.deployments]]
-id = "explabs-gpt-6.3-astra"
-credential = "explabs-key"
-base_url = "https://api.experientiallabs.ai/v1"
-upstream_model = "gpt-6.3-astra:free"
-billing = "free"
-shared_quota = "experiential-free-launch"
-priority = 0
-timeout_ms = 60000
-# No provider end date is published for the free launch: use a short
-# conservative expiry and let the daily scan extend it while it remains listed.
-expires_at = 2026-12-16T00:00:00Z
 
 [[models]]
 name = "deepseek-v4.1-flash"
