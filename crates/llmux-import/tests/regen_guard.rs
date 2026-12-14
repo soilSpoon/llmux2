@@ -538,7 +538,14 @@ fn cross_version_antigravity_and_direct_anthropic_routes_are_not_resurrected() {
     let direct_anthropic = trusted_single(false, None)
         .replace("provider = \"openai_compat\"", "provider = \"anthropic\"");
     let antigravity = trusted_single(false, None)
-        .replace("provider = \"openai_compat\"", "provider = \"antigravity\"");
+        .replace("provider = \"openai_compat\"", "provider = \"antigravity\"")
+        // A native antigravity route is only valid on the official Cloud Code
+        // host, so the parked route is expressed on that host. The assertion
+        // below is unchanged: the parked route must still not be resurrected.
+        .replace(
+            "https://deepai.example/v1",
+            "https://daily-cloudcode-pa.googleapis.com",
+        );
     for (name, trusted) in [
         ("cross-version", cross_version),
         ("direct-anthropic", direct_anthropic),

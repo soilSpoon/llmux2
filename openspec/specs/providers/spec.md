@@ -641,6 +641,53 @@ WHEN a `gemini-cli` deployment builds a streaming request
 THEN the body carries `user_prompt_id` and `request.session_id`, and omits the
 Antigravity-only `requestId`, `userAgent`, and `requestType` fields.
 
+### Requirement: Gemini supply target boundary
+
+Gemini supply SHALL use official authenticated endpoints only. The configuration
+loader SHALL reject `gemini.google.com` and `geminiweb-pa.clients6.google.com`
+deployment targets. In a Gemini or Google target context, meaning a
+`gemini-cli` or `antigravity` deployment or any target host under `google.com`
+or `googleapis.com`, it SHALL also reject browser-session headers (`cookie`,
+`cookie2`, `set-cookie`, `x-framework-xsrf-token`, and `x-goog-ext-*`) and
+`SAPISIDHASH`, `SAPISID1PHASH`, or `SAPISID3PHASH` authorization schemes
+without echoing their values. Outside that context, deployment headers keep the
+baseline validation, so a non-Gemini connection may still import its own
+`Cookie` header. A deployment on `generativelanguage.googleapis.com` SHALL use
+the official OpenAI-compatible `/v1beta/openai` endpoint. Outside loopback test
+fixtures, `gemini-cli` and `antigravity` deployments SHALL use
+`daily-cloudcode-pa.googleapis.com`. Google login SHALL authenticate a
+credential only: it SHALL NOT create a quota, allowance, or entitlement row by
+itself.
+
+#### Scenario: Browser-session Gemini supply is rejected
+
+WHEN a deployment targets `gemini.google.com`, or a Gemini/Google target
+carries a copied `cookie`, `x-framework-xsrf-token`, `x-goog-ext-*`, or SAPISID
+authorization header
+THEN configuration loading rejects it before any upstream transmission, and the
+error does not expose the session value.
+
+#### Scenario: Non-Gemini custom headers keep loading
+
+WHEN a non-Gemini deployment carries a custom `Cookie`, `X-Auth-Token`, or
+`X-Session` header
+THEN configuration loading accepts it exactly as before, so an imported
+credential-less connection still becomes authenticated.
+
+#### Scenario: Official Gemini targets remain available
+
+WHEN a Gemini API-key deployment uses
+`https://generativelanguage.googleapis.com/v1beta/openai`, or a Gemini CLI or
+Antigravity deployment uses `https://daily-cloudcode-pa.googleapis.com`
+THEN configuration loading accepts it, while loopback upstreams remain available
+to synthetic tests.
+
+#### Scenario: Login alone creates no allowance
+
+WHEN `llmux-login gemini-cli` writes its credential snippet
+THEN the snippet carries OAuth file references and no quota fields, so no free
+allowance exists until the operator explicitly configures one.
+
 ### Requirement: Cloud Code chat conversion fidelity
 
 Antigravity and Gemini CLI conversion SHALL preserve ordered user text and
