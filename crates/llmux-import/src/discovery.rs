@@ -12,15 +12,28 @@
 use bytes::Bytes;
 use http::{header, request::Builder, HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
+/// The settled model classes live in `llmux-types` so the config inventory,
+/// the doctor and CI read the same table the discovery does.
+pub use llmux_types::known_tiers::{
+    known_model_tier, CatalogVerdict, KnownModelTier, KNOWN_MODEL_TIERS,
+};
 use llmux_types::{http_client, is_https_or_loopback_http, HttpClient};
 use serde_json::{json, Value};
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::BTreeMap,
+    collections::BTreeSet,
+    time::{Duration, SystemTime},
+};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 pub mod overlay;
 
 pub const EXPERLABS_PAGE: &str = "https://platform.experientiallabs.ai/models";
 pub const EXPERLABS_API: &str = "https://api.experientiallabs.ai/v1";
+/// The exact upstream spelling whose XPLabs entitlement the metadata-only
+/// scan proves. Spellings that only contain it (`-1017`, `:free` twins)
+/// are different ids and never share this verdict.
+pub const EXPERLABS_BARE_FLASH: &str = "deepseek-v4.1-flash";
 /// `ProbeVerdict::Unknown` payload a catalog scan emits when it found the
 /// id but its adapter has no price or expiry signal to read.
 pub const NO_FREE_SIGNAL_IN_CATALOG: &str = "no free signal in catalog";
@@ -526,6 +539,10 @@ pub enum AdapterKind {
 /// provider means adding a row, not a code path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderAdapter {
+    /// The provider's table key, the scope of [`KNOWN_MODEL_TIERS`]. Set by
+    /// [`provider_table`]; a hand-built adapter has none and the table
+    /// decides nothing for it.
+    pub provider: &'static str,
     /// Catalog URL; the bearer key is sent when one is given.
     pub url: &'static str,
     pub kind: AdapterKind,
@@ -545,6 +562,7 @@ const fn suffix_adapter(
     public: bool,
 ) -> ProviderAdapter {
     ProviderAdapter {
+        provider: "",
         url,
         kind: OPENROUTER_SHAPED,
         free_suffix,
@@ -555,6 +573,7 @@ const fn suffix_adapter(
 
 const fn flag_adapter(url: &'static str, flag: &'static str, public: bool) -> ProviderAdapter {
     ProviderAdapter {
+        provider: "",
         url,
         kind: AdapterKind::BoolFlag,
         free_suffix: "",
@@ -590,6 +609,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "runcrate",
             ProviderAdapter {
+                provider: "runcrate",
                 url: "https://api.runcrate.ai/v1/models",
                 kind: FreeTierAllowance,
                 free_suffix: "",
@@ -600,6 +620,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "kenari",
             ProviderAdapter {
+                provider: "kenari",
                 url: "https://kenari.id/api/v1/models",
                 kind: PricingFree,
                 free_suffix: "",
@@ -610,6 +631,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "respan",
             ProviderAdapter {
+                provider: "respan",
                 url: "https://api.respan.ai/api/v1/models",
                 kind: CostZero,
                 free_suffix: "",
@@ -620,6 +642,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "cantrust",
             ProviderAdapter {
+                provider: "cantrust",
                 url: "https://api.cantrustai.xyz/api/models",
                 kind: TierFree,
                 free_suffix: "",
@@ -630,6 +653,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "apinex",
             ProviderAdapter {
+                provider: "apinex",
                 url: "https://apinex.bond/api/public/models",
                 kind: AllowFreeZeroCost,
                 free_suffix: "",
@@ -640,6 +664,7 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
         (
             "100milionseek",
             ProviderAdapter {
+                provider: "100milionseek",
                 url: "https://100milionseek.top/v1/models",
                 // "Free: 100,000,000 tokens per account per day", 00:00 UTC
                 // reset; `quota_multiplier` is the deduction rate.
@@ -721,14 +746,6 @@ pub fn with_adoption_state(rows: Vec<CatalogRow>, configured: &[String]) -> Vec<
             row
         })
         .collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CatalogVerdict {
-    Free,
-    Billed,
-    /// The signal is absent or the row does not carry it: never advertised.
-    Unknown,
 }
 
 /// One probe answer to apply to a catalog row: the HTTP status and body the
@@ -848,11 +865,159 @@ fn truthy(value: Option<&Value>) -> Option<bool> {
     }
 }
 
-fn zero(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>() == Ok(0.0),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceReading {
+    Missing,
+    Invalid,
+    Zero,
+    Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecimalSign {
+    Negative,
+    Zero,
+    Positive,
+}
+
+/// The sign of a decimal number spelling, using only its mantissa. The
+/// exponent changes magnitude, never sign, and a mantissa of zero is zero at
+/// every exponent. `None` means the spelling is not one decimal number.
+fn decimal_sign(text: &str) -> Option<DecimalSign> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let negative = match bytes.first() {
+        Some(b'-') => {
+            at = 1;
+            true
+        }
+        Some(b'+') => {
+            at = 1;
+            false
+        }
         _ => false,
+    };
+    let mut digits = 0usize;
+    let mut nonzero = false;
+    while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+        nonzero |= bytes[at] != b'0';
+        digits += 1;
+        at += 1;
+    }
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            nonzero |= bytes[at] != b'0';
+            digits += 1;
+            at += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == exponent_start {
+            return None;
+        }
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    if !nonzero {
+        return Some(DecimalSign::Zero);
+    }
+    Some(if negative {
+        DecimalSign::Negative
+    } else {
+        DecimalSign::Positive
+    })
+}
+
+/// Read a decimal string's sign from its preserved spelling. The binary
+/// conversion is still the finite/overflow boundary, but a nonzero mantissa
+/// does not become zero merely because the exponent underflows `f64`.
+fn reading_of_decimal(text: &str) -> PriceReading {
+    let Some(sign) = decimal_sign(text) else {
+        return PriceReading::Invalid;
+    };
+    if sign == DecimalSign::Zero {
+        return PriceReading::Zero;
+    }
+    if !text
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|number| number.is_finite())
+    {
+        return PriceReading::Invalid;
+    }
+    match sign {
+        DecimalSign::Negative => PriceReading::Invalid,
+        DecimalSign::Zero => PriceReading::Zero,
+        DecimalSign::Positive => PriceReading::Positive,
+    }
+}
+
+fn price_reading(value: Option<&Value>) -> PriceReading {
+    let Some(value) = value else {
+        return PriceReading::Missing;
+    };
+    match value {
+        Value::Number(number) => reading_of(number.as_f64()),
+        Value::String(text) => reading_of_decimal(text.trim()),
+        _ => PriceReading::Invalid,
+    }
+}
+
+fn reading_of(number: Option<f64>) -> PriceReading {
+    match number {
+        Some(number) if !number.is_finite() || number < 0.0 => PriceReading::Invalid,
+        Some(0.0) => PriceReading::Zero,
+        Some(_) => PriceReading::Positive,
+        None => PriceReading::Invalid,
+    }
+}
+
+/// Which JSON type a price field must carry. The Runcrate catalog spells the
+/// per-million prices as numbers and the per-token prices as strings; a field
+/// of any other type is not the price the provider published, so it is no
+/// evidence about that row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceJsonKind {
+    Number,
+    Text,
+}
+
+fn typed_price_reading(value: Option<&Value>, kind: PriceJsonKind) -> PriceReading {
+    let Some(value) = value else {
+        return PriceReading::Missing;
+    };
+    match (value, kind) {
+        (Value::Number(number), PriceJsonKind::Number) => reading_of(number.as_f64()),
+        (Value::String(text), PriceJsonKind::Text) => reading_of_decimal(text.trim()),
+        _ => PriceReading::Invalid,
+    }
+}
+
+fn zero(value: Option<&Value>) -> bool {
+    price_reading(value) == PriceReading::Zero
+}
+
+fn price_pair_verdict(input: PriceReading, output: PriceReading) -> CatalogVerdict {
+    match (input, output) {
+        (PriceReading::Zero, PriceReading::Zero) => CatalogVerdict::Free,
+        (
+            PriceReading::Zero | PriceReading::Positive,
+            PriceReading::Zero | PriceReading::Positive,
+        ) => CatalogVerdict::Billed,
+        _ => CatalogVerdict::Unknown,
     }
 }
 
@@ -898,6 +1063,12 @@ fn decision_twins(rows: &[&Value]) -> Vec<String> {
 
 fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) -> CatalogVerdict {
     let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+    // A class the provider's own metadata settles outranks the catalog
+    // signal: the row may still be advertised free after its price or plan
+    // changed.
+    if let Some(known) = known_model_tier(adapter.provider, id) {
+        return known;
+    }
     match adapter.kind {
         AdapterKind::IdSuffix => {
             if id.ends_with(adapter.free_suffix) {
@@ -911,16 +1082,51 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
             Some(false) => CatalogVerdict::Billed,
             None => CatalogVerdict::Unknown,
         },
-        AdapterKind::FreeTierAllowance => match truthy(row.get("free_tier")) {
-            Some(true)
-                if truthy(row.get("free_allowance").and_then(|a| a.get("paused")))
-                    == Some(true) =>
-            {
-                CatalogVerdict::Billed
+        AdapterKind::FreeTierAllowance => match row.get("free_tier") {
+            // A marker that is present speaks for itself; a marker of the
+            // wrong type is not evidence, even when a price exists.
+            Some(_) => match truthy(row.get("free_tier")) {
+                Some(true)
+                    if truthy(row.get("free_allowance").and_then(|a| a.get("paused")))
+                        == Some(true) =>
+                {
+                    CatalogVerdict::Billed
+                }
+                Some(true) => CatalogVerdict::Free,
+                Some(false) => CatalogVerdict::Billed,
+                None => CatalogVerdict::Unknown,
+            },
+            // The provider removed the marker (2026-12-12) and left the
+            // price pairs as the only signal: both zero is the free offer,
+            // any valid positive price is billing, and missing or invalid
+            // evidence is unknown.
+            None => {
+                let pricing = row.get("pricing");
+                let million = price_pair_verdict(
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("input")),
+                        PriceJsonKind::Number,
+                    ),
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("output")),
+                        PriceJsonKind::Number,
+                    ),
+                );
+                let token = price_pair_verdict(
+                    typed_price_reading(pricing.and_then(|p| p.get("prompt")), PriceJsonKind::Text),
+                    typed_price_reading(
+                        pricing.and_then(|p| p.get("completion")),
+                        PriceJsonKind::Text,
+                    ),
+                );
+                if million == CatalogVerdict::Unknown || token == CatalogVerdict::Unknown {
+                    CatalogVerdict::Unknown
+                } else if million == CatalogVerdict::Free && token == CatalogVerdict::Free {
+                    CatalogVerdict::Free
+                } else {
+                    CatalogVerdict::Billed
+                }
             }
-            Some(true) => CatalogVerdict::Free,
-            Some(false) => CatalogVerdict::Billed,
-            None => CatalogVerdict::Unknown,
         },
         AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
             Some(true) => CatalogVerdict::Free,
@@ -1202,6 +1408,42 @@ pub fn diff_free_until(
     }
 }
 
+/// How a provider's free id set changed between two observations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreeIdsChange {
+    /// A free id the previous observation did not list.
+    Added(String),
+    /// A free id the previous observation listed and this one does not:
+    /// the signal that an existing free leg is gone (park, `gone`), and a
+    /// recovery when the id comes back.
+    Removed(String),
+}
+
+/// Compare the free ids of two observations of one provider's catalog.
+/// Order follows the inputs; duplicates are ignored.
+pub fn diff_free_ids(previous: &[String], observed: &[String]) -> Vec<FreeIdsChange> {
+    let mut out = Vec::new();
+    for id in observed {
+        if !previous.iter().any(|p| p == id)
+            && !out
+                .iter()
+                .any(|c| matches!(c, FreeIdsChange::Added(a) if a == id))
+        {
+            out.push(FreeIdsChange::Added(id.clone()));
+        }
+    }
+    for id in previous {
+        if !observed.iter().any(|o| o == id)
+            && !out
+                .iter()
+                .any(|c| matches!(c, FreeIdsChange::Removed(r) if r == id))
+        {
+            out.push(FreeIdsChange::Removed(id.clone()));
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanRow {
     pub id: String,
@@ -1224,11 +1466,21 @@ pub struct ScanRow {
 }
 
 async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
+    fetch_text_with_key(client, url, None).await
+}
+
+async fn fetch_text_with_key(
+    client: &HttpClient,
+    url: &str,
+    key: Option<&str>,
+) -> Result<String, String> {
     let fetch = async {
-        let request = Request::get(url)
-            .header("user-agent", "llmux-free-scan")
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| e.to_string())?;
+        let request = with_headers(
+            Request::get(url).header("user-agent", "llmux-free-scan"),
+            &HeaderMap::new(),
+            key,
+            Full::new(Bytes::new()),
+        )?;
         let response = client.request(request).await.map_err(|e| e.to_string())?;
         let status = response.status();
         let bytes = Limited::new(response.into_body(), MAX_PAGE_BODY)
@@ -1253,6 +1505,9 @@ pub enum ScanPlan {
     Experlabs {
         page: String,
         base: String,
+        /// Read account and plan metadata only. No promotion probe or
+        /// chat-completion request is made on this path.
+        metadata_only: bool,
     },
     /// One metadata GET classified by the provider's own free signal.
     /// No chat completion is ever sent on this path.
@@ -1319,6 +1574,17 @@ impl ScanPlan {
         matches!(self, Self::Experlabs { .. })
     }
 
+    /// Whether this Experiential scan is the metadata-only entitlement read.
+    pub fn is_experlabs_metadata_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Experlabs {
+                metadata_only: true,
+                ..
+            }
+        )
+    }
+
     pub async fn run(
         &self,
         client: &HttpClient,
@@ -1341,9 +1607,21 @@ impl ScanPlan {
         known: &[String],
     ) -> Result<(Vec<ScanRow>, Option<String>), ScanError> {
         match self {
-            Self::Experlabs { page, base } => scan_experlabs(client, page, base, key, known)
-                .await
-                .map(|rows| (rows, None)),
+            Self::Experlabs {
+                page,
+                base,
+                metadata_only,
+            } => {
+                if *metadata_only {
+                    scan_experlabs_bare_flash_entitlement(client, base, key, known)
+                        .await
+                        .map(|rows| (rows, None))
+                } else {
+                    scan_experlabs(client, page, base, key, known)
+                        .await
+                        .map(|rows| (rows, None))
+                }
+            }
             Self::Catalog {
                 provider,
                 adapter,
@@ -1367,6 +1645,267 @@ impl ScanPlan {
             }
         }
     }
+}
+
+/// End of the JSON number token starting at `start`, or `start` when the
+/// bytes do not begin with the JSON number grammar. The caller copies invalid
+/// bytes unchanged so serde_json remains the JSON validator.
+fn json_number_end(bytes: &[u8], start: usize) -> usize {
+    let mut at = start;
+    if bytes.get(at) == Some(&b'-') {
+        at += 1;
+    }
+    match bytes.get(at) {
+        Some(b'0') => at += 1,
+        Some(byte) if byte.is_ascii_digit() => {
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+        }
+        _ => return start,
+    }
+    if bytes.get(at) == Some(&b'.') {
+        let fraction_start = at + 1;
+        at = fraction_start;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == fraction_start {
+            return start;
+        }
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        let exponent_mark = at;
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == exponent_start {
+            return exponent_mark;
+        }
+    }
+    at
+}
+
+/// The leaf key names whose value the adapters read as price evidence: the
+/// per-million and per-token prices, cache prices, the shared cost-zero pair,
+/// and the allow-free-zero-cost dollar rates. A number under any other key is
+/// metadata, and its existing typed reading must not change.
+const PRICE_EVIDENCE_KEYS: &[&str] = &[
+    "input",
+    "output",
+    "prompt",
+    "completion",
+    "cache_read",
+    "cache_write",
+    "input_cost",
+    "output_cost",
+    "dollarsPer1M",
+    "outputDollarsPer1M",
+];
+
+/// Whether the number at `start` is the direct value of a price-evidence
+/// key. Looks back over the `"key" :` that immediately owns the number, so a
+/// rewrite never reaches a date, tier, or other metadata field.
+fn price_evidence_owner(bytes: &[u8], start: usize) -> bool {
+    let mut at = start;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at == 0 || bytes[at - 1] != b':' {
+        return false;
+    }
+    at -= 1;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at == 0 || bytes[at - 1] != b'"' {
+        return false;
+    }
+    let key_end = at - 1;
+    let mut key_start = key_end;
+    while key_start > 0 {
+        key_start -= 1;
+        if bytes[key_start] == b'"' && (key_start == 0 || bytes[key_start - 1] != b'\\') {
+            break;
+        }
+    }
+    if key_start >= key_end {
+        return false;
+    }
+    let key = &bytes[key_start + 1..key_end];
+    // A key with no escape is compared as written. serde_json decodes the
+    // escapes of a key before an adapter reads its value, so `in\u0070ut`
+    // names the price key `input`; comparing raw bytes would miss it and leave
+    // a tiny positive price as the binary zero the type reads as free.
+    if !key.contains(&b'\\') {
+        return PRICE_EVIDENCE_KEYS
+            .iter()
+            .any(|candidate| candidate.as_bytes() == key);
+    }
+    let Some(decoded) = decode_json_key(key) else {
+        return false;
+    };
+    PRICE_EVIDENCE_KEYS
+        .iter()
+        .any(|candidate| candidate.as_bytes() == decoded.as_slice())
+}
+
+/// Decode the JSON string escapes of a key token. Every escape serde_json
+/// accepts is decoded, including a `\uXXXX` surrogate pair; a truncated or
+/// invalid escape returns `None`, which is not price evidence. The number then
+/// keeps its spelling, the body stays for serde_json to reject, and the scan
+/// fails before it can change any leg state.
+fn decode_json_key(key: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(key.len());
+    let mut at = 0;
+    while at < key.len() {
+        let byte = key[at];
+        if byte != b'\\' {
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        at += 1;
+        let escape = *key.get(at)?;
+        at += 1;
+        match escape {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let unit = json_hex4(key, at)?;
+                at += 4;
+                let scalar = if (0xD800..0xDC00).contains(&unit) {
+                    // A high surrogate must pair with a following low
+                    // surrogate; anything else is not a JSON string.
+                    if key.get(at..at + 2)? != b"\\u" {
+                        return None;
+                    }
+                    at += 2;
+                    let low = json_hex4(key, at)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return None;
+                    }
+                    at += 4;
+                    0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00)
+                } else if (0xDC00..0xE000).contains(&unit) {
+                    return None;
+                } else {
+                    unit
+                };
+                out.extend_from_slice(char::from_u32(scalar)?.to_string().as_bytes());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Read the four hex digits of a `\uXXXX` escape body.
+fn json_hex4(key: &[u8], at: usize) -> Option<u32> {
+    let hex = key.get(at..at + 4)?;
+    let mut code = 0u32;
+    for byte in hex {
+        code = code * 16 + (*byte as char).to_digit(16)?;
+    }
+    Some(code)
+}
+
+/// Rewrite only the price-evidence JSON number spellings binary conversion
+/// cannot represent faithfully. A nonzero decimal that underflows to zero
+/// becomes the least significant nonzero sign evidence the classifier needs;
+/// a nonzero decimal that overflows becomes its quoted spelling so price
+/// readers classify it as invalid rather than positive. A zero mantissa is
+/// zero at every exponent in binary, so it is copied unchanged. Ordinary
+/// numbers are copied byte for byte.
+fn rewrite_json_number(token: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(token) else {
+        return token.to_vec();
+    };
+    let Some(sign) = decimal_sign(text) else {
+        return token.to_vec();
+    };
+    if sign == DecimalSign::Zero {
+        return token.to_vec();
+    }
+    let Ok(number) = text.parse::<f64>() else {
+        return token.to_vec();
+    };
+    if number == 0.0 {
+        return if sign == DecimalSign::Negative {
+            b"-1e-308".to_vec()
+        } else {
+            b"1e-308".to_vec()
+        };
+    }
+    if !number.is_finite() {
+        let mut quoted = Vec::with_capacity(token.len() + 2);
+        quoted.push(b'"');
+        quoted.extend_from_slice(token);
+        quoted.push(b'"');
+        return quoted;
+    }
+    token.to_vec()
+}
+
+/// Preserve decimal signs of price evidence at the catalog boundary before
+/// serde_json reduces numbers to binary floating point. Only a number that is
+/// the value of a price-evidence key, and that ends at a JSON value delimiter,
+/// may be rewritten: a malformed spelling stays malformed so the body fails
+/// JSON parsing, and unrelated metadata keeps its existing typed reading.
+fn preserve_json_decimal_signs(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    let mut in_string = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_string {
+            out.push(byte);
+            at += 1;
+            if byte == b'\\' {
+                if at < bytes.len() {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let end = json_number_end(bytes, at);
+            if end > at {
+                let terminated = matches!(bytes.get(end), None | Some(b',' | b'}' | b']'))
+                    || bytes.get(end).is_some_and(u8::is_ascii_whitespace);
+                if terminated && price_evidence_owner(bytes, at) {
+                    out.extend_from_slice(&rewrite_json_number(&bytes[at..end]));
+                } else {
+                    out.extend_from_slice(&bytes[at..end]);
+                }
+                at = end;
+                continue;
+            }
+        }
+        out.push(byte);
+        at += 1;
+    }
+    out
 }
 
 /// Read one provider's model catalog with its real key and decide each row
@@ -1440,6 +1979,7 @@ pub async fn scan_catalog(
             status.as_u16()
         )));
     }
+    let bytes = preserve_json_decimal_signs(&bytes);
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         ScanError::ProviderRead(format!(
             "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
@@ -1497,6 +2037,11 @@ pub async fn scan_catalog(
                     verdict: Some(match row.verdict {
                         CatalogVerdict::Free => ProbeVerdict::Free,
                         CatalogVerdict::Billed => ProbeVerdict::Billed,
+                        // Not a free advertisement and not a park: reported as
+                        // unknown to the scan, with the class in the evidence.
+                        CatalogVerdict::SubscriptionOnly => ProbeVerdict::Unknown(
+                            "subscription only (provider metadata)".to_string(),
+                        ),
                         CatalogVerdict::Unknown => {
                             ProbeVerdict::Unknown(NO_FREE_SIGNAL_IN_CATALOG.to_string())
                         }
@@ -1506,6 +2051,215 @@ pub async fn scan_catalog(
             .collect(),
         None,
     ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ExperlabsPlanTier {
+    Free,
+    Pro,
+    Max,
+    Ultra,
+}
+
+impl ExperlabsPlanTier {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Pro => "pro",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+}
+
+struct ExperlabsAccountEntitlement {
+    plan: ExperlabsPlanTier,
+    free_core_models: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ExperlabsPlanDiscount {
+    free: f64,
+    pro: f64,
+    max: f64,
+    ultra: f64,
+}
+
+impl ExperlabsPlanDiscount {
+    fn for_plan(self, plan: ExperlabsPlanTier) -> f64 {
+        match plan {
+            ExperlabsPlanTier::Free => self.free,
+            ExperlabsPlanTier::Pro => self.pro,
+            ExperlabsPlanTier::Max => self.max,
+            ExperlabsPlanTier::Ultra => self.ultra,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsCreditsBody {
+    data: ExperlabsCreditsData,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsCreditsData {
+    plan: ExperlabsCreditsPlan,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsCreditsPlan {
+    tier: ExperlabsPlanTier,
+    free_core: ExperlabsFreeCore,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsFreeCore {
+    models: Vec<ExperlabsFreeCoreModel>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsFreeCoreModel {
+    slug: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsPlanDiscountsBody {
+    models: Vec<ExperlabsPlanDiscountRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExperlabsPlanDiscountRow {
+    slug: String,
+    free: f64,
+    pro: f64,
+    max: f64,
+    ultra: f64,
+}
+
+fn parse_experlabs_account_entitlement(body: &str) -> Result<ExperlabsAccountEntitlement, String> {
+    let body: ExperlabsCreditsBody = serde_json::from_str(body)
+        .map_err(|e| format!("/api/v1/credits: unexpected account metadata: {e}"))?;
+    let plan = body.data.plan;
+    Ok(ExperlabsAccountEntitlement {
+        plan: plan.tier,
+        free_core_models: plan
+            .free_core
+            .models
+            .into_iter()
+            .map(|model| model.slug)
+            .collect(),
+    })
+}
+
+fn parse_experlabs_plan_discounts(
+    body: &str,
+) -> Result<BTreeMap<String, ExperlabsPlanDiscount>, String> {
+    let body: ExperlabsPlanDiscountsBody = serde_json::from_str(body)
+        .map_err(|e| format!("/api/plan-discounts: unexpected metadata: {e}"))?;
+    Ok(body
+        .models
+        .into_iter()
+        .map(|row| {
+            (
+                row.slug,
+                ExperlabsPlanDiscount {
+                    free: row.free,
+                    pro: row.pro,
+                    max: row.max,
+                    ultra: row.ultra,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Whether the account's own metadata makes `slug` zero marginal cost on
+/// its current plan: direct free-core membership, or a 100% discount for
+/// that exact plan. A discount on another plan says nothing about this key.
+fn experlabs_entitled(
+    slug: &str,
+    account: &ExperlabsAccountEntitlement,
+    discounts: &BTreeMap<String, ExperlabsPlanDiscount>,
+) -> bool {
+    account.free_core_models.contains(slug)
+        || discounts
+            .get(slug)
+            .is_some_and(|discount| discount.for_plan(account.plan) >= 100.0)
+}
+
+fn experlabs_api_root(base: &str) -> Result<&str, String> {
+    // The account metadata read carries Authorization. Apply the same
+    // https-or-loopback boundary as a probe before the key can leave the
+    // process.
+    match base.parse::<Uri>() {
+        Ok(uri) if is_https_or_loopback_http(&uri) => {}
+        _ => {
+            return Err(format!(
+                "Experiential probe base must be https or loopback http: {base}"
+            ));
+        }
+    }
+    base.trim_end_matches('/')
+        .strip_suffix("/v1")
+        .ok_or_else(|| format!("Experiential probe base must end in /v1: {base}"))
+}
+
+/// Read the bare flash entitlement without a chat completion. The account
+/// read is authenticated because `free_core_models` and `plan_tier` belong
+/// to one key; the plan discount table is public metadata. The scan emits
+/// exactly the bare slug: `deepseek-v4.1-flash-1017` and any `:free`
+/// spelling are different upstream ids and do not inherit this verdict.
+pub async fn scan_experlabs_bare_flash_entitlement(
+    client: &HttpClient,
+    probe_base: &str,
+    key: Option<&str>,
+    known: &[String],
+) -> Result<Vec<ScanRow>, ScanError> {
+    let Some(key) = key else {
+        return Err(ScanError::Usage(
+            "--scan-free experlabs --scan-metadata-only needs --scan-key-file or a configured api_key credential"
+                .to_string(),
+        ));
+    };
+    let root = experlabs_api_root(probe_base).map_err(ScanError::Usage)?;
+    let credits = fetch_text_with_key(client, &format!("{root}/api/v1/credits"), Some(key))
+        .await
+        .map_err(|e| ScanError::ProviderRead(format!("scan-free experlabs: {e}")))?;
+    let discounts = fetch_text(client, &format!("{root}/api/plan-discounts"))
+        .await
+        .map_err(|e| ScanError::ProviderRead(format!("scan-free experlabs: {e}")))?;
+    let account = parse_experlabs_account_entitlement(&credits).map_err(|e| {
+        ScanError::ProviderRead(format!("scan-free experlabs: account metadata: {e}"))
+    })?;
+    let discounts = parse_experlabs_plan_discounts(&discounts).map_err(|e| {
+        ScanError::ProviderRead(format!("scan-free experlabs: plan discounts: {e}"))
+    })?;
+    let free_core = account.free_core_models.contains(EXPERLABS_BARE_FLASH);
+    let discount = discounts
+        .get(EXPERLABS_BARE_FLASH)
+        .map(|discount| discount.for_plan(account.plan));
+    let entitled = experlabs_entitled(EXPERLABS_BARE_FLASH, &account, &discounts);
+    let discount_text = discount
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "missing".to_string());
+    Ok(vec![ScanRow {
+        id: EXPERLABS_BARE_FLASH.to_string(),
+        evidence: format!(
+            "account metadata: plan_tier={} free_core_flash={free_core} current_plan_discount={discount_text}",
+            account.plan.as_str()
+        ),
+        listed: known.iter().any(|id| id == EXPERLABS_BARE_FLASH),
+        verdict: Some(if entitled {
+            ProbeVerdict::Free
+        } else {
+            ProbeVerdict::Billed
+        }),
+        park_reason: None,
+        free_until: None,
+        free_until_source: None,
+        quota_multiplier_milli: None,
+    }])
 }
 
 /// Scan one provider for free-model candidates and verify each against
@@ -1631,4 +2385,262 @@ pub fn record_scan_read(
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experlabs_entitlement_uses_exact_slug_and_current_plan() {
+        let account = |plan, models: &[&str]| ExperlabsAccountEntitlement {
+            plan,
+            free_core_models: models.iter().map(|id| id.to_string()).collect(),
+        };
+        let row = |free, pro, max, ultra| ExperlabsPlanDiscount {
+            free,
+            pro,
+            max,
+            ultra,
+        };
+        let mut discounts = BTreeMap::new();
+        discounts.insert(
+            EXPERLABS_BARE_FLASH.to_string(),
+            row(0.0, 50.0, 75.0, 100.0),
+        );
+
+        assert!(!experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Free, &[]),
+            &discounts
+        ));
+        assert!(experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Ultra, &[]),
+            &discounts
+        ));
+        assert!(experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Free, &[EXPERLABS_BARE_FLASH]),
+            &BTreeMap::new()
+        ));
+        assert!(!experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account(ExperlabsPlanTier::Free, &["deepseek-v4.1-flash-1017"]),
+            &BTreeMap::new()
+        ));
+    }
+
+    fn nested_credits_body(tier: &str, slugs: &[&str]) -> String {
+        let models: Vec<_> = slugs.iter().map(|slug| json!({ "slug": *slug })).collect();
+        json!({
+            "data": {
+                "plan": {
+                    "tier": tier,
+                    "free_core": { "models": models }
+                },
+                "included_models": [],
+                "continue_on_credits": false,
+                "total_credits": 1.0,
+                "total_usage": 1.003299744
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn experlabs_credits_parser_reads_nested_account_shape() {
+        let account = parse_experlabs_account_entitlement(&nested_credits_body(
+            "free",
+            &[
+                "clef",
+                "deepseek-v4.1-flash-1017",
+                "gpt-6-luna",
+                "jev-latest",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(account.plan, ExperlabsPlanTier::Free);
+        for slug in [
+            "clef",
+            "deepseek-v4.1-flash-1017",
+            "gpt-6-luna",
+            "jev-latest",
+        ] {
+            assert!(
+                account.free_core_models.contains(slug),
+                "missing nested free-core slug {slug}"
+            );
+        }
+        assert!(!account.free_core_models.contains(EXPERLABS_BARE_FLASH));
+
+        let account = parse_experlabs_account_entitlement(&nested_credits_body(
+            "free",
+            &["clef", EXPERLABS_BARE_FLASH],
+        ))
+        .unwrap();
+        assert!(experlabs_entitled(
+            EXPERLABS_BARE_FLASH,
+            &account,
+            &BTreeMap::new()
+        ));
+    }
+
+    #[test]
+    fn experlabs_credits_parser_rejects_retired_flat_and_damaged_shapes() {
+        for body in [
+            r#"{"plan_tier":"free","free_core_models":[]}"#,
+            r#"{"data":{"plan":"#,
+            r#"{"data":{}}"#,
+            r#"{"data":{"plan":{"free_core":{"models":[]}}}}"#,
+            r#"{"data":{"plan":{"tier":"free"}}}"#,
+            r#"{"data":{"plan":{"tier":"free","free_core":{"models":[{}]}}}}"#,
+        ] {
+            assert!(
+                parse_experlabs_account_entitlement(body).is_err(),
+                "damaged or retired flat shape must not parse: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn experlabs_metadata_parsers_reject_unknown_plan_tiers() {
+        let credits = nested_credits_body("enterprise", &[]);
+        assert!(parse_experlabs_account_entitlement(&credits).is_err());
+        assert!(experlabs_api_root("http://example.com/v1").is_err());
+        assert!(experlabs_api_root("https://api.experientiallabs.ai/v1").is_ok());
+        let discounts = r#"{"models":[{"slug":"deepseek-v4.1-flash","free":100.0,"pro":100.0,"max":100.0,"ultra":100.0}]}"#;
+        assert!(parse_experlabs_plan_discounts(discounts)
+            .unwrap()
+            .contains_key(EXPERLABS_BARE_FLASH));
+    }
+
+    #[test]
+    fn catalog_boundary_preserves_price_decimal_signs() {
+        let raw = br#"{"escaped":"1e-999 \" 2e-999","pricing":{"input":1e-999,"output":-1e-324,"prompt":"0e999","completion":"0"},"zero":0e999,"ordinary":0.1}"#;
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(body["escaped"].as_str(), Some("1e-999 \" 2e-999"));
+        assert!(body["pricing"]["input"].as_f64().unwrap() > 0.0);
+        assert!(body["pricing"]["output"].as_f64().unwrap() < 0.0);
+        assert_eq!(body["zero"].as_f64(), Some(0.0));
+        assert_eq!(body["ordinary"].as_f64(), Some(0.1));
+    }
+
+    #[test]
+    fn non_price_metadata_is_not_rewritten() {
+        // A zero mantissa is already binary zero at every exponent. Rewriting
+        // it to an integer `0` would let a date reader see 1970 and park a
+        // free leg as expired on metadata that stated no date.
+        let raw = br#"{"expiration_date":0e0,"retires_on":0e999,"tier":"free"}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(free_until_from_metadata(&body), None);
+        // An overflowing non-price number keeps its spelling instead of
+        // becoming the quoted string a typed reader would read differently.
+        let raw = br#"{"tier":1e999}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+    }
+
+    #[test]
+    fn price_overflow_is_quoted_for_the_typed_reader() {
+        let raw = br#"{"pricing":{"input":1e999,"output":0}}"#;
+        let text = String::from_utf8(preserve_json_decimal_signs(raw)).unwrap();
+        assert!(text.contains(r#""input":"1e999""#), "{text}");
+    }
+
+    #[test]
+    fn malformed_number_is_not_turned_into_valid_json() {
+        // `0e1.0` is invalid JSON. Accepting the `0e1` prefix and rewriting it
+        // to `0` leaves `0.0`, which silently reads as a zero (free) price.
+        let raw = br#"{"pricing":{"input":0e1.0,"output":0}}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        assert!(serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err());
+    }
+
+    #[test]
+    fn escaped_price_key_keeps_the_same_sign_evidence_as_its_plain_spelling() {
+        // serde_json decodes a key's escapes before an adapter reads the
+        // value, so `in\u0070ut` is the price key `input`. The rewrite must
+        // read the same name, or the tiny positive price stays binary zero
+        // and the row reads free while its plain spelling reads billed.
+        let plain =
+            br#"{"data":[{"id":"m","pricing":{"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+        let escaped =
+            br#"{"data":[{"id":"m","pricing":{"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+        let plain_out = preserve_json_decimal_signs(plain);
+        let escaped_out = preserve_json_decimal_signs(escaped);
+        let normalized = String::from_utf8(escaped_out)
+            .unwrap()
+            .replace(r#""in\u0070ut""#, r#""input""#)
+            .replace(r#""outp\u0075t""#, r#""output""#);
+        assert_eq!(
+            normalized.as_bytes(),
+            plain_out.as_slice(),
+            "an escaped price key must rewrite its number like the plain key"
+        );
+        // The same name and the same rewritten numbers mean the same verdict.
+        let table = provider_table();
+        let adapter = &table["runcrate"];
+        let plain_body: Value = serde_json::from_slice(&plain_out).unwrap();
+        let escaped_body: Value =
+            serde_json::from_slice(&preserve_json_decimal_signs(escaped)).unwrap();
+        let plain_rows = classify_catalog(&plain_body, adapter);
+        let escaped_rows = classify_catalog(&escaped_body, adapter);
+        assert_eq!(plain_rows.len(), 1);
+        assert_eq!(escaped_rows.len(), 1);
+        assert_eq!(
+            escaped_rows[0].verdict, plain_rows[0].verdict,
+            "an escaped price key must not change the row verdict"
+        );
+    }
+
+    #[test]
+    fn escaped_non_price_key_keeps_its_bytes() {
+        // The decoded name is metadata, not a price, so its number keeps its
+        // spelling and its existing typed reading.
+        let raw = br#"{"expiration_d\u0061te":0e0,"retire\u0073_on":0e999}"#;
+        assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec());
+        let raw = br#"{"expiration_d\u0061te":0e0}"#;
+        let body: Value = serde_json::from_slice(&preserve_json_decimal_signs(raw)).unwrap();
+        assert_eq!(free_until_from_metadata(&body), None);
+    }
+
+    #[test]
+    fn invalid_or_truncated_key_escape_is_not_price_evidence() {
+        // A key escape serde_json rejects is not a price key. The number keeps
+        // its spelling and the body stays for serde_json to reject, so the
+        // scan fails before it can change any leg state.
+        let cases: &[&[u8]] = &[
+            br#"{"pricing":{"in\u007":1e-999,"output":0}}"#,
+            br#"{"pricing":{"in\qut":1e-999,"output":0}}"#,
+            br#"{"pricing":{"in\uZZZZut":1e-999,"output":0}}"#,
+        ];
+        for raw in cases {
+            assert_eq!(preserve_json_decimal_signs(raw), raw.to_vec(), "{raw:?}");
+            assert!(
+                serde_json::from_slice::<Value>(&preserve_json_decimal_signs(raw)).is_err(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// The key decoder must accept exactly the escapes serde_json accepts, so
+    /// an escaped price key is price evidence and an invalid escape is not.
+    #[test]
+    fn json_key_decoding_matches_the_json_string_rules() {
+        assert_eq!(decode_json_key(b"input"), Some(b"input".to_vec()));
+        assert_eq!(decode_json_key(br"in\u0070ut"), Some(b"input".to_vec()));
+        assert_eq!(decode_json_key(br#"a\/b"#), Some(b"a/b".to_vec()));
+        assert_eq!(decode_json_key(br#"q\"k"#), Some(b"q\"k".to_vec()));
+        assert_eq!(
+            decode_json_key(br"\ud83d\ude00"),
+            serde_json::from_str::<String>(r#""\ud83d\ude00""#)
+                .ok()
+                .map(String::into_bytes)
+        );
+        assert_eq!(decode_json_key(br"in\u007"), None);
+        assert_eq!(decode_json_key(br"in\qut"), None);
+        assert_eq!(decode_json_key(br"\ud83d"), None);
+        assert_eq!(decode_json_key(br"\ude00"), None);
+    }
 }

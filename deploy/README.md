@@ -465,8 +465,16 @@ the operations wiring (this change does not call it).
 `deploy/systemd/llmux2-discovery.{service,timer}` is the discovery loop that
 writes the state file: every 5 minutes it resolves the recorded active slot's
 TOML from `active.json` and runs `llmux-import --scan-free PROVIDER
---scan-config <active-slot-toml>` once per catalogue provider. The scan uses
-that config's effective state path (`server.leg_state_path`, defaulting to
+--scan-config <active-slot-toml>` once per provider. The Experiential run
+adds `--scan-metadata-only`: it reads account and plan metadata for the exact
+`deepseek-v4.1-flash` entitlement and never probes chat completions. The
+verdict applies structurally to every deployment on that account and host
+that still sends exact upstream `deepseek-v4.1-flash`, whatever
+customer-facing model name it has; exact `deepseek-v4.1-flash-1017` and
+other services stay outside. If the scan cannot establish the entitlement,
+it writes the same in-scope legs `paid_now` before failing visibly, so an
+outage does not leave paid upstream dispatch open. The
+scan uses that config's effective state path (`server.leg_state_path`, defaulting to
 `llmux-leg-state.toml` beside the config). The timer is short so a park is
 reflected in minutes, but each connected provider's `/models` is read at most
 once per `--scan-min-interval` seconds (900 in the unit): the read time per
@@ -522,10 +530,12 @@ systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 `llmux2-discovery.timer` (fires 120s after boot, then every 5 minutes)
 runs `llmux2-discovery.service`, which loops every catalogue provider
 in the importer's provider table (OpenRouter, Kilo, Kenari,
-100milionseek and the rest) and runs `llmux-import --scan-free
+100milionseek and the rest) plus the special Experiential entitlement scan,
+and runs `llmux-import --scan-free
 <provider>` once per provider, passing the active slot config as
 `--scan-config`. Providers with no deployment in that config are skipped
-before any network read. Catalogue scans are metadata GETs only:
+before any network read. Catalogue scans and the metadata-only Experiential
+scan are metadata GETs only:
 **zero model calls**, so a run cannot spend quota or bill an account.
 Each run merges only its own provider's legs into the config's effective
 runtime leg state file. The scan takes the same writer lock as gateway park

@@ -1026,6 +1026,46 @@ provider's own signal, and the balance evidence the operator gives with
 (`isFree`, `is_free`, `free_tier` with its allowance not paused,
 `pricing.free`), input and output cost both zero, a `tier` of `free`, or
 `allowFree` with both token rates zero and the row not a decision model.
+For the Runcrate free-tier allowance adapter, a present marker remains
+decisive. When the marker is absent, the scan SHALL read both price
+spellings on the row: per-million `pricing.input` and `pricing.output` as
+JSON numbers, and per-token `pricing.prompt` and `pricing.completion` as
+JSON strings. All four prices present with that JSON type, finite,
+nonnegative, and zero SHALL be `free`; all four present with that JSON
+type, finite, and nonnegative with at least one positive price SHALL be
+`billed`; any missing, wrong-typed, unparseable, negative, or non-finite
+price SHALL be `unknown`. A syntactically valid nonzero decimal price SHALL
+keep its mathematical sign even when conversion to binary floating point
+underflows: positive tiny nonzero decimal evidence is positive/billed
+evidence, negative tiny nonzero decimal evidence is negative/unknown
+evidence, and a decimal mantissa of zero remains zero at every exponent.
+Numeric catalog spellings SHALL have that sign preserved at the scan boundary
+before binary floating-point conversion; quoted decimal price spellings SHALL
+use the same decimal-sign rule. The shared permissive zero reader used by
+other adapters SHALL NOT be narrowed by this Runcrate rule; for the decimal
+spellings it accepts, the same mantissa rule SHALL decide whether the
+spelling is zero, without changing that adapter's treatment of nonzero or
+invalid evidence.
+That sign-preserving rewrite SHALL apply only to price evidence. The fields
+are the leaf keys the adapters read: per-million `pricing.input` and
+`pricing.output`, per-token `pricing.prompt` and `pricing.completion`,
+`pricing.cache_read` and `pricing.cache_write`, the shared cost-zero
+`pricing.input_cost` and `pricing.output_cost`, and the allow-free-zero-cost
+`dollarsPer1M` and `outputDollarsPer1M`. A decimal spelling under any other
+key SHALL keep its existing typed reading: a zero mantissa stays binary zero
+(never integer `0` that a date reader would see as 1970), and a nonzero
+overflow is not rewritten into a quoted string. A numeric token that does not
+end at a JSON value delimiter (`,`, `}`, `]`, or whitespace) is malformed
+JSON and SHALL NOT be rewritten into a valid spelling; a catalog whose
+numbers are invalid is not evidence, and the scan SHALL fail rather than
+revive or park a leg on a malformed price.
+A JSON object key names the field it spells: an escape in the key spelling
+(`\uXXXX`, `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) SHALL be decoded
+before the key is compared to the price-evidence field list, so an escaped
+price key is the same price evidence as its plain spelling. A key whose escape
+is truncated or invalid is not price evidence: its number SHALL keep its
+spelling, the body SHALL stay for the JSON reader to reject, and the scan
+SHALL fail without changing any leg state.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
@@ -1156,18 +1196,64 @@ caller SHALL treat a missing, unreadable, or process-inconsistent outcome as
 an operational failure. The outcome file is control metadata only and SHALL
 NOT carry a credential, response body, or model-row payload.
 
-The Experiential adapter keeps the promotion-marker page and the probe
-below; no other provider SHALL be probed.
+In its default promotion-scan mode the Experiential adapter keeps the
+promotion-marker page and the probe below; no other provider SHALL be
+probed. Without `--scan-key-file` that mode SHALL make no authenticated
+upstream call and every verdict SHALL be `unverified`. With a key the
+Experiential adapter SHALL probe each candidate with a minimal chat
+completion and classify by the response's `usage.cost`: zero or less is
+`free`, positive is `billed`, a model-not-found answer is `unavailable`.
+A quota or rate-limit class answer — status 429 or a quota/rate-limit
+code in any error field — SHALL be `unknown` (a parked leg), never
+`billed` or `unavailable`, so temporary caps never remove a model.
 
-Without `--scan-key-file` the scan SHALL make no authenticated upstream
-call and every verdict SHALL be `unverified`. With a key the Experiential
-adapter SHALL probe
-each candidate with a minimal chat completion and classify by the
-response's `usage.cost`: zero or less is `free`, positive is `billed`,
-a model-not-found answer is `unavailable`. A quota or rate-limit class
-answer — status 429 or a quota/rate-limit code in any error field —
-SHALL be `unknown` (a parked leg), never `billed` or `unavailable`, so
-temporary caps never remove a model.
+`--scan-metadata-only` is valid only with `--scan-free experlabs`. In
+that mode the scan SHALL NOT read the promotion-marker page and SHALL
+NOT make a probe or chat-completion call. It SHALL read the authenticated
+`/api/v1/credits` account metadata and the public `/api/plan-discounts`
+metadata. The account reader SHALL interpret the plan tier at
+`data.plan.tier` and the free-core model slugs at
+`data.plan.free_core.models[].slug`. A missing key, an unreadable
+response, or an unrecognized shape SHALL fail the scan. When the scan has
+the gateway config and the
+effective leg-state path, it SHALL first close the in-scope bare-flash
+targets as `paid_now`; an unestablished entitlement SHALL NOT leave those
+legs dispatchable merely because their previous row was active or absent.
+Without that config and path there is nowhere trustworthy to write, so
+the original scan failure is unchanged. The scan SHALL emit exactly one
+row, for the exact upstream id `deepseek-v4.1-flash`;
+`deepseek-v4.1-flash-1017`, a `:free` spelling, and every other
+near-match are different ids and SHALL NOT inherit the row. The row is
+`free` only when that exact slug is one of the account's
+`data.plan.free_core.models[].slug` values or when its exact
+plan-discount row gives the account's `data.plan.tier` a 100% discount;
+otherwise it is `billed`. A discount for another plan or another slug is
+not evidence. The retired flat `plan_tier`/`free_core_models` fixture
+shape is not a compatibility contract.
+
+With `--scan-config`, the metadata-only row SHALL reconcile every
+configured deployment that sends exact upstream id
+`deepseek-v4.1-flash` on the scanned Experiential host, regardless of
+the customer-facing model name. The target set is structural, so a
+canonical name, an operational alias, or a later alias added to the
+config is treated alike. The exact `deepseek-v4.1-flash-1017` leg,
+every other upstream id, same-spelling deployments on another service,
+and every other provider's rows SHALL remain outside the scan write.
+When no such target deployment is configured, the scan SHALL succeed
+without reading account metadata or writing an adoption candidate, and
+with `--scan-outcome-file` it SHALL write `skipped-unconfigured` so the
+timer reads a deliberate no-coverage run, not a missing outcome.
+Entitlement belongs to one account: when the operator names a
+`--scan-credential`, only target deployments using that credential
+SHALL receive its verdict. When target deployments use more than one
+credential and the operator did not name one, no account has positive
+evidence from that run; the scan SHALL fail and close every structural
+target rather than apply one account's verdict to another or leave the
+legs dispatchable. A `billed` or fail-closed verdict parks those target
+deployments `paid_now`; a later successful `free` verdict recovers the
+same account's deployments through the ordinary overlay recovery rule.
+The scan SHALL NOT rewrite an upstream id or substitute a `:free`
+spelling.
 
 The probe carries the key in the Authorization header; the probe base
 SHALL be https or loopback http (any other scheme/host SHALL fail the
@@ -1225,6 +1311,34 @@ row evidence.
 WHEN a writing scan reconciles an Experiential promotion page that lists
 only promoted ids and a configured leg's id is absent from that page
 THEN the leg is not written `gone` on that evidence alone.
+
+#### Scenario: Bare-flash entitlement loss and return
+
+WHEN a metadata-only Experiential scan first reads no exact
+`deepseek-v4.1-flash` entitlement and a later scan reads the exact
+entitlement restored
+THEN every deployment that sends exact upstream `deepseek-v4.1-flash`
+on that host, including same-upstream aliases under other customer-facing
+names, is parked `paid_now` while it is absent and recovers when it
+returns; the scan sends no chat completion, and exact
+`deepseek-v4.1-flash-1017` stays unchanged.
+
+#### Scenario: Bare-flash entitlement cannot be established
+
+WHEN the account-metadata read or scan key is unavailable during a
+metadata-only Experiential scan that has the gateway config and leg-state
+path
+THEN the scan fails for operator visibility, the structural bare-flash
+targets in the scanned credential scope are written `paid_now` before the
+failure returns, and a later successful free scan recovers them.
+
+#### Scenario: Bare-flash entitlement does not cross an account boundary
+
+WHEN two credentials serve exact upstream `deepseek-v4.1-flash` on the
+scanned Experiential host and the operator names one credential
+THEN the verdict changes only that credential's target deployments; when
+the operator names none, the scan fails and closes every structural target
+because none of the accounts has positive free evidence from the run.
 
 #### Scenario: A retired model version is not reassigned
 
@@ -1533,8 +1647,10 @@ THEN the gateway already skips that leg, so its row SHALL NOT report
 The shipped `llmux2-discovery.timer` SHALL run the free-model discovery
 scan on its 5-minute cadence (`OnUnitActiveSec=300`). The service SHALL
 resolve the recorded active slot from `active.json` and pass that slot's
-TOML as `--scan-config` to one `--scan-free PROVIDER` run per provider in
-`llmux-import`'s provider table. A provider with no deployment in the active
+TOML as `--scan-config` to one `--scan-free PROVIDER` run per catalogue
+provider in `llmux-import`'s provider table, plus one `--scan-free
+experlabs` run. The Experiential run SHALL pass `--scan-metadata-only`. A
+provider with no deployment in the active
 config SHALL be skipped before any catalog read. The service SHALL pass a
 per-provider `--scan-outcome-file` and use its token to classify the run:
 `completed` or `skipped-interval` is coverage, `skipped-unconfigured` is
@@ -1544,11 +1660,12 @@ failure. An optional
 `$HOME/llmux2/scan-keys/<provider>` file SHALL be passed as that one
 provider's `--scan-key-file`, taking precedence over a catalog key resolved
 from the active config. The service SHALL make zero
-model calls: catalogue scans are metadata GETs only, so a scan cannot
-spend quota or bill an account. Each run SHALL write only its own
-provider's legs into the active config's effective runtime leg state file,
-leaving the other providers' rows as they are, and SHALL honour
-`--scan-min-interval` with `--scan-last-read` so a provider is read at
+model calls: catalogue scans and the metadata-only entitlement scan are
+metadata GETs only, so a scan cannot spend quota or bill an account. Each
+run SHALL write only its own provider's legs into the active config's
+effective runtime leg state file, leaving the other providers' rows as they
+are, and SHALL honour `--scan-min-interval` with `--scan-last-read` so a
+provider is read at
 most once per interval. The running server applies the fresh state by
 polling the leg state file (`leg_state_poll_interval_secs`, default 60
 seconds; setting it to 0 disables polling so the file is read

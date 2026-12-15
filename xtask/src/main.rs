@@ -1,6 +1,7 @@
 mod coverage_ratchet;
 mod merge_gate;
 mod pr_policy;
+mod supply_lint;
 
 use std::{
     env,
@@ -43,8 +44,11 @@ fn main() -> ExitCode {
         [cmd] if cmd == "pr-policy" => pr_policy::run(),
         [cmd, path] if cmd == "coverage-ratchet" => coverage_ratchet::run(path),
         [cmd, number] if cmd == "merge-gate" => merge_gate::run(number),
+        [cmd, configs @ ..] if cmd == "supply-lint" && !configs.is_empty() => {
+            supply_lint::run(configs)
+        }
         _ => Err(
-            "usage: cargo xtask pr-policy | coverage-ratchet <coverage.json> | merge-gate <n>"
+            "usage: cargo xtask pr-policy | coverage-ratchet <coverage.json> | merge-gate <n> | supply-lint <config>..."
                 .into(),
         ),
     };

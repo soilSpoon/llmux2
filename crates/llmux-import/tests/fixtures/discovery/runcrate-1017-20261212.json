@@ -1,0 +1,54 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "object": "model",
+   "owned_by": "deepseek-ai",
+   "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "name": "DeepSeek V4.1 Flash 1017",
+   "created": 1792241510,
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "output_modalities": [
+    "text"
+   ],
+   "context_length": 1048576,
+   "max_output_length": 1048576,
+   "pricing": {
+    "prompt": "0.0000001029",
+    "completion": "0.0000003087",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.000000003087",
+    "input_cache_write": "0.0000001029",
+    "input": 0.1029,
+    "output": 0.3087
+   },
+   "supported_sampling_parameters": [
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "stop",
+    "seed",
+    "max_tokens",
+    "frequency_penalty",
+    "presence_penalty",
+    "repetition_penalty",
+    "logprobs",
+    "logit_bias"
+   ],
+   "supported_features": [
+    "tools",
+    "json_mode",
+    "structured_outputs",
+    "reasoning",
+    "logprobs"
+   ],
+   "description": ""
+  }
+ ]
+}
