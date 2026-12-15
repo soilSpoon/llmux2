@@ -247,6 +247,7 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
         "vendor/alpha:free",
         None,
     );
+    let outcome_file = dir.path().join("numes.outcome");
     let out = run_scan(vec![
         "--scan-free".into(),
         "numes".into(),
@@ -254,6 +255,8 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
         format!("{}/api/v1/models", server.url()),
         "--scan-config".into(),
         config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
     ])
     .await;
     assert!(
@@ -264,6 +267,70 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("no configured deployments"), "{stdout}");
     assert_eq!(hits.load(Ordering::Relaxed), 0, "no catalog read");
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-unconfigured"
+    );
+}
+
+/// A fresh read-time entry is not connection evidence. When the active slot
+/// no longer configures the provider, the scan must say unconfigured before
+/// the interval file can turn that removed provider into timer coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_stale_interval_for_removed_provider_is_skipped_unconfigured() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Json(catalog_server_body())
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        None,
+    );
+    let last_read = dir.path().join("scan-read.toml");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(&last_read, format!("numes = {now}\n")).unwrap();
+    let outcome_file = dir.path().join("numes.outcome");
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "numes".into(),
+        "--scan-page-url".into(),
+        format!("{}/api/v1/models", server.url()),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-min-interval".into(),
+        "900".into(),
+        "--scan-last-read".into(),
+        last_read.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 0, "no catalog read");
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-unconfigured"
+    );
 }
 
 /// A connected key-only catalog already has its account credential in the
@@ -605,16 +672,22 @@ async fn pr289_exact_free_id_scan_429_changes_no_leg() {
         "{\"error\":\"rate limited\"}".into(),
     );
     let last_read = dir.path().join("scan-read.toml");
-    let out = scan_exact_free_id_provider(
-        "openrouter",
-        url,
-        &config,
-        &[
+    let outcome_file = dir.path().join("openrouter-429.outcome");
+    let interval_args = |outcome_file: &Path| -> Vec<String> {
+        vec![
             "--scan-min-interval".into(),
             "900".into(),
             "--scan-last-read".into(),
             last_read.display().to_string(),
-        ],
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ]
+    };
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        url.clone(),
+        &config,
+        &interval_args(&outcome_file),
     )
     .await;
     assert!(!out.status.success(), "a 429 read is not a successful scan");
@@ -627,6 +700,91 @@ async fn pr289_exact_free_id_scan_429_changes_no_leg() {
     assert!(std::fs::read_to_string(&last_read)
         .expect("429 read time")
         .contains("openrouter"));
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "catalog-unreadable"
+    );
+
+    let outcome_file = dir.path().join("openrouter-skip.outcome");
+    let out =
+        scan_exact_free_id_provider("openrouter", url, &config, &interval_args(&outcome_file))
+            .await;
+    assert!(
+        out.status.success(),
+        "a fresh read time skips the retry: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("not read"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-interval-unverified",
+        "a timestamp backed only by a 429 is a throttled failure, not fresh coverage"
+    );
+}
+
+/// The opposite half of the interval contract: a skip backed by a scan that
+/// completed inside the interval is still genuine fresh coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_fresh_completed_scan_skip_is_interval_coverage() {
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(|| async { Json(catalog_server_body()) }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        Some(&state_path),
+    );
+    let last_read = dir.path().join("scan-read.toml");
+    let first_outcome = dir.path().join("openrouter-first.outcome");
+    let second_outcome = dir.path().join("openrouter-second.outcome");
+    let url = format!("{}/api/v1/models", server.url());
+    let args = |outcome_file: &Path| -> Vec<String> {
+        vec![
+            "--scan-free".into(),
+            "openrouter".into(),
+            "--scan-page-url".into(),
+            url.clone(),
+            "--scan-config".into(),
+            config.display().to_string(),
+            "--scan-min-interval".into(),
+            "900".into(),
+            "--scan-last-read".into(),
+            last_read.display().to_string(),
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ]
+    };
+    let first = run_scan(args(&first_outcome)).await;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&first_outcome).expect("first scan outcome"),
+        "completed"
+    );
+
+    let second = run_scan(args(&second_outcome)).await;
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second_outcome).expect("second scan outcome"),
+        "skipped-interval"
+    );
 }
 
 /// A catalog envelope that says there is another page is not a complete
@@ -683,6 +841,218 @@ async fn pr289_exact_free_id_paginated_catalog_changes_no_leg() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(std::fs::read(&state_path).unwrap(), before);
+}
+
+fn kenari_openrouter_config(dir: &tempfile::TempDir, state_path: &Path) -> PathBuf {
+    let client_key = dir.path().join("client.key");
+    let kenari_key = dir.path().join("kenari.key");
+    let openrouter_key = dir.path().join("openrouter.key");
+    std::fs::write(&client_key, "synthetic-client-key").unwrap();
+    std::fs::write(&kenari_key, "synthetic-kenari-key").unwrap();
+    std::fs::write(&openrouter_key, "synthetic-openrouter-key").unwrap();
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["file:{}"]
+leg_state_path = "{}"
+
+[[credentials]]
+id = "kenari-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[credentials]]
+id = "openrouter-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{}"
+
+[[models]]
+name = "m"
+
+[[models.deployments]]
+id = "kenari-leg"
+credential = "kenari-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash:free"
+billing = "free"
+
+[[models.deployments]]
+id = "openrouter-leg"
+credential = "openrouter-key"
+base_url = "https://openrouter.ai/api/v1"
+upstream_model = "vendor/alpha:free"
+billing = "free"
+"#,
+            client_key.display(),
+            state_path.display(),
+            kenari_key.display(),
+            openrouter_key.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// One provider's catalog 404 is a read failure for that provider alone:
+/// it must name provider, URL and status, leave that provider's prior state
+/// untouched, and not stop another provider's successful scan in the same
+/// discovery cycle from reconciling its own legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kenari_404_preserves_prior_state_and_openrouter_scan_still_writes() {
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/kenari-models",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": {"message": "not found"}})),
+                    )
+                }),
+            )
+            .route(
+                "/openrouter-models",
+                get(|| async {
+                    Json(json!({"object": "list", "data": [
+                        {"id": "vendor/alpha:free"}
+                    ]}))
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(
+        &state_path,
+        r#"[[leg]]
+id = "kenari-leg"
+state = "active"
+observed_at = 2026-01-01T00:00:00Z
+"#,
+    )
+    .unwrap();
+    let before = std::fs::read(&state_path).unwrap();
+    let config = kenari_openrouter_config(&dir, &state_path);
+    let outcome_file = dir.path().join("kenari.outcome");
+    let kenari_url = format!("{}/kenari-models", server.url());
+    let out = scan_exact_free_id_provider(
+        "kenari",
+        kenari_url.clone(),
+        &config,
+        &[
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "a catalog 404 is not a successful scan of that provider"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("scan-free kenari: GET"),
+        "error names the provider and read: {stderr}"
+    );
+    assert!(
+        stderr.contains(&kenari_url),
+        "error names the catalog URL: {stderr}"
+    );
+    assert!(
+        stderr.contains("404"),
+        "error names the HTTP status: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "catalog-unreadable"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        before,
+        "the 404 is not evidence that Kenari legs expired, recovered, or went away"
+    );
+
+    let outcome_file = dir.path().join("openrouter.outcome");
+    let out = scan_exact_free_id_provider(
+        "openrouter",
+        format!("{}/openrouter-models", server.url()),
+        &config,
+        &[
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "completed"
+    );
+    let state = llmux_types::LegStateFile::load(&state_path).unwrap();
+    assert_eq!(
+        state.leg("kenari-leg").expect("kenari row").state,
+        llmux_types::LegState::Active,
+        "the failed Kenari read keeps its prior row"
+    );
+    assert_eq!(
+        state.leg("openrouter-leg").expect("openrouter row").state,
+        llmux_types::LegState::Active,
+        "the healthy provider in the same cycle still reconciles"
+    );
+}
+
+/// Production's current state file holds zero Kenari rows and the 404 scan
+/// stops before the state merge. With no prior file, the same 404 must not
+/// create one or merge an empty catalog: absence of a readable catalog is
+/// not evidence that there are no legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kenari_404_without_a_prior_state_file_creates_no_leg_row() {
+    let server = TestServer::start(Router::new().route(
+        "/kenari-models",
+        get(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {"message": "not found"}})),
+            )
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    assert!(!state_path.exists(), "fixture starts with no state file");
+    let config = kenari_openrouter_config(&dir, &state_path);
+    let outcome_file = dir.path().join("kenari.outcome");
+    let out = scan_exact_free_id_provider(
+        "kenari",
+        format!("{}/kenari-models", server.url()),
+        &config,
+        &[
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(!out.status.success(), "a 404 is not a successful scan");
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "catalog-unreadable"
+    );
+    assert!(
+        !state_path.exists(),
+        "a 404 read must not create a leg-state file or merge an empty catalog"
+    );
 }
 
 const RUNCRATE_1017: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
@@ -1264,5 +1634,203 @@ async fn pr355_escaped_price_key_underflow_does_not_revive_paid_legs() {
         parked_count(),
         RUNCRATE_1017_LEGS.len(),
         "an escaped price key must not revive the paid_now legs"
+    );
+}
+
+/// A provider metadata failure is only a catalog outage after the required
+/// operational cleanup succeeds. If the fail-closed park cannot be written,
+/// no `catalog-unreadable` token may remain for the timer to tolerate.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_failed_fail_closed_park_leaves_no_catalog_outcome() {
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/credits",
+        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = scan_config(
+        &dir,
+        "https://api.experientiallabs.ai/v1",
+        "deepseek-v4.1-flash",
+        Some(&state_path),
+    );
+    let outcome_file = dir.path().join("experlabs.outcome");
+    let _held_lock = leg_state_lock_file(&state_path);
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "experlabs".into(),
+        "--scan-probe-base".into(),
+        format!("{}/v1", server.url()),
+        "--scan-metadata-only".into(),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        !out.status.success(),
+        "the metadata failure and failed park write are not a successful scan"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fail-closed leg-state write failed"),
+        "the operational failure stays visible: {stderr}"
+    );
+    assert!(
+        !outcome_file.exists(),
+        "no catalog outcome may be published when the required park write failed: {}",
+        outcome_file.display()
+    );
+}
+
+/// A wrapped key is a local input error before any provider request. It must
+/// not be labelled a catalog outage, and the entitlement guard still parks
+/// the exact bare-flash target fail-closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_multiline_experlabs_key_is_usage_and_still_parks_fail_closed() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/credits",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Json(json!({}))
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://api.experientiallabs.ai/v1",
+        "deepseek-v4.1-flash",
+        Some(&state_path),
+    );
+    let key_file = dir.path().join("wrapped.key");
+    std::fs::write(&key_file, "synthetic\nwrapped-key\n").unwrap();
+    let outcome_file = dir.path().join("experlabs.outcome");
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "experlabs".into(),
+        "--scan-probe-base".into(),
+        format!("{}/v1", server.url()),
+        "--scan-metadata-only".into(),
+        "--scan-key-file".into(),
+        key_file.display().to_string(),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        !out.status.success(),
+        "a malformed key override is not a successful scan"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid key bytes") || stderr.contains("could not build"),
+        "the local construction error stays visible: {stderr}"
+    );
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "the malformed key must be rejected before any provider request"
+    );
+    assert!(
+        !outcome_file.exists(),
+        "a local malformed key must not publish catalog-unreadable or coverage"
+    );
+    let state = llmux_types::LegStateFile::load(&state_path)
+        .unwrap_or_else(|error| panic!("{}: {error}", state_path.display()));
+    let row = state.leg("serving-leg").expect("bare-flash target row");
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::PaidNow));
+}
+
+/// When the active config has Experiential deployments but none sends the
+/// exact bare-flash upstream id, the metadata-only scan has no account verdict
+/// to reconcile. It is still a successful no-op, and the timer must be able to
+/// tell that no-op apart from an operational failure without reading metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn experlabs_metadata_only_without_a_target_writes_skipped_unconfigured() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let credits_hits = Arc::clone(&hits);
+    let discount_hits = Arc::clone(&hits);
+    let server = TestServer::start(
+        Router::new()
+            .route(
+                "/api/v1/credits",
+                get(move || {
+                    let hits = Arc::clone(&credits_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({}))
+                    }
+                }),
+            )
+            .route(
+                "/api/plan-discounts",
+                get(move || {
+                    let hits = Arc::clone(&discount_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({"models": []}))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://api.experientiallabs.ai/v1",
+        "deepseek-v4.1-flash-1017",
+        Some(&state_path),
+    );
+    let outcome_file = dir.path().join("experlabs.outcome");
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "experlabs".into(),
+        "--scan-page-url".into(),
+        format!("{}/models", server.url()),
+        "--scan-probe-base".into(),
+        format!("{}/v1", server.url()),
+        "--scan-metadata-only".into(),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "no exact bare-flash target means no account metadata read"
+    );
+    assert!(
+        !state_path.exists(),
+        "a targetless scan has no leg-state write to make"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-unconfigured"
     );
 }
