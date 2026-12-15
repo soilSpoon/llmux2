@@ -492,6 +492,37 @@ async fn gv5_unrestricted_quota_errors_never_fall_through_to_billed() {
 }
 
 #[tokio::test]
+async fn unrestricted_requests_do_not_reach_billed_during_a_resetless_quota_park() {
+    let fixture = start_fixture(Mode::Error(402), false, false).await;
+    for (strike, wait) in [31, 61, 121, 31].into_iter().enumerate() {
+        let response = post_chat(&fixture, payload(false)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(body_string(response).await);
+        assert_eq!(fixture.capture.requests.lock().unwrap().len(), strike + 1);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(wait)).await;
+        tokio::time::resume();
+    }
+
+    let response = post_chat(&fixture, payload(false)).await;
+    assert_eq!(
+        (
+            response.status(),
+            fixture.billed_calls.load(Ordering::SeqCst)
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, 0),
+        "the local quota park must block billed fallback after the credential cooldown expires"
+    );
+    let retry_after = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(retry_after > 5 * 3_600);
+    assert_eq!(fixture.capture.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn billed_allow_retry_after_waits_for_terminal_quota() {
     let fixture = start_fixture_with_billed_allow(Mode::Error(429), true, false, true).await;
     for _ in 0..2 {

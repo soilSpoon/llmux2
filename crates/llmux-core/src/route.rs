@@ -114,11 +114,17 @@ impl Plan<'_> {
             || billing.eligible(self.req.free_only, self.req.owned_subscription)
     }
 
-    /// Cooldown a non-fallback leg's quota error left on its credential.
+    /// Cooldown a non-fallback leg's quota error left on its credential or leg.
     fn terminal_quota_cooldown(&self, binding: &Binding, now: Instant) -> Option<Instant> {
-        (!binding.adapter.fallback_on_quota_exhausted())
-            .then(|| binding.limits.quota_cooldown_until(now))
-            .flatten()
+        if binding.adapter.fallback_on_quota_exhausted() {
+            return None;
+        }
+        binding.limits.quota_cooldown_until(now).max(
+            binding
+                .resetless_402
+                .as_ref()
+                .and_then(|quota| quota.cooldown_until(now)),
+        )
     }
 }
 

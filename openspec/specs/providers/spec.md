@@ -171,8 +171,10 @@ block.
 Free-tier quota evidence (`FreeUsageLimitError` in any supported envelope, or
 HTTP 402) SHALL be classified as exhausted quota and SHALL NOT fall back to a
 billed or OmniRoute leg for any caller, including an unrestricted key.
-The gateway SHALL NOT advertise a retry time earlier than the terminal quota
-cooldown based on a billed or fallback leg that the cooldown blocks. A 403
+The terminal quota cooldown SHALL include any leg-local reset-less 402
+cooldown or park without extending the credential cooldown. The gateway
+SHALL NOT advertise a retry time earlier than the terminal quota cooldown
+based on a billed or fallback leg that the cooldown blocks. A 403
 free-tier client-gate refusal SHALL be surfaced to the caller rather than
 treated as a refreshable credential failure. Image inputs SHALL fail as a
 terminal invalid request before any upstream call or fallback because
