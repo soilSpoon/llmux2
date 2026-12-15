@@ -55,6 +55,33 @@ const TABLE: &[Conditions] = &[
         shared: Some("kilo-anonymous"),
         expires_at: None,
     },
+    // Experiential free core: 10 requests and 250K input tokens per minute
+    // per model, 1M input+output tokens a day shared across the account
+    // [XE1]. Past the allowance calls continue on credits, so the shared
+    // daily bound stops below the ceiling. Only `xplabs::FREE` models reach
+    // a free leg on this host; free-only routing needs the token cap here.
+    Conditions {
+        host: "api.experientiallabs.ai",
+        model_prefix: None,
+        anonymous_only: false,
+        asserts_free: false,
+        quota: &[("rpm", 10), ("tpm", 250_000), ("tpd", 900_000)],
+        shared: Some("experiential-free-core"),
+        expires_at: None,
+    },
+    // Groq Free plan, `qwen/qwen3.8-27b`: 10 RPM / 100 RPD / 8K TPM / 200K
+    // TPD per organization [R1]. Limits differ per model, so the row is
+    // scoped to that leaf; plan-gated, so the free tag still needs
+    // --free-providers evidence naming the key.
+    Conditions {
+        host: "api.groq.com",
+        model_prefix: Some("qwen3.8-27b"),
+        anonymous_only: false,
+        asserts_free: false,
+        quota: &[("rpm", 10), ("rpd", 100), ("tpm", 8_000), ("tpd", 200_000)],
+        shared: None,
+        expires_at: None,
+    },
     // freemodel.in Free plan: 30 RPM / 400K TPM / 1M tokens per rolling
     // 30-day cycle [F2]. The cycle anchor is account-specific, so use the
     // closest safe sliding token bound: 33,333 tokens/day never exceeds the
