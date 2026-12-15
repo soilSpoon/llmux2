@@ -287,7 +287,8 @@ fn free_groq_leg_states_the_documented_free_plan_cap() {
         ],
         "combos": [
             {"id":"c1","name":"groq-free","data":{"name":"groq-free","strategy":"priority","models":[
-                {"kind":"model","providerId":"groq","model":"qwen/qwen3.8-27b","connectionId":"groqc"}
+                {"kind":"model","providerId":"groq","model":"qwen/qwen3.8-27b","connectionId":"groqc"},
+                {"kind":"model","providerId":"groq","model":"qwen/qwen3.8-27b-preview","connectionId":"groqc"}
             ]}}
         ],
         "api_keys": [{"id":"client","key":"test-db-client-secret","is_active":1,"allowed_models":[]}],
@@ -325,9 +326,14 @@ fn free_groq_leg_states_the_documented_free_plan_cap() {
         ),
         (Some(10), Some(100), Some(8_000), Some(200_000))
     );
-    assert!(
-        config.free_allowance_unknown.is_empty(),
-        "{:?}",
-        config.free_allowance_unknown
+    // The Free Plan row is per model: a lookalike id gets no borrowed cap.
+    let lookalike = deps["qwen/qwen3.8-27b-preview"];
+    assert_eq!(
+        (
+            lookalike.quota.rpm,
+            lookalike.quota.tpm,
+            lookalike.quota.tpd
+        ),
+        (None, None, None)
     );
 }

@@ -21,6 +21,8 @@ pub(super) struct Conditions {
     /// Only legs whose upstream model leaf starts with this prefix qualify
     /// (Cohere's Command A family, per [C1]).
     pub model_prefix: Option<&'static str>,
+    /// `model_prefix` names the whole model leaf, not a family prefix.
+    pub model_exact: bool,
     /// Only legs without a credential qualify (per-IP anonymous allowances).
     pub anonymous_only: bool,
     /// Whether matching alone marks the leg `billing = "free"` — only for
@@ -49,6 +51,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "ai-gateway.kilo.ai",
         model_prefix: None,
+        model_exact: false,
         anonymous_only: true,
         asserts_free: true,
         quota: &[("rpm", 3)],
@@ -63,6 +66,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "api.experientiallabs.ai",
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 10), ("tpm", 250_000), ("tpd", 900_000)],
@@ -70,12 +74,13 @@ const TABLE: &[Conditions] = &[
         expires_at: None,
     },
     // Groq Free plan, `qwen/qwen3.8-27b`: 10 RPM / 100 RPD / 8K TPM / 200K
-    // TPD per organization [R1]. Limits differ per model, so the row is
-    // scoped to that leaf; plan-gated, so the free tag still needs
+    // TPD per organization [R1]. Limits differ per model, so the row matches
+    // that leaf exactly; plan-gated, so the free tag still needs
     // --free-providers evidence naming the key.
     Conditions {
         host: "api.groq.com",
         model_prefix: Some("qwen3.8-27b"),
+        model_exact: true,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 10), ("rpd", 100), ("tpm", 8_000), ("tpd", 200_000)],
@@ -90,6 +95,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "freemodel.in",
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 30), ("tpm", 400_000), ("tpd", 33_333)],
@@ -103,6 +109,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "api.cohere.ai",
         model_prefix: Some("command-a"),
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 20)],
@@ -113,6 +120,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "api.sambanova.ai",
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 20), ("rpd", 20), ("tpd", 200_000)],
@@ -125,6 +133,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "api.packet.ai",
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[],
@@ -140,6 +149,7 @@ const TABLE: &[Conditions] = &[
     Conditions {
         host: "dashscope-intl.aliyuncs.com",
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[],
@@ -165,7 +175,10 @@ pub(super) fn lookup(base_url: &str, model: &str, anonymous: bool) -> Option<&'s
             && (!cond.anonymous_only || anonymous)
             && cond
                 .model_prefix
-                .is_none_or(|prefix| leaf.starts_with(prefix))
+                .is_none_or(|prefix| match cond.model_exact {
+                    true => leaf == prefix,
+                    false => leaf.starts_with(prefix),
+                })
     })
 }
 
