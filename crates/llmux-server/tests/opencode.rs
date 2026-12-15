@@ -187,7 +187,7 @@ async fn start_fixture_with_billed_allow(
                 billed_state.fetch_add(1, Ordering::SeqCst);
                 json_response(
                     StatusCode::OK,
-                    json!({"choices":[{"message":{"role":"assistant","content":"billed"}}]}),
+                    json!({"id":"chatcmpl-billed","choices":[{"message":{"role":"assistant","content":"billed"}}]}),
                 )
             }
         }),
@@ -291,7 +291,11 @@ fn payload(stream: bool) -> Value {
 }
 
 async fn post_chat(fixture: &Fixture, body: Value) -> Response {
-    let request = Request::post(format!("{}/v1/chat/completions", fixture.gateway.url()))
+    post_json(fixture, "/v1/chat/completions", body).await
+}
+
+async fn post_json(fixture: &Fixture, path: &str, body: Value) -> Response {
+    let request = Request::post(format!("{}{path}", fixture.gateway.url()))
         .header(header::AUTHORIZATION, "Bearer synthetic-client-key")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
@@ -489,6 +493,84 @@ async fn gv5_unrestricted_quota_errors_never_fall_through_to_billed() {
         );
         assert_eq!(fixture.billed_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+async fn fixture_with_resetless_quota_park() -> Fixture {
+    let fixture = start_fixture(Mode::Error(402), false, false).await;
+    for (strike, wait) in [0, 31, 61, 121].into_iter().enumerate() {
+        if wait > 0 {
+            advance_cooldown(wait).await;
+        }
+        let response = post_chat(&fixture, payload(false)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(body_string(response).await);
+        assert_eq!(fixture.capture.requests.lock().unwrap().len(), strike + 1);
+    }
+    fixture
+}
+
+async fn advance_cooldown(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn unrestricted_requests_do_not_reach_billed_during_a_resetless_quota_park() {
+    let fixture = fixture_with_resetless_quota_park().await;
+    advance_cooldown(31).await;
+    let response = post_chat(&fixture, payload(false)).await;
+    assert_eq!(
+        (
+            response.status(),
+            fixture.billed_calls.load(Ordering::SeqCst)
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, 0),
+        "the local quota park must block billed fallback after the credential cooldown expires"
+    );
+    let retry_after = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(retry_after > 5 * 3_600);
+    assert_eq!(fixture.capture.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn resetless_quota_park_does_not_block_formats_opencode_cannot_serve() {
+    let fixture = fixture_with_resetless_quota_park().await;
+    let requests = [
+        (
+            "/v1/responses",
+            json!({"model":"big-pickle","input":MARKER}),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model":"big-pickle","max_tokens":64,
+                "messages":[{"role":"user","content":MARKER}]
+            }),
+        ),
+    ];
+    for (path, body) in &requests {
+        let response = post_json(&fixture, path, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+    }
+    assert_eq!(fixture.billed_calls.load(Ordering::SeqCst), 0);
+
+    advance_cooldown(31).await;
+    let mut statuses = Vec::new();
+    for (path, body) in requests {
+        let response = post_json(&fixture, path, body).await;
+        statuses.push(response.status());
+    }
+    assert_eq!(
+        (statuses, fixture.billed_calls.load(Ordering::SeqCst)),
+        (vec![StatusCode::OK; 2], 2),
+        "after the credential cooldown expires, the Chat Completions park must not block other formats"
+    );
+    assert_eq!(fixture.capture.requests.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

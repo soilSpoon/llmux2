@@ -2092,6 +2092,107 @@ async fn context_preflight_ignores_parked_deployments() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 2);
 }
 
+async fn fixture_with_quota_402_park() -> Fixture {
+    let fixture = fixture_full_billing(
+        vec![],
+        false,
+        [Some(1000), None, Some(100)],
+        &[("model", &[0, 2]), ("parked-only", &[0])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free; 3],
+        [None; 3],
+    )
+    .await;
+    let (executor, adapter, _, _) = &fixture;
+    for wait in [1, 2, 4, 0] {
+        adapter.status.store(402, Ordering::Relaxed);
+        adapter
+            .errors
+            .lock()
+            .unwrap()
+            .push_back(UpstreamError::QuotaExhausted { reset_at: None });
+        assert_eq!(
+            executor
+                .execute(request())
+                .await
+                .unwrap()
+                .deployment
+                .as_ref(),
+            "dep2"
+        );
+        tokio::time::advance(Duration::from_secs(wait)).await;
+    }
+    fixture
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
+    let (executor, _, _, _server) = fixture_with_quota_402_park().await;
+    let large = GatewayRequest {
+        est_input_tokens: 500,
+        context_overflow: Some(llmux_types::ContextOverflow::MiddleOut),
+        ..request()
+    };
+    let result = executor.execute(large).await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::ContextLengthExceeded {
+                limit: 100,
+                middle_out: true,
+                ..
+            })
+        ),
+        "expected truncation to the available leg, got {:?}",
+        result.err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_reports_retry_after_when_only_the_parked_leg_fits() {
+    let (executor, _, _, _server) = fixture_with_quota_402_park().await;
+    let result = executor.execute(sized_request(500, None)).await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::AllCandidatesExhausted {
+                attempts: 0,
+                retry_after: Some(wait),
+            }) if wait > Duration::from_secs(5 * 3_600)
+        ),
+        "expected exhaustion with the park's retry hint, got {:?}",
+        result.err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_reports_context_length_when_its_only_leg_is_too_small() {
+    let (executor, _, _, _server) = fixture_with_quota_402_park().await;
+    let result = executor
+        .execute(GatewayRequest {
+            model: "parked-only".into(),
+            ..sized_request(1001, None)
+        })
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::ContextLengthExceeded {
+                limit: 1000,
+                middle_out: false,
+                ..
+            })
+        ),
+        "expected strict context rejection, got {:?}",
+        result.err()
+    );
+}
+
 #[tokio::test]
 async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
     let (executor, _, _, _server) = fixture_with_context(
@@ -8228,6 +8329,171 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
     let routed = executor.execute(request()).await.unwrap();
     assert_eq!(routed.deployment.as_ref(), "dep2");
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        vec![],
+        false,
+        [None; 3],
+        &[("model", &[0, 2]), ("sibling", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free; 3],
+        [None; 3],
+    )
+    .await;
+    let refuse = |reset_at| {
+        adapter.status.store(402, Ordering::Relaxed);
+        adapter
+            .errors
+            .lock()
+            .unwrap()
+            .push_back(UpstreamError::QuotaExhausted { reset_at });
+    };
+    let sibling = || GatewayRequest {
+        model: "sibling".into(),
+        ..request()
+    };
+    let routed_to = async |req| executor.execute(req).await.unwrap().deployment;
+    let open_probe_stream = async || {
+        let routed = executor
+            .execute(GatewayRequest {
+                stream: true,
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_eq!(routed.deployment.as_ref(), "dep0");
+        let GatewayResponse::Stream(events) = routed.response else {
+            panic!("expected a stream");
+        };
+        events
+    };
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    refuse(Some(SystemTime::now() + Duration::from_secs(30)));
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        routed_to(sibling()).await.as_ref(),
+        "dep2",
+        "the explicit reset applies to the credential"
+    );
+    tokio::time::advance(Duration::from_secs(25)).await;
+
+    let old_events = open_probe_stream().await;
+    for wait in [1, 2, 4] {
+        refuse(None);
+        assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+        adapter.status.store(200, Ordering::Relaxed);
+        if wait > 1 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(
+                routed_to(request()).await.as_ref(),
+                "dep2",
+                "a repeated 402 must cool the refusing leg longer than the initial wait"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(if wait == 1 { 1 } else { wait - 1 })).await;
+    }
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    assert!(old_events
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .all(|event| event.is_ok()));
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an older stream cannot reopen a parked leg"
+    );
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    assert_eq!(routed_to(sibling()).await.as_ref(), "dep1");
+    let mut trace = RouteTrace::default();
+    let parked = executor
+        .route(request(), None, true, &mut trace)
+        .await
+        .unwrap();
+    assert_eq!(parked.deployment.as_ref(), "dep2");
+    assert_eq!(
+        trace.candidate_skip_reasons.get("quota_402_parked"),
+        Some(&1)
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials = HashMap::from([
+        ("first".into(), executor.bindings[0].auth.clone().unwrap()),
+        ("second".into(), executor.bindings[2].auth.clone().unwrap()),
+    ]);
+    let reloaded = Executor::new(executor.cfg.clone(), &registry, &credentials, None).unwrap();
+    assert_eq!(
+        reloaded
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+
+    tokio::time::advance(Duration::from_secs(5 * 3_600)).await;
+    let probe = open_probe_stream().await;
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    drop(probe);
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(5 * 3_600)).await;
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    let probe = open_probe_stream().await;
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    assert!(probe
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .all(|event| event.is_ok()));
+
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        routed_to(request()).await.as_ref(),
+        "dep0",
+        "a successful probe resets the streak"
+    );
+
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    adapter.status.store(200, Ordering::Relaxed);
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Timeout);
+    let events = open_probe_stream().await.collect::<Vec<_>>().await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(_), Err(UpstreamError::Timeout)]
+    ));
+    assert_eq!(
+        routed_to(request()).await.as_ref(),
+        "dep0",
+        "a failed stream releases its probe"
+    );
 }
 
 #[tokio::test]

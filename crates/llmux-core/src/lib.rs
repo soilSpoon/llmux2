@@ -21,7 +21,9 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
+use limits::{
+    CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Resetless402, Window, WindowSource,
+};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
@@ -127,6 +129,7 @@ struct RouteTrace {
     /// conversion failure from a gateway bug.
     build_error: Option<&'static str>,
     current_leg_status: Option<u16>,
+    resetless_402_generation: Option<u64>,
     candidates_total: Option<usize>,
     candidates_considered: usize,
     candidate_skip_reasons: BTreeMap<&'static str, u64>,
@@ -200,6 +203,7 @@ struct Binding {
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
     consecutive_5xx: AtomicU32,
+    resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
     /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
     /// which the budget guard, a spent balance and the file all write: a
@@ -231,11 +235,13 @@ struct Binding {
 
 impl Binding {
     /// When this binding can take another send: the later of the provider
-    /// limits, the observed upstream budget, and a budget-guard park. All
-    /// three have to be carried into every wait, or the retry hint silently
-    /// loses one of them.
+    /// limits, the observed upstream budget and any local park.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
         let ready = self.limits.available_at(now, tokens, self.free);
+        let ready = self
+            .resetless_402
+            .as_ref()
+            .map_or(ready, |quota| ready.max(quota.available_at(now)));
         let ready = self
             .observed
             .spent_until(now)
@@ -253,10 +259,34 @@ impl Binding {
             self.observed
                 .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
-        match &self.credit {
+        let admit = || match &self.credit {
             Some(credit) => credit.admit(admit),
             None => admit(),
+        };
+        match &self.resetless_402 {
+            Some(quota) => quota.admit(admit),
+            None => admit(),
         }
+    }
+
+    fn cooldown_skip(&self, now: Instant) -> Option<SkipReason> {
+        if let Some(denial) = self
+            .resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+        {
+            return Some(deny_reason(denial));
+        }
+        self.limits
+            .cooldown_until(now)
+            .map(|_| SkipReason::Cooldown)
+    }
+
+    fn quota_402_parked(&self, now: Instant) -> bool {
+        self.resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+            == Some(limits::AdmissionDenial::Quota402Parked)
     }
 
     /// A repaired resend is another upstream send on the route, so it passes
@@ -272,6 +302,7 @@ impl Binding {
             })
         };
         self.budget_parked_until(SystemTime::now()).is_none()
+            && self.cooldown_skip(Instant::now()).is_none()
             && match &self.credit {
                 Some(credit) => credit.admit(admit).is_ok(),
                 None => admit().is_ok(),
@@ -1457,6 +1488,8 @@ impl Executor {
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: AtomicU32::new(0),
+                    resetless_402: matches!(dep.billing, Billing::Free | Billing::Included)
+                        .then(Arc::default),
                     file_parked_until: Arc::new(AtomicU64::new(0)),
                     auth_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
@@ -2095,6 +2128,7 @@ impl Executor {
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || binding.auth_parked_until() > 0
                     || expired
+                    || binding.quota_402_parked(Instant::now())
                 {
                     LegState::Parked
                 } else {
@@ -2402,6 +2436,11 @@ impl Executor {
                 model.deployments.iter().filter_map(move |&idx| {
                     let dep = &self.cfg.deployments[index(idx)];
                     let binding = &self.bindings[index(idx)];
+                    let local_cooldown = binding
+                        .resetless_402
+                        .as_ref()
+                        .and_then(|quota| quota.cooldown_until(now));
+                    let upstream_cooldown = binding.limits.cooldown_until(now);
                     Some(
                         binding.stats.as_ref()?.snapshot(
                             &model.name,
@@ -2409,11 +2448,14 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
-                                cooldown_ms: binding
-                                    .limits
-                                    .cooldown_until(now)
+                                cooldown_ms: local_cooldown
+                                    .max(upstream_cooldown)
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
-                                cooldown_scope: binding.limits.cooldown_scope(now),
+                                cooldown_scope: if local_cooldown > upstream_cooldown {
+                                    Some("deployment")
+                                } else {
+                                    binding.limits.cooldown_scope(now)
+                                },
                                 in_flight: binding.limits.inflight(),
                                 quota_windows: binding.limits.window_snapshots(now),
                             },
@@ -2840,11 +2882,17 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let resetless_402 = binding
+                    .resetless_402
+                    .as_ref()
+                    .zip(trace.resetless_402_generation)
+                    .map(|(quota, generation)| (quota.clone(), generation));
                 let events = stream::unfold(
                     Some((
                         events,
                         binding.stats.clone(),
                         binding.limits.clone(),
+                        resetless_402,
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
@@ -2877,6 +2925,7 @@ impl Executor {
                             mut events,
                             stats,
                             limits,
+                            resetless_402,
                             observed,
                             key_peers,
                             mut idle,
@@ -2897,6 +2946,7 @@ impl Executor {
                                             events,
                                             stats,
                                             limits,
+                                            resetless_402,
                                             observed,
                                             key_peers,
                                             idle,
@@ -2910,11 +2960,17 @@ impl Executor {
                                 Some(Err(err)) => err,
                                 None => {
                                     limits.succeeded();
+                                    if let Some((quota, generation)) = &resetless_402 {
+                                        quota.reset(*generation);
+                                    }
                                     return None;
                                 }
                             },
                             () = &mut idle => UpstreamError::Timeout,
                         };
+                        if let Some((quota, generation)) = &resetless_402 {
+                            quota.reset(*generation);
+                        }
                         if let Some(stats) = &stats {
                             stats.record_stream_error(error.kind());
                         }
@@ -3053,6 +3109,7 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::NotProvisioned => "not_provisioned",
         SkipReason::OutputTokenLimit => "output_token_limit",
         SkipReason::BudgetParked => "budget_parked",
+        SkipReason::Quota402Parked => "quota_402_parked",
     }
 }
 
@@ -3067,10 +3124,10 @@ fn epoch_nanos(at: SystemTime) -> u64 {
 /// one that landed after the caller's own check — and a quota or concurrency
 /// limit otherwise.
 fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
-    if denial == limits::AdmissionDenial::Cooldown {
-        SkipReason::Cooldown
-    } else {
-        SkipReason::AdmissionLimited
+    match denial {
+        limits::AdmissionDenial::Cooldown => SkipReason::Cooldown,
+        limits::AdmissionDenial::Quota402Parked => SkipReason::Quota402Parked,
+        _ => SkipReason::AdmissionLimited,
     }
 }
 
