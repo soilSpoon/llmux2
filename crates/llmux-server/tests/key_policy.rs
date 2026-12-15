@@ -32,6 +32,19 @@ async fn upstream(
     }))
 }
 
+/// Answers without a usage block, so token windows keep the admission
+/// estimate and catalog boundaries stay at the estimated cost.
+async fn upstream_without_usage(
+    State(seen): State<Arc<Mutex<Vec<Value>>>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    seen.lock().unwrap().push(body);
+    Json(json!({
+        "id":"ok","object":"chat.completion",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]
+    }))
+}
+
 fn config(url: &str, dir: &std::path::Path) -> String {
     for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
         std::fs::write(dir.join(file), value).unwrap();
@@ -1295,7 +1308,7 @@ async fn token_starved_free_legs_stop_counting_for_the_free_catalog() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let remote = TestServer::start(
         Router::new()
-            .route("/v1/chat/completions", post(upstream))
+            .route("/v1/chat/completions", post(upstream_without_usage))
             .with_state(seen.clone()),
     )
     .await

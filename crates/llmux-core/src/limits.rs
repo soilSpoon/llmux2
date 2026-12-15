@@ -699,9 +699,10 @@ impl DeploymentLimits {
             }
             permit.2 = Some(gate.clone());
         }
-        let charged_in = self.charge_windows(tokens, Instant::now(), free)?;
+        let admitted_at = Instant::now();
+        let charged_in = self.charge_windows(tokens, admitted_at, free)?;
         permit.1 = probe.1.take();
-        permit.3 = Some((self.clone(), tokens, charged_in));
+        permit.3 = Some((self.clone(), tokens, charged_in, admitted_at));
         Ok(permit)
     }
 
@@ -744,13 +745,19 @@ impl DeploymentLimits {
         Ok(charged_in)
     }
 
-    /// Replaces the admission estimate of a leg's spend windows with the
-    /// cents the upstream reported. `estimated` is the token count the
-    /// admission charged; its cents are withdrawn and the reported cents
-    /// charged in their place, so the ledger holds what the request cost
-    /// rather than what it was expected to cost. A report without the
-    /// counters a price needs leaves the estimate in place.
-    pub fn settle(&self, estimated_tokens: u64, charged_in: &[i64], usage: &TokenUsage) {
+    /// Replaces the admission estimate of a leg's token and spend windows
+    /// with what the upstream reported. `estimated` is the token count the
+    /// admission charged; its cost is withdrawn and the reported tokens or
+    /// cents charged in their place, so the ledger holds what the request
+    /// used rather than what it was expected to use. A report without the
+    /// counters a window needs leaves the estimate in place.
+    pub fn settle(
+        &self,
+        estimated_tokens: u64,
+        charged_in: &[i64],
+        admitted_at: Instant,
+        usage: &TokenUsage,
+    ) {
         let now = Instant::now();
         for (window, charged) in self.windows.iter().zip(charged_in) {
             let Some(actual) = window.unit.reported_cost(usage) else {
@@ -763,8 +770,7 @@ impl DeploymentLimits {
             if !guard.belongs_to(*charged) {
                 continue;
             }
-            guard.refund(window.unit.cost(estimated_tokens));
-            guard.charge(now, actual);
+            guard.settle_charge(admitted_at, window.unit.cost(estimated_tokens), actual, now);
         }
     }
 }
@@ -801,7 +807,8 @@ impl Unit {
     fn reported_cost(self, usage: &TokenUsage) -> Option<u64> {
         let price = match self {
             Self::UsdCents(price) => price,
-            _ => return None,
+            Self::Tokens => return Some(usage.input_tokens?.saturating_add(usage.output_tokens?)),
+            Self::Requests => return None,
         };
         let input = usage.input_tokens?;
         let output = usage.output_tokens?;
@@ -949,29 +956,32 @@ impl WindowGuard<'_> {
         }
     }
 
-    /// Withdraws up to `cost` charged most recently: the settle of an
-    /// admission estimate that overcharged. Sliding windows drop from the
-    /// newest entry; fixed windows only carry a total, so they subtract.
-    fn refund(&mut self, cost: u64) {
+    /// Replaces one admission's estimate with its reported cost. A sliding
+    /// charge is edited in place, so it keeps its admission time and never
+    /// takes from a newer request; one that already aged out only adds what
+    /// the estimate missed. Fixed windows carry a total, so they subtract.
+    fn settle_charge(&mut self, admitted_at: Instant, estimate: u64, actual: u64, now: Instant) {
         match self {
             Self::Sliding(used) => {
-                let mut left = cost;
-                while left > 0 {
-                    let Some(take) = used.entries.back_mut().map(|last| {
-                        let take = last.1.min(left);
-                        last.1 -= take;
-                        take
-                    }) else {
-                        break;
-                    };
-                    left -= take;
-                    used.total -= take;
-                    if used.entries.back().is_some_and(|last| last.1 == 0) {
-                        used.entries.pop_back();
+                let own = used
+                    .entries
+                    .iter()
+                    .rposition(|&(at, cost)| at == admitted_at && cost == estimate);
+                match own {
+                    Some(index) => {
+                        used.entries[index].1 = actual;
+                        used.total = used.total - estimate + actual;
+                    }
+                    None => {
+                        let missed = actual.saturating_sub(estimate);
+                        if missed > 0 {
+                            used.entries.push_back((now, missed));
+                            used.total += missed;
+                        }
                     }
                 }
             }
-            Self::Fixed(used) => used.total = used.total.saturating_sub(cost),
+            Self::Fixed(used) => used.total = used.total.saturating_sub(estimate) + actual,
         }
     }
 }
@@ -1240,17 +1250,20 @@ pub(super) struct Permit(
     /// The limits charged at admission, the token count they were charged
     /// for, and the fixed window each charge landed in, so a response's
     /// reported usage settles the estimate in the right window.
-    Option<(Arc<DeploymentLimits>, u64, Vec<i64>)>,
+    Option<(Arc<DeploymentLimits>, u64, Vec<i64>, Instant)>,
 );
 
 impl Permit {
     /// A `Send` closure that settles this admission against a reported
     /// usage, for a response whose usage arrives later (a stream).
     pub fn settle_hook(&self) -> Option<SettleHook> {
-        self.3.clone().map(|(limits, tokens, charged_in)| {
-            Box::new(move |usage: &TokenUsage| limits.settle(tokens, &charged_in, usage))
-                as SettleHook
-        })
+        self.3
+            .clone()
+            .map(|(limits, tokens, charged_in, admitted_at)| {
+                Box::new(move |usage: &TokenUsage| {
+                    limits.settle(tokens, &charged_in, admitted_at, usage)
+                }) as SettleHook
+            })
     }
 }
 
@@ -2010,6 +2023,29 @@ mod tests {
         let _ = second;
     }
 
+    /// A token window meters what the upstream reported, not the admission
+    /// estimate: a request that omitted its output limit is charged only its
+    /// input at admission, and the settle adds the generated tokens, so a free
+    /// daily allowance cannot be overrun by output the estimate never saw.
+    #[test]
+    fn token_window_settles_the_admission_estimate_to_the_reported_usage() {
+        let window = Window::for_credential(QuotaSpec {
+            tpd: Some(10_000),
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let permit = limits.admit(1_000).expect("an empty day admits");
+        permit.settle_hook().expect("a charged admission settles")(&TokenUsage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(8_000),
+            ..TokenUsage::default()
+        });
+        assert!(
+            limits.admit(2_000).is_none(),
+            "9,000 reported tokens leave no room for 2,000 more"
+        );
+    }
+
     /// A parked free allowance recovers by itself when its window resets:
     /// the ledger stops at the park level, and the next anchored window
     /// starts from zero. The clock is paused, so the test advances across
@@ -2142,6 +2178,30 @@ mod tests {
         limits
             .admit(1)
             .expect("the rate limit clears with the minute");
+    }
+
+    /// A token settle that lands after its sliding charge aged out must not
+    /// refund a newer request's charge: that request's tokens still meter
+    /// the minute, so a third request over the cap is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_token_settle_leaves_newer_sliding_charges_alone() {
+        let window = Window::for_credential(QuotaSpec {
+            tpm: Some(1_000),
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let first = limits.admit(600).expect("an empty minute admits");
+        tokio::time::advance(MINUTE + Duration::from_secs(1)).await;
+        let _second = limits.admit(600).expect("the first charge aged out");
+        first.settle_hook().expect("a charged admission settles")(&TokenUsage {
+            input_tokens: Some(50),
+            output_tokens: Some(50),
+            ..TokenUsage::default()
+        });
+        assert!(
+            limits.admit(800).is_none(),
+            "the second request's 600 tokens still meter the minute"
+        );
     }
 
     /// A response that settles after its fixed window reset refunds nothing

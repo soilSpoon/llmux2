@@ -274,3 +274,66 @@ fn time_boxed_free_legs_get_expires_at() {
     assert_eq!(billed.billing, Billing::Billed);
     assert_eq!(billed.expires_at, None);
 }
+
+/// Groq's Free plan publishes per-model organization limits; for
+/// `qwen/qwen3.8-27b` they are 10 RPM, 100 RPD, 8K TPM and 200K TPD [R1].
+/// A Groq key the evidence names as free carries that cap, so its free leg
+/// states an allowance and keeps its free-only rank.
+#[test]
+fn free_groq_leg_states_the_documented_free_plan_cap() {
+    let dump = json!({
+        "provider_connections": [
+            {"id":"groqc","provider":"groq","auth_type":"apikey","is_active":1,"api_key":"test-groq-secret","priority":0}
+        ],
+        "combos": [
+            {"id":"c1","name":"groq-free","data":{"name":"groq-free","strategy":"priority","models":[
+                {"kind":"model","providerId":"groq","model":"qwen/qwen3.8-27b","connectionId":"groqc"},
+                {"kind":"model","providerId":"groq","model":"qwen/qwen3.8-27b-preview","connectionId":"groqc"}
+            ]}}
+        ],
+        "api_keys": [{"id":"client","key":"test-db-client-secret","is_active":1,"allowed_models":[]}],
+        "model_combo_mappings": [],
+        "key_value": []
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("llmux.toml");
+    let free = dir.path().join("free-providers.json");
+    fs::write(
+        &free,
+        json!([{"provider":"groqc","kind":"connection","evidence":"Groq Free plan"}]).to_string(),
+    )
+    .unwrap();
+    llmux_import::import_with_options(
+        &dump.to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            free_providers: Some(&free),
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    let deps = by_model(&config);
+    let groq = deps["qwen/qwen3.8-27b"];
+    assert_eq!(groq.billing, Billing::Free);
+    assert_eq!(
+        (
+            groq.quota.rpm,
+            groq.quota.rpd,
+            groq.quota.tpm,
+            groq.quota.tpd
+        ),
+        (Some(10), Some(100), Some(8_000), Some(200_000))
+    );
+    // The Free Plan row is per model: a lookalike id gets no borrowed cap.
+    let lookalike = deps["qwen/qwen3.8-27b-preview"];
+    assert_eq!(
+        (
+            lookalike.quota.rpm,
+            lookalike.quota.tpm,
+            lookalike.quota.tpd
+        ),
+        (None, None, None)
+    );
+}

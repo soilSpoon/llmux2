@@ -377,3 +377,32 @@ fn a_source_step_reviewed_free_marker_does_not_make_a_billed_leg_free() {
         );
     }
 }
+
+/// Experiential's free core states its allowance — 10 requests and 250,000
+/// input tokens per minute per model, 1M tokens a day shared across the
+/// account — so an imported free XPLabs leg must carry that cap and stay in
+/// free-only routing instead of landing on the unknown-allowance list.
+#[test]
+fn imported_free_xplabs_leg_states_its_documented_allowance() {
+    let root = fixture("gpt-6-luna", json!(["paid/a"]));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.toml");
+    llmux_import::import_with_options(&root.to_string(), &out, None, &ImportOptions::default())
+        .unwrap();
+    let config = RuntimeConfig::load(&out).unwrap();
+    let dep = config
+        .deployments
+        .iter()
+        .find(|dep| dep.base_url.to_string().starts_with(XPLABS))
+        .unwrap();
+    assert!(
+        config.free_allowance_unknown.is_empty(),
+        "{:?}",
+        config.free_allowance_unknown
+    );
+    let quota = &config.shared_quotas[dep.shared_quota.as_deref().unwrap()];
+    assert_eq!(
+        (quota.rpm, quota.tpm, quota.tpd),
+        (Some(10), Some(250_000), Some(900_000))
+    );
+}
