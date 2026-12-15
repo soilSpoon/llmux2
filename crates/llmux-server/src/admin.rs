@@ -253,6 +253,11 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                     previous.config.server.request_body_spool_dir
                         != config.server.request_body_spool_dir,
                 ),
+                (
+                    "client_version_state_dir",
+                    previous.config.server.client_version_state_dir
+                        != config.server.client_version_state_dir,
+                ),
             ];
             let mut warnings: Vec<String> = restart_only
                 .into_iter()

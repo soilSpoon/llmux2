@@ -1367,6 +1367,7 @@ fn a_billed_leg_with_a_prior_row_priced_at_zero_is_a_correction_candidate() {
         free_until: None,
         free_until_source: None,
         upstream_model: Some("openai/gpt-oss-120b".into()),
+        credential: None,
         observed_at: observed(),
     });
     let (file, diff) = reconcile_with_diff(
@@ -1647,14 +1648,15 @@ name = "m"
     }
 }
 
-/// A complete scan on a no-price-signal provider that lists the id again
-/// clears `gone`: confirmed relisting is recovery evidence; `Unknown`
-/// price is not a reason to keep a catalog park.
+/// A complete scan that lists another id parks the absent id `gone`; a
+/// later complete scan that lists the id again clears it. Confirmed relisting
+/// is recovery evidence, and `Unknown` price is not a reason to keep a
+/// catalog park. An empty catalog is a read failure, so it cannot park here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relisted_no_signal_model_recovers_gone_on_a_complete_scan() {
     use llmux_testkit::TestServer;
     let body = std::sync::Arc::new(std::sync::Mutex::new(
-        r#"{"data":[{"id":"unrelated/model"}]}"#.to_string(),
+        r#"{"data":[{"id":"another-model"}]}"#.to_string(),
     ));
     let body_for_route = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
@@ -1731,8 +1733,9 @@ billing = "free"
     assert_eq!(row.reason, None);
 }
 
-/// An unrecognized read does not park anything; its completed read time is
-/// still recorded.
+/// An unrecognized read does not park anything; this test pins that a
+/// failed read stays a failure while a recognized empty catalog can prove
+/// absence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecognized_catalog_read_records_the_scan_time() {
     use llmux_testkit::TestServer;
@@ -1961,8 +1964,8 @@ fn a_billed_verdict_clears_a_prior_correction_to_free_candidate() {
 
 /// Kenari and 100milionseek serve deployments on hosts different from their
 /// catalog URLs. The scan's service matching must include those reviewed
-/// serving hosts, or a catalog that omits them cannot park the affected
-/// deployment.
+/// serving hosts, or a complete catalog read that omits the deployment cannot
+/// park it. An empty catalog is a read failure and proves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
     use llmux_testkit::TestServer;
@@ -1976,7 +1979,9 @@ async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
     ] {
         let server = TestServer::start(axum::Router::new().route(
             "/v1/models",
-            axum::routing::get(|| async { r#"{"data":[{"id":"unrelated/model"}]}"# }),
+            axum::routing::get(|| async {
+                r#"{"data":[{"id":"another-model","pricing":{"free":false}}]}"#
+            }),
         ))
         .await
         .unwrap();
@@ -2148,6 +2153,299 @@ billing = "free"
     assert_ne!(other.reason, Some(ParkReason::SubscriptionOnly));
 }
 
+/// Loopback XPLabs metadata for the bare-flash entitlement scan. `entitled`
+/// stands for the catalog row's current-plan discount; the chat counter must
+/// stay at zero because entitlement evidence is metadata, never a probe.
+async fn xplabs_entitlement_fixture() -> (
+    llmux_testkit::TestServer,
+    std::sync::Arc<std::sync::Mutex<bool>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use axum::{response::Json, routing::get, routing::post};
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let entitled = Arc::new(Mutex::new(false));
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let credit_auth = Arc::new(Mutex::new(Vec::new()));
+
+    let entitled_for_discounts = Arc::clone(&entitled);
+    let chat_for_probe = Arc::clone(&chat_calls);
+    let auth_for_credits = Arc::clone(&credit_auth);
+    let server = llmux_testkit::TestServer::start(
+        axum::Router::new()
+            .route(
+                "/models",
+                get(|| async { r#"{"promotion":"no current free promotion"}"# }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async {
+                    r#"{"data":[{"id":"deepseek-v4.1-flash"},{"id":"deepseek-v4.1-flash-1017"}]}"#
+                }),
+            )
+            .route(
+                "/api/v1/credits",
+                get(move |headers: axum::http::HeaderMap| {
+                    let auth_for_credits = Arc::clone(&auth_for_credits);
+                    async move {
+                        let authorization = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        auth_for_credits.lock().unwrap().push(authorization);
+                        Json(json!({
+                            "data": {
+                                "plan": {
+                                    "tier": "free",
+                                    "free_core": {
+                                        "models": [
+                                            {"slug": "clef"},
+                                            {"slug": "deepseek-v4.1-flash-1017"},
+                                            {"slug": "gpt-6-luna"},
+                                            {"slug": "jev-latest"}
+                                        ]
+                                    }
+                                },
+                                "included_models": [],
+                                "continue_on_credits": false,
+                                "total_credits": 1.0,
+                                "total_usage": 1.003299744
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/plan-discounts",
+                get(move || {
+                    let entitled = Arc::clone(&entitled_for_discounts);
+                    async move {
+                        let flash_free = if *entitled.lock().unwrap() { 100.0 } else { 0.0 };
+                        Json(json!({
+                            "models": [
+                                {"slug":"deepseek-v4.1-flash","free":flash_free,"pro":50.0,"max":75.0,"ultra":100.0},
+                                {"slug":"deepseek-v4.1-flash-1017","free":0.0,"pro":100.0,"max":100.0,"ultra":100.0}
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let chat_calls = Arc::clone(&chat_for_probe);
+                    async move {
+                        chat_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"id":"probe","object":"chat.completion","choices":[]}))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    (server, entitled, chat_calls, credit_auth)
+}
+
+/// The bare XPLabs flash upstream is not hard-free merely because the importer
+/// once reviewed it: it serves only while the account's metadata says this plan
+/// receives it at zero marginal cost. The normal and fast deployments share the
+/// exact bare upstream id, so one evidence row must park and recover both;
+/// `deepseek-v4.1-flash-1017` is a different exact id and must never be caught
+/// by that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xplabs_bare_flash_follows_entitlement_loss_and_return_without_a_probe() {
+    use std::sync::atomic::Ordering;
+
+    let (server, entitled, chat_calls, credit_auth) = xplabs_entitlement_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let scan_key = dir.path().join("scan-key");
+    std::fs::write(&scan_key, "synthetic-xplabs-scan\n").unwrap();
+    let provider_key = dir.path().join("provider-key");
+    std::fs::write(&provider_key, "synthetic-xplabs-provider\n").unwrap();
+    let keyref = format!("file:{}", provider_key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "xp-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "deepseek-v4.1-flash"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-fast"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-fast-1"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 1
+billing = "free"
+
+[[models]]
+name = "experlabs/deepseek-v4.1-flash"
+[[models.deployments]]
+id = "experlabs-deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "gpt-6-luna"
+[[models.deployments]]
+id = "gpt-6-luna-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "gpt-6-luna"
+priority = 0
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+
+    let run_scan = |use_scan_key_file: bool| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+        command
+            .args(["--scan-free", "experlabs"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/models", server.url()))
+            .arg("--scan-probe-base")
+            .arg(format!("{}/v1", server.url()))
+            .arg("--scan-metadata-only");
+        if use_scan_key_file {
+            command.arg("--scan-key-file").arg(&scan_key);
+        }
+        let out = command
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    fn flash_rows(file: &LegStateFile) -> Vec<&LegRow> {
+        [
+            "deepseek-v4.1-flash-0",
+            "deepseek-v4.1-flash-fast-1",
+            "experlabs-deepseek-v4.1-flash-0",
+        ]
+        .iter()
+        .map(|id| {
+            file.leg(id)
+                .unwrap_or_else(|| panic!("missing row for {id}"))
+        })
+        .collect()
+    }
+    let assert_1017_not_parked = |file: &LegStateFile| {
+        let row = file.leg("deepseek-v4.1-flash-1017-0");
+        assert!(
+            row.is_none_or(|row| row.state != LegState::Parked),
+            "1017 must never inherit the bare flash entitlement decision: {row:?}"
+        );
+    };
+
+    // Entitlement absent from the start: every exact bare-flash leg parks as
+    // paid_now, with no probe and no effect on 1017.
+    run_scan(true);
+    let initial = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&initial) {
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    }
+    assert_1017_not_parked(&initial);
+    assert_ne!(
+        initial.leg("gpt-6-luna-0").map(|row| row.state),
+        Some(LegState::Parked),
+        "a model the account metadata directly includes stays out of the flash park"
+    );
+
+    // The catalog/entitlement evidence returns: the same exact legs recover,
+    // whatever customer-facing name they carry; no `:free` twin or model rewrite
+    // is involved.
+    *entitled.lock().unwrap() = true;
+    run_scan(false);
+    let restored = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&restored) {
+        assert_eq!(row.state, LegState::Active, "{row:?}");
+        assert_eq!(row.reason, None, "{row:?}");
+    }
+    assert_1017_not_parked(&restored);
+
+    // Losing the entitlement parks the same legs again.
+    *entitled.lock().unwrap() = false;
+    run_scan(true);
+    let lost = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&lost) {
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    }
+    assert_1017_not_parked(&lost);
+    assert_eq!(
+        lost.leg("experlabs-deepseek-v4.1-flash-0")
+            .map(|row| row.state),
+        Some(LegState::Parked),
+        "an adjacent alias of the same upstream spelling is inside this guard"
+    );
+
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "entitlement evidence must be metadata only; no chat-completion probe"
+    );
+    assert_eq!(
+        credit_auth.lock().unwrap().as_slice(),
+        [
+            "Bearer synthetic-xplabs-scan",
+            "Bearer synthetic-xplabs-provider",
+            "Bearer synthetic-xplabs-scan"
+        ],
+        "an explicit scan key wins, and without one the scan uses the target leg's configured credential"
+    );
+}
+
 /// Tiny nonzero scalar prices must not look like a free recovery. Positive
 /// tiny evidence keeps a `paid_now` park because the row is billed; negative
 /// tiny evidence keeps it because the row is unknown. Valid zero evidence is
@@ -2157,7 +2455,7 @@ async fn pr358_tiny_decimal_scalar_prices_do_not_revive_a_paid_now_leg() {
     use llmux_testkit::TestServer;
 
     let positive_normal =
-        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
     let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal.clone()));
     let route_body = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
@@ -2194,7 +2492,7 @@ name = "m"
 id = "serving-leg"
 credential = "scan-key"
 base_url = "https://api.kenari.dev/v1"
-upstream_model = "hy4-flash"
+upstream_model = "scalar-price-model"
 billing = "free"
 "#
         ),
@@ -2230,8 +2528,9 @@ billing = "free"
     );
     assert!(parked_paid_now(), "the ordinary positive price must park");
 
-    let catalog =
-        |pricing: String| format!(r#"{{"data":[{{"id":"hy4-flash","pricing":{pricing}}}]}}"#);
+    let catalog = |pricing: String| {
+        format!(r#"{{"data":[{{"id":"scalar-price-model","pricing":{pricing}}}]}}"#)
+    };
     let mut cases: Vec<(String, String)> = Vec::new();
     for (index, key) in [
         "input",
@@ -2291,7 +2590,7 @@ billing = "free"
         }
     }
 
-    *body.lock().unwrap() = r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}}]}"#.to_owned();
+    *body.lock().unwrap() = r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}}]}"#.to_owned();
     let out = scan();
     assert!(
         out.status.success(),
@@ -2315,7 +2614,7 @@ async fn pr358_malformed_number_price_does_not_revive_a_paid_now_leg() {
     use llmux_testkit::TestServer;
 
     let positive_normal =
-        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
     let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal.clone()));
     let route_body = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
@@ -2352,7 +2651,7 @@ name = "m"
 id = "serving-leg"
 credential = "scan-key"
 base_url = "https://api.kenari.dev/v1"
-upstream_model = "hy4-flash"
+upstream_model = "scalar-price-model"
 billing = "free"
 "#
         ),
@@ -2389,7 +2688,7 @@ billing = "free"
     assert!(parked_paid_now(), "the ordinary positive price must park");
 
     *body.lock().unwrap() =
-        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0e1.0,"output":0}}]}"#
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0e1.0,"output":0}}]}"#
             .to_owned();
     let out = scan();
     assert!(
@@ -2411,7 +2710,8 @@ async fn pr358_zero_exponent_expiration_does_not_park_a_free_leg() {
     use llmux_testkit::TestServer;
 
     let free_pricing = r#"{"free":true,"input":0,"output":0}"#;
-    let free_row = format!(r#"{{"data":[{{"id":"hy4-flash","pricing":{free_pricing}}}]}}"#);
+    let free_row =
+        format!(r#"{{"data":[{{"id":"scalar-price-model","pricing":{free_pricing}}}]}}"#);
     let body = std::sync::Arc::new(std::sync::Mutex::new(free_row));
     let route_body = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
@@ -2448,7 +2748,7 @@ name = "m"
 id = "serving-leg"
 credential = "scan-key"
 base_url = "https://api.kenari.dev/v1"
-upstream_model = "hy4-flash"
+upstream_model = "scalar-price-model"
 billing = "free"
 "#
         ),
@@ -2485,7 +2785,7 @@ billing = "free"
     );
 
     *body.lock().unwrap() = format!(
-        r#"{{"data":[{{"id":"hy4-flash","pricing":{free_pricing},"expiration_date":0e0}}]}}"#
+        r#"{{"data":[{{"id":"scalar-price-model","pricing":{free_pricing},"expiration_date":0e0}}]}}"#
     );
     let out = scan();
     assert!(
@@ -2514,7 +2814,7 @@ async fn pr358_escaped_price_key_underflow_does_not_revive_paid_now_leg() {
     use llmux_testkit::TestServer;
 
     let positive_normal =
-        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
     let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal));
     let route_body = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
@@ -2551,7 +2851,7 @@ name = "m"
 id = "serving-leg"
 credential = "scan-key"
 base_url = "https://api.kenari.dev/v1"
-upstream_model = "hy4-flash"
+upstream_model = "scalar-price-model"
 billing = "free"
 "#
         ),
@@ -2588,7 +2888,8 @@ billing = "free"
     assert!(parked_paid_now(), "the ordinary positive price must park");
 
     *body.lock().unwrap() =
-        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"in\u0070ut":1e-999}}]}"#.to_owned();
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"in\u0070ut":1e-999}}]}"#
+            .to_owned();
     let out = scan();
     assert!(
         out.status.success(),
@@ -2601,7 +2902,7 @@ billing = "free"
     );
 
     *body.lock().unwrap() =
-        r#"{"data":[{"id":"hy4-flash","pricing":{"free":true,"input":0,"output":0,"expiration_d\u0061te":0e0}}]}"#.to_owned();
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0,"output":0,"expiration_d\u0061te":0e0}}]}"#.to_owned();
     let out = scan();
     assert!(
         out.status.success(),

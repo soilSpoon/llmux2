@@ -110,6 +110,24 @@ pub struct FreeQuotaLedger {
     /// When the offer stops being free; omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_opt")]
     pub free_until: Option<SystemTime>,
+    /// What the account must have for the offer to apply (for example
+    /// "Apinex: $7 or more in lifetime top-ups"). An account-level fact:
+    /// it is recorded on the account's ledger row, never on a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_requirement: Option<String>,
+    /// Whether the account meets `account_requirement`. `None` means not
+    /// confirmed: the cap is then not enforced (fail closed, like an
+    /// unpublished cap) and the account's legs are not advertised free
+    /// until it is. `Some(true)` enforces the cap; `Some(false)` leaves
+    /// the offer closed for this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_eligible: Option<bool>,
+    /// Whether the account must check in every day for that day's
+    /// allowance to be active (an account without a subscription). The
+    /// check-in itself is never automated: the API route and the top-up
+    /// decision come first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub daily_checkin_required: bool,
 }
 
 /// Routing state of one leg.
@@ -150,6 +168,15 @@ pub enum ParkReason {
     /// then a candidate again.
     #[serde(rename = "server_5xx")]
     Server5xx,
+    /// The credential's key answered a fatal auth error (401, or a 403 that
+    /// speaks about the key). Parked in this file, not switched off in
+    /// config: a redeploy keeps the park, and one auth success ends it.
+    /// The cause of the rejection is not recorded here, because the
+    /// response body is not logged (R3 logs it without the key).
+    Auth,
+    /// The account has not checked in for the current day; the day's free
+    /// allowance is closed until it does.
+    CheckinRequired,
     /// A USD allowance guard (not the free ledger) closed the leg.
     Allowance,
     /// An operator parked it by hand.
@@ -178,6 +205,10 @@ pub enum RecoverySignal {
     /// The park's own `parked_until` passed: the leg is a candidate again
     /// by itself, with no signal from outside the leg.
     ParkExpired,
+    /// The account checked in for the current day.
+    CheckinConfirmed,
+    /// A request on the credential was authenticated (one success).
+    AuthSucceeded,
     /// Nothing revives it automatically; an operator or a config change
     /// must.
     Operator,
@@ -193,8 +224,10 @@ impl ParkReason {
             Self::Quota90 => RecoverySignal::LedgerReset,
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
+            Self::Auth => RecoverySignal::AuthSucceeded,
             Self::SubscriptionOnly => RecoverySignal::Operator,
             Self::Server5xx => RecoverySignal::ParkExpired,
+            Self::CheckinRequired => RecoverySignal::CheckinConfirmed,
             Self::Allowance => RecoverySignal::Operator,
             Self::Manual => RecoverySignal::Operator,
             // Candidates are not parked; nothing "revives" them, adoption
@@ -231,6 +264,14 @@ pub struct LegRow {
     /// older files and by rows whose id already is the model id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
+    /// The credential an auth park is about: the key it names was refused.
+    /// Omitted by every other reason, by a nameless leg (which has no
+    /// credential id) and by older files. A redeploy that puts another
+    /// credential on the same leg id must not inherit the park, so a
+    /// reader applies an auth row only while this is absent or names the
+    /// leg's current credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
 }
@@ -252,6 +293,7 @@ impl LegRow {
             free_until: None,
             free_until_source: None,
             upstream_model: None,
+            credential: None,
             observed_at,
         }
     }
@@ -266,6 +308,48 @@ impl LegRow {
             free_until: None,
             free_until_source: None,
             upstream_model: None,
+            credential: None,
+            observed_at,
+        }
+    }
+}
+
+/// One `[[auth]]` row: a credential-auth park, stored apart from the
+/// leg's own park row so auth recovery cannot erase a cooldown or another
+/// park of the same leg.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AuthRow {
+    /// Deployment id the row closes while its credential is on that leg.
+    pub id: String,
+    /// The credential whose key was refused. Omitted for a nameless leg
+    /// and by older writers; a row naming another credential is not this
+    /// leg's park after a redeploy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// The upstream model id the deployment sends under, when it differs
+    /// from `id`. Kept for the same readers as the leg rows' field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    /// When the auth park ends by itself; omitted means until its
+    /// recovery signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "rfc3339_opt")]
+    pub parked_until: Option<SystemTime>,
+    #[serde(with = "rfc3339")]
+    pub observed_at: SystemTime,
+}
+
+impl AuthRow {
+    pub fn parked(
+        id: impl Into<String>,
+        until: Option<SystemTime>,
+        observed_at: SystemTime,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            credential: None,
+            upstream_model: None,
+            parked_until: until,
             observed_at,
         }
     }
@@ -276,6 +360,8 @@ impl LegRow {
 pub struct LegStateFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leg: Vec<LegRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<AuthRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ledger: Vec<LedgerRow>,
 }
@@ -294,6 +380,11 @@ pub struct LedgerRow {
     /// means the usage is from a window that is over.
     #[serde(default)]
     pub window_start: Option<u64>,
+    /// The window (epoch seconds of its start) the account's last confirmed
+    /// check-in belongs to; `None` when it has not checked in for the open
+    /// window. Only read for a ledger that requires a daily check-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_in_window: Option<u64>,
 }
 
 impl LegStateFile {
@@ -319,6 +410,16 @@ impl LegStateFile {
             if !seen.insert(row.id.as_str()) {
                 return Err(<toml::de::Error as serde::de::Error>::custom(format!(
                     "leg row {} repeats the deployment id `{}`",
+                    index + 1,
+                    row.id
+                )));
+            }
+        }
+        let mut seen_auth = std::collections::HashSet::new();
+        for (index, row) in file.auth.iter().enumerate() {
+            if !seen_auth.insert(row.id.as_str()) {
+                return Err(<toml::de::Error as serde::de::Error>::custom(format!(
+                    "auth row {} repeats the deployment id `{}`",
                     index + 1,
                     row.id
                 )));
@@ -387,6 +488,19 @@ impl LegStateFile {
         self.leg.iter().find(|row| row.id == id)
     }
 
+    /// The auth park row for `id`, if the file has one.
+    pub fn auth(&self, id: &str) -> Option<&AuthRow> {
+        self.auth.iter().find(|row| row.id == id)
+    }
+
+    /// Replace the `[[auth]]` row whose id is `row.id`, or append `row`.
+    pub fn upsert_auth(&mut self, row: AuthRow) {
+        match self.auth.iter_mut().find(|existing| existing.id == row.id) {
+            Some(existing) => *existing = row,
+            None => self.auth.push(row),
+        }
+    }
+
     /// Replace the `[[leg]]` row whose id is `row.id`, or append `row`.
     /// Other rows and every `[[ledger]]` row are kept. Rows are compared
     /// whole, so writing an unchanged row changes nothing.
@@ -413,6 +527,83 @@ impl LegStateFile {
     /// neither write can replace the other's row.
     pub fn extend_park(path: &std::path::Path, row: LegRow) -> std::io::Result<()> {
         Self::extend_park_all(path, vec![row])
+    }
+
+    /// Drop the rows named in `ids` from the file at `path`: a dropped row
+    /// is a recovery (the leg is active again, with no park and no free
+    /// window). One lock, one read, one write; nothing is written when no
+    /// named row is there. A file that does not parse is an error, never
+    /// overwritten.
+    pub fn drop_legs(path: &std::path::Path, ids: &[String]) -> std::io::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let before = file.leg.len();
+        file.leg.retain(|row| !ids.iter().any(|id| id == &row.id));
+        let dropped = before - file.leg.len();
+        if dropped > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(dropped)
+    }
+
+    /// Drop every auth park row that names `credential` from the file at
+    /// `path`: an admin re-enabled the credential, so the rows must not
+    /// park it again after a redeploy. Rows of other reasons, rows with no
+    /// credential (older files) and other credentials' rows stay. One lock,
+    /// one read, one write; nothing is written when no such row is there.
+    /// A file that does not parse is an error, never overwritten.
+    pub fn drop_auth_rows_of(path: &std::path::Path, credential: &str) -> std::io::Result<usize> {
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let before = file.leg.len() + file.auth.len();
+        file.auth
+            .retain(|row| row.credential.as_deref() != Some(credential));
+        file.leg.retain(|row| {
+            !(row.state == LegState::Parked
+                && row.reason == Some(ParkReason::Auth)
+                && row.credential.as_deref() == Some(credential))
+        });
+        let dropped = before - (file.leg.len() + file.auth.len());
+        if dropped > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(dropped)
+    }
+
+    /// Record credential-auth park rows in the file at `path`, apart from
+    /// the legs' own rows. One lock, one read and one write; a new row
+    /// never shortens the auth park already in the file.
+    pub fn extend_auth_park_all(path: &std::path::Path, rows: Vec<AuthRow>) -> std::io::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let mut changed = false;
+        for row in rows {
+            changed |= Self::merge_auth_park(&mut file, row);
+        }
+        if changed {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The merge `extend_auth_park_all` performs. The latest failure names
+    /// the credential and model, while the park end itself only moves later.
+    fn merge_auth_park(file: &mut LegStateFile, mut row: AuthRow) -> bool {
+        if let Some(existing) = file.auth(&row.id) {
+            row.parked_until = later_end(existing.parked_until, row.parked_until);
+            row.observed_at = existing.observed_at.max(row.observed_at);
+            if existing == &row {
+                return false;
+            }
+        }
+        file.upsert_auth(row);
+        true
     }
 
     /// [`extend_park`](Self::extend_park) for several rows at once: one
@@ -474,6 +665,14 @@ impl LegStateFile {
                 && later_end(existing.parked_until, row.parked_until) == existing.parked_until;
             if keep_existing_reason {
                 row.reason = existing.reason;
+                // The credential belongs to the reason kept: an auth park
+                // kept over a new park of another reason keeps its name,
+                // and a new auth park over an older park names the
+                // credential that was refused now.
+                row.credential = existing.credential.clone();
+            }
+            if row.reason != Some(ParkReason::Auth) {
+                row.credential = None;
             }
             if existing_is_parked {
                 row.parked_until = later_end(existing.parked_until, row.parked_until);
@@ -490,6 +689,7 @@ impl LegStateFile {
                 && existing.upstream_model == row.upstream_model
                 && existing.free_until == row.free_until
                 && existing.free_until_source == row.free_until_source
+                && existing.credential == row.credential
             {
                 return;
             }
@@ -549,6 +749,26 @@ fn park_lock_within(path: &std::path::Path, wait: Duration) -> std::io::Result<s
             });
         }
         std::thread::sleep(PARK_LOCK_RETRY.min(deadline - std::time::Instant::now()));
+    }
+}
+
+/// How long a read-and-apply step waits for a writer commit to finish.
+/// The lock covers only a file read and atomic write, never upstream input,
+/// so this is short beside the leg-state poll cadence. It is bounded: a
+/// writer that never releases the lock must never stop the poll forever.
+const LEG_STATE_READ_LOCK_WAIT: Duration = Duration::from_millis(250);
+
+/// Take the leg state file's writer lock for one read-and-apply step, so a
+/// commit cannot land between the read and the apply. Returns `Ok(None)`
+/// when a writer (or another reader applying) still holds it after the
+/// bounded wait. The caller has not confirmed the file then: an older read
+/// is not current state and must not be applied.
+#[doc(hidden)]
+pub fn leg_state_read_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    match park_lock_within(path, LEG_STATE_READ_LOCK_WAIT) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -631,6 +851,12 @@ pub struct FreeCap {
     pub free_until: Option<SystemTime>,
     /// Where the cap comes from (provider document, measured response).
     pub source: &'static str,
+    /// What the account must have for the offer to apply at all (a top-up
+    /// total, a plan). An account-level fact, never a model fact: the
+    /// ledger records whether the account meets it, and until it is
+    /// confirmed the cap is not enforced and the account's legs are not
+    /// advertised free. `None` when the offer needs nothing.
+    pub account_requirement: Option<&'static str>,
 }
 
 /// Share of a cap at which a leg parks with `quota_90`.
@@ -650,6 +876,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "100milionseek docs: Free 100,000,000 tokens per account per day, 00:00 UTC",
+        account_requirement: None,
     },
     // New accounts: 50 requests/day, 00:00 UTC. After Rp10,000 of top-ups:
     // 1,000 requests/day and 10 rpm, same reset. One row per account grade.
@@ -660,6 +887,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Kenari pricing: free tier 50 requests/day for new accounts, 00:00 UTC",
+        account_requirement: None,
     },
     FreeCap {
         scope: "kenari-topped-up",
@@ -668,6 +896,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Kenari pricing: after Rp10,000 top-ups 1,000 requests/day at 10 rpm, 00:00 UTC",
+        account_requirement: None,
     },
     // "$0.01 per request" is a price, not a cap: 10,000 free requests a day
     // at that price, answered with 429 `daily_limit_reached` past it.
@@ -678,6 +907,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "CanTrust /api/models: tier=free models cost $0.01 per request; past the daily limit 429 daily_limit_reached",
+        account_requirement: None,
     },
     // "25M free tokens daily — after $7 or more in top-ups" (banner). The
     // work order records 10M+10M for the free plan; the two add up, so the
@@ -689,6 +919,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Apinex banner: free tokens daily for accounts with $7 or more in top-ups; work order 2026-12-04 lists the free plan as 10M+10M",
+        account_requirement: Some("Apinex: free daily tokens open only for accounts with $7 or more in lifetime top-ups; our account top-up total is unconfirmed (user checking)"),
     },
     // Google Free Tier RPM/RPD are not published per model; the ledger
     // fails closed: no cap is enforced until an operator supplies one.
@@ -699,6 +930,7 @@ pub const FREE_CAPS: &[FreeCap] = &[
         reset: LedgerReset::DailyUtc,
         free_until: None,
         source: "Google AI Studio Free Tier docs do not publish per-model RPM/RPD: no cap enforced (fail-closed, operator sets one)",
+        account_requirement: None,
     },
 ];
 
@@ -764,6 +996,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "free_until",
     "free_until_source",
     "upstream_model",
+    "credential",
     "observed_at",
 ];
 /// The keys of a `[[ledger]]` row this version reads.
@@ -776,8 +1009,16 @@ const LEDGER_ROW_KEYS: &[&str] = &[
     "used",
     "window_start",
 ];
+/// The keys of an `[[auth]]` row this version reads.
+const AUTH_ROW_KEYS: &[&str] = &[
+    "id",
+    "credential",
+    "upstream_model",
+    "parked_until",
+    "observed_at",
+];
 /// The top-level keys of the file this version reads.
-const FILE_KEYS: &[&str] = &["leg", "ledger"];
+const FILE_KEYS: &[&str] = &["leg", "auth", "ledger"];
 
 /// One warning per row that carries keys this version does not read. Keys
 /// are named in alphabetical order (a `toml::Table` is a map, not the
@@ -796,7 +1037,11 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
             "leg state file: unknown top-level key {key} (ignored)"
         ));
     }
-    for (kind, known) in [("leg", LEG_ROW_KEYS), ("ledger", LEDGER_ROW_KEYS)] {
+    for (kind, known) in [
+        ("leg", LEG_ROW_KEYS),
+        ("auth", AUTH_ROW_KEYS),
+        ("ledger", LEDGER_ROW_KEYS),
+    ] {
         let Some(rows) = table.get(kind).and_then(toml::Value::as_array) else {
             continue;
         };
@@ -948,8 +1193,13 @@ mod tests {
             (ParkReason::Quota90, RecoverySignal::LedgerReset),
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
+            (ParkReason::Auth, RecoverySignal::AuthSucceeded),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
             (ParkReason::Server5xx, RecoverySignal::ParkExpired),
+            (
+                ParkReason::CheckinRequired,
+                RecoverySignal::CheckinConfirmed,
+            ),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
@@ -983,6 +1233,7 @@ mod tests {
                 LegRow::parked("morph-kimi", ParkReason::Quota90, Some(until), observed),
                 LegRow::candidate("runcrate-gpt-oss", ParkReason::CorrectionToFree, observed),
             ],
+            auth: Vec::new(),
             ledger: vec![LedgerRow {
                 id: "100milionseek".into(),
                 ledger: FreeQuotaLedger {
@@ -990,9 +1241,13 @@ mod tests {
                     unit: LedgerUnit::Tokens,
                     reset: LedgerReset::DailyUtc,
                     free_until: Some(free_until),
+                    account_requirement: None,
+                    account_eligible: None,
+                    daily_checkin_required: false,
                 },
                 used: 12_000,
                 window_start: None,
+                checked_in_window: None,
             }],
         };
         let text = file.to_toml();
@@ -1136,12 +1391,17 @@ observed_at = 2026-12-04T00:00:00Z
                 unit: LedgerUnit::Tokens,
                 reset: LedgerReset::DailyUtc,
                 free_until: Some(observed),
+                account_requirement: None,
+                account_eligible: None,
+                daily_checkin_required: false,
             },
             used: 0,
             window_start: Some(1),
+            checked_in_window: None,
         };
         let file = LegStateFile {
             leg: vec![leg],
+            auth: Vec::new(),
             ledger: vec![ledger],
         };
         let (_, warnings) = LegStateFile::parse(&file.to_toml()).unwrap();
@@ -1201,8 +1461,37 @@ observed_at = 2026-12-04T00:00:00Z
                 None,
                 observed,
             )],
+            auth: Vec::new(),
             ledger: Vec::new(),
         }
+    }
+
+    /// WO-SUPPLY-REPAIR (1): a credential whose key answered a fatal auth
+    /// error is parked in the state file with reason `auth`, so a redeploy
+    /// does not reopen it. The row says why and when it was seen, which a
+    /// config `disabled = true` never could.
+    #[test]
+    fn an_auth_park_is_recorded_with_its_reason_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let until = seen + Duration::from_secs(6 * 3_600);
+        let mut row = LegRow::parked("openrouter-gemma-26b", ParkReason::Auth, Some(until), seen);
+        row.upstream_model = Some("google/gemma-4-26b-a4b-it:free".into());
+        LegStateFile::extend_park(&path, row).unwrap();
+        // A redeploy is a new process reading the same file.
+        let (loaded, warnings) = LegStateFile::load_with_warnings(&path).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let row = loaded.leg("openrouter-gemma-26b").unwrap();
+        assert_eq!(row.state, LegState::Parked);
+        assert_eq!(row.reason, Some(ParkReason::Auth));
+        assert_eq!(row.parked_until, Some(until));
+        assert_eq!(row.observed_at, seen);
+        // The reason names its recovery signal: one auth success.
+        assert_eq!(
+            row.reason.unwrap().recovery_signal(),
+            RecoverySignal::AuthSucceeded
+        );
     }
 
     #[test]
@@ -1224,6 +1513,7 @@ observed_at = 2026-12-04T00:00:00Z
         row.upstream_model = Some("tencent/hy3".into());
         let file = LegStateFile {
             leg: vec![row],
+            auth: Vec::new(),
             ledger: Vec::new(),
         };
         let text = file.to_toml();
@@ -1262,6 +1552,7 @@ observed_at = 2026-12-04T00:00:00Z
                 None,
                 observed,
             )],
+            auth: Vec::new(),
             ledger: Vec::new(),
         };
         assert!(!plain.to_toml().contains("upstream_model"));
@@ -1329,6 +1620,7 @@ observed_at = 2026-12-04T00:00:00Z
         active.free_until_source = Some("expiration_date".into());
         let file = LegStateFile {
             leg: vec![active],
+            auth: Vec::new(),
             ledger: Vec::new(),
         };
         std::fs::write(&path, file.to_toml()).unwrap();
@@ -1556,9 +1848,13 @@ observed_at = 2026-12-04T00:00:00Z
                 unit: LedgerUnit::Tokens,
                 reset: LedgerReset::DailyUtc,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
+                daily_checkin_required: false,
             },
             used: 10,
             window_start: Some(t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()),
+            checked_in_window: None,
         });
         std::fs::write(&path, file.to_toml()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1672,6 +1968,7 @@ observed_at = 2026-12-04T00:00:00Z
         row.free_until_source = Some("free_allowance.paused".into());
         let file = LegStateFile {
             leg: vec![row],
+            auth: Vec::new(),
             ledger: vec![LedgerRow {
                 id: "runcrate".into(),
                 ledger: FreeQuotaLedger {
@@ -1679,9 +1976,13 @@ observed_at = 2026-12-04T00:00:00Z
                     unit: LedgerUnit::Requests,
                     reset: LedgerReset::WeeklyUtc { weekday: 1 },
                     free_until: None,
+                    account_requirement: None,
+                    account_eligible: None,
+                    daily_checkin_required: false,
                 },
                 used: 0,
                 window_start: None,
+                checked_in_window: None,
             }],
         };
         assert_eq!(LegStateFile::parse(&file.to_toml()).unwrap().0, file);
@@ -1872,9 +2173,13 @@ observed_at = 2026-12-04T00:00:00Z
                 unit: LedgerUnit::Tokens,
                 reset: LedgerReset::DailyUtc,
                 free_until: None,
+                account_requirement: None,
+                account_eligible: None,
+                daily_checkin_required: false,
             },
             used: 950,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views.len(), 1);
@@ -1894,6 +2199,7 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: rows[0].ledger.clone(),
             used: 500,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &facts, at(2026, time::Month::December, 4, 12, 0));
         assert!(!views[0].past_threshold);
@@ -1906,6 +2212,7 @@ observed_at = 2026-12-04T00:00:00Z
             ledger: rows[0].ledger.clone(),
             used: 0,
             window_start: None,
+            checked_in_window: None,
         }];
         let views = ledger_views(&rows, &[family], at(2026, time::Month::December, 4, 12, 0));
         assert_eq!(views[0].legs, ["leg-fam"]);
@@ -1953,5 +2260,41 @@ observed_at = 2026-12-04T00:00:00Z
                 subscription_only: true
             }
         ));
+    }
+
+    /// A dropped row is a recovery: the leg is active again. Rows not named
+    /// stay, nothing is written when nothing matches, and a malformed file
+    /// is never overwritten.
+    #[test]
+    fn dropping_a_leg_row_recovers_the_leg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_342_400);
+        LegStateFile::extend_park_all(
+            &path,
+            vec![
+                LegRow::parked("numes-a", ParkReason::Gone, None, now),
+                LegRow::parked("numes-b", ParkReason::Gone, None, now),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            LegStateFile::drop_legs(&path, &["numes-a".into()]).unwrap(),
+            1
+        );
+        let (file, _) = LegStateFile::read_strict(&path).unwrap();
+        assert_eq!(file.leg.len(), 1);
+        assert_eq!(file.leg[0].id, "numes-b");
+        // Nothing to drop: no row, no error, and the file is unchanged.
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            LegStateFile::drop_legs(&path, &["numes-a".into()]).unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A malformed file is an error and stays as it is.
+        std::fs::write(&path, "not = [toml").unwrap();
+        assert!(LegStateFile::drop_legs(&path, &["numes-b".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = [toml");
     }
 }

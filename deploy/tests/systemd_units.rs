@@ -210,6 +210,7 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
         "cantrust",
         "apinex",
         "100milionseek",
+        "experlabs",
     ] {
         assert!(
             command.contains(provider),
@@ -235,6 +236,7 @@ fn discovery_service_scans_every_provider_without_a_model_call() {
         "--scan-config",
         "--scan-min-interval",
         "--scan-last-read",
+        "--scan-outcome-file",
     ] {
         assert!(
             command.contains(flag),
@@ -346,10 +348,12 @@ fn rendered_discovery_script(home: &Path) -> String {
         .replace("%h", home.to_str().unwrap())
 }
 
-#[test]
-fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
+/// A minimal deployed-tree fixture for the rendered discovery script. The
+/// active record and config only have to exist: the fake importer is the
+/// boundary under test, so no real gateway or provider is contacted.
+fn discovery_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!(
-        "llmux2-discovery-unit-test-{}-{}",
+        "llmux2-discovery-{label}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -358,8 +362,7 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
     ));
     let home = root.join("home");
     let deploy = home.join("llmux2");
-    let bin = deploy.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(deploy.join("bin")).unwrap();
     std::fs::create_dir_all(deploy.join("scan-keys")).unwrap();
     std::fs::write(
         deploy.join("active.json"),
@@ -367,21 +370,46 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
     )
     .unwrap();
     std::fs::write(deploy.join("llmux-b.toml"), "# fixture config\n").unwrap();
+    (root, home, deploy)
+}
+
+/// Write the fake catalog-scan boundary and make it executable.
+fn write_fake_importer(path: &Path, script: String) {
+    std::fs::write(path, script).unwrap();
+    let mut permissions = path.metadata().unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
+    let (root, home, deploy) = discovery_fixture("active-config");
+    let bin = deploy.join("bin");
     std::fs::write(deploy.join("scan-keys/numes"), "synthetic-scan-key\n").unwrap();
+    std::fs::write(
+        deploy.join("scan-keys/experlabs"),
+        "synthetic-xplabs-scan-key\n",
+    )
+    .unwrap();
     let log = root.join("args.log");
     let importer = bin.join("llmux-import");
-    std::fs::write(
+    write_fake_importer(
         &importer,
         format!(
-            "#!/bin/bash\nprintf -- '%s\\n' '---' >> '{}'\nprintf '%s\\n' \"$@\" >> '{}'\n",
+            r#"#!/bin/bash
+printf -- '%s\n' '---' >> '{}'
+printf '%s\n' "$@" >> '{}'
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+if [ -n "$outcome_file" ]; then printf completed > "$outcome_file"; fi
+"#,
             log.display(),
             log.display()
         ),
-    )
-    .unwrap();
-    let mut permissions = importer.metadata().unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&importer, permissions).unwrap();
+    );
 
     let output = Command::new("bash")
         .arg("-c")
@@ -395,7 +423,11 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
     );
     let log = std::fs::read_to_string(&log).unwrap();
     let runs: Vec<&str> = log.split("---\n").filter(|run| !run.is_empty()).collect();
-    assert_eq!(runs.len(), 11, "one importer run per catalogue provider");
+    assert_eq!(
+        runs.len(),
+        12,
+        "one importer run per catalogue provider plus the metadata-only Experiential entitlement scan"
+    );
     let numes = runs
         .iter()
         .find(|run| run.starts_with("--scan-free\nnumes\n"))
@@ -421,15 +453,301 @@ fn pr289_discovery_script_uses_active_config_and_per_provider_keys() {
     assert_eq!(
         *openrouter,
         format!(
-            "--scan-free\nopenrouter\n--scan-config\n{}\n--scan-min-interval\n900\n--scan-last-read\n{}\n",
+            "--scan-free\nopenrouter\n--scan-config\n{}\n--scan-min-interval\n900\n--scan-last-read\n{}\n--scan-outcome-file\n{}\n",
             deploy.join("llmux-b.toml").display(),
-            deploy.join("scan-read.toml").display()
+            deploy.join("scan-read.toml").display(),
+            deploy.join("scan-outcomes/openrouter").display()
         ),
         "a provider without a key file must produce exactly the importer argv, with no empty argument"
+    );
+    let experlabs = runs
+        .iter()
+        .find(|run| run.starts_with("--scan-free\nexperlabs\n"))
+        .expect("the Experiential entitlement scan runs on the same timer");
+    assert!(
+        experlabs.contains("--scan-metadata-only"),
+        "the timer must never make a chat-completion probe: {experlabs}"
+    );
+    assert!(
+        experlabs.contains(&format!(
+            "--scan-key-file\n{}",
+            deploy.join("scan-keys/experlabs").display()
+        )),
+        "the Experiential key override reaches only its own scan: {experlabs}"
+    );
+    assert!(
+        experlabs.contains(&format!(
+            "--scan-config\n{}",
+            deploy.join("llmux-b.toml").display()
+        )),
+        "the entitlement scan reads the active config: {experlabs}"
     );
     assert!(
         runs.iter().all(|run| !run.contains("--leg-state")),
         "the config-derived effective state path is not overridden: {log}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn discovery_script_partial_catalog_failure_keeps_successful_scan_state() {
+    let (root, home, deploy) = discovery_fixture("partial-catalog-failure");
+    let state_path = deploy.join("leg-state.toml");
+    std::fs::write(
+        &state_path,
+        r#"[[leg]]
+id = "kenari-leg"
+state = "active"
+observed_at = 2026-01-01T00:00:00Z
+"#,
+    )
+    .unwrap();
+    let order_log = root.join("provider-order.log");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        format!(
+            r#"#!/bin/bash
+provider="$2"
+echo "$provider" >> '{order_log}'
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  kenari)
+    if [ -n "$outcome_file" ]; then printf catalog-unreadable > "$outcome_file"; fi
+    echo 'llmux-import: scan-free kenari: GET https://kenari.id/api/v1/models: 404' >&2
+    exit 1
+    ;;
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf completed > "$outcome_file"; fi
+    cat >> '{state_path}' <<'STATE'
+[[leg]]
+id = "openrouter-leg"
+state = "active"
+observed_at = 2026-01-01T00:01:00Z
+STATE
+    exit 0
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#,
+            order_log = order_log.display(),
+            state_path = state_path.display()
+        ),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "one catalog-unreadable provider must not fail a partly successful cycle: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("scan-free kenari: GET https://kenari.id/api/v1/models: 404"),
+        "the provider, URL and status stay visible: {stderr}"
+    );
+    assert!(
+        stderr.contains("partial catalog scan failure"),
+        "the aggregate result says this was partial, not clean: {stderr}"
+    );
+    let state = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        state.contains("id = \"kenari-leg\"\nstate = \"active\""),
+        "the failed read leaves Kenari's prior row untouched: {state}"
+    );
+    assert!(
+        state.contains("id = \"openrouter-leg\"\nstate = \"active\""),
+        "the healthy provider's state change is still written: {state}"
+    );
+    let order = std::fs::read_to_string(&order_log).unwrap();
+    assert_eq!(
+        order.lines().count(),
+        12,
+        "every provider scan is attempted exactly once: {order}"
+    );
+    assert!(
+        order.lines().position(|line| line == "kenari").unwrap()
+            < order.lines().position(|line| line == "respan").unwrap(),
+        "providers after the failed Kenari read still run: {order}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn discovery_script_all_catalogs_unreadable_still_fails_the_unit() {
+    let (root, home, deploy) = discovery_fixture("total-catalog-failure");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+if [ -n "$outcome_file" ]; then printf catalog-unreadable > "$outcome_file"; fi
+echo "llmux-import: scan-free $provider: GET https://example.invalid/v1/models: 404" >&2
+exit 1
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "when no connected provider scan completed or stayed fresh, the cycle is a total failure"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("scan-free kenari: GET https://example.invalid/v1/models: 404"),
+        "the individual causes remain visible in a total failure: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr357_missing_outcome_fails_even_when_another_provider_has_coverage() {
+    let (root, home, deploy) = discovery_fixture("missing-outcome-operational");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf completed > "$outcome_file"; fi
+    exit 0
+    ;;
+  experlabs)
+    echo 'llmux-import: scan-free experlabs: GET https://example.invalid/api/v1/credits: 503; fail-closed leg-state write failed: lock timeout' >&2
+    exit 1
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a missing outcome is operational and must fail even when openrouter completed"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr357_unverified_interval_skip_is_not_coverage() {
+    let (root, home, deploy) = discovery_fixture("unverified-interval-not-coverage");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf skipped-interval-unverified > "$outcome_file"; fi
+    exit 0
+    ;;
+  kenari)
+    if [ -n "$outcome_file" ]; then printf catalog-unreadable > "$outcome_file"; fi
+    echo 'llmux-import: scan-free kenari: GET https://kenari.id/api/v1/models: 404' >&2
+    exit 1
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a throttled 429 skip without a completed scan must not cover a failing catalog"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr357_unverified_interval_skip_still_allows_real_partial_coverage() {
+    let (root, home, deploy) = discovery_fixture("unverified-interval-partial");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf skipped-interval-unverified > "$outcome_file"; fi
+    exit 0
+    ;;
+  kilo)
+    if [ -n "$outcome_file" ]; then printf completed > "$outcome_file"; fi
+    exit 0
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "real completed coverage may carry a partial cycle while the throttled provider stays noncoverage: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("partial catalog scan failure"),
+        "the cycle is reported as partial, not clean: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -34,8 +34,10 @@ fn run() -> Result<(), String> {
     let mut scan_configured = None;
     let mut scan_leg_state = None;
     let mut scan_config = None;
+    let mut scan_metadata_only = false;
     let mut scan_min_interval: Option<u64> = None;
     let mut scan_last_read: Option<PathBuf> = None;
+    let mut scan_outcome_file = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -53,6 +55,13 @@ fn run() -> Result<(), String> {
                 return Err("duplicate argument".into());
             }
             morph_ultra = true;
+            continue;
+        }
+        if arg == "--scan-metadata-only" {
+            if scan_metadata_only {
+                return Err("duplicate argument".into());
+            }
+            scan_metadata_only = true;
             continue;
         }
         if arg == "--verify-free-probe-budget" {
@@ -127,10 +136,11 @@ fn run() -> Result<(), String> {
             Some("--leg-state") => &mut scan_leg_state,
             Some("--scan-config") => &mut scan_config,
             Some("--scan-last-read") => &mut scan_last_read,
+            Some("--scan-outcome-file") => &mut scan_outcome_file,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -150,12 +160,14 @@ fn run() -> Result<(), String> {
                 configured_file: scan_configured,
                 leg_state_file: scan_leg_state,
                 config_file: scan_config,
+                metadata_only: scan_metadata_only,
                 interval: scan_min_interval
                     .zip(scan_last_read)
                     .map(|(secs, path)| ScanInterval {
                         min_interval: secs,
                         last_read: path,
                     }),
+                outcome_file: scan_outcome_file,
             },
         );
     }
@@ -231,7 +243,24 @@ struct ScanFreeOptions {
     configured_file: Option<PathBuf>,
     leg_state_file: Option<PathBuf>,
     config_file: Option<PathBuf>,
+    metadata_only: bool,
     interval: Option<ScanInterval>,
+    outcome_file: Option<PathBuf>,
+}
+
+/// The one machine-readable result a scheduled scan leaves for its caller.
+/// A write failure is reported but does not rewrite the scan result: the
+/// caller treats the missing outcome as an operational failure.
+fn write_scan_outcome(path: Option<&std::path::Path>, outcome: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(error) = fs::write(path, outcome) {
+        eprintln!(
+            "llmux-import: --scan-outcome-file {}: {error}",
+            path.display()
+        );
+    }
 }
 
 fn scan_free_candidates(
@@ -239,6 +268,12 @@ fn scan_free_candidates(
     options: ScanFreeOptions,
 ) -> Result<(), String> {
     use llmux_import::discovery;
+    if options.metadata_only && provider != std::path::Path::new("experlabs") {
+        return Err(format!(
+            "--scan-metadata-only is only valid with --scan-free experlabs, not {}",
+            provider.display()
+        ));
+    }
     let ScanFreeOptions {
         page_url,
         probe_base,
@@ -247,7 +282,9 @@ fn scan_free_candidates(
         configured_file,
         leg_state_file,
         config_file,
+        metadata_only,
         interval,
+        outcome_file,
     } = options;
     let credential = credential
         .as_deref()
@@ -260,19 +297,6 @@ fn scan_free_candidates(
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
-    // A timer that fires more often than the provider should be read: the
-    // last read time is kept per provider, and a run inside the minimum
-    // interval ends without contacting the provider.
-    if let Some(ScanInterval {
-        min_interval,
-        last_read: path,
-    }) = interval.as_ref()
-    {
-        if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
-            println!("scan-free {provider}: last read under {min_interval}s ago; not read");
-            return Ok(());
-        }
-    }
     let url_of = |value: Option<PathBuf>, default: &str| -> Result<String, String> {
         match value {
             Some(path) => path
@@ -282,13 +306,6 @@ fn scan_free_candidates(
             None => Ok(default.to_string()),
         }
     };
-    let explicit_key = key_file
-        .map(|path| {
-            fs::read_to_string(&path)
-                .map_err(|_| "could not read --scan-key-file".to_string())
-                .map(|key| key.trim().to_string())
-        })
-        .transpose()?;
     let (mut scan, known) = match provider {
         "experlabs" | "xplabs" => {
             let page = url_of(page_url, discovery::EXPERLABS_PAGE)?;
@@ -296,7 +313,14 @@ fn scan_free_candidates(
             let known: Vec<String> = llmux_import::xplabs_free_ids()
                 .map(|id| id.to_string())
                 .collect();
-            (discovery::ScanPlan::Experlabs { page, base }, known)
+            (
+                discovery::ScanPlan::Experlabs {
+                    page,
+                    base,
+                    metadata_only,
+                },
+                known,
+            )
         }
         // Every other provider is read from its model catalog by the
         // provider's own free signal; `--scan-page-url` overrides the
@@ -345,13 +369,140 @@ fn scan_free_candidates(
             "scan-free {provider}: no configured deployments in {}; catalog not read",
             config_path.display()
         );
+        write_scan_outcome(outcome_file.as_deref(), "skipped-unconfigured");
         return Ok(());
     }
+    // `--leg-state` remains an explicit override. With the gateway config,
+    // the scan otherwise uses the same effective path the server reads:
+    // server.leg_state_path when set, or the config's sibling default.
+    let scan_state_file = leg_state_file.clone().or_else(|| {
+        config_file.as_deref().and_then(|config_path| {
+            scan_config
+                .as_ref()
+                .map(|config| config.leg_state_path(Some(config_path)))
+        })
+    });
+    let explicit_key = match key_file
+        .map(|path| {
+            fs::read_to_string(&path)
+                .map_err(|_| "could not read --scan-key-file".to_string())
+                .map(|key| key.trim().to_string())
+        })
+        .transpose()
+    {
+        Ok(key) => key,
+        Err(err) => {
+            if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
+                scan.is_experlabs_metadata_only(),
+                scan_config.as_ref(),
+                scan_state_file.as_deref(),
+                &scan_hosts,
+                credential.as_deref(),
+                &err,
+            ) {
+                return Err(format!(
+                    "{err}; fail-closed leg-state write failed: {close_err}"
+                ));
+            }
+            return Err(err);
+        }
+    };
     // Catalog metadata is shared within a service, so any configured api_key
     // credential for that service can read a key-only catalog. Experlabs
-    // probes are account-specific and still require an explicit
-    // --scan-credential scope.
+    // entitlement metadata is account-specific: a configured target
+    // credential may supply its key, but one account's verdict must not cross
+    // a credential boundary.
+    let experlabs_targets = if scan.is_experlabs_metadata_only() {
+        scan_config
+            .as_ref()
+            .map(|config| experlabs_bare_flash_target_ids(config, &scan_hosts))
+    } else {
+        None
+    };
+    if scan.is_experlabs_metadata_only()
+        && experlabs_targets
+            .as_ref()
+            .is_some_and(|targets| targets.is_empty())
+    {
+        println!("scan experlabs: no bare-flash target deployment; nothing to reconcile");
+        // Every provider in the timer loop gets an outcome file, so a
+        // targetless entitlement scan must say "no coverage" rather than
+        // leave a missing file that the unit reads as an operational failure.
+        write_scan_outcome(outcome_file.as_deref(), "skipped-unconfigured");
+        return Ok(());
+    }
+    // The interval file is evidence only for a provider still connected in
+    // the active config and still in scope for this scan. Check that
+    // inventory first; otherwise a provider removed from the slot could make
+    // the timer look covered from a stale timestamp.
+    if let Some(ScanInterval {
+        min_interval,
+        last_read: path,
+    }) = interval.as_ref()
+    {
+        match discovery::scan_interval_decision(path, provider, *min_interval, SystemTime::now())? {
+            discovery::ScanIntervalDecision::Skip { fresh_coverage } => {
+                if fresh_coverage {
+                    println!(
+                        "scan-free {provider}: last completed scan under {min_interval}s ago; not read"
+                    );
+                    write_scan_outcome(outcome_file.as_deref(), "skipped-interval");
+                } else {
+                    println!(
+                        "scan-free {provider}: last attempt under {min_interval}s ago has no fresh completed scan; not read"
+                    );
+                    write_scan_outcome(outcome_file.as_deref(), "skipped-interval-unverified");
+                }
+                return Ok(());
+            }
+            discovery::ScanIntervalDecision::ReadNow => {}
+        }
+    }
+    if scan.is_experlabs_metadata_only() && credential.is_none() {
+        if let Some(targets) = experlabs_targets.as_ref() {
+            let credentials: std::collections::BTreeSet<&str> = service_deployments
+                .iter()
+                .filter(|dep| targets.iter().any(|id| id.as_str() == dep.id.as_ref()))
+                .map(|dep| dep.credential.as_ref())
+                .collect();
+            if credentials.len() > 1 {
+                let err = "--scan-free experlabs --scan-metadata-only needs --scan-credential when its bare-flash target legs use more than one credential"
+                    .to_string();
+                if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
+                    true,
+                    scan_config.as_ref(),
+                    scan_state_file.as_deref(),
+                    &scan_hosts,
+                    credential.as_deref(),
+                    &err,
+                ) {
+                    return Err(format!(
+                        "{err}; fail-closed leg-state write failed: {close_err}"
+                    ));
+                }
+                return Err(err);
+            }
+        }
+    }
     let key = explicit_key.or_else(|| {
+        if scan.is_experlabs_metadata_only() {
+            let config = scan_config.as_ref()?;
+            let targets = experlabs_targets.as_ref()?;
+            return service_deployments
+                .iter()
+                .filter(|dep| targets.iter().any(|id| id.as_str() == dep.id.as_ref()))
+                .filter(|dep| {
+                    credential
+                        .as_deref()
+                        .is_none_or(|credential| dep.credential.as_ref() == credential)
+                })
+                .find_map(|dep| {
+                    config
+                        .api_keys
+                        .get(dep.credential.as_ref())
+                        .map(|key| key.key.to_string())
+                });
+        }
         if !matches!(scan, discovery::ScanPlan::Catalog { .. }) {
             return None;
         }
@@ -381,16 +532,6 @@ fn scan_free_candidates(
             "--scan-free {provider} needs --scan-key-file or a configured api_key credential: its catalog is not public"
         ));
     }
-    // `--leg-state` remains an explicit override. With the gateway config,
-    // the scan otherwise uses the same effective path the server reads:
-    // server.leg_state_path when set, or the config's sibling default.
-    let scan_state_file = leg_state_file.clone().or_else(|| {
-        config_file.as_deref().and_then(|config_path| {
-            scan_config
-                .as_ref()
-                .map(|config| config.leg_state_path(Some(config_path)))
-        })
-    });
     // The leg state file when it was read and parsed; kept so the unmatched
     // park rows can be named after the scan.
     let mut leg_state: Option<llmux_types::LegStateFile> = None;
@@ -442,18 +583,48 @@ fn scan_free_candidates(
         match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
             Ok(reported) => reported,
             Err(err) => {
+                // A provider-scoped catalog outcome is true only after the
+                // operational cleanup that must accompany the failure has
+                // finished. If read-time bookkeeping or the Experiential
+                // fail-closed write fails, leave the outcome absent so the
+                // timer classifies an operational failure even when another
+                // provider has coverage.
+                let mut operational_failures = Vec::new();
                 // A 429 is a read the provider refused, not a read that never
-                // happened: record it, so the five-minute timer keeps to the
-                // fifteen-minute minimum instead of retrying every tick.
+                // happened: record the attempt, so the five-minute timer
+                // keeps to the fifteen-minute minimum instead of retrying
+                // every tick. It is not successful coverage.
                 if let Some(ScanInterval {
                     last_read: path, ..
                 }) = interval.as_ref()
                 {
-                    if discovery::is_rate_limited(&err) {
-                        discovery::record_scan_read(path, provider, SystemTime::now())?;
+                    if discovery::is_rate_limited(err.message()) {
+                        if let Err(record_err) =
+                            discovery::record_scan_attempt(path, provider, SystemTime::now())
+                        {
+                            operational_failures
+                                .push(format!("scan read-time write failed: {record_err}"));
+                        }
                     }
                 }
-                return Err(err);
+                if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
+                    scan.is_experlabs_metadata_only(),
+                    scan_config.as_ref(),
+                    scan_state_file.as_deref(),
+                    &scan_hosts,
+                    credential.as_deref(),
+                    err.message(),
+                ) {
+                    operational_failures
+                        .push(format!("fail-closed leg-state write failed: {close_err}"));
+                }
+                if operational_failures.is_empty() {
+                    if err.is_provider_read() {
+                        write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
+                    }
+                    return Err(err.to_string());
+                }
+                return Err(format!("{err}; {}", operational_failures.join("; ")));
             }
         };
     // The catalog read completed when `run_reported` did, whether its rows
@@ -464,9 +635,10 @@ fn scan_free_candidates(
         last_read: path, ..
     }) = interval.as_ref()
     {
-        discovery::record_scan_read(path, provider, SystemTime::now())?;
+        discovery::record_scan_attempt(path, provider, SystemTime::now())?;
     }
     if let Some(note) = unreadable {
+        write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
         if scan_state_file.is_some() && scan_config.is_some() {
             return Err(note);
         }
@@ -525,8 +697,12 @@ fn scan_free_candidates(
         // service can serve deployments on a host other than its catalog
         // URL (Kenari, 100milionseek): match those too.
         let shared_verdicts = matches!(scan, llmux_import::discovery::ScanPlan::Catalog { .. });
-        let configured =
+        let mut configured =
             configured_legs(config, &scan_hosts, credential.as_deref(), shared_verdicts)?;
+        if scan.is_experlabs_metadata_only() {
+            let targets = experlabs_bare_flash_target_ids(config, &scan_hosts);
+            configured.retain(|leg| targets.iter().any(|id| id == &leg.id) && leg.probe_scope);
+        }
         let partial_catalog = scan.is_partial_catalog();
         let diff = llmux_types::LegStateFile::replace_locked(state_path, |previous| {
             let now = std::time::SystemTime::now();
@@ -541,6 +717,17 @@ fn scan_free_candidates(
             eprintln!("leg state: {change:?}");
         }
     }
+    // Coverage is separate from the attempt timestamp and is true only
+    // after every requested state update succeeded. If this bookkeeping
+    // write fails, no completion outcome is published either: that is an
+    // operational failure, not a partially usable scan.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval.as_ref()
+    {
+        discovery::record_scan_coverage(path, provider, SystemTime::now())?;
+    }
+    write_scan_outcome(outcome_file.as_deref(), "completed");
     Ok(())
 }
 
@@ -596,6 +783,31 @@ fn deployment_on_service_hosts(dep: &llmux_types::Deployment, service_hosts: &[&
         .is_some_and(|host| service_hosts.contains(&host))
 }
 
+/// The deployment ids the bare-flash entitlement verdict may touch. The
+/// shape is structural, not a list of customer-facing names: any deployment
+/// on the scanned Experiential service that still sends the exact bare
+/// upstream slug is the same paid capacity, whether its model is canonical,
+/// fast, an alias, or a name added after this guard. Exact
+/// `deepseek-v4.1-flash-1017`, other upstream ids, and other services stay
+/// outside because they are not that capacity.
+fn experlabs_bare_flash_target_ids(
+    config: &llmux_config::RuntimeConfig,
+    service_hosts: &[&str],
+) -> Vec<String> {
+    let mut ids: Vec<String> = config
+        .deployments
+        .iter()
+        .filter(|dep| {
+            dep.upstream_model.as_ref() == llmux_import::discovery::EXPERLABS_BARE_FLASH
+                && deployment_on_service_hosts(dep, service_hosts)
+        })
+        .map(|dep| dep.id.to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// The configured legs of the gateway's config that belong to the scanned
 /// service, as the overlay sees them.
 fn configured_legs(
@@ -618,6 +830,84 @@ fn configured_legs(
             shared_verdicts,
         })
         .collect())
+}
+
+/// Run the fail-closed write when this scan has enough operator context to
+/// know which legs it owns. Missing config or state-path context keeps the
+/// original scan error unchanged; there is nowhere trustworthy to write.
+fn maybe_experlabs_bare_flash_fail_closed(
+    metadata_only: bool,
+    config: Option<&llmux_config::RuntimeConfig>,
+    state_path: Option<&std::path::Path>,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
+    cause: &str,
+) -> Result<bool, String> {
+    if !metadata_only {
+        return Ok(false);
+    }
+    let (Some(config), Some(state_path)) = (config, state_path) else {
+        return Ok(false);
+    };
+    experlabs_bare_flash_fail_closed(config, service_hosts, scan_credential, state_path, cause)
+}
+
+/// Fail closed when the metadata-only Experiential scan cannot establish
+/// whether exact bare flash is free. The scan still fails afterward so the
+/// journal shows the outage; these rows only stop unpaid dispatches while
+/// the account verdict is unknown. The row is scoped to the credential whose
+/// account the scan selected (`probe_scope`); when no credential was needed
+/// because the target set has one credential, that is every target. When the
+/// account is ambiguous, no positive evidence exists for any target, so all
+/// structural targets close rather than borrowing one account's verdict.
+fn experlabs_bare_flash_fail_closed(
+    config: &llmux_config::RuntimeConfig,
+    service_hosts: &[&str],
+    scan_credential: Option<&str>,
+    state_path: &std::path::Path,
+    cause: &str,
+) -> Result<bool, String> {
+    let targets = experlabs_bare_flash_target_ids(config, service_hosts);
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    let mut configured = configured_legs(config, service_hosts, scan_credential, false)?;
+    configured.retain(|leg| targets.iter().any(|id| id == &leg.id) && leg.probe_scope);
+    if configured.is_empty() {
+        return Ok(false);
+    }
+    let rows = vec![llmux_import::discovery::ScanRow {
+        id: llmux_import::discovery::EXPERLABS_BARE_FLASH.to_string(),
+        evidence: format!("free entitlement not established: {cause}"),
+        listed: false,
+        verdict: Some(llmux_import::discovery::ProbeVerdict::Billed),
+        park_reason: None,
+        free_until: None,
+        free_until_source: None,
+        quota_multiplier_milli: None,
+    }];
+    let count = configured.len();
+    let diff = llmux_types::LegStateFile::replace_locked(state_path, |previous| {
+        llmux_import::discovery::overlay::reconcile_partial_with_diff(
+            &configured,
+            &rows,
+            &previous,
+            SystemTime::now(),
+        )
+    })
+    .map_err(|e| {
+        format!(
+            "could not fail closed in leg state {}: {e}",
+            state_path.display()
+        )
+    })?;
+    for change in &diff {
+        eprintln!("leg state: {change:?}");
+    }
+    eprintln!(
+        "scan experlabs: free entitlement not established; parked {count} bare-flash target deployment(s) fail-closed"
+    );
+    Ok(true)
 }
 
 /// One upstream model id per line; blank lines and `#` comments are

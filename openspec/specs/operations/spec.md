@@ -678,6 +678,21 @@ A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
 only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
 be reported on stderr; a missing file SHALL be an empty state. With polling
 disabled the server SHALL read the file at start and on reload only.
+The poll SHALL apply the state the file holds, not a snapshot the file has
+since replaced. A write commits under the file's writer lock, so an apply
+SHALL re-read the file under that lock and apply only the state confirmed
+there. The wait for that lock SHALL be bounded; a poll SHALL NOT wait for a
+writer without bound. When the lock cannot be acquired within the bound,
+lock acquisition fails, or the locked re-read is malformed or unreadable,
+the apply SHALL change nothing, SHALL NOT apply the earlier snapshot, and
+SHALL report the lock or re-read failure on stderr. Writes in flight in
+this process count as pending so an uncommitted removal of an auth row does
+not read as a recovery. A poll that read before a commit therefore SHALL
+NOT reinstall a park the commit cleared, and SHALL NOT erase a park the
+commit wrote. A `[[auth]]` row SHALL set that leg's auth park and its
+removal SHALL release it; a credentialless row keeps the leg closed
+whatever credential it now runs; an admin re-enable SHALL clear that
+credential's auth park in memory before its file write runs.
 
 #### Scenario: A park applies without a reload
 
@@ -700,6 +715,24 @@ THEN the next poll uses the new instant in the expiry gate without a rebuild.
 
 WHEN a poll reads a state file that is not valid TOML or not a valid leg state file
 THEN routing is unchanged and the error is written to stderr.
+
+#### Scenario: A poll that read before a commit does not undo it
+
+WHEN a poll reads an empty state file and a refusal commits an `[[auth]]` row
+before the poll applies its read
+THEN the poll does not release that leg, and the leg stays closed until the
+row is removed.
+
+#### Scenario: A poll that read before a clear does not reinstall the park
+
+WHEN a poll reads an `[[auth]]` row and the operator re-enables the
+credential, whose clear commits, before the poll applies its read
+THEN the leg stays open, and the poll does not put the park back.
+
+#### Scenario: A poll that cannot confirm the file applies nothing
+
+WHEN an outside writer holds the state file lock beyond the apply's bounded wait
+THEN the poll does not apply the snapshot it read before the wait, and routing is unchanged.
 
 ### Requirement: Fast feedback loops
 
@@ -1026,6 +1059,16 @@ provider's own signal, and the balance evidence the operator gives with
 (`isFree`, `is_free`, `free_tier` with its allowance not paused,
 `pricing.free`), input and output cost both zero, a `tier` of `free`, or
 `allowFree` with both token rates zero and the row not a decision model.
+For the Runcrate free-tier allowance adapter, a present marker remains
+decisive. When the marker is absent, the scan SHALL read both price
+spellings on the row: per-million `pricing.input` and `pricing.output` as
+JSON numbers, and per-token `pricing.prompt` and `pricing.completion` as
+JSON strings. All four prices present with that JSON type, finite,
+nonnegative, and zero SHALL be `free`; all four present with that JSON
+type, finite, and nonnegative with at least one positive price SHALL be
+`billed`; any missing, wrong-typed, unparseable, negative, or non-finite
+price SHALL be `unknown`.
+
 For the `pricing.free` signal, the free flag is the free signal: a
 positive scalar price field (`input`, `output`, `prompt`, `completion`,
 `cache_read`, `cache_write`) SHALL make the row `billed` even when the free
@@ -1187,25 +1230,94 @@ an `api_key` credential already configured for a deployment of that service
 MAY supply the catalog key, an explicit `--scan-key-file` SHALL win, and the
 key value SHALL NOT appear in output.
 
-With `--scan-min-interval SECS` and `--scan-last-read PATH` a completed
-catalog read SHALL record the provider's read time before its rows are
-reconciled or written. An unrecognized catalog shape and a later overlay or
-state-write failure SHALL NOT erase that record: the provider was read, so
-the timer SHALL NOT retry it on every tick. A read the provider refuses
-with 429 SHALL likewise be recorded.
+With `--scan-min-interval SECS` and `--scan-last-read PATH` the scan SHALL
+record read attempts separately from successful coverage. A catalog read
+SHALL record its attempt once the provider read completes, including for an
+unrecognized catalog shape or a later overlay/state-write failure, so the
+timer SHALL NOT retry that provider on every tick. A read the provider
+refuses with 429 SHALL likewise record an attempt. Neither record is
+coverage by itself. A scan SHALL record coverage only after its usable rows
+and every requested leg-state write complete, and coverage SHALL NOT move
+that read's attempt timestamp, so the minimum interval starts when the read
+finished rather than when the later state write finished. When a run is
+inside the minimum interval, it SHALL write `skipped-interval` only if
+fresh coverage was recorded inside that interval; otherwise it SHALL write
+`skipped-interval-unverified`. A legacy scalar timestamp is an attempt only
+and SHALL NOT become retroactive coverage.
 
-The Experiential adapter keeps the promotion-marker page and the probe
-below; no other provider SHALL be probed.
+With `--scan-outcome-file PATH` the scan SHALL write one machine-readable
+outcome token before exiting in these cases: `completed` after a successful
+scan, including any requested leg-state write; `skipped-interval` when the
+minimum read interval makes the run a no-op backed by fresh completed
+coverage; `skipped-interval-unverified` when the run is throttled without
+such coverage; `skipped-unconfigured` when the active config has no
+deployment for the service; and `catalog-unreadable` when the provider
+evidence cannot be fetched, decoded as a known catalog, or treated as
+complete. A usage error or an operational failure (for example a state-write
+failure, a scan-time bookkeeping failure, or a required fail-closed write
+failure) SHALL NOT be relabeled as a catalog outcome: the caller SHALL treat
+a missing, unreadable, or process-inconsistent outcome as an operational
+failure. The outcome file is control metadata only and SHALL NOT carry a
+credential, response body, or model-row payload.
 
-Without `--scan-key-file` the scan SHALL make no authenticated upstream
-call and every verdict SHALL be `unverified`. With a key the Experiential
-adapter SHALL probe
-each candidate with a minimal chat completion and classify by the
-response's `usage.cost`: zero or less is `free`, positive is `billed`,
-a model-not-found answer is `unavailable`. A quota or rate-limit class
-answer — status 429 or a quota/rate-limit code in any error field —
-SHALL be `unknown` (a parked leg), never `billed` or `unavailable`, so
-temporary caps never remove a model.
+In its default promotion-scan mode the Experiential adapter keeps the
+promotion-marker page and the probe below; no other provider SHALL be
+probed. Without `--scan-key-file` that mode SHALL make no authenticated
+upstream call and every verdict SHALL be `unverified`. With a key the
+Experiential adapter SHALL probe each candidate with a minimal chat
+completion and classify by the response's `usage.cost`: zero or less is
+`free`, positive is `billed`, a model-not-found answer is `unavailable`.
+A quota or rate-limit class answer — status 429 or a quota/rate-limit
+code in any error field — SHALL be `unknown` (a parked leg), never
+`billed` or `unavailable`, so temporary caps never remove a model.
+
+`--scan-metadata-only` is valid only with `--scan-free experlabs`. In
+that mode the scan SHALL NOT read the promotion-marker page and SHALL
+NOT make a probe or chat-completion call. It SHALL read the authenticated
+`/api/v1/credits` account metadata and the public `/api/plan-discounts`
+metadata. The account reader SHALL interpret the plan tier at
+`data.plan.tier` and the free-core model slugs at
+`data.plan.free_core.models[].slug`. A missing key, an unreadable
+response, or an unrecognized shape SHALL fail the scan. When the scan has
+the gateway config and the
+effective leg-state path, it SHALL first close the in-scope bare-flash
+targets as `paid_now`; an unestablished entitlement SHALL NOT leave those
+legs dispatchable merely because their previous row was active or absent.
+Without that config and path there is nowhere trustworthy to write, so
+the original scan failure is unchanged. The scan SHALL emit exactly one
+row, for the exact upstream id `deepseek-v4.1-flash`;
+`deepseek-v4.1-flash-1017`, a `:free` spelling, and every other
+near-match are different ids and SHALL NOT inherit the row. The row is
+`free` only when that exact slug is one of the account's
+`data.plan.free_core.models[].slug` values or when its exact
+plan-discount row gives the account's `data.plan.tier` a 100% discount;
+otherwise it is `billed`. A discount for another plan or another slug is
+not evidence. The retired flat `plan_tier`/`free_core_models` fixture
+shape is not a compatibility contract.
+
+With `--scan-config`, the metadata-only row SHALL reconcile every
+configured deployment that sends exact upstream id
+`deepseek-v4.1-flash` on the scanned Experiential host, regardless of
+the customer-facing model name. The target set is structural, so a
+canonical name, an operational alias, or a later alias added to the
+config is treated alike. The exact `deepseek-v4.1-flash-1017` leg,
+every other upstream id, same-spelling deployments on another service,
+and every other provider's rows SHALL remain outside the scan write.
+When no such target deployment is configured, the scan SHALL succeed
+without reading account metadata or writing an adoption candidate, and
+with `--scan-outcome-file` it SHALL write `skipped-unconfigured` so the
+timer reads a deliberate no-coverage run, not a missing outcome.
+Entitlement belongs to one account: when the operator names a
+`--scan-credential`, only target deployments using that credential
+SHALL receive its verdict. When target deployments use more than one
+credential and the operator did not name one, no account has positive
+evidence from that run; the scan SHALL fail and close every structural
+target rather than apply one account's verdict to another or leave the
+legs dispatchable. A `billed` or fail-closed verdict parks those target
+deployments `paid_now`; a later successful `free` verdict recovers the
+same account's deployments through the ordinary overlay recovery rule.
+The scan SHALL NOT rewrite an upstream id or substitute a `:free`
+spelling.
 
 The probe carries the key in the Authorization header; the probe base
 SHALL be https or loopback http (any other scheme/host SHALL fail the
@@ -1263,6 +1375,34 @@ row evidence.
 WHEN a writing scan reconciles an Experiential promotion page that lists
 only promoted ids and a configured leg's id is absent from that page
 THEN the leg is not written `gone` on that evidence alone.
+
+#### Scenario: Bare-flash entitlement loss and return
+
+WHEN a metadata-only Experiential scan first reads no exact
+`deepseek-v4.1-flash` entitlement and a later scan reads the exact
+entitlement restored
+THEN every deployment that sends exact upstream `deepseek-v4.1-flash`
+on that host, including same-upstream aliases under other customer-facing
+names, is parked `paid_now` while it is absent and recovers when it
+returns; the scan sends no chat completion, and exact
+`deepseek-v4.1-flash-1017` stays unchanged.
+
+#### Scenario: Bare-flash entitlement cannot be established
+
+WHEN the account-metadata read or scan key is unavailable during a
+metadata-only Experiential scan that has the gateway config and leg-state
+path
+THEN the scan fails for operator visibility, the structural bare-flash
+targets in the scanned credential scope are written `paid_now` before the
+failure returns, and a later successful free scan recovers them.
+
+#### Scenario: Bare-flash entitlement does not cross an account boundary
+
+WHEN two credentials serve exact upstream `deepseek-v4.1-flash` on the
+scanned Experiential host and the operator names one credential
+THEN the verdict changes only that credential's target deployments; when
+the operator names none, the scan fails and closes every structural target
+because none of the accounts has positive free evidence from the run.
 
 #### Scenario: A retired model version is not reassigned
 
@@ -1578,33 +1718,71 @@ THEN the gateway already skips that leg, so its row SHALL NOT report
 The shipped `llmux2-discovery.timer` SHALL run the free-model discovery
 scan on its 5-minute cadence (`OnUnitActiveSec=300`). The service SHALL
 resolve the recorded active slot from `active.json` and pass that slot's
-TOML as `--scan-config` to one `--scan-free PROVIDER` run per provider in
-`llmux-import`'s provider table. A provider with no deployment in the active
-config SHALL be skipped before any catalog read, while an enabled provider's
-failed scan SHALL still fail the unit. An optional
+TOML as `--scan-config` to one `--scan-free PROVIDER` run per catalogue
+provider in `llmux-import`'s provider table, plus one `--scan-free
+experlabs` run. The Experiential run SHALL pass `--scan-metadata-only`. A
+provider with no deployment in the active
+config SHALL be skipped before any catalog read. The service SHALL pass a
+per-provider `--scan-outcome-file` and use its token to classify the run:
+`completed` or `skipped-interval` is coverage, `skipped-unconfigured` is
+neutral, `skipped-interval-unverified` is provider-scoped noncoverage,
+`catalog-unreadable` is a provider-scoped catalog failure, and a missing,
+unreadable, or process-inconsistent outcome is an operational failure. An
+optional
 `$HOME/llmux2/scan-keys/<provider>` file SHALL be passed as that one
 provider's `--scan-key-file`, taking precedence over a catalog key resolved
 from the active config. The service SHALL make zero
-model calls: catalogue scans are metadata GETs only, so a scan cannot
-spend quota or bill an account. Each run SHALL write only its own
-provider's legs into the active config's effective runtime leg state file,
-leaving the other providers' rows as they are, and SHALL honour
-`--scan-min-interval` with `--scan-last-read` so a provider is read at
+model calls: catalogue scans and the metadata-only entitlement scan are
+metadata GETs only, so a scan cannot spend quota or bill an account. Each
+run SHALL write only its own provider's legs into the active config's
+effective runtime leg state file, leaving the other providers' rows as they
+are, and SHALL honour `--scan-min-interval` with `--scan-last-read` so a
+provider is read at
 most once per interval. The running server applies the fresh state by
 polling the leg state file (`leg_state_poll_interval_secs`, default 60
 seconds; setting it to 0 disables polling so the file is read
 only at startup and on `POST /admin/reload`), so a scan applies
 without a redeploy and without a reload step. The leg state path is
 `server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
-the config file. A provider scan
-that fails SHALL fail the unit after the remaining providers ran, so
-stale state is never served silently.
+the config file. Every provider scan SHALL still run before the aggregate
+result is decided. A catalog-unreadable provider SHALL fail the unit when no
+connected provider scan completed or was fresh in its interval; when such
+coverage exists, the unit SHALL succeed but SHALL log a partial catalog scan
+failure, and the provider's own error SHALL remain in the journal with its
+provider, URL, and HTTP status when the read returned one. If every
+connected provider catalog is unreadable, or any scan outcome is missing or
+operationally inconsistent, the unit SHALL fail, so stale state is never
+served silently.
 
 #### Scenario: A missed discovery run catches up
 
 WHEN the host was down and the timer resumes
 THEN the scan runs on the next tick and each provider whose minimum
 interval has lapsed is read again.
+
+#### Scenario: One catalog fails while another provider succeeds
+
+WHEN one connected provider's catalog read fails and another connected
+provider scan completes or is fresh in the same service run
+THEN every provider is still attempted, the failed provider's prior leg rows
+are not rewritten from the unreadable catalog, the successful provider's own
+leg-state changes are written, the journal keeps the failed provider, URL,
+and HTTP status, and the unit reports a partial catalog scan failure without
+exiting nonzero.
+
+#### Scenario: Every connected catalog fails
+
+WHEN no connected provider scan completes or is fresh in its interval
+THEN the unit exits nonzero after the remaining provider scans ran, with
+each provider's catalog failure still visible.
+
+#### Scenario: A throttled failed attempt is not fresh coverage
+
+WHEN a provider's previous attempt inside the minimum interval was a 429 or
+another attempt with no completed usable scan, and no connected provider has
+completed or freshly covered state
+THEN the next throttled run SHALL write `skipped-interval-unverified`, every
+provider SHALL still be classified, and the unit SHALL exit nonzero.
 
 #### Scenario: Discovery applies without a redeploy
 

@@ -465,14 +465,24 @@ the operations wiring (this change does not call it).
 `deploy/systemd/llmux2-discovery.{service,timer}` is the discovery loop that
 writes the state file: every 5 minutes it resolves the recorded active slot's
 TOML from `active.json` and runs `llmux-import --scan-free PROVIDER
---scan-config <active-slot-toml>` once per catalogue provider. The scan uses
-that config's effective state path (`server.leg_state_path`, defaulting to
+--scan-config <active-slot-toml>` once per provider. The Experiential run
+adds `--scan-metadata-only`: it reads account and plan metadata for the exact
+`deepseek-v4.1-flash` entitlement and never probes chat completions. The
+verdict applies structurally to every deployment on that account and host
+that still sends exact upstream `deepseek-v4.1-flash`, whatever
+customer-facing model name it has; exact `deepseek-v4.1-flash-1017` and
+other services stay outside. If the scan cannot establish the entitlement,
+it writes the same in-scope legs `paid_now` before failing visibly, so an
+outage does not leave paid upstream dispatch open. The
+scan uses that config's effective state path (`server.leg_state_path`, defaulting to
 `llmux-leg-state.toml` beside the config). The timer is short so a park is
 reflected in minutes, but each connected provider's `/models` is read at most
 once per `--scan-min-interval` seconds (900 in the unit): the read time per
 provider is kept in `--scan-last-read scan-read.toml`, and a run inside the
-interval ends without contacting the provider. A missing or malformed
-read-time file reads rather than starves a provider. Install it with the
+interval ends without contacting the provider. Only a completed scan inside
+that interval backs coverage; a 429 or otherwise uncompleted attempt is a
+throttled noncoverage skip. A missing or malformed read-time file reads
+rather than starves a provider. Install it with the
 other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`). The trusted
 autodeploy bundle carries the unit files and their hashes; after a verified
 transition, and on an already-current repair pass, `llmux2-autodeploy`
@@ -522,10 +532,12 @@ systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 `llmux2-discovery.timer` (fires 120s after boot, then every 5 minutes)
 runs `llmux2-discovery.service`, which loops every catalogue provider
 in the importer's provider table (OpenRouter, Kilo, Kenari,
-100milionseek and the rest) and runs `llmux-import --scan-free
+100milionseek and the rest) plus the special Experiential entitlement scan,
+and runs `llmux-import --scan-free
 <provider>` once per provider, passing the active slot config as
 `--scan-config`. Providers with no deployment in that config are skipped
-before any network read. Catalogue scans are metadata GETs only:
+before any network read. Catalogue scans and the metadata-only Experiential
+scan are metadata GETs only:
 **zero model calls**, so a run cannot spend quota or bill an account.
 Each run merges only its own provider's legs into the config's effective
 runtime leg state file. The scan takes the same writer lock as gateway park
@@ -534,7 +546,12 @@ merged state before releasing it; the catalog request stays outside the lock.
 It honours
 `--scan-min-interval 900` with `--scan-last-read
 $HOME/llmux2/scan-read.toml`, so a provider is read at most once per
-15 minutes however often the timer fires. The running server applies
+15 minutes however often the timer fires. That file keeps attempts apart
+from successful coverage: a 429, an unreadable catalogue, or a failed state
+write throttles the retry but does not count as coverage, while only a
+completed scan whose state write finished can make the next no-op
+`skipped-interval` coverage. A throttled no-op without that completion is
+`skipped-interval-unverified` and stays noncoverage. The running server applies
 the fresh state by polling the leg state file
 (`server.leg_state_poll_interval_secs`), so parks, billing corrections
 and new free variants apply without a redeploy and without a reload
