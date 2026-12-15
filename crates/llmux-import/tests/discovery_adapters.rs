@@ -1035,6 +1035,87 @@ async fn catalog_scan_sends_the_key_only_to_key_only_catalogs() {
     );
 }
 
+/// Kenari's catalog is public (`fixtures/discovery/README.md`: an anonymous
+/// GET of `https://kenari.id/v1/models` was recorded), so `--scan-free
+/// kenari` reads it with no key at all, and a key the operator does supply
+/// never reaches the request. The `numes` test above is the key-only
+/// contrast in the same file: refused keyless, `Bearer` when keyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kenari_public_catalog_scans_keyless_and_never_sends_a_key() {
+    use axum::{http::HeaderMap, response::Json, Router};
+    use llmux_testkit::TestServer;
+
+    let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth = auth_header.clone();
+    let kenari = catalog("kenari");
+    let router = Router::new().route(
+        "/v1/models",
+        axum::routing::get(move |headers: HeaderMap| {
+            let seen_auth = seen_auth.clone();
+            let kenari = kenari.clone();
+            async move {
+                *seen_auth.lock().unwrap() = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                Json(kenari)
+            }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let page = format!("{}/v1/models", server.url());
+
+    // (a) No key at all: the public catalog is still read and judged.
+    let keyless = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "kenari"])
+        .arg("--scan-page-url")
+        .arg(&page)
+        .output()
+        .unwrap();
+    assert!(
+        keyless.status.success(),
+        "a public catalog must scan without a key: {}",
+        String::from_utf8_lossy(&keyless.stderr)
+    );
+    let stdout = String::from_utf8(keyless.stdout).unwrap();
+    let free_line = stdout
+        .lines()
+        .find(|line| line.contains("beam-1-0-contributor:free"))
+        .unwrap_or_else(|| panic!("no candidate line for the free row: {stdout}"));
+    assert!(free_line.contains("verdict=free"), "{free_line}");
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        None,
+        "a public catalog must not receive a key"
+    );
+
+    // (b) A key was supplied: the public catalog still gets no header. The
+    // capture is reset first so this asserts on this request's header only.
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+    *auth_header.lock().unwrap() = Some("capture-not-reset".into());
+    let with_key = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "kenari"])
+        .arg("--scan-page-url")
+        .arg(&page)
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        with_key.status.success(),
+        "an explicit key must not change a public read: {}",
+        String::from_utf8_lossy(&with_key.stderr)
+    );
+    let stdout = String::from_utf8(with_key.stdout).unwrap();
+    assert!(stdout.contains("verdict=free"), "{stdout}");
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        None,
+        "an explicitly supplied key must not reach a public catalog"
+    );
+}
+
 #[test]
 fn scan_free_cli_without_an_adapter_fails_and_lists_supported_providers() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))

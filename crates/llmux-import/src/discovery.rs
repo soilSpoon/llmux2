@@ -625,7 +625,10 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
                 kind: PricingFree,
                 free_suffix: "",
                 flag: "",
-                public: false,
+                // A public catalog: an anonymous GET of this URL was recorded
+                // in tests/fixtures/discovery/README.md (2026-12-12), so a
+                // scan reads it keyless and never attaches a key.
+                public: true,
             },
         ),
         (
