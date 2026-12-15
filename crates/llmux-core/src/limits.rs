@@ -807,7 +807,7 @@ impl Unit {
     fn reported_cost(self, usage: &TokenUsage) -> Option<u64> {
         let price = match self {
             Self::UsdCents(price) => price,
-            Self::Tokens => return Some(usage.input_tokens? + usage.output_tokens?),
+            Self::Tokens => return Some(usage.input_tokens?.saturating_add(usage.output_tokens?)),
             Self::Requests => return None,
         };
         let input = usage.input_tokens?;
