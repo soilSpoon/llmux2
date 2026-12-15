@@ -588,11 +588,13 @@ impl Executor {
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
-        if support != Support::Convert && binding.limits.cooldown_until(now).is_some() {
-            return (Event::Cooling, Skip::new(SkipReason::Cooldown));
-        }
-        if support != Support::Convert && self.devin_upstream_missing(dep) {
-            return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+        if support != Support::Convert {
+            if let Some(reason) = binding.cooldown_skip(now) {
+                return (Event::Cooling, Skip::new(reason));
+            }
+            if self.devin_upstream_missing(dep) {
+                return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+            }
         }
         if now >= plan.deadline {
             return (Event::DeadlinePassed, Skip::ADMISSION);
@@ -731,17 +733,12 @@ impl Executor {
             // sent traffic.
             attempt.permit = None;
             attempt.skip.set(SkipReason::BudgetParked);
-        } else if attempt
-            .binding
-            .limits
-            .cooldown_until(Instant::now())
-            .is_some()
-        {
+        } else if let Some(reason) = attempt.binding.cooldown_skip(Instant::now()) {
             // A cooldown that landed during the build recalls even a permit
             // granted before it, so a cooling deployment is never sent
             // traffic.
             attempt.permit = None;
-            attempt.skip.set(SkipReason::Cooldown);
+            attempt.skip.set(reason);
         } else if attempt.permit.is_none() {
             // Convert deployments admit here, after a successful
             // conversion build.
@@ -812,6 +809,21 @@ impl Executor {
             state
                 .sent_secrets
                 .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
+            if let Some(quota) = &attempt.binding.resetless_402 {
+                match &attempt.result {
+                    Err(GatewayError::Client(
+                        UpstreamError::QuotaExhausted { reset_at: None }
+                        | UpstreamError::DeploymentQuotaExhausted { reset_at: None },
+                    )) if trace.current_leg_status
+                        == Some(http::StatusCode::PAYMENT_REQUIRED.as_u16()) =>
+                    {
+                        quota.refused(self.cfg.cooldown.default, self.cfg.cooldown.max);
+                    }
+                    // A committed stream's final result drives the reset.
+                    Ok(GatewayResponse::Stream(_)) => {}
+                    _ => quota.reset(),
+                }
+            }
         }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.

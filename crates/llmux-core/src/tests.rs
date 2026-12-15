@@ -8230,6 +8230,120 @@ async fn balance_402_parks_the_credential_and_the_recheck_revives_it() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
 }
 
+#[tokio::test(start_paused = true)]
+async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        vec![],
+        false,
+        [None; 3],
+        &[("model", &[0, 2]), ("sibling", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free; 3],
+        [None; 3],
+    )
+    .await;
+    let refuse = |reset_at| {
+        adapter.status.store(402, Ordering::Relaxed);
+        adapter
+            .errors
+            .lock()
+            .unwrap()
+            .push_back(UpstreamError::QuotaExhausted { reset_at });
+    };
+    let sibling = || GatewayRequest {
+        model: "sibling".into(),
+        ..request()
+    };
+    let routed_to = async |req| executor.execute(req).await.unwrap().deployment;
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    refuse(Some(SystemTime::now() + Duration::from_secs(30)));
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        routed_to(sibling()).await.as_ref(),
+        "dep2",
+        "the explicit reset applies to the credential"
+    );
+    tokio::time::advance(Duration::from_secs(25)).await;
+
+    for wait in [1, 2, 4] {
+        refuse(None);
+        assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+        adapter.status.store(200, Ordering::Relaxed);
+        if wait > 1 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(
+                routed_to(request()).await.as_ref(),
+                "dep2",
+                "a repeated 402 must cool the refusing leg longer than the initial wait"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(if wait == 1 { 1 } else { wait - 1 })).await;
+    }
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    assert_eq!(routed_to(sibling()).await.as_ref(), "dep1");
+    let mut trace = RouteTrace::default();
+    let parked = executor
+        .route(request(), None, true, &mut trace)
+        .await
+        .unwrap();
+    assert_eq!(parked.deployment.as_ref(), "dep2");
+    assert_eq!(
+        trace.candidate_skip_reasons.get("quota_402_parked"),
+        Some(&1)
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials = HashMap::from([
+        ("first".into(), executor.bindings[0].auth.clone().unwrap()),
+        ("second".into(), executor.bindings[2].auth.clone().unwrap()),
+    ]);
+    let reloaded = Executor::new(executor.cfg.clone(), &registry, &credentials, None).unwrap();
+    assert_eq!(
+        reloaded
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+
+    tokio::time::advance(Duration::from_secs(5 * 3_600)).await;
+    let probe = executor.bindings[0].admit(0).expect("one probe at expiry");
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    drop(probe);
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(5 * 3_600)).await;
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    assert_eq!(routed_to(request()).await.as_ref(), "dep0");
+
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    adapter.status.store(200, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        routed_to(request()).await.as_ref(),
+        "dep0",
+        "a successful probe resets the streak"
+    );
+}
+
 #[tokio::test]
 async fn subscription_only_402_is_never_revived_by_the_recheck() {
     let (mut executor, adapter, _server) =
