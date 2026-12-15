@@ -263,6 +263,7 @@ pub(super) struct Resetless402(Mutex<Resetless402State>);
 
 #[derive(Default)]
 struct Resetless402State {
+    generation: u64,
     strikes: u32,
     until: Option<Instant>,
     probing: bool,
@@ -285,13 +286,15 @@ impl Resetless402 {
         self.0.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    pub fn refused(&self, default: Duration, max: Duration) {
+    pub fn refused(&self, generation: u64, default: Duration, max: Duration) {
         let mut state = self.lock();
         let now = Instant::now();
-        // Concurrent answers from before a cooldown count as one strike.
-        if state.denial(now).is_some() {
+        // A response from before the last refusal cannot act as its probe,
+        // even if the cooldown has since elapsed.
+        if generation != state.generation {
             return;
         }
+        state.generation += 1;
         state.strikes = (state.strikes + 1).min(RESETLESS_402_PARK_AFTER);
         let wait = if state.strikes == RESETLESS_402_PARK_AFTER {
             RESETLESS_402_PARK_FOR
@@ -301,10 +304,12 @@ impl Resetless402 {
         state.until = Some(now + wait);
     }
 
-    pub fn reset(&self) {
+    pub fn reset(&self, generation: u64) {
         let mut state = self.lock();
-        state.strikes = 0;
-        state.until = None;
+        if generation == state.generation {
+            state.strikes = 0;
+            state.until = None;
+        }
     }
 
     pub fn denial(&self, now: Instant) -> Option<AdmissionDenial> {
@@ -329,22 +334,23 @@ impl Resetless402 {
         self: &Arc<Self>,
         admit: impl FnOnce() -> Result<Permit, AdmissionDenial>,
     ) -> Result<Permit, AdmissionDenial> {
-        let probe = {
+        let (generation, probe) = {
             let mut state = self.lock();
             if let Some(denial) = state.denial(Instant::now()) {
                 return Err(denial);
             }
-            if state.strikes == 0 {
+            let probe = if state.strikes == 0 {
                 None
             } else if state.probing {
                 return Err(AdmissionDenial::Probe);
             } else {
                 state.probing = true;
                 Some(Quota402Probe(self.clone()))
-            }
+            };
+            (state.generation, probe)
         };
         let mut permit = admit()?;
-        permit.4 = probe;
+        permit.4 = Some((generation, probe));
         Ok(permit)
     }
 }
@@ -1346,10 +1352,14 @@ pub(super) struct Permit(
     /// for, and the fixed window each charge landed in, so a response's
     /// reported usage settles the estimate in the right window.
     Option<(Arc<DeploymentLimits>, u64, Vec<i64>)>,
-    Option<Quota402Probe>,
+    Option<(u64, Option<Quota402Probe>)>,
 );
 
 impl Permit {
+    pub fn resetless_402_generation(&self) -> Option<u64> {
+        self.4.as_ref().map(|(generation, _)| *generation)
+    }
+
     /// A `Send` closure that settles this admission against a reported
     /// usage, for a response whose usage arrives later (a stream).
     pub fn settle_hook(&self) -> Option<SettleHook> {
@@ -1419,6 +1429,25 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn resetless_402_from_an_old_admission_does_not_consume_the_next_probe() {
+        let quota = Arc::new(Resetless402::default());
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let admit = || quota.admit(|| limits.admit_with_reason(0, true)).unwrap();
+        let first = admit();
+        let old = admit();
+        quota.refused(first.resetless_402_generation().unwrap(), MINUTE, HOUR);
+        tokio::time::advance(MINUTE).await;
+        quota.refused(old.resetless_402_generation().unwrap(), MINUTE, HOUR);
+        assert_eq!(quota.denial(Instant::now()), None);
+        let probe = admit();
+        quota.refused(probe.resetless_402_generation().unwrap(), MINUTE, HOUR);
+        assert_eq!(
+            quota.cooldown_until(Instant::now()),
+            Some(Instant::now() + 2 * MINUTE)
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn provider_retry_and_proactive_reset_respect_the_cooldown_cap() {

@@ -129,6 +129,7 @@ struct RouteTrace {
     /// conversion failure from a gateway bug.
     build_error: Option<&'static str>,
     current_leg_status: Option<u16>,
+    resetless_402_generation: Option<u64>,
     candidates_total: Option<usize>,
     candidates_considered: usize,
     candidate_skip_reasons: BTreeMap<&'static str, u64>,
@@ -2876,12 +2877,17 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let resetless_402 = binding
+                    .resetless_402
+                    .as_ref()
+                    .zip(trace.resetless_402_generation)
+                    .map(|(quota, generation)| (quota.clone(), generation));
                 let events = stream::unfold(
                     Some((
                         events,
                         binding.stats.clone(),
                         binding.limits.clone(),
-                        binding.resetless_402.clone(),
+                        resetless_402,
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
@@ -2949,16 +2955,16 @@ impl Executor {
                                 Some(Err(err)) => err,
                                 None => {
                                     limits.succeeded();
-                                    if let Some(quota) = &resetless_402 {
-                                        quota.reset();
+                                    if let Some((quota, generation)) = &resetless_402 {
+                                        quota.reset(*generation);
                                     }
                                     return None;
                                 }
                             },
                             () = &mut idle => UpstreamError::Timeout,
                         };
-                        if let Some(quota) = &resetless_402 {
-                            quota.reset();
+                        if let Some((quota, generation)) = &resetless_402 {
+                            quota.reset(*generation);
                         }
                         if let Some(stats) = &stats {
                             stats.record_stream_error(error.kind());

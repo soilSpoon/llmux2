@@ -8260,6 +8260,20 @@ async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
         ..request()
     };
     let routed_to = async |req| executor.execute(req).await.unwrap().deployment;
+    let open_probe_stream = async || {
+        let routed = executor
+            .execute(GatewayRequest {
+                stream: true,
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_eq!(routed.deployment.as_ref(), "dep0");
+        let GatewayResponse::Stream(events) = routed.response else {
+            panic!("expected a stream");
+        };
+        events
+    };
     refuse(None);
     assert_eq!(routed_to(request()).await.as_ref(), "dep2");
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -8274,6 +8288,7 @@ async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
     );
     tokio::time::advance(Duration::from_secs(25)).await;
 
+    let old_events = open_probe_stream().await;
     for wait in [1, 2, 4] {
         refuse(None);
         assert_eq!(routed_to(request()).await.as_ref(), "dep2");
@@ -8291,6 +8306,16 @@ async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
     refuse(None);
     assert_eq!(routed_to(request()).await.as_ref(), "dep2");
     adapter.status.store(200, Ordering::Relaxed);
+    assert!(old_events
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .all(|event| event.is_ok()));
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an older stream cannot reopen a parked leg"
+    );
     tokio::time::advance(Duration::from_secs(3_600)).await;
     assert_eq!(routed_to(sibling()).await.as_ref(), "dep1");
     let mut trace = RouteTrace::default();
@@ -8322,7 +8347,7 @@ async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
     );
 
     tokio::time::advance(Duration::from_secs(5 * 3_600)).await;
-    let probe = executor.bindings[0].admit(0).expect("one probe at expiry");
+    let probe = open_probe_stream().await;
     assert_eq!(routed_to(request()).await.as_ref(), "dep2");
     drop(probe);
     refuse(None);
@@ -8331,7 +8356,13 @@ async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
     tokio::time::advance(Duration::from_secs(5 * 3_600)).await;
     assert_eq!(routed_to(request()).await.as_ref(), "dep2");
     tokio::time::advance(Duration::from_secs(3_600)).await;
-    assert_eq!(routed_to(request()).await.as_ref(), "dep0");
+    let probe = open_probe_stream().await;
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    assert!(probe
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .all(|event| event.is_ok()));
 
     refuse(None);
     assert_eq!(routed_to(request()).await.as_ref(), "dep2");
@@ -8341,6 +8372,26 @@ async fn resetless_402_escalates_then_parks_only_the_refusing_free_leg() {
         routed_to(request()).await.as_ref(),
         "dep0",
         "a successful probe resets the streak"
+    );
+
+    refuse(None);
+    assert_eq!(routed_to(request()).await.as_ref(), "dep2");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    adapter.status.store(200, Ordering::Relaxed);
+    adapter
+        .stream_errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Timeout);
+    let events = open_probe_stream().await.collect::<Vec<_>>().await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(_), Err(UpstreamError::Timeout)]
+    ));
+    assert_eq!(
+        routed_to(request()).await.as_ref(),
+        "dep0",
+        "a failed stream releases its probe"
     );
 }
 

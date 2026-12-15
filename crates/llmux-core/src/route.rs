@@ -784,6 +784,10 @@ impl Executor {
         // A failed or timed-out build sent nothing upstream, so it leaves
         // no leg.
         let sent = matches!(built, Ok(Ok(_)));
+        trace.resetless_402_generation = attempt
+            .permit
+            .as_ref()
+            .and_then(Permit::resetless_402_generation);
         attempt.result = match built {
             Ok(Ok(built)) => timeout_at(
                 attempt.attempt_deadline,
@@ -809,7 +813,12 @@ impl Executor {
             state
                 .sent_secrets
                 .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
-            if let Some(quota) = &attempt.binding.resetless_402 {
+            if let Some((quota, generation)) = attempt
+                .binding
+                .resetless_402
+                .as_ref()
+                .zip(trace.resetless_402_generation)
+            {
                 match &attempt.result {
                     Err(GatewayError::Client(
                         UpstreamError::QuotaExhausted { reset_at: None }
@@ -817,11 +826,11 @@ impl Executor {
                     )) if trace.current_leg_status
                         == Some(http::StatusCode::PAYMENT_REQUIRED.as_u16()) =>
                     {
-                        quota.refused(self.cfg.cooldown.default, self.cfg.cooldown.max);
+                        quota.refused(generation, self.cfg.cooldown.default, self.cfg.cooldown.max);
                     }
                     // A committed stream's final result drives the reset.
                     Ok(GatewayResponse::Stream(_)) => {}
-                    _ => quota.reset(),
+                    _ => quota.reset(generation),
                 }
             }
         }

@@ -553,9 +553,11 @@ instead, with skip reason `quota_402_parked`. The additional wait SHALL
 not extend any peer's ordinary credential cooldown and SHALL NOT be
 persisted across config reloads. Only one request at a time SHALL probe
 the leg after its wait, without background upstream calls. A further
-reset-less 402 at the end of the park SHALL restart the six-hour timer;
-a successful answer or other outcome SHALL clear the streak. A response
-with a known reset SHALL keep the existing cooldown policy.
+reset-less 402 from that probe SHALL restart the six-hour timer; a
+successful probe or other probe outcome SHALL clear the streak. An
+in-flight request admitted before the last counted refusal SHALL NOT
+change the streak or park. A response with a known reset SHALL keep the
+existing cooldown policy.
 
 WHEN the 402 body contains the word `subscription` (any field, ignoring
 case) THEN the kind is subscription-only.
