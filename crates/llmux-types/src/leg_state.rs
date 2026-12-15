@@ -752,15 +752,20 @@ fn park_lock_within(path: &std::path::Path, wait: Duration) -> std::io::Result<s
     }
 }
 
+/// How long a read-and-apply step waits for a writer commit to finish.
+/// The lock covers only a file read and atomic write, never upstream input,
+/// so this is short beside the leg-state poll cadence. It is bounded: a
+/// writer that never releases the lock must never stop the poll forever.
+const LEG_STATE_READ_LOCK_WAIT: Duration = Duration::from_millis(250);
+
 /// Take the leg state file's writer lock for one read-and-apply step, so a
 /// commit cannot land between the read and the apply. Returns `Ok(None)`
-/// when a writer (or another reader applying) holds it: the caller then
-/// keeps the snapshot it already has, and the lane's pending counts cover
-/// the writes that are in flight. One attempt, so a poll never waits on a
-/// writer.
+/// when a writer (or another reader applying) still holds it after the
+/// bounded wait. The caller has not confirmed the file then: an older read
+/// is not current state and must not be applied.
 #[doc(hidden)]
 pub fn leg_state_read_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
-    match park_lock_within(path, Duration::ZERO) {
+    match park_lock_within(path, LEG_STATE_READ_LOCK_WAIT) {
         Ok(lock) => Ok(Some(lock)),
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
         Err(err) => Err(err),

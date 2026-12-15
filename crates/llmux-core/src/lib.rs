@@ -1959,21 +1959,41 @@ impl Executor {
         // reinstall an auth park an admin re-enable cleared, or erase an
         // auth park a refusal just committed. The writer holds the file's
         // lock through its commit, so read the file again under that lock
-        // and apply the state no commit can be newer than. When the lock is
-        // held (a writer committing, or another read-and-apply), the writes
-        // in flight are counted pending, and the pending checks below
-        // suppress this snapshot's auth input as they did before.
-        let read_lock = match self.leg_state_path.as_deref() {
-            Some(path) => llmux_types::leg_state::leg_state_read_lock(path)
-                .ok()
-                .flatten(),
-            None => None,
+        // and apply the state no commit can be newer than. When the lock
+        // cannot be confirmed within its bound, or the locked read fails,
+        // the older input is not a fallback: this apply changes nothing.
+        let (file, _read_lock) = match self.leg_state_path.as_deref() {
+            Some(path) => {
+                let lock = match llmux_types::leg_state::leg_state_read_lock(path) {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => {
+                        eprintln!(
+                            "llmux: leg state file {} writer lock timed out; nothing applied",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "llmux: leg state file {} writer lock failed; nothing applied: {err}",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                };
+                match LegStateFile::read_strict(path) {
+                    Ok((fresh, _)) => (fresh, Some(lock)),
+                    Err(err) => {
+                        eprintln!(
+                            "llmux: leg state file {} re-read failed; nothing applied: {err}",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                }
+            }
+            None => (file.clone(), None),
         };
-        let fresh = match (&read_lock, self.leg_state_path.as_deref()) {
-            (Some(_), Some(path)) => LegStateFile::read_strict(path).ok().map(|(file, _)| file),
-            _ => None,
-        };
-        let file = fresh.as_ref().unwrap_or(file);
         let mut changed = 0;
         for (idx, binding) in self.bindings.iter().enumerate() {
             let id = self.cfg.deployments[idx].id.as_ref();

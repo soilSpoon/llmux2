@@ -9508,6 +9508,207 @@ async fn a_post_commit_stale_snapshot_does_not_reopen_an_auth_park() {
     );
 }
 
+/// An outside writer can hold the state-file lock without this process's
+/// lane knowing about it. When the apply step cannot confirm what the file
+/// contains now, an older pre-clear read is not routing input.
+#[tokio::test]
+async fn an_unconfirmed_post_clear_snapshot_never_reinstalls_an_auth_park() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let path = state_file(&dir);
+    executor.set_leg_state_path(path.clone());
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(until), SystemTime::now());
+    row.credential = Some("first".into());
+    llmux_types::LegStateFile::extend_auth_park_all(&path, vec![row]).unwrap();
+    let pre_clear = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&pre_clear);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    assert!(executor.set_credential_disabled("first", false));
+    super::park_writes_idle(&path).await;
+    let cleared = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(cleared.auth.is_empty(), "{cleared:?}");
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    let _outside_writer = hold_state_lock(&path);
+    executor.sync_leg_state(&pre_clear);
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "an apply that cannot confirm the current file must leave the recovered leg open"
+    );
+}
+
+/// The same contract in the fail-closed direction: a refusal already
+/// committed to the file must survive a poll whose older pre-park read
+/// cannot be checked against the current file.
+#[tokio::test]
+async fn an_unconfirmed_post_park_snapshot_never_reopens_a_refused_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        vec![UpstreamError::Auth { refreshable: false }],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(path.clone());
+    let pre_park = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(pre_park.auth.is_empty(), "{pre_park:?}");
+
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    super::park_writes_idle(&path).await;
+    let committed = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        committed.auth.iter().any(|row| row.id.as_str() == "dep0"),
+        "the refusal must be committed before the unconfirmed apply: {committed:?}"
+    );
+
+    let _outside_writer = hold_state_lock(&path);
+    executor.sync_leg_state(&pre_park);
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "an apply that cannot confirm the current file must keep the refused credential closed"
+    );
+}
+
+/// A parse failure under the confirmation lock is not another kind of
+/// lock contention: it is a broken file, and no routing state may move.
+#[tokio::test]
+async fn a_malformed_locked_reread_leaves_auth_routing_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let path = state_file(&dir);
+    executor.set_leg_state_path(path.clone());
+    let empty = llmux_types::LegStateFile::load(&path).unwrap();
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(until), SystemTime::now());
+    row.credential = Some("first".into());
+    llmux_types::LegStateFile::extend_auth_park_all(&path, vec![row]).unwrap();
+    let committed = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&committed);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    std::fs::write(&path, "[[auth]\nthis is not valid TOML").unwrap();
+    executor.sync_leg_state(&empty);
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a malformed confirmation read must leave the refused credential closed"
+    );
+}
+
+/// An unreadable confirmation read is the same broken-file boundary as a
+/// parse failure: the older input is not a fallback.
+#[tokio::test]
+async fn an_unreadable_locked_reread_leaves_auth_routing_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let path = state_file(&dir);
+    executor.set_leg_state_path(path.clone());
+    let empty = llmux_types::LegStateFile::load(&path).unwrap();
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(until), SystemTime::now());
+    row.credential = Some("first".into());
+    llmux_types::LegStateFile::extend_auth_park_all(&path, vec![row]).unwrap();
+    let committed = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&committed);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    executor.sync_leg_state(&empty);
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "an unreadable confirmation read must leave the refused credential closed"
+    );
+}
+
+/// A short writer commit must not turn into a skipped poll. The apply
+/// waits only within its bound, then confirms the file again; once the
+/// writer unlocks, the state now in the file is what routing uses.
+#[tokio::test]
+async fn a_brief_writer_lock_still_applies_the_confirmed_current_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let path = state_file(&dir);
+    executor.set_leg_state_path(path.clone());
+    let empty = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(empty.auth.is_empty(), "{empty:?}");
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(until), SystemTime::now());
+    row.credential = Some("first".into());
+    llmux_types::LegStateFile::extend_auth_park_all(&path, vec![row]).unwrap();
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    let outside_writer = hold_state_lock(&path);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(outside_writer);
+    });
+    executor.sync_leg_state(&empty);
+    release.join().unwrap();
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "once a brief writer lock releases, the confirmed auth row must close the leg"
+    );
+}
+
 /// An auth park row names the credential whose key was refused. A
 /// redeploy that puts a different credential on the same leg id must not
 /// inherit the park: the new credential never failed. A row without the
