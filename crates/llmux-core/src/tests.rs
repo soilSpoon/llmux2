@@ -2092,13 +2092,12 @@ async fn context_preflight_ignores_parked_deployments() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
-    let (executor, adapter, _, _server) = fixture_full_billing(
+async fn fixture_with_quota_402_park() -> Fixture {
+    let fixture = fixture_full_billing(
         vec![],
         false,
         [Some(1000), None, Some(100)],
-        &[("model", &[0, 2])],
+        &[("model", &[0, 2]), ("parked-only", &[0])],
         Default::default(),
         Default::default(),
         true,
@@ -2109,6 +2108,7 @@ async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
         [None; 3],
     )
     .await;
+    let (executor, adapter, _, _) = &fixture;
     for wait in [1, 2, 4, 0] {
         adapter.status.store(402, Ordering::Relaxed);
         adapter
@@ -2127,6 +2127,12 @@ async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
         );
         tokio::time::advance(Duration::from_secs(wait)).await;
     }
+    fixture
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
+    let (executor, _, _, _server) = fixture_with_quota_402_park().await;
     let large = GatewayRequest {
         est_input_tokens: 500,
         context_overflow: Some(llmux_types::ContextOverflow::MiddleOut),
@@ -2143,6 +2149,46 @@ async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
             })
         ),
         "expected truncation to the available leg, got {:?}",
+        result.err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_reports_retry_after_when_only_the_parked_leg_fits() {
+    let (executor, _, _, _server) = fixture_with_quota_402_park().await;
+    let result = executor.execute(sized_request(500, None)).await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::AllCandidatesExhausted {
+                attempts: 0,
+                retry_after: Some(wait),
+            }) if wait > Duration::from_secs(5 * 3_600)
+        ),
+        "expected exhaustion with the park's retry hint, got {:?}",
+        result.err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_reports_context_length_when_its_only_leg_is_too_small() {
+    let (executor, _, _, _server) = fixture_with_quota_402_park().await;
+    let result = executor
+        .execute(GatewayRequest {
+            model: "parked-only".into(),
+            ..sized_request(1001, None)
+        })
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::ContextLengthExceeded {
+                limit: 1000,
+                middle_out: false,
+                ..
+            })
+        ),
+        "expected strict context rejection, got {:?}",
         result.err()
     );
 }

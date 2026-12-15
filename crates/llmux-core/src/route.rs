@@ -211,7 +211,7 @@ impl Executor {
 
     /// The context limit to report when the request is too long for every
     /// leg that could otherwise serve it; `None` when any leg fits.
-    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>) -> Option<u32> {
+    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>, middle_out: bool) -> Option<u32> {
         if !plan.check_context {
             return None;
         }
@@ -225,7 +225,7 @@ impl Executor {
             // free-only (truncating would not make either usable).
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
-                || binding.quota_402_parked(now)
+                || (middle_out && binding.quota_402_parked(now))
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
@@ -400,7 +400,9 @@ impl Executor {
             check_context,
             deadline: Instant::now() + self.cfg.server.request_timeout,
         };
-        if let Some(limit) = self.context_limit(model_idx, &plan) {
+        let middle_out =
+            req.context_overflow.unwrap_or(model.context_overflow) == ContextOverflow::MiddleOut;
+        if let Some(limit) = self.context_limit(model_idx, &plan, middle_out) {
             if self.cfg.server.dashboard_key.is_some() {
                 self.record_context_skips(model_idx, &plan);
             }
@@ -408,8 +410,7 @@ impl Executor {
                 limit,
                 prompt_tokens: req.est_input_tokens,
                 max_output_tokens: req.max_output_tokens,
-                middle_out: req.context_overflow.unwrap_or(model.context_overflow)
-                    == ContextOverflow::MiddleOut,
+                middle_out,
             });
         }
         let (deployments, groups) = self.candidate_order(model_idx, &plan);

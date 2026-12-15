@@ -549,8 +549,10 @@ A free or included leg whose HTTP 402 is classified as quota exhaustion
 without a reset SHALL also cool that leg for an estimated wait, starting at
 `cooldown.default_ms` and doubling on consecutive refusals up to
 `cooldown.max_ms`. The fourth refusal SHALL park the leg for six hours
-instead, with skip reason `quota_402_parked`. A parked leg SHALL NOT
-define the context limit for middle-out truncation. The additional wait SHALL
+instead, with skip reason `quota_402_parked`. This park SHALL exclude the
+leg from the context limit only when middle-out truncation is enabled;
+otherwise the park SHALL behave like an ordinary cooldown for context
+validation. The additional wait SHALL
 not extend any peer's ordinary credential cooldown and SHALL NOT be
 persisted across config reloads. Only one request at a time SHALL probe
 the leg after its wait, without background upstream calls. A further
