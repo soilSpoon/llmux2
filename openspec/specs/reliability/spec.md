@@ -233,6 +233,37 @@ new free variant outside the allowed substitution range (`reason =
 A `[[leg]]` row MAY carry `upstream_model`, the model id the deployment
 sends under when it differs from the row's `id` (a deployment id); a file
 without it SHALL load unchanged.
+A `[[auth]]` row is the credential-auth park: a deployment the gateway
+stops routing while the credential's key is refused. It SHALL be written
+in the separate `[[auth]]` table, with `id` (the deployment id),
+`observed_at`, and the optional `credential` (the credential whose key was
+refused), `upstream_model` and `parked_until`. An absent `parked_until`
+is a park until its recovery signal, and the recovery signal is the row's
+removal. An absent `credential` is a fail-closed wildcard: the row parks
+that deployment whatever credential it now runs, so the admin re-enable of
+a credential (the clear that names it) SHALL NOT remove it, and deleting
+the row is the only recovery. A row that names a credential SHALL park
+nothing on a leg that now runs another credential: a refused key does not
+follow a redeploy that installed a different one. Two `[[auth]]` rows with
+one `id` SHALL refuse the file, as two `[[leg]]` rows with one id do.
+An auth park occupies the leg's auth slot and not its own park row: an
+`[[auth]]` row's removal SHALL release only the auth park and SHALL leave
+a cooldown, a spent-balance park or an operator park of the same leg in
+force, and an auth park SHALL NOT replace or shorten those rows' end. A
+`[[leg]]` row with `reason = "auth"` SHALL be read as the older spelling of
+the same park, for a file written before the `[[auth]]` table; when both
+name the leg, the later end SHALL win. An unknown key in a `[[auth]]` row
+SHALL be ignored like any other, with one warning naming the key and the
+row id.
+`[[auth]]` is a top-level table an older build does not read, so a
+rollback SHALL NOT fail on it: that build ignores it as an unknown key with
+one warning, keeps every `[[leg]]` and `[[ledger]]` row, and loads. The
+rollback applies no auth park from that table (a refused credential can
+route again until the older build writes its own `[[leg]]` row, or until
+the newer build reads the file again), and its next write of any park row
+SHALL rewrite the file from the model it knows, which drops the `[[auth]]`
+rows it could not read. Rollback therefore loses the auth parks; it does
+not refuse to start.
 
 When an upstream answers a spent-balance 402 (one the gateway classifies as
 `balance_402`, not a subscription-only answer), the gateway SHALL record it
@@ -246,7 +277,10 @@ exist yet, the gateway SHALL create it with that row; rows already in the
 file SHALL be kept, and a row with the same id SHALL be replaced. A file
 that does not parse SHALL NOT be written over. A park row whose write
 fails SHALL be written once more before it is given up, and a row given
-up SHALL be named in one stderr line with the reason and the error.
+up SHALL be named in one stderr line with the reason and the error. A
+retried write SHALL keep its place in the writer's order: a clear
+submitted before a later auth row is written before that row, so a retry
+cannot erase a refusal the clear never saw.
 
 #### Scenario: A spent balance is recorded in the leg state file
 
@@ -295,6 +329,31 @@ previously loaded state.
 WHEN the config disables a credential or expires a deployment and the state
 file has no park for it
 THEN the deployment is not selected after reload.
+
+#### Scenario: A credentialless auth row is fail-closed
+
+WHEN a `[[auth]]` row names a deployment and no credential
+THEN that deployment is not selected whatever credential it now runs, and
+an admin re-enable of a named credential does not remove the row.
+
+#### Scenario: An auth park is scoped to the credential it names
+
+WHEN a `[[auth]]` row names credential `old-key` and the deployment now
+runs credential `current-key`
+THEN the deployment is selected, because its own key was never refused.
+
+#### Scenario: Auth and leg parks of one leg are independent
+
+WHEN an `[[auth]]` row and a cooldown row name one deployment and the auth
+row is removed
+THEN the deployment stays parked until the cooldown's end.
+
+#### Scenario: A rollback reads a file with auth rows
+
+WHEN a build that does not read the `[[auth]]` table loads the file
+THEN it loads it, warns once about the unknown top-level key, applies the
+`[[leg]]` and `[[ledger]]` rows, applies no auth park, and does not refuse
+to start.
 
 ### Requirement: Rate-limit avoidance
 

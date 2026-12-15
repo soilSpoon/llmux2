@@ -908,7 +908,18 @@ impl Executor {
                     .leg_expiry(attempt.dep)
                     .is_none_or(|end| SystemTime::now() < end)
                 {
-                    attempt.binding.disabled.store(true, Ordering::Relaxed);
+                    // The credential is closed by a park recorded in the leg
+                    // state file, not by the in-memory flag alone: a redeploy
+                    // starts with it still parked, and a re-check ends the
+                    // park. A config-disabled credential gets no park.
+                    if attempt.dep.credential.is_empty() {
+                        // A nameless leg shares the empty credential id with
+                        // every other nameless leg, whatever its upstream:
+                        // the park is its own alone, and names no credential.
+                        self.park_auth_leg(attempt.dep);
+                    } else {
+                        self.park_credential_auth(&attempt.dep.credential);
+                    }
                 }
                 // A credential that cannot be built or refreshed makes the
                 // candidate unavailable, not the request invalid.

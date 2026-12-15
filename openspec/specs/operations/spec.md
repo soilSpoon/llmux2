@@ -678,6 +678,21 @@ A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
 only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
 be reported on stderr; a missing file SHALL be an empty state. With polling
 disabled the server SHALL read the file at start and on reload only.
+The poll SHALL apply the state the file holds, not a snapshot the file has
+since replaced. A write commits under the file's writer lock, so an apply
+SHALL re-read the file under that lock and apply only the state confirmed
+there. The wait for that lock SHALL be bounded; a poll SHALL NOT wait for a
+writer without bound. When the lock cannot be acquired within the bound,
+lock acquisition fails, or the locked re-read is malformed or unreadable,
+the apply SHALL change nothing, SHALL NOT apply the earlier snapshot, and
+SHALL report the lock or re-read failure on stderr. Writes in flight in
+this process count as pending so an uncommitted removal of an auth row does
+not read as a recovery. A poll that read before a commit therefore SHALL
+NOT reinstall a park the commit cleared, and SHALL NOT erase a park the
+commit wrote. A `[[auth]]` row SHALL set that leg's auth park and its
+removal SHALL release it; a credentialless row keeps the leg closed
+whatever credential it now runs; an admin re-enable SHALL clear that
+credential's auth park in memory before its file write runs.
 
 #### Scenario: A park applies without a reload
 
@@ -700,6 +715,24 @@ THEN the next poll uses the new instant in the expiry gate without a rebuild.
 
 WHEN a poll reads a state file that is not valid TOML or not a valid leg state file
 THEN routing is unchanged and the error is written to stderr.
+
+#### Scenario: A poll that read before a commit does not undo it
+
+WHEN a poll reads an empty state file and a refusal commits an `[[auth]]` row
+before the poll applies its read
+THEN the poll does not release that leg, and the leg stays closed until the
+row is removed.
+
+#### Scenario: A poll that read before a clear does not reinstall the park
+
+WHEN a poll reads an `[[auth]]` row and the operator re-enables the
+credential, whose clear commits, before the poll applies its read
+THEN the leg stays open, and the poll does not put the park back.
+
+#### Scenario: A poll that cannot confirm the file applies nothing
+
+WHEN an outside writer holds the state file lock beyond the apply's bounded wait
+THEN the poll does not apply the snapshot it read before the wait, and routing is unchanged.
 
 ### Requirement: Fast feedback loops
 

@@ -5,7 +5,7 @@ Tests load them through `adapter_from_fixture`; keep ids stable.
 
 | File | Source | Verified |
 | --- | --- | --- |
-| `openrouter.json` | `GET https://openrouter.ai/api/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
+| `openrouter.json` | `GET https://openrouter.ai/api/v1/models` (public, no key), rows trimmed; the 12 `:free` ids of the catalog (WO-SUPPLY-REPAIR). The two rows first read keep their full shape; the other ten carry only id, zero prices and the chat endpoint, the fields the `:free` suffix adapter reads. Their names and modalities were not recorded and are not invented here. | yes, 2026-12-04 |
 | `kilo.json` | `GET https://ai-gateway.kilo.ai/api/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |
 | `apinex.json` | `GET https://apinex.bond/api/public/models` (public, no key), full list | yes, 2026-12-04 |
 | `respan.json` | `GET https://api.respan.ai/api/v1/models` (public, no key), rows trimmed | yes, 2026-12-04 |

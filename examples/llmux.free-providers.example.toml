@@ -65,6 +65,10 @@ tpm = 250000
 tpd = 900000
 
 [[shared_quotas]]
+name = "experiential-free-launch"
+rpm = 10
+
+[[shared_quotas]]
 name = "packet-token-factory"
 rpm = 20
 
@@ -132,6 +136,23 @@ billing = "free"
 shared_quota = "experiential-free-core"
 priority = 0
 timeout_ms = 60000
+
+[[models]]
+name = "explabs-deepseek-v4.1-flash-1214-uncensored"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "explabs-deepseek-v4.1-flash-1214-uncensored"
+credential = "explabs-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash-1214-uncensored:free"
+billing = "free"
+shared_quota = "experiential-free-launch"
+priority = 0
+timeout_ms = 60000
+# No provider end date is published for the free launch: use a short
+# conservative expiry and let the daily scan extend it while it remains listed.
+expires_at = 2026-12-18T00:00:00Z
 
 [[models]]
 name = "deepseek-v4.1-flash"
@@ -205,20 +226,6 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "opencode-seaglass-alpha-free"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-seaglass-alpha-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "seaglass-alpha-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
 name = "opencode-iceman-free"
 capabilities = { stream = true, max_context = 262144 }
 
@@ -227,20 +234,6 @@ id = "opencode-iceman-free"
 auth = "none"
 provider = "opencode"
 upstream_model = "iceman-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-flint-40b-free"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "opencode-flint-40b-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "flint-40b-free"
 billing = "free"
 shared_quota = "opencode-free"
 priority = 0
@@ -315,10 +308,6 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-09: parked, not
-# removed, so the evidence row stays readable.
-expires_at = 2026-12-09T00:00:00Z
-
 [[models]]
 name = "nvidia-mistral-large-4"
 capabilities = { stream = true, max_context = 262144 }
@@ -388,6 +377,20 @@ id = "nvidia-step-5-preview"
 credential = "nvidia-key"
 base_url = "https://integrate.api.nvidia.com/v1"
 upstream_model = "stepfun-ai/step-5-preview"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-qwen4-35b-a3b"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-qwen4-35b-a3b"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "qwen/qwen4-35b-a3b"
 billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
@@ -481,6 +484,20 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "nvidia-inkling-2-mini"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-inkling-2-mini"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "thinkingmachines/inkling-2-mini"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "freemodel-gpt-6.2-astra"
 capabilities = { stream = true }
 
@@ -489,6 +506,20 @@ id = "freemodel-gpt-6.2-astra"
 credential = "freemodel-key"
 base_url = "https://freemodel.in/v1"
 upstream_model = "gpt-6.2-astra"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-gpt-6-luna"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-gpt-6-luna"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "gpt-6-luna"
 billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
