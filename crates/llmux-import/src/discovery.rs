@@ -516,7 +516,7 @@ pub enum AdapterKind {
     BoolFlag,
     /// `free_tier == true` and `free_allowance.paused != true`.
     FreeTierAllowance,
-    /// `pricing.free == true`.
+    /// `pricing.free == true`, unless a positive scalar price vetoes it.
     PricingFree,
     /// Input and output cost are both present and zero.
     CostZero,
@@ -621,11 +621,14 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
             "kenari",
             ProviderAdapter {
                 provider: "kenari",
-                url: "https://kenari.id/api/v1/models",
+                url: "https://kenari.id/v1/models",
                 kind: PricingFree,
                 free_suffix: "",
                 flag: "",
-                public: false,
+                // A public catalog: an anonymous GET of this URL was recorded
+                // in tests/fixtures/discovery/README.md (2026-12-12), so a
+                // scan reads it keyless and never attaches a key.
+                public: true,
             },
         ),
         (
@@ -1010,6 +1013,50 @@ fn zero(value: Option<&Value>) -> bool {
     price_reading(value) == PriceReading::Zero
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceEvidence {
+    None,
+    Positive,
+    Invalid,
+}
+
+fn price_value(value: &Value) -> PriceEvidence {
+    if matches!(value, Value::Null) {
+        return PriceEvidence::None;
+    }
+    match price_reading(Some(value)) {
+        PriceReading::Missing | PriceReading::Zero => PriceEvidence::None,
+        PriceReading::Positive => PriceEvidence::Positive,
+        PriceReading::Invalid => PriceEvidence::Invalid,
+    }
+}
+
+fn pricing_cost_evidence(pricing: Option<&Value>) -> PriceEvidence {
+    let mut invalid = false;
+    let Some(pricing) = pricing else {
+        return PriceEvidence::None;
+    };
+    for key in [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ] {
+        match pricing.get(key).map(price_value) {
+            Some(PriceEvidence::Positive) => return PriceEvidence::Positive,
+            Some(PriceEvidence::Invalid) => invalid = true,
+            _ => {}
+        }
+    }
+    if invalid {
+        PriceEvidence::Invalid
+    } else {
+        PriceEvidence::None
+    }
+}
+
 fn price_pair_verdict(input: PriceReading, output: PriceReading) -> CatalogVerdict {
     match (input, output) {
         (PriceReading::Zero, PriceReading::Zero) => CatalogVerdict::Free,
@@ -1037,12 +1084,16 @@ fn model_rows(body: &Value) -> Option<Vec<&Value>> {
     }
 }
 
-/// Rows that carry a string `id`; a row without one is skipped.
+/// Rows that carry a usable string `id`; a row without one is skipped.
 fn catalog_rows(body: &Value) -> Option<Vec<&Value>> {
     let rows = model_rows(body)?;
     Some(
         rows.into_iter()
-            .filter(|row| row.get("id").is_some_and(Value::is_string))
+            .filter(|row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.chars().any(|c| !c.is_whitespace()))
+            })
             .collect(),
     )
 }
@@ -1128,11 +1179,17 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
                 }
             }
         },
-        AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
-            Some(true) => CatalogVerdict::Free,
-            Some(false) => CatalogVerdict::Billed,
-            _ => CatalogVerdict::Unknown,
-        },
+        AdapterKind::PricingFree => {
+            let pricing = row.get("pricing");
+            let free = truthy(pricing.and_then(|p| p.get("free")));
+            match (free, pricing_cost_evidence(pricing)) {
+                (_, PriceEvidence::Positive) => CatalogVerdict::Billed,
+                (Some(false), _) => CatalogVerdict::Billed,
+                (_, PriceEvidence::Invalid) => CatalogVerdict::Unknown,
+                (Some(true), _) => CatalogVerdict::Free,
+                _ => CatalogVerdict::Unknown,
+            }
+        }
         AdapterKind::CostZero => {
             let pricing = row.get("pricing");
             let input = pricing.and_then(|p| p.get("input_cost"));
@@ -1304,6 +1361,13 @@ fn catalog_page_is_incomplete(body: &Value) -> bool {
 pub fn partial_catalog_note(provider: &str, url: &str) -> String {
     format!(
         "discovery: provider {provider} host {} returned a partial catalog (pagination continues); verdict unknown",
+        url_host(url)
+    )
+}
+
+fn empty_catalog_note(provider: &str, url: &str) -> String {
+    format!(
+        "discovery: provider {provider} host {} returned an empty catalog; verdict unknown",
         url_host(url)
     )
 }
@@ -2030,7 +2094,11 @@ pub async fn scan_catalog(
     if catalog_page_is_incomplete(&body) {
         return Ok((Vec::new(), Some(partial_catalog_note(provider, url))));
     }
-    let rows = with_adoption_state(classify_catalog(&body, adapter), known);
+    let catalog_rows = classify_catalog(&body, adapter);
+    if catalog_rows.is_empty() {
+        return Ok((Vec::new(), Some(empty_catalog_note(provider, url))));
+    }
+    let rows = with_adoption_state(catalog_rows, known);
     // The rows the 402 answers demote, by id: the balance marker and the
     // park reason are read from this set alone, so a row the catalog itself
     // bills never carries them.
@@ -2693,9 +2761,9 @@ mod tests {
         // read the same name, or the tiny positive price stays binary zero
         // and the row reads free while its plain spelling reads billed.
         let plain =
-            br#"{"data":[{"id":"m","pricing":{"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+            br#"{"data":[{"id":"m","pricing":{"free":true,"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
         let escaped =
-            br#"{"data":[{"id":"m","pricing":{"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+            br#"{"data":[{"id":"m","pricing":{"free":true,"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
         let plain_out = preserve_json_decimal_signs(plain);
         let escaped_out = preserve_json_decimal_signs(escaped);
         let normalized = String::from_utf8(escaped_out)
@@ -2709,7 +2777,7 @@ mod tests {
         );
         // The same name and the same rewritten numbers mean the same verdict.
         let table = provider_table();
-        let adapter = &table["runcrate"];
+        let adapter = &table["kenari"];
         let plain_body: Value = serde_json::from_slice(&plain_out).unwrap();
         let escaped_body: Value =
             serde_json::from_slice(&preserve_json_decimal_signs(escaped)).unwrap();

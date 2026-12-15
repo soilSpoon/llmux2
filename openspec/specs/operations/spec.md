@@ -1067,18 +1067,24 @@ JSON strings. All four prices present with that JSON type, finite,
 nonnegative, and zero SHALL be `free`; all four present with that JSON
 type, finite, and nonnegative with at least one positive price SHALL be
 `billed`; any missing, wrong-typed, unparseable, negative, or non-finite
-price SHALL be `unknown`. A syntactically valid nonzero decimal price SHALL
-keep its mathematical sign even when conversion to binary floating point
-underflows: positive tiny nonzero decimal evidence is positive/billed
-evidence, negative tiny nonzero decimal evidence is negative/unknown
-evidence, and a decimal mantissa of zero remains zero at every exponent.
-Numeric catalog spellings SHALL have that sign preserved at the scan boundary
-before binary floating-point conversion; quoted decimal price spellings SHALL
-use the same decimal-sign rule. The shared permissive zero reader used by
-other adapters SHALL NOT be narrowed by this Runcrate rule; for the decimal
-spellings it accepts, the same mantissa rule SHALL decide whether the
-spelling is zero, without changing that adapter's treatment of nonzero or
-invalid evidence.
+price SHALL be `unknown`.
+
+For the `pricing.free` signal, the free flag is the free signal: a
+positive scalar price field (`input`, `output`, `prompt`, `completion`,
+`cache_read`, `cache_write`) SHALL make the row `billed` even when the free
+flag is true. Missing or zero prices SHALL NOT create a `free` verdict
+without that flag, and a negative or malformed price SHALL make the row
+`unknown` unless the provider explicitly marks it billed. A syntactically
+valid nonzero decimal price SHALL keep its mathematical sign even when
+conversion to binary floating point underflows: positive tiny nonzero decimal
+evidence is positive/billed evidence, negative tiny nonzero decimal evidence
+is negative/unknown evidence, and a decimal mantissa of zero remains zero at
+every exponent. Numeric catalog spellings SHALL have that sign preserved at
+the scan boundary before binary floating-point conversion; quoted decimal
+price spellings SHALL use the same decimal-sign rule. The shared permissive
+zero reader used by other adapters SHALL use the same mantissa rule only to
+decide whether an accepted decimal spelling is zero, without changing that
+adapter's treatment of nonzero or invalid evidence.
 That sign-preserving rewrite SHALL apply only to price evidence. The fields
 are the leaf keys the adapters read: per-million `pricing.input` and
 `pricing.output`, per-token `pricing.prompt` and `pricing.completion`,
@@ -1099,6 +1105,13 @@ price key is the same price evidence as its plain spelling. A key whose escape
 is truncated or invalid is not price evidence: its number SHALL keep its
 spelling, the body SHALL stay for the JSON reader to reject, and the scan
 SHALL fail without changing any leg state.
+For Kenari, `pricing.free` and those six scalar summary fields are the
+classification contract. Top-level `pricing_lines[]` entries and nested
+`pricing.tiers` SHALL NOT be independent evidence for a `free` or `billed`
+verdict in this scan. In the observed public catalog they duplicate the
+scalar summary or describe metered tier detail. When scalar summary evidence
+is absent or
+inconsistent, the conservative scalar rules above decide the row.
 A row whose signal is absent or not of the expected type SHALL be
 `unknown`, never `free` or `billed`; a provider with no per-model free
 signal (an account-level free quota, such as a quota multiplier) SHALL
@@ -1149,8 +1162,15 @@ deployments and atomically replace the scan's leg-state path with the next
 runtime leg state. The replacement SHALL use the same writer lock as gateway
 park updates: the scan reads the latest file after acquiring that lock and
 writes before releasing it, while the catalog request stays outside the lock.
-The scan SHALL never delete a leg row. A configured free
-upstream id absent from that successful complete-catalog read SHALL be
+The scan SHALL never delete a leg row. A successful complete-catalog read
+contains at least one usable model row whose id is a string with at least
+one non-whitespace character. Whitespace-only ids are unusable. Identity
+matching is exact and does not normalize whitespace. The scan preserves the
+catalog string unchanged, and only an exactly equal upstream id matches it.
+A known catalog envelope whose rows are empty, or whose rows yield no usable
+id, is unreadable rather than evidence that the provider lists nothing. A
+configured free upstream id absent from that successful complete-catalog
+read SHALL be
 written `parked` with `reason = "gone"`; a later catalog row for the same
 exact upstream id SHALL recover it. A row differing only by the free
 marker (`:free` or `-free`) is a different catalog row: it SHALL NOT keep
@@ -1408,6 +1428,13 @@ own pagination metadata says another page exists
 THEN a writing scan fails as an unreadable or partial catalog and leaves
 every prior leg row unchanged, even when the configured exact id is absent
 from the first page.
+
+#### Scenario: An empty catalog is not removal evidence
+
+WHEN a successful catalog response has a known model-list envelope but no
+usable model rows
+THEN a writing scan fails as an unreadable catalog and leaves every prior
+leg row unchanged, even when configured exact ids are absent.
 
 #### Scenario: A row without a free end states no expiry fact
 
