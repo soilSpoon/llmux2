@@ -2068,7 +2068,7 @@ impl Executor {
             let row = file.leg.iter().find(|row| row.id == id);
             let parked = row.is_some_and(|row| row.state == LegState::Parked);
             let legacy_auth_row =
-                parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
+                parked && row.is_some_and(|row| row.park_reason() == Some(ParkReason::Auth));
             let dep = &self.cfg.deployments[idx];
             let credential = dep.credential.as_ref();
             let clear_pending = self

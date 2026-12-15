@@ -10336,6 +10336,89 @@ async fn a_brief_writer_lock_still_applies_the_confirmed_current_file() {
     );
 }
 
+#[tokio::test]
+async fn a_legacy_park_cause_auth_row_does_not_follow_a_replaced_credential() {
+    let text = "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\npark_cause = \"auth\"\nparked_until = 2099-01-01T00:00:00Z\nobserved_at = 2026-12-01T00:00:00Z\ncredential = \"old-key\"\n";
+    let (file, warnings) = llmux_types::LegStateFile::parse(text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(file.leg[0].reason, None);
+    assert_eq!(file.leg[0].park_reason(), Some(ParkReason::Auth));
+
+    let (executor, _adapter, _server) = fixture_with_leg_state(file.clone(), &[]).await;
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "startup must ignore the old credential's auth row"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+
+    executor.sync_leg_state(&file);
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a state poll must not reapply the old credential's auth row"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn a_legacy_park_cause_auth_row_still_parks_the_same_credential() {
+    let text = "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\npark_cause = \"auth\"\nparked_until = 2099-01-01T00:00:00Z\nobserved_at = 2026-12-01T00:00:00Z\ncredential = \"first\"\n";
+    let (file, warnings) = llmux_types::LegStateFile::parse(text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let (executor, _adapter, _server) = fixture_with_leg_state(file.clone(), &[]).await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    executor.sync_leg_state(&file);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_non_auth_park_cause_row_keeps_its_park_and_round_trips() {
+    let text = "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\npark_cause = \"free_tier_refused\"\nparked_until = 2099-01-01T00:00:00Z\nobserved_at = 2026-12-01T00:00:00Z\n";
+    let (written, warnings) = llmux_types::LegStateFile::parse(text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(written.leg[0].reason, None);
+    assert_eq!(
+        written.leg[0].park_reason(),
+        Some(ParkReason::FreeTierRefused)
+    );
+
+    let round_trip = written.to_toml();
+    assert!(
+        round_trip.contains("park_cause = \"free_tier_refused\""),
+        "{round_trip}"
+    );
+    assert!(
+        !round_trip.contains("\nreason = \"free_tier_refused\""),
+        "{round_trip}"
+    );
+    let (file, warnings) = llmux_types::LegStateFile::parse(&round_trip).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let (executor, _adapter, _server) = fixture_with_leg_state(file.clone(), &[]).await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    executor.sync_leg_state(&file);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_credentialless_legacy_park_cause_auth_row_still_parks_the_leg() {
+    let text = "[[leg]]\nid = \"dep0\"\nstate = \"parked\"\npark_cause = \"auth\"\nparked_until = 2099-01-01T00:00:00Z\nobserved_at = 2026-12-01T00:00:00Z\n";
+    let (file, warnings) = llmux_types::LegStateFile::parse(text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(file.leg[0].credential, None);
+
+    let (executor, _adapter, _server) = fixture_with_leg_state(file.clone(), &[]).await;
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+
+    executor.sync_leg_state(&file);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
 /// An auth park row names the credential whose key was refused. A
 /// redeploy that puts a different credential on the same leg id must not
 /// inherit the park: the new credential never failed. A row without the
