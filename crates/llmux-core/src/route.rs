@@ -216,6 +216,7 @@ impl Executor {
             return None;
         }
         let mut limit = None;
+        let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
             let dep = &self.cfg.deployments[index(idx)];
             let binding = &self.bindings[index(idx)];
@@ -224,6 +225,7 @@ impl Executor {
             // free-only (truncating would not make either usable).
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
+                || binding.quota_402_parked(now)
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
@@ -246,16 +248,24 @@ impl Executor {
     /// Records, for the dashboard, why each leg of an over-long request
     /// could not take it.
     fn record_context_skips(&self, model_idx: usize, plan: &Plan<'_>) {
+        let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
             let binding = &self.bindings[index(idx)];
             let dep = &self.cfg.deployments[index(idx)];
             let support = binding.adapter.supports(plan.req.format);
-            if let Some(reason) = binding.skip_reason(
-                support,
-                plan.fits(dep),
-                plan.output_fits(dep),
-                self.leg_expiry(dep),
-            ) {
+            if let Some(reason) = binding
+                .skip_reason(
+                    support,
+                    plan.fits(dep),
+                    plan.output_fits(dep),
+                    self.leg_expiry(dep),
+                )
+                .or_else(|| {
+                    binding
+                        .quota_402_parked(now)
+                        .then_some(SkipReason::Quota402Parked)
+                })
+            {
                 binding.record_skip(reason);
             }
         }

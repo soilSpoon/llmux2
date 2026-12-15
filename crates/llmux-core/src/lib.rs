@@ -282,6 +282,13 @@ impl Binding {
             .map(|_| SkipReason::Cooldown)
     }
 
+    fn quota_402_parked(&self, now: Instant) -> bool {
+        self.resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+            == Some(limits::AdmissionDenial::Quota402Parked)
+    }
+
     /// A repaired resend is another upstream send on the route, so it passes
     /// the same budget-park check as a first send. Without it, a park that
     /// lands after the rejection still gets up to `MAX_REPAIRS` sends.
@@ -2121,10 +2128,8 @@ impl Executor {
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || binding.auth_parked_until() > 0
                     || expired
-                    || matches!(
-                        binding.cooldown_skip(Instant::now()),
-                        Some(SkipReason::Quota402Parked)
-                    ) {
+                    || binding.quota_402_parked(Instant::now())
+                {
                     LegState::Parked
                 } else {
                     LegState::Active

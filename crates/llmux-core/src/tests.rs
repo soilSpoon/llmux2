@@ -2092,6 +2092,61 @@ async fn context_preflight_ignores_parked_deployments() {
     assert_eq!(adapter.calls.lock().unwrap().len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn resetless_402_park_does_not_block_middle_out_for_a_smaller_leg() {
+    let (executor, adapter, _, _server) = fixture_full_billing(
+        vec![],
+        false,
+        [Some(1000), None, Some(100)],
+        &[("model", &[0, 2])],
+        Default::default(),
+        Default::default(),
+        true,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free; 3],
+        [None; 3],
+    )
+    .await;
+    for wait in [1, 2, 4, 0] {
+        adapter.status.store(402, Ordering::Relaxed);
+        adapter
+            .errors
+            .lock()
+            .unwrap()
+            .push_back(UpstreamError::QuotaExhausted { reset_at: None });
+        assert_eq!(
+            executor
+                .execute(request())
+                .await
+                .unwrap()
+                .deployment
+                .as_ref(),
+            "dep2"
+        );
+        tokio::time::advance(Duration::from_secs(wait)).await;
+    }
+    let large = GatewayRequest {
+        est_input_tokens: 500,
+        context_overflow: Some(llmux_types::ContextOverflow::MiddleOut),
+        ..request()
+    };
+    let result = executor.execute(large).await;
+    assert!(
+        matches!(
+            result,
+            Err(GatewayError::ContextLengthExceeded {
+                limit: 100,
+                middle_out: true,
+                ..
+            })
+        ),
+        "expected truncation to the available leg, got {:?}",
+        result.err()
+    );
+}
+
 #[tokio::test]
 async fn exhaustion_retry_hint_ignores_deployments_that_do_not_fit() {
     let (executor, _, _, _server) = fixture_with_context(
