@@ -744,12 +744,12 @@ impl DeploymentLimits {
         Ok(charged_in)
     }
 
-    /// Replaces the admission estimate of a leg's spend windows with the
-    /// cents the upstream reported. `estimated` is the token count the
-    /// admission charged; its cents are withdrawn and the reported cents
-    /// charged in their place, so the ledger holds what the request cost
-    /// rather than what it was expected to cost. A report without the
-    /// counters a price needs leaves the estimate in place.
+    /// Replaces the admission estimate of a leg's token and spend windows
+    /// with what the upstream reported. `estimated` is the token count the
+    /// admission charged; its cost is withdrawn and the reported tokens or
+    /// cents charged in their place, so the ledger holds what the request
+    /// used rather than what it was expected to use. A report without the
+    /// counters a window needs leaves the estimate in place.
     pub fn settle(&self, estimated_tokens: u64, charged_in: &[i64], usage: &TokenUsage) {
         let now = Instant::now();
         for (window, charged) in self.windows.iter().zip(charged_in) {
@@ -801,7 +801,8 @@ impl Unit {
     fn reported_cost(self, usage: &TokenUsage) -> Option<u64> {
         let price = match self {
             Self::UsdCents(price) => price,
-            _ => return None,
+            Self::Tokens => return Some(usage.input_tokens? + usage.output_tokens?),
+            Self::Requests => return None,
         };
         let input = usage.input_tokens?;
         let output = usage.output_tokens?;
@@ -2008,6 +2009,29 @@ mod tests {
             .admit(950_000)
             .expect("the settled ledger has room the estimate did not");
         let _ = second;
+    }
+
+    /// A token window meters what the upstream reported, not the admission
+    /// estimate: a request that omitted its output limit is charged only its
+    /// input at admission, and the settle adds the generated tokens, so a free
+    /// daily allowance cannot be overrun by output the estimate never saw.
+    #[test]
+    fn token_window_settles_the_admission_estimate_to_the_reported_usage() {
+        let window = Window::for_credential(QuotaSpec {
+            tpd: Some(10_000),
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let permit = limits.admit(1_000).expect("an empty day admits");
+        permit.settle_hook().expect("a charged admission settles")(&TokenUsage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(8_000),
+            ..TokenUsage::default()
+        });
+        assert!(
+            limits.admit(2_000).is_none(),
+            "9,000 reported tokens leave no room for 2,000 more"
+        );
     }
 
     /// A parked free allowance recovers by itself when its window resets:
