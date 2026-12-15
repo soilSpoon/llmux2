@@ -598,6 +598,22 @@ WHEN usage within the current fixed window reaches `max`
 THEN further requests skip the window's deployments until the next boundary,
 and the reported retry time is that boundary.
 
+Token windows (`tpm`, `tpd` and fixed `tokens` windows) SHALL settle to the
+upstream's reported usage the same way spend windows do: once a response
+reports input and output tokens, the admission estimate is withdrawn from the
+window it was charged in and the reported total is charged instead. A
+request that omitted its output limit is charged only its input at admission,
+so without the settle a free daily allowance could be overrun by output the
+estimate never saw. A response without both counters leaves the estimate in
+place.
+
+#### Scenario: Generated tokens count against a free daily allowance
+
+WHEN a leg's `tpd` is 10,000, a request is admitted on a 1,000-token estimate,
+and the upstream reports 1,000 input and 8,000 output tokens
+THEN the window holds 9,000 tokens, and a 2,000-token request skips the leg
+until the window has room.
+
 #### Scenario: Request larger than a free leg's token allowance
 
 WHEN a leg with `billing = "free"` carries a fixed `tokens` window with

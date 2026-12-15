@@ -115,11 +115,21 @@ impl Plan<'_> {
             || billing.eligible(self.req.free_only, self.req.owned_subscription)
     }
 
-    /// Cooldown a non-fallback leg's quota error left on its credential.
+    /// Cooldown a non-fallback leg's quota error left on its credential or leg.
     fn terminal_quota_cooldown(&self, binding: &Binding, now: Instant) -> Option<Instant> {
-        (!binding.adapter.fallback_on_quota_exhausted())
-            .then(|| binding.limits.quota_cooldown_until(now))
-            .flatten()
+        if binding.adapter.fallback_on_quota_exhausted() {
+            return None;
+        }
+        let credential = binding.limits.quota_cooldown_until(now);
+        if binding.adapter.supports(self.req.format) == Support::No {
+            return credential;
+        }
+        credential.max(
+            binding
+                .resetless_402
+                .as_ref()
+                .and_then(|quota| quota.cooldown_until(now)),
+        )
     }
 }
 
@@ -212,11 +222,12 @@ impl Executor {
 
     /// The context limit to report when the request is too long for every
     /// leg that could otherwise serve it; `None` when any leg fits.
-    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>) -> Option<u32> {
+    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>, middle_out: bool) -> Option<u32> {
         if !plan.check_context {
             return None;
         }
         let mut limit = None;
+        let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
             let dep = &self.cfg.deployments[index(idx)];
             let binding = &self.bindings[index(idx)];
@@ -225,6 +236,7 @@ impl Executor {
             // free-only (truncating would not make either usable).
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
+                || (middle_out && binding.quota_402_parked(now))
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
@@ -247,16 +259,24 @@ impl Executor {
     /// Records, for the dashboard, why each leg of an over-long request
     /// could not take it.
     fn record_context_skips(&self, model_idx: usize, plan: &Plan<'_>) {
+        let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
             let binding = &self.bindings[index(idx)];
             let dep = &self.cfg.deployments[index(idx)];
             let support = binding.adapter.supports(plan.req.format);
-            if let Some(reason) = binding.skip_reason(
-                support,
-                plan.fits(dep),
-                plan.output_fits(dep),
-                self.leg_expiry(dep),
-            ) {
+            if let Some(reason) = binding
+                .skip_reason(
+                    support,
+                    plan.fits(dep),
+                    plan.output_fits(dep),
+                    self.leg_expiry(dep),
+                )
+                .or_else(|| {
+                    binding
+                        .quota_402_parked(now)
+                        .then_some(SkipReason::Quota402Parked)
+                })
+            {
                 binding.record_skip(reason);
             }
         }
@@ -418,7 +438,9 @@ impl Executor {
             check_context,
             deadline: Instant::now() + self.cfg.server.request_timeout,
         };
-        if let Some(limit) = self.context_limit(model_idx, &plan) {
+        let middle_out =
+            req.context_overflow.unwrap_or(model.context_overflow) == ContextOverflow::MiddleOut;
+        if let Some(limit) = self.context_limit(model_idx, &plan, middle_out) {
             if self.cfg.server.dashboard_key.is_some() {
                 self.record_context_skips(model_idx, &plan);
             }
@@ -426,8 +448,7 @@ impl Executor {
                 limit,
                 prompt_tokens: req.est_input_tokens,
                 max_output_tokens: req.max_output_tokens,
-                middle_out: req.context_overflow.unwrap_or(model.context_overflow)
-                    == ContextOverflow::MiddleOut,
+                middle_out,
             });
         }
         let (deployments, groups) = self.candidate_order(model_idx, &plan);
@@ -616,11 +637,13 @@ impl Executor {
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
-        if support != Support::Convert && binding.limits.cooldown_until(now).is_some() {
-            return (Event::Cooling, Skip::new(SkipReason::Cooldown));
-        }
-        if support != Support::Convert && self.devin_upstream_missing(dep) {
-            return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+        if support != Support::Convert {
+            if let Some(reason) = binding.cooldown_skip(now) {
+                return (Event::Cooling, Skip::new(reason));
+            }
+            if self.devin_upstream_missing(dep) {
+                return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+            }
         }
         if now >= plan.deadline {
             return (Event::DeadlinePassed, Skip::ADMISSION);
@@ -759,17 +782,12 @@ impl Executor {
             // sent traffic.
             attempt.permit = None;
             attempt.skip.set(SkipReason::BudgetParked);
-        } else if attempt
-            .binding
-            .limits
-            .cooldown_until(Instant::now())
-            .is_some()
-        {
+        } else if let Some(reason) = attempt.binding.cooldown_skip(Instant::now()) {
             // A cooldown that landed during the build recalls even a permit
             // granted before it, so a cooling deployment is never sent
             // traffic.
             attempt.permit = None;
-            attempt.skip.set(SkipReason::Cooldown);
+            attempt.skip.set(reason);
         } else if attempt.permit.is_none() {
             // Convert deployments admit here, after a successful
             // conversion build.
@@ -815,6 +833,10 @@ impl Executor {
         // A failed or timed-out build sent nothing upstream, so it leaves
         // no leg.
         let sent = matches!(built, Ok(Ok(_)));
+        trace.resetless_402_generation = attempt
+            .permit
+            .as_ref()
+            .and_then(Permit::resetless_402_generation);
         attempt.result = match built {
             Ok(Ok(built)) => timeout_at(
                 attempt.attempt_deadline,
@@ -840,6 +862,26 @@ impl Executor {
             state
                 .sent_secrets
                 .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
+            if let Some((quota, generation)) = attempt
+                .binding
+                .resetless_402
+                .as_ref()
+                .zip(trace.resetless_402_generation)
+            {
+                match &attempt.result {
+                    Err(GatewayError::Client(
+                        UpstreamError::QuotaExhausted { reset_at: None, .. }
+                        | UpstreamError::DeploymentQuotaExhausted { reset_at: None },
+                    )) if trace.current_leg_status
+                        == Some(http::StatusCode::PAYMENT_REQUIRED.as_u16()) =>
+                    {
+                        quota.refused(generation, self.cfg.cooldown.default, self.cfg.cooldown.max);
+                    }
+                    // A committed stream's final result drives the reset.
+                    Ok(GatewayResponse::Stream(_)) => {}
+                    _ => quota.reset(generation),
+                }
+            }
         }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.

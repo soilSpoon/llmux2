@@ -1,3 +1,4 @@
+use crate::limits::WindowSnapshot;
 use crate::GatewayError;
 use llmux_types::{effective_expiry, Deployment, ErrorKind};
 use serde::Serialize;
@@ -96,9 +97,10 @@ pub(crate) enum SkipReason {
     OutputTokenLimit,
     /// A daily internal-spend guard parked the leg until the next UTC reset.
     BudgetParked,
+    Quota402Parked,
 }
 
-const SKIP_REASONS: [&str; 11] = [
+const SKIP_REASONS: [&str; 12] = [
     "disabled",
     "unsupported_format",
     "context_length",
@@ -110,6 +112,7 @@ const SKIP_REASONS: [&str; 11] = [
     "not_provisioned",
     "output_token_limit",
     "budget_parked",
+    "quota_402_parked",
 ];
 
 fn snapshot_counts<const N: usize>(
@@ -135,6 +138,8 @@ pub(crate) struct LiveState {
     /// "credential" when the cooldown is a credential-shared quota reset.
     pub cooldown_scope: Option<&'static str>,
     pub in_flight: Option<u32>,
+    /// Every quota window bound to this deployment, with live spend.
+    pub quota_windows: Vec<WindowSnapshot>,
 }
 
 #[derive(Default)]
@@ -154,6 +159,8 @@ pub struct DeploymentStats<'a> {
     model: &'a str,
     id: &'a str,
     provider: &'a str,
+    /// The credential (account) this deployment bills, empty for anonymous legs.
+    credential: &'a str,
     priority: i32,
     disabled: bool,
     not_provisioned: bool,
@@ -162,6 +169,8 @@ pub struct DeploymentStats<'a> {
     cooldown_ms: Option<u64>,
     /// "credential" when the cooldown is a credential-shared quota reset.
     cooldown_scope: Option<&'static str>,
+    /// Live limit, spend, remaining and reset for every bound quota window.
+    quota_windows: Vec<WindowSnapshot>,
     rpm_limit: Option<u32>,
     concurrency_limit: Option<u32>,
     in_flight: Option<u32>,
@@ -211,6 +220,7 @@ impl AttemptStats {
             model,
             id: &dep.id,
             provider: &dep.provider.0,
+            credential: dep.credential.as_ref(),
             priority: dep.priority,
             disabled: state.disabled,
             not_provisioned: state.not_provisioned,
@@ -222,6 +232,7 @@ impl AttemptStats {
             }),
             cooldown_ms: state.cooldown_ms,
             cooldown_scope: state.cooldown_scope,
+            quota_windows: state.quota_windows,
             rpm_limit: dep.quota.rpm,
             concurrency_limit: dep.quota.concurrent,
             in_flight: state.in_flight,

@@ -57,6 +57,61 @@ fn row<'a>(rows: &'a [discovery::CatalogRow], id: &str) -> &'a discovery::Catalo
         .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
 }
 
+/// Classify one Kenari row without serializing its pricing through
+/// `serde_json::json!`: the raw decimal exponent spelling is the behavior
+/// under test.
+fn kenari_verdict_for_raw_pricing(pricing: &str) -> CatalogVerdict {
+    let body = format!(r#"{{"data":[{{"id":"scalar-price-model","pricing":{pricing}}}]}}"#);
+    let body: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("raw catalog must be valid JSON: {error}\n{body}"));
+    let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+    assert_eq!(rows.len(), 1, "{body}");
+    rows[0].verdict
+}
+
+fn runcrate_1017_row() -> Value {
+    catalog("runcrate-1017-20261212")["data"][0].clone()
+}
+
+fn runcrate_zero_price_row() -> Value {
+    let mut row = runcrate_1017_row();
+    let pricing = row["pricing"].as_object_mut().unwrap();
+    pricing.insert("prompt".into(), json!("0"));
+    pricing.insert("completion".into(), json!("0"));
+    pricing.insert("input".into(), json!(0));
+    pricing.insert("output".into(), json!(0));
+    row
+}
+
+fn runcrate_row_without_price(field: &str) -> Value {
+    let mut row = runcrate_zero_price_row();
+    row["pricing"].as_object_mut().unwrap().remove(field);
+    row
+}
+
+fn runcrate_row_with_price(field: &str, value: Value) -> Value {
+    let mut row = runcrate_zero_price_row();
+    row["pricing"]
+        .as_object_mut()
+        .unwrap()
+        .insert(field.into(), value);
+    row
+}
+
+/// Classify one markerless 1017 row without serializing its pricing through
+/// `serde_json::json!`: the raw decimal exponent spelling is the behavior
+/// under test.
+fn runcrate_verdict_for_raw_pricing(pricing: &str) -> CatalogVerdict {
+    let body = format!(
+        r#"{{"data":[{{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","pricing":{pricing}}}]}}"#
+    );
+    let body: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("raw catalog must be valid JSON: {error}\n{body}"));
+    let rows = discovery::classify_catalog(&body, &adapter("runcrate"));
+    assert_eq!(rows.len(), 1, "{body}");
+    rows[0].verdict
+}
+
 #[test]
 fn provider_table_covers_every_connected_provider() {
     for provider in PROVIDERS {
@@ -64,7 +119,10 @@ fn provider_table_covers_every_connected_provider() {
     }
     // The quota multiplier discounts the free daily quota; it is not a
     // per-model free signal, so metadata alone can never say `free`.
-    assert_eq!(adapter("100milionseek").kind, AdapterKind::NoSignal);
+    assert_eq!(
+        adapter("100milionseek").kind,
+        AdapterKind::AccountDailyQuota
+    );
 }
 
 #[test]
@@ -171,6 +229,262 @@ fn runcrate_free_tier_yields_free_ids_and_a_paused_allowance_does_not() {
         row(&rows("runcrate"), "zai-org/paused-example").verdict,
         CatalogVerdict::Billed
     );
+}
+
+/// The 2026-12-12 Runcrate catalog dropped the `free_tier` marker and kept
+/// a positive price on the same 1017 id. A free leg on that id must read
+/// `billed` so the overlay parks it; `unknown` would leave it serving.
+#[test]
+fn runcrate_absent_free_tier_marker_is_billed_at_a_positive_price() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [runcrate_1017_row()]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
+}
+
+/// Both price pairs at zero without the marker is the free offer returning:
+/// the same fact the overlay revives a `paid_now` park on.
+#[test]
+fn runcrate_absent_free_tier_marker_is_free_at_a_zero_price() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [runcrate_zero_price_row()]}),
+        &adapter("runcrate"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// An incomplete catalog is not price evidence: the leg keeps its state.
+#[test]
+fn runcrate_absent_free_tier_marker_is_unknown_without_both_prices() {
+    for row in [
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
+        json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {}}),
+        runcrate_row_without_price("input"),
+        runcrate_row_without_price("output"),
+        runcrate_row_without_price("prompt"),
+        runcrate_row_without_price("completion"),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{row}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{row}");
+    }
+}
+
+/// Invalid prices are not evidence of a free recovery or of billing: the leg
+/// keeps its state until the catalog carries a finite nonnegative pair.
+#[test]
+fn runcrate_bad_price_evidence_is_unknown_not_free_recovery() {
+    for (case, row) in [
+        ("missing numeric input", runcrate_row_without_price("input")),
+        (
+            "missing token completion",
+            runcrate_row_without_price("completion"),
+        ),
+        (
+            "unparseable numeric input",
+            runcrate_row_with_price("input", json!("abc")),
+        ),
+        (
+            "unparseable token prompt",
+            runcrate_row_with_price("prompt", json!("abc")),
+        ),
+        (
+            "negative numeric output",
+            runcrate_row_with_price("output", json!(-0.1)),
+        ),
+        (
+            "negative token completion",
+            runcrate_row_with_price("completion", json!("-0.0000001")),
+        ),
+        (
+            "NaN token prompt",
+            runcrate_row_with_price("prompt", json!("NaN")),
+        ),
+        (
+            "non-finite numeric input",
+            runcrate_row_with_price("input", json!("1e999")),
+        ),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{case}: {row}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}: {row}");
+    }
+}
+
+/// A decimal exponent too small for binary `f64` is still the nonzero price
+/// the catalog published. These rows exercise the string fields, whose spelling
+/// survives JSON parsing; the loopback scan test covers numeric fields at the
+/// catalog boundary. Positive tiny values are billing evidence, negative tiny
+/// values are invalid, and only a mantissa of zero is free-price evidence.
+#[test]
+fn runcrate_tiny_decimal_exponent_prices_keep_their_sign() {
+    let cases = [
+        (
+            "tiny positive string prompt",
+            r#"{"input":0,"output":0,"prompt":"1e-999","completion":"0"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny positive string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"1e-324"}"#,
+            CatalogVerdict::Billed,
+        ),
+        (
+            "tiny negative string prompt",
+            r#"{"input":0,"output":0,"prompt":"-1e-999","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "tiny negative string completion",
+            r#"{"input":0,"output":0,"prompt":"0","completion":"-1e-324"}"#,
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "true decimal zero control",
+            r#"{"input":0,"output":-0,"prompt":"0e999","completion":"-0.0"}"#,
+            CatalogVerdict::Free,
+        ),
+        (
+            "overflowing string control",
+            r#"{"input":0,"output":0,"prompt":"1e999","completion":"0"}"#,
+            CatalogVerdict::Unknown,
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, pricing, expected)| {
+            let actual = runcrate_verdict_for_raw_pricing(pricing);
+            (actual != *expected)
+                .then(|| format!("{name}: verdict={actual:?} expected={expected:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The shared permissive zero reader uses the same decimal-sign rule for a
+/// quoted price. Numeric catalog spellings are covered at the scan boundary.
+#[test]
+fn shared_zero_reader_treats_tiny_decimal_exponents_as_nonzero() {
+    let body: Value = serde_json::from_str(
+        r#"{"data":[{"id":"tiny","pricing":{"input_cost":"1e-999","output_cost":0}}]}"#,
+    )
+    .unwrap();
+    let rows = discovery::classify_catalog(&body, &adapter("respan"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
+}
+
+/// The provider publishes per-million prices as JSON numbers and per-token
+/// prices as JSON strings. A field of the other JSON type is not the price
+/// the provider meant, so the markerless row carries no evidence: `unknown`,
+/// never `free` or `billed`, and the leg keeps its state.
+#[test]
+fn runcrate_markerless_wrong_price_type_is_unknown() {
+    for (case, row) in [
+        (
+            "review example: numeric per-token prompt",
+            json!({"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "pricing": {"input": 0, "output": 0, "prompt": 0, "completion": "0"}}),
+        ),
+        (
+            "quoted per-million input",
+            runcrate_row_with_price("input", json!("0")),
+        ),
+        (
+            "quoted positive per-million input",
+            runcrate_row_with_price("input", json!("0.1029")),
+        ),
+        (
+            "quoted per-million output",
+            runcrate_row_with_price("output", json!("0")),
+        ),
+        (
+            "quoted positive per-million output",
+            runcrate_row_with_price("output", json!("0.3087")),
+        ),
+        (
+            "numeric per-token prompt",
+            runcrate_row_with_price("prompt", json!(0)),
+        ),
+        (
+            "numeric positive per-token prompt",
+            runcrate_row_with_price("prompt", json!(0.0000001029)),
+        ),
+        (
+            "numeric per-token completion",
+            runcrate_row_with_price("completion", json!(0)),
+        ),
+        (
+            "numeric positive per-token completion",
+            runcrate_row_with_price("completion", json!(0.0000003087)),
+        ),
+    ] {
+        let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+        assert_eq!(rows.len(), 1, "{case}");
+        assert_eq!(rows[0].verdict, CatalogVerdict::Unknown, "{case}");
+    }
+}
+
+/// The real 1017 row keeps the provider's JSON types: numbers per million,
+/// strings per token. A test that built its row from another type would stay
+/// green while the live shape changed under it.
+#[test]
+fn runcrate_1017_fixture_keeps_the_provider_json_types() {
+    let row = runcrate_1017_row();
+    let pricing = &row["pricing"];
+    assert!(pricing["input"].is_number(), "{pricing}");
+    assert!(pricing["output"].is_number(), "{pricing}");
+    assert!(pricing["prompt"].is_string(), "{pricing}");
+    assert!(pricing["completion"].is_string(), "{pricing}");
+    assert_eq!(pricing["input"], json!(0.1029));
+    assert_eq!(pricing["output"], json!(0.3087));
+    assert_eq!(pricing["prompt"], json!("0.0000001029"));
+    assert_eq!(pricing["completion"], json!("0.0000003087"));
+}
+
+/// A present marker decides before the price spellings are read, so a
+/// wrong-typed price does not erase the provider's own free marker.
+#[test]
+fn runcrate_free_tier_marker_wins_over_wrong_typed_prices() {
+    let mut row = runcrate_1017_row();
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_tier".into(), json!(true));
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_allowance".into(), json!({"paused": false}));
+    row["pricing"]
+        .as_object_mut()
+        .unwrap()
+        .insert("input".into(), json!("0"));
+    let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// The shared zero reader stays permissive for every other adapter: their
+/// catalogs publish the same value as a number or a string.
+#[test]
+fn shared_zero_reader_accepts_a_quoted_zero_for_other_adapters() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "quoted-zero", "pricing": {"input_cost": "0", "output_cost": "0"}}]}),
+        &adapter("respan"),
+    );
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+}
+
+/// A marker of the wrong type stays `unknown` even when pricing exists:
+/// only a boolean marker is `free_tier` evidence.
+#[test]
+fn runcrate_malformed_free_tier_is_unknown_even_with_prices() {
+    let mut row = runcrate_zero_price_row();
+    row.as_object_mut()
+        .unwrap()
+        .insert("free_tier".into(), json!("true"));
+    let rows = discovery::classify_catalog(&json!({"data": [row]}), &adapter("runcrate"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Unknown);
 }
 
 #[test]
@@ -296,28 +610,191 @@ fn iteracompute_null_is_free_is_unknown_not_free() {
 }
 
 #[test]
-fn kenari_pricing_free_yields_free_ids() {
-    assert_eq!(
-        id_list(&free_ids("kenari")),
-        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
-    );
+fn kenari_catalog_url_is_the_v1_models_endpoint() {
+    assert_eq!(adapter("kenari").url, "https://kenari.id/v1/models");
 }
 
 #[test]
-fn quota_multiplier_is_never_billed_and_never_free() {
-    let rows = rows("100milionseek");
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter()
-            .all(|row| row.verdict == CatalogVerdict::Unknown),
-        "got {rows:?}"
-    );
+fn kenari_real_catalog_yields_rows_and_free_ids() {
+    let rows = rows("kenari");
+    assert_eq!(rows.len(), 4, "got {rows:?}");
+    assert_eq!(id_list(&free_ids("kenari")), ["beam-1-0-contributor:free"]);
+    for paid in ["claude-fable-5", "claude-haiku-5-5", "claude-opus-4-7"] {
+        assert_eq!(row(&rows, paid).verdict, CatalogVerdict::Billed);
+    }
 }
 
+#[test]
+fn kenari_price_fields_can_veto_free_but_never_create_free() {
+    let cases = [
+        (
+            "positive-input",
+            json!({"data": [{"id": "positive-input", "pricing": {"free": true, "input": 1, "output": 0}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "positive-string-output",
+            json!({"data": [{"id": "positive-string-output", "pricing": {"free": true, "input": 0, "output": "0.1"}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "positive-without-free-marker",
+            json!({"data": [{"id": "positive-without-free-marker", "pricing": {"input": 1, "output": 1}}]}),
+            CatalogVerdict::Billed,
+        ),
+        (
+            "negative-input",
+            json!({"data": [{"id": "negative-input", "pricing": {"free": true, "input": -1, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "malformed-input",
+            json!({"data": [{"id": "malformed-input", "pricing": {"free": true, "input": "sometimes", "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "nonfinite-input",
+            json!({"data": [{"id": "nonfinite-input", "pricing": {"free": true, "input": "NaN", "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "boolean-input",
+            json!({"data": [{"id": "boolean-input", "pricing": {"free": true, "input": true, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "zero-prices-without-free-marker",
+            json!({"data": [{"id": "zero-prices-without-free-marker", "pricing": {"input": 0, "output": 0}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "null-prices-without-free-marker",
+            json!({"data": [{"id": "null-prices-without-free-marker", "pricing": {"input": null, "output": null}}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "missing-pricing",
+            json!({"data": [{"id": "missing-pricing"}]}),
+            CatalogVerdict::Unknown,
+        ),
+        (
+            "explicit-free-null-prices",
+            json!({"data": [{"id": "explicit-free-null-prices", "pricing": {"free": true, "input": null, "output": null}}]}),
+            CatalogVerdict::Free,
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0].verdict, expected, "{name}: {rows:?}");
+    }
+}
+
+/// A decimal exponent too small for binary `f64` is still the nonzero price
+/// the catalog published. These rows exercise quoted prices, whose spelling
+/// survives JSON parsing; the loopback scan test covers numeric prices at the
+/// catalog boundary. Positive tiny values veto `free`, negative tiny values
+/// are invalid, and a mantissa of zero remains valid zero evidence.
+#[test]
+fn kenari_tiny_decimal_scalar_prices_keep_their_sign() {
+    let keys = [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ];
+    let mut failures = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let magnitude = if index % 2 == 0 { "1e-999" } else { "1e-324" };
+        let cases = [
+            (
+                "string positive",
+                format!(r#""{magnitude}""#),
+                CatalogVerdict::Billed,
+            ),
+            (
+                "string negative",
+                format!(r#""-{magnitude}""#),
+                CatalogVerdict::Unknown,
+            ),
+        ];
+        for (shape, value, expected) in cases {
+            let pricing = format!(r#"{{"free":true,"{key}":{value}}}"#);
+            let actual = kenari_verdict_for_raw_pricing(&pricing);
+            if actual != expected {
+                failures.push(format!(
+                    "{key} {shape}: verdict={actual:?} expected={expected:?}"
+                ));
+            }
+        }
+    }
+    for (name, pricing, expected) in [
+        (
+            "true decimal zero control",
+            r#"{"free":true,"input":0,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}"#,
+            CatalogVerdict::Free,
+        ),
+        (
+            "overflowing string control",
+            r#"{"free":true,"input":"1e999"}"#,
+            CatalogVerdict::Unknown,
+        ),
+    ] {
+        let actual = kenari_verdict_for_raw_pricing(pricing);
+        if actual != expected {
+            failures.push(format!("{name}: verdict={actual:?} expected={expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Correction (Chief of Staff 00507f7c): 100milionseek is an account-level
+/// daily free quota (100,000,000 tokens per account per day, 00:00 UTC
+/// reset, 5 concurrent). `quota_multiplier` is the rate at which a model
+/// draws that quota down, never a paid marker, so every catalog row is a
+/// free leg and the multiplier is recorded as a deduction rate.
+#[test]
+fn account_daily_quota_rows_are_free_and_keep_the_deduction_multiplier() {
+    let rows = rows("100milionseek");
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    assert_eq!(
+        id_list(&ids),
+        ["some-model", "jev-1.13-free"],
+        "got {rows:?}"
+    );
+    assert!(
+        rows.iter().all(|row| row.verdict == CatalogVerdict::Free),
+        "got {rows:?}"
+    );
+    assert_eq!(
+        row(&rows, "jev-1.13-free").quota_multiplier_milli,
+        Some(200)
+    );
+    assert_eq!(row(&rows, "some-model").quota_multiplier_milli, Some(1000));
+}
+
+/// A positive multiplier too small to round to one thousandth states no
+/// usable rate (`None`, never `Some(0)`); the row stays free.
+#[test]
+fn account_daily_quota_tiny_multiplier_states_no_rate() {
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "tiny", "quota_multiplier": 0.0004}]}),
+        &adapter("100milionseek"),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Free);
+    assert_eq!(rows[0].quota_multiplier_milli, None);
+}
+
+/// The free id suffix and `quota_multiplier` are separate signals: a
+/// `NoSignal` adapter stays unknown whatever either says.
 #[test]
 fn no_signal_provider_is_unknown_even_when_the_body_says_free() {
     let no_signal = ProviderAdapter {
         kind: AdapterKind::NoSignal,
+        url: "https://no-signal.invalid/v1/models",
         ..adapter("100milionseek")
     };
     let rows = discovery::classify_catalog(
@@ -352,7 +829,7 @@ fn malformed_bodies_are_unknown_and_never_free() {
     // neither free nor billed, and a row without a string id is skipped.
     // (An id without the free suffix is a genuine `billed` for a suffix
     // adapter, so those adapters are not part of this table.)
-    let signalless: [(&[&str], Value); 9] = [
+    let signalless: [(&[&str], Value); 8] = [
         (&["kilo", "iteracompute"], json!({"data": [{"id": "a"}]})),
         (&["kilo"], json!({"data": [{"id": "a", "isFree": "true"}]})),
         (&["cantrust"], json!({"data": [{"id": "a"}]})),
@@ -375,10 +852,6 @@ fn malformed_bodies_are_unknown_and_never_free() {
         (
             &["kenari"],
             json!({"data": [{"id": "a", "pricing": {"free": "yes"}}]}),
-        ),
-        (
-            &["100milionseek"],
-            json!({"data": [{"id": "a", "quota_multiplier": 1}]}),
         ),
     ];
     for (providers, body) in signalless {
@@ -410,6 +883,38 @@ fn an_empty_catalog_is_a_known_shape_with_no_rows() {
             assert!(discovery::classify_catalog(&body, &adapter(provider)).is_empty());
         }
     }
+}
+
+#[test]
+fn an_empty_string_id_is_not_a_usable_catalog_row() {
+    let body = json!({"data": [{"id": ""}]});
+    assert!(discovery::is_catalog_shape(&body));
+    for provider in PROVIDERS {
+        assert!(
+            discovery::classify_catalog(&body, &adapter(provider)).is_empty(),
+            "{provider}: empty id gave usable rows"
+        );
+    }
+}
+
+#[test]
+fn a_whitespace_only_id_is_not_a_usable_catalog_row() {
+    let body = json!({"data": [{"id": " \t\n"}]});
+    assert!(discovery::is_catalog_shape(&body));
+    for provider in PROVIDERS {
+        assert!(
+            discovery::classify_catalog(&body, &adapter(provider)).is_empty(),
+            "{provider}: whitespace-only id gave usable rows"
+        );
+    }
+}
+
+#[test]
+fn an_id_with_non_whitespace_is_preserved_exactly() {
+    let body = json!({"data": [{"id": "  exact/id  ", "pricing": {"free": true}}]});
+    let rows = discovery::classify_catalog(&body, &adapter("kenari"));
+    assert_eq!(rows.len(), 1, "got {rows:?}");
+    assert_eq!(rows[0].id, "  exact/id  ");
 }
 
 #[test]
@@ -574,6 +1079,87 @@ async fn catalog_scan_sends_the_key_only_to_key_only_catalogs() {
     assert_eq!(
         auth_header.lock().unwrap().as_deref(),
         Some("Bearer synthetic-key")
+    );
+}
+
+/// Kenari's catalog is public (`fixtures/discovery/README.md`: an anonymous
+/// GET of `https://kenari.id/v1/models` was recorded), so `--scan-free
+/// kenari` reads it with no key at all, and a key the operator does supply
+/// never reaches the request. The `numes` test above is the key-only
+/// contrast in the same file: refused keyless, `Bearer` when keyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kenari_public_catalog_scans_keyless_and_never_sends_a_key() {
+    use axum::{http::HeaderMap, response::Json, Router};
+    use llmux_testkit::TestServer;
+
+    let auth_header = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth = auth_header.clone();
+    let kenari = catalog("kenari");
+    let router = Router::new().route(
+        "/v1/models",
+        axum::routing::get(move |headers: HeaderMap| {
+            let seen_auth = seen_auth.clone();
+            let kenari = kenari.clone();
+            async move {
+                *seen_auth.lock().unwrap() = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                Json(kenari)
+            }
+        }),
+    );
+    let server = TestServer::start(router).await.unwrap();
+    let page = format!("{}/v1/models", server.url());
+
+    // (a) No key at all: the public catalog is still read and judged.
+    let keyless = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "kenari"])
+        .arg("--scan-page-url")
+        .arg(&page)
+        .output()
+        .unwrap();
+    assert!(
+        keyless.status.success(),
+        "a public catalog must scan without a key: {}",
+        String::from_utf8_lossy(&keyless.stderr)
+    );
+    let stdout = String::from_utf8(keyless.stdout).unwrap();
+    let free_line = stdout
+        .lines()
+        .find(|line| line.contains("beam-1-0-contributor:free"))
+        .unwrap_or_else(|| panic!("no candidate line for the free row: {stdout}"));
+    assert!(free_line.contains("verdict=free"), "{free_line}");
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        None,
+        "a public catalog must not receive a key"
+    );
+
+    // (b) A key was supplied: the public catalog still gets no header. The
+    // capture is reset first so this asserts on this request's header only.
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "synthetic-key").unwrap();
+    *auth_header.lock().unwrap() = Some("capture-not-reset".into());
+    let with_key = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "kenari"])
+        .arg("--scan-page-url")
+        .arg(&page)
+        .arg("--scan-key-file")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        with_key.status.success(),
+        "an explicit key must not change a public read: {}",
+        String::from_utf8_lossy(&with_key.stderr)
+    );
+    let stdout = String::from_utf8(with_key.stdout).unwrap();
+    assert!(stdout.contains("verdict=free"), "{stdout}");
+    assert_eq!(
+        auth_header.lock().unwrap().as_deref(),
+        None,
+        "an explicitly supplied key must not reach a public catalog"
     );
 }
 
@@ -1482,16 +2068,18 @@ fn cantrust_unwired_free_models_are_adoption_candidates_haiku_5_5_first() {
     assert!(!candidates.contains(&"anthropic/claude-fable-5.1"));
 }
 
-/// Kenari: `hy4-flash` has `pricing.free == false`; it is billed, and the
-/// ledger's `:free` rows are the only ones under the free tier's caps.
+/// Kenari: the provider's own metadata settles `hy4-flash` as billed even
+/// when a catalog row advertises it free. The 2026-12-12 capture no longer
+/// lists the id, so the row here is synthetic; the capture's own free and
+/// paid rows are pinned by `kenari_real_catalog_yields_rows_and_free_ids`.
 #[test]
 fn kenari_hy4_flash_is_billed() {
-    let rows = rows("kenari");
-    assert_eq!(row(&rows, "hy4-flash").verdict, CatalogVerdict::Billed);
-    assert_eq!(
-        id_list(&free_ids("kenari")),
-        ["ernie-5-5-flash-preview:free", "glm-4-7-flash:free"]
+    let rows = discovery::classify_catalog(
+        &json!({"data": [{"id": "hy4-flash", "pricing": {"free": true}}]}),
+        &adapter("kenari"),
     );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].verdict, CatalogVerdict::Billed);
 }
 
 /// The known table is provider-scoped: an id another provider lists is

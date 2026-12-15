@@ -31,6 +31,7 @@ fn scan_row(id: &str, verdict: ProbeVerdict) -> ScanRow {
         park_reason: None,
         free_until: None,
         free_until_source: None,
+        quota_multiplier_milli: None,
     }
 }
 
@@ -1024,11 +1025,10 @@ async fn a_catalog_of_unknown_shape_changes_no_leg() {
     );
 }
 
-/// The catalog is a catalog and lists nothing: that is evidence, and the
-/// scanned provider's active leg is parked `gone`. It is the one case in
-/// which an empty result is written; an unreadable catalog is not.
+/// An empty catalog is not proof that every model is gone. A writing scan
+/// fails the read and leaves the runtime state byte-for-byte unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
+async fn an_empty_catalog_read_changes_no_leg() {
     use llmux_testkit::TestServer;
     let server = TestServer::start(axum::Router::new().route(
         "/api/v1/models",
@@ -1039,7 +1039,8 @@ async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
     let dir = tempfile::tempdir().unwrap();
     let leg_state = dir.path().join("llmux-leg-state.toml");
     let config = dir.path().join("llmux.toml");
-    std::fs::write(&leg_state, state_before_the_scan()).unwrap();
+    let before = state_before_the_scan();
+    std::fs::write(&leg_state, &before).unwrap();
     std::fs::write(&config, config_two_providers(dir.path())).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
         .args(["--scan-free", "openrouter"])
@@ -1052,19 +1053,71 @@ async fn a_catalog_that_lists_no_model_parks_the_providers_leg_gone() {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "{}",
+        !out.status.success(),
+        "an empty catalog must not end as a successful scan: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let after = std::fs::read_to_string(&leg_state).unwrap();
-    let after = llmux_types::LegStateFile::parse(&after).unwrap().0;
-    let or_gemma = after.leg("or-gemma").expect("row");
     assert_eq!(
-        or_gemma.state,
-        LegState::Parked,
-        "the catalog lists nothing"
+        std::fs::read_to_string(&leg_state).unwrap(),
+        before,
+        "the state file is not rewritten"
     );
-    assert_eq!(or_gemma.reason, Some(ParkReason::Gone));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("returned an empty catalog"),
+        "the scan says what came back: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn assert_malformed_id_catalog_changes_no_leg(body: &'static str) {
+    use llmux_testkit::TestServer;
+    let server = TestServer::start(axum::Router::new().route(
+        "/api/v1/models",
+        axum::routing::get(move || async move { body }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    let config = dir.path().join("llmux.toml");
+    let before = state_before_the_scan();
+    std::fs::write(&leg_state, &before).unwrap();
+    std::fs::write(&config, config_two_providers(dir.path())).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+        .args(["--scan-free", "openrouter"])
+        .arg("--scan-page-url")
+        .arg(format!("{}/api/v1/models", server.url()))
+        .arg("--leg-state")
+        .arg(&leg_state)
+        .arg("--scan-config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "a catalog without a usable id must not end as a successful scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&leg_state).unwrap(),
+        before,
+        "the state file is not rewritten"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("returned an empty catalog"),
+        "the scan says the catalog has no usable row: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_string_id_catalog_read_changes_no_leg() {
+    assert_malformed_id_catalog_changes_no_leg(r#"{"data":[{"id":""}]}"#).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whitespace_only_id_catalog_read_changes_no_leg() {
+    assert_malformed_id_catalog_changes_no_leg(r#"{"data":[{"id":" \t\n"}]}"#).await;
 }
 
 /// A leg the operator routes as billed stays active when the catalog
@@ -1596,13 +1649,16 @@ name = "m"
     }
 }
 
-/// A complete scan on a no-price-signal provider that lists the id again
-/// clears `gone`: confirmed relisting is recovery evidence; `Unknown`
-/// price is not a reason to keep a catalog park.
+/// A complete scan that lists another id parks the absent id `gone`; a
+/// later complete scan that lists the id again clears it. Confirmed relisting
+/// is recovery evidence, and `Unknown` price is not a reason to keep a
+/// catalog park. An empty catalog is a read failure, so it cannot park here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relisted_no_signal_model_recovers_gone_on_a_complete_scan() {
     use llmux_testkit::TestServer;
-    let body = std::sync::Arc::new(std::sync::Mutex::new(r#"{"data":[]}"#.to_string()));
+    let body = std::sync::Arc::new(std::sync::Mutex::new(
+        r#"{"data":[{"id":"another-model"}]}"#.to_string(),
+    ));
     let body_for_route = std::sync::Arc::clone(&body);
     let server = TestServer::start(axum::Router::new().route(
         "/v1/models",
@@ -1909,7 +1965,8 @@ fn a_billed_verdict_clears_a_prior_correction_to_free_candidate() {
 
 /// Kenari and 100milionseek serve deployments on hosts different from their
 /// catalog URLs. The scan's service matching must include those reviewed
-/// serving hosts, or an empty catalog cannot park the affected deployment.
+/// serving hosts, or a complete catalog read that omits the deployment cannot
+/// park it. An empty catalog is a read failure and proves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
     use llmux_testkit::TestServer;
@@ -1923,7 +1980,9 @@ async fn serving_host_aliases_are_scanned_for_kenari_and_100milionseek() {
     ] {
         let server = TestServer::start(axum::Router::new().route(
             "/v1/models",
-            axum::routing::get(|| async { r#"{"data":[]}"# }),
+            axum::routing::get(|| async {
+                r#"{"data":[{"id":"another-model","pricing":{"free":false}}]}"#
+            }),
         ))
         .await
         .unwrap();
@@ -2093,4 +2152,774 @@ billing = "free"
         "one key's 402 is not the other key's"
     );
     assert_ne!(other.reason, Some(ParkReason::SubscriptionOnly));
+}
+
+/// Loopback XPLabs metadata for the bare-flash entitlement scan. `entitled`
+/// stands for the catalog row's current-plan discount; the chat counter must
+/// stay at zero because entitlement evidence is metadata, never a probe.
+async fn xplabs_entitlement_fixture() -> (
+    llmux_testkit::TestServer,
+    std::sync::Arc<std::sync::Mutex<bool>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use axum::{response::Json, routing::get, routing::post};
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let entitled = Arc::new(Mutex::new(false));
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let credit_auth = Arc::new(Mutex::new(Vec::new()));
+
+    let entitled_for_discounts = Arc::clone(&entitled);
+    let chat_for_probe = Arc::clone(&chat_calls);
+    let auth_for_credits = Arc::clone(&credit_auth);
+    let server = llmux_testkit::TestServer::start(
+        axum::Router::new()
+            .route(
+                "/models",
+                get(|| async { r#"{"promotion":"no current free promotion"}"# }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async {
+                    r#"{"data":[{"id":"deepseek-v4.1-flash"},{"id":"deepseek-v4.1-flash-1017"}]}"#
+                }),
+            )
+            .route(
+                "/api/v1/credits",
+                get(move |headers: axum::http::HeaderMap| {
+                    let auth_for_credits = Arc::clone(&auth_for_credits);
+                    async move {
+                        let authorization = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        auth_for_credits.lock().unwrap().push(authorization);
+                        Json(json!({
+                            "data": {
+                                "plan": {
+                                    "tier": "free",
+                                    "free_core": {
+                                        "models": [
+                                            {"slug": "clef"},
+                                            {"slug": "deepseek-v4.1-flash-1017"},
+                                            {"slug": "gpt-6-luna"},
+                                            {"slug": "jev-latest"}
+                                        ]
+                                    }
+                                },
+                                "included_models": [],
+                                "continue_on_credits": false,
+                                "total_credits": 1.0,
+                                "total_usage": 1.003299744
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/plan-discounts",
+                get(move || {
+                    let entitled = Arc::clone(&entitled_for_discounts);
+                    async move {
+                        let flash_free = if *entitled.lock().unwrap() { 100.0 } else { 0.0 };
+                        Json(json!({
+                            "models": [
+                                {"slug":"deepseek-v4.1-flash","free":flash_free,"pro":50.0,"max":75.0,"ultra":100.0},
+                                {"slug":"deepseek-v4.1-flash-1017","free":0.0,"pro":100.0,"max":100.0,"ultra":100.0}
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let chat_calls = Arc::clone(&chat_for_probe);
+                    async move {
+                        chat_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"id":"probe","object":"chat.completion","choices":[]}))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    (server, entitled, chat_calls, credit_auth)
+}
+
+/// The bare XPLabs flash upstream is not hard-free merely because the importer
+/// once reviewed it: it serves only while the account's metadata says this plan
+/// receives it at zero marginal cost. The normal and fast deployments share the
+/// exact bare upstream id, so one evidence row must park and recover both;
+/// `deepseek-v4.1-flash-1017` is a different exact id and must never be caught
+/// by that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xplabs_bare_flash_follows_entitlement_loss_and_return_without_a_probe() {
+    use std::sync::atomic::Ordering;
+
+    let (server, entitled, chat_calls, credit_auth) = xplabs_entitlement_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let scan_key = dir.path().join("scan-key");
+    std::fs::write(&scan_key, "synthetic-xplabs-scan\n").unwrap();
+    let provider_key = dir.path().join("provider-key");
+    std::fs::write(&provider_key, "synthetic-xplabs-provider\n").unwrap();
+    let keyref = format!("file:{}", provider_key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "xp-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "deepseek-v4.1-flash"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-fast"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-fast-1"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 1
+billing = "free"
+
+[[models]]
+name = "experlabs/deepseek-v4.1-flash"
+[[models.deployments]]
+id = "experlabs-deepseek-v4.1-flash-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash-1017"
+priority = 0
+billing = "free"
+
+[[models]]
+name = "gpt-6-luna"
+[[models.deployments]]
+id = "gpt-6-luna-0"
+credential = "xp-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "gpt-6-luna"
+priority = 0
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+
+    let run_scan = |use_scan_key_file: bool| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+        command
+            .args(["--scan-free", "experlabs"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/models", server.url()))
+            .arg("--scan-probe-base")
+            .arg(format!("{}/v1", server.url()))
+            .arg("--scan-metadata-only");
+        if use_scan_key_file {
+            command.arg("--scan-key-file").arg(&scan_key);
+        }
+        let out = command
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    fn flash_rows(file: &LegStateFile) -> Vec<&LegRow> {
+        [
+            "deepseek-v4.1-flash-0",
+            "deepseek-v4.1-flash-fast-1",
+            "experlabs-deepseek-v4.1-flash-0",
+        ]
+        .iter()
+        .map(|id| {
+            file.leg(id)
+                .unwrap_or_else(|| panic!("missing row for {id}"))
+        })
+        .collect()
+    }
+    let assert_1017_not_parked = |file: &LegStateFile| {
+        let row = file.leg("deepseek-v4.1-flash-1017-0");
+        assert!(
+            row.is_none_or(|row| row.state != LegState::Parked),
+            "1017 must never inherit the bare flash entitlement decision: {row:?}"
+        );
+    };
+
+    // Entitlement absent from the start: every exact bare-flash leg parks as
+    // paid_now, with no probe and no effect on 1017.
+    run_scan(true);
+    let initial = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&initial) {
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    }
+    assert_1017_not_parked(&initial);
+    assert_ne!(
+        initial.leg("gpt-6-luna-0").map(|row| row.state),
+        Some(LegState::Parked),
+        "a model the account metadata directly includes stays out of the flash park"
+    );
+
+    // The catalog/entitlement evidence returns: the same exact legs recover,
+    // whatever customer-facing name they carry; no `:free` twin or model rewrite
+    // is involved.
+    *entitled.lock().unwrap() = true;
+    run_scan(false);
+    let restored = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&restored) {
+        assert_eq!(row.state, LegState::Active, "{row:?}");
+        assert_eq!(row.reason, None, "{row:?}");
+    }
+    assert_1017_not_parked(&restored);
+
+    // Losing the entitlement parks the same legs again.
+    *entitled.lock().unwrap() = false;
+    run_scan(true);
+    let lost = LegStateFile::load(&leg_state).unwrap();
+    for row in flash_rows(&lost) {
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    }
+    assert_1017_not_parked(&lost);
+    assert_eq!(
+        lost.leg("experlabs-deepseek-v4.1-flash-0")
+            .map(|row| row.state),
+        Some(LegState::Parked),
+        "an adjacent alias of the same upstream spelling is inside this guard"
+    );
+
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "entitlement evidence must be metadata only; no chat-completion probe"
+    );
+    assert_eq!(
+        credit_auth.lock().unwrap().as_slice(),
+        [
+            "Bearer synthetic-xplabs-scan",
+            "Bearer synthetic-xplabs-provider",
+            "Bearer synthetic-xplabs-scan"
+        ],
+        "an explicit scan key wins, and without one the scan uses the target leg's configured credential"
+    );
+}
+
+/// Tiny nonzero scalar prices must not look like a free recovery. Positive
+/// tiny evidence keeps a `paid_now` park because the row is billed; negative
+/// tiny evidence keeps it because the row is unknown. Valid zero evidence is
+/// the control that does revive the leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr358_tiny_decimal_scalar_prices_do_not_revive_a_paid_now_leg() {
+    use llmux_testkit::TestServer;
+
+    let positive_normal =
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+    let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal.clone()));
+    let route_body = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "scalar-price-model"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let scan = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "kenari"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let parked_paid_now = || {
+        let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+        let row = state.leg("serving-leg").expect("serving-leg row");
+        row.state == LegState::Parked && row.reason == Some(ParkReason::PaidNow)
+    };
+
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(parked_paid_now(), "the ordinary positive price must park");
+
+    let catalog = |pricing: String| {
+        format!(r#"{{"data":[{{"id":"scalar-price-model","pricing":{pricing}}}]}}"#)
+    };
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for (index, key) in [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let magnitude = if index % 2 == 0 { "1e-999" } else { "1e-324" };
+        for (sign, label) in [("", "positive"), ("-", "negative")] {
+            cases.push((
+                format!("{label} tiny numeric {key}"),
+                catalog(format!(r#"{{"free":true,"{key}":{sign}{magnitude}}}"#)),
+            ));
+        }
+    }
+    cases.push((
+        "positive tiny string prices".to_owned(),
+        catalog(
+            r#"{"free":true,"input":"1e-999","output":"1e-324","prompt":"1e-999","completion":"1e-324","cache_read":"1e-999","cache_write":"1e-324"}"#
+                .to_owned(),
+        ),
+    ));
+    cases.push((
+        "negative tiny string prices".to_owned(),
+        catalog(
+            r#"{"free":true,"input":"-1e-999","output":"-1e-324","prompt":"-1e-999","completion":"-1e-324","cache_read":"-1e-999","cache_write":"-1e-324"}"#
+                .to_owned(),
+        ),
+    ));
+    let mut failures = Vec::new();
+    for (name, catalog) in cases {
+        *body.lock().unwrap() = positive_normal.clone();
+        let out = scan();
+        assert!(
+            out.status.success(),
+            "{name} repark: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            parked_paid_now(),
+            "{name}: the ordinary positive repark failed"
+        );
+        *body.lock().unwrap() = catalog;
+        let out = scan();
+        assert!(
+            out.status.success(),
+            "{name} scan: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !parked_paid_now() {
+            failures.push(format!("{name}: the paid_now park did not survive"));
+        }
+    }
+
+    *body.lock().unwrap() = r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0e999,"output":-0,"prompt":"0e999","completion":"-0.0","cache_read":0,"cache_write":"0"}}]}"#.to_owned();
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "zero control: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    assert_eq!(
+        state.leg("serving-leg").expect("serving-leg row").state,
+        LegState::Active,
+        "zero control must revive the leg"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+/// A malformed number spelling is not price evidence. `0e1.0` is invalid JSON;
+/// the parked `paid_now` leg must stay parked because the scan fails before it
+/// writes any leg state, not revive on a truncated `0e1` prefix read as 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr358_malformed_number_price_does_not_revive_a_paid_now_leg() {
+    use llmux_testkit::TestServer;
+
+    let positive_normal =
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+    let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal.clone()));
+    let route_body = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "scalar-price-model"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let scan = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "kenari"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let parked_paid_now = || {
+        let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+        let row = state.leg("serving-leg").expect("serving-leg row");
+        row.state == LegState::Parked && row.reason == Some(ParkReason::PaidNow)
+    };
+
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(parked_paid_now(), "the ordinary positive price must park");
+
+    *body.lock().unwrap() =
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0e1.0,"output":0}}]}"#
+            .to_owned();
+    let out = scan();
+    assert!(
+        !out.status.success(),
+        "a malformed catalog number must be no evidence: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        parked_paid_now(),
+        "a failed scan must leave the parked leg unchanged"
+    );
+}
+
+/// A zero-mantissa exponent in non-price metadata states no date. `0e0` is
+/// binary zero at every exponent, so it must not become integer `0` (1970);
+/// the free leg stays active, not parked expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr358_zero_exponent_expiration_does_not_park_a_free_leg() {
+    use llmux_testkit::TestServer;
+
+    let free_pricing = r#"{"free":true,"input":0,"output":0}"#;
+    let free_row =
+        format!(r#"{{"data":[{{"id":"scalar-price-model","pricing":{free_pricing}}}]}}"#);
+    let body = std::sync::Arc::new(std::sync::Mutex::new(free_row));
+    let route_body = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "scalar-price-model"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let scan = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "kenari"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "free seed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    assert_eq!(
+        state.leg("serving-leg").expect("serving-leg row").state,
+        LegState::Active,
+        "free seed must keep the leg active"
+    );
+
+    *body.lock().unwrap() = format!(
+        r#"{{"data":[{{"id":"scalar-price-model","pricing":{free_pricing},"expiration_date":0e0}}]}}"#
+    );
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "expiration scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let row = state.leg("serving-leg").expect("serving-leg row");
+    assert_eq!(
+        row.state,
+        LegState::Active,
+        "0e0 is not a date and must not park the leg"
+    );
+    assert_ne!(row.reason, Some(ParkReason::Expired));
+    assert_eq!(row.free_until, None, "0e0 states no free end");
+}
+
+/// A JSON key escape is decoded by serde before the Kenari reader sees it, so
+/// an escaped `input` key must be the same price evidence as its plain
+/// spelling. A tiny positive price is billed evidence and must keep the
+/// `paid_now` park. An escaped non-price key is still metadata: its `0e0`
+/// states no date and must not park a free leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr358_escaped_price_key_underflow_does_not_revive_paid_now_leg() {
+    use llmux_testkit::TestServer;
+
+    let positive_normal =
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0.1}}]}"#.to_owned();
+    let body = std::sync::Arc::new(std::sync::Mutex::new(positive_normal));
+    let route_body = std::sync::Arc::clone(&body);
+    let server = TestServer::start(axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            let body = std::sync::Arc::clone(&route_body);
+            async move { body.lock().unwrap().clone() }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("synthetic-key");
+    std::fs::write(&key, "synthetic").unwrap();
+    let keyref = format!("file:{}", key.display());
+    let config = dir.path().join("llmux.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:0"
+client_keys = ["{keyref}"]
+
+[[credentials]]
+id = "scan-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "{keyref}"
+
+[[models]]
+name = "m"
+[[models.deployments]]
+id = "serving-leg"
+credential = "scan-key"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "scalar-price-model"
+billing = "free"
+"#
+        ),
+    )
+    .unwrap();
+    let leg_state = dir.path().join("llmux-leg-state.toml");
+    std::fs::write(&leg_state, "").unwrap();
+    let scan = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_llmux-import"))
+            .args(["--scan-free", "kenari"])
+            .arg("--scan-page-url")
+            .arg(format!("{}/v1/models", server.url()))
+            .arg("--scan-key-file")
+            .arg(&key)
+            .arg("--leg-state")
+            .arg(&leg_state)
+            .arg("--scan-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let parked_paid_now = || {
+        let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+        let row = state.leg("serving-leg").expect("serving-leg row");
+        row.state == LegState::Parked && row.reason == Some(ParkReason::PaidNow)
+    };
+
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "initial park: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(parked_paid_now(), "the ordinary positive price must park");
+
+    *body.lock().unwrap() =
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"in\u0070ut":1e-999}}]}"#
+            .to_owned();
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "escaped price scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        parked_paid_now(),
+        "an escaped price key must not revive the paid_now leg"
+    );
+
+    *body.lock().unwrap() =
+        r#"{"data":[{"id":"scalar-price-model","pricing":{"free":true,"input":0,"output":0,"expiration_d\u0061te":0e0}}]}"#.to_owned();
+    let out = scan();
+    assert!(
+        out.status.success(),
+        "escaped metadata scan: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = llmux_types::LegStateFile::load(&leg_state).unwrap();
+    let row = state.leg("serving-leg").expect("serving-leg row");
+    assert_eq!(
+        row.state,
+        LegState::Active,
+        "a zero-price free row revives the leg"
+    );
+    assert_ne!(row.reason, Some(ParkReason::Expired));
+    assert_eq!(
+        row.free_until, None,
+        "an escaped 0e0 metadata key states no free end"
+    );
 }

@@ -84,6 +84,13 @@ async fn call(
 }
 
 async fn gateway() -> (TestServer, HttpClient) {
+    let (gateway, client, _upstream) = gateway_with_upstream().await;
+    (gateway, client)
+}
+
+/// Same gateway, but the upstream test server outlives the returned tuple so
+/// a test can route a real request through it before reading admin state.
+async fn gateway_with_upstream() -> (TestServer, HttpClient, TestServer) {
     env();
     let upstream = upstream().await;
     let router = llmux_server::app(RuntimeConfig::parse(&config(&upstream.url())).unwrap())
@@ -91,7 +98,7 @@ async fn gateway() -> (TestServer, HttpClient) {
         .unwrap();
     let gateway = TestServer::start(router).await.unwrap();
     let client = Client::builder(TokioExecutor::new()).build_http();
-    (gateway, client)
+    (gateway, client, upstream)
 }
 
 #[tokio::test]
@@ -196,6 +203,85 @@ async fn deployments_report_expiry() {
     let dep = &body["deployments"][0];
     assert_eq!(dep["expired"], false);
     assert_eq!(dep["expires_at_unix"], json!(4070908800u64));
+}
+
+/// Magpie-style quota query: an operator must see, per deployment, which
+/// account it serves and what is left in every quota window, with the reset
+/// time for a window that has already been used. Without this the gateway
+/// tracks windows internally but reports only a generic cooldown.
+#[tokio::test]
+async fn deployments_report_quota_windows_and_credential() {
+    let (gateway, client, _upstream) = gateway_with_upstream().await;
+
+    let (status, body) = call(
+        &client,
+        "GET",
+        &format!("{}/admin/deployments", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dep = &body["deployments"][0];
+    assert_eq!(dep["credential"], "key");
+    let windows = dep["quota_windows"]
+        .as_array()
+        .expect("quota_windows is an array");
+    let rpm = windows
+        .iter()
+        .find(|window| window["unit"] == "requests" && window["span_secs"] == 60)
+        .expect("credential requests-per-minute window");
+    assert_eq!(rpm["limit"], 10);
+    assert_eq!(rpm["used"], 0);
+    assert_eq!(rpm["remaining"], 10);
+    assert!(
+        rpm["reset_in_ms"].is_null(),
+        "an unused window has no reset"
+    );
+
+    // One routed request charges the credential's shared requests-per-minute
+    // window; the quota view must reflect it.
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer client-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(
+                &json!({"model":"shared","messages":[{"role":"user","content":"hi"}]}),
+            )
+            .unwrap(),
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (status, body) = call(
+        &client,
+        "GET",
+        &format!("{}/admin/deployments", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dep = &body["deployments"][0];
+    assert_eq!(dep["credential"], "key");
+    let rpm = dep["quota_windows"]
+        .as_array()
+        .expect("quota_windows is an array")
+        .iter()
+        .find(|window| window["unit"] == "requests" && window["span_secs"] == 60)
+        .cloned()
+        .expect("credential requests-per-minute window");
+    assert_eq!(rpm["limit"], 10);
+    assert_eq!(rpm["used"], 1);
+    assert_eq!(rpm["remaining"], 9);
+    let reset = rpm["reset_in_ms"]
+        .as_u64()
+        .expect("a used window reports its reset");
+    assert!(
+        (1..=60_000).contains(&reset),
+        "reset_in_ms should sit inside the minute window, got {reset}"
+    );
 }
 
 #[tokio::test]

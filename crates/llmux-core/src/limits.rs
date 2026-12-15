@@ -1,5 +1,6 @@
 use llmux_config::CreditPool;
 use llmux_types::{FixedUnit, LimitObservation, PricePerMtok, QuotaSpec, SubscriptionGuard};
+use serde::Serialize;
 
 use crate::request_log::TokenUsage;
 use std::{
@@ -16,10 +17,13 @@ const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3_600);
 const DAY: Duration = Duration::from_secs(86_400);
 const CONCURRENCY_RETRY: Duration = Duration::from_secs(1);
+const RESETLESS_402_PARK_AFTER: u32 = 4;
+const RESETLESS_402_PARK_FOR: Duration = Duration::from_secs(6 * 3_600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdmissionDenial {
     Cooldown,
+    Quota402Parked,
     Probe,
     Concurrency,
     RequestsPerMinute,
@@ -43,6 +47,7 @@ impl AdmissionDenial {
     pub fn log_key(self) -> &'static str {
         match self {
             Self::Cooldown => "cooldown",
+            Self::Quota402Parked => "quota_402_parked",
             Self::Probe => "limit_probe",
             Self::Concurrency => "concurrency_limited",
             Self::RequestsPerMinute => "rpm_limited",
@@ -251,6 +256,113 @@ impl CreditLedger {
     }
 }
 
+/// An estimated cooldown belongs only to the refusing leg. The ordinary
+/// credential cooldown still applies to peers, but does not escalate there.
+#[derive(Default)]
+pub(super) struct Resetless402(Mutex<Resetless402State>);
+
+#[derive(Default)]
+struct Resetless402State {
+    generation: u64,
+    strikes: u32,
+    until: Option<Instant>,
+    probing: bool,
+}
+
+impl Resetless402State {
+    fn denial(&self, now: Instant) -> Option<AdmissionDenial> {
+        self.until.filter(|&until| until > now).map(|_| {
+            if self.strikes >= RESETLESS_402_PARK_AFTER {
+                AdmissionDenial::Quota402Parked
+            } else {
+                AdmissionDenial::Cooldown
+            }
+        })
+    }
+}
+
+impl Resetless402 {
+    fn lock(&self) -> MutexGuard<'_, Resetless402State> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn refused(&self, generation: u64, default: Duration, max: Duration) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        // A response from before the last refusal cannot act as its probe,
+        // even if the cooldown has since elapsed.
+        if generation != state.generation {
+            return;
+        }
+        state.generation += 1;
+        state.strikes = (state.strikes + 1).min(RESETLESS_402_PARK_AFTER);
+        let wait = if state.strikes == RESETLESS_402_PARK_AFTER {
+            RESETLESS_402_PARK_FOR
+        } else {
+            default.saturating_mul(1 << (state.strikes - 1)).min(max)
+        };
+        state.until = Some(now + wait);
+    }
+
+    pub fn reset(&self, generation: u64) {
+        let mut state = self.lock();
+        if generation == state.generation {
+            state.strikes = 0;
+            state.until = None;
+        }
+    }
+
+    pub fn denial(&self, now: Instant) -> Option<AdmissionDenial> {
+        self.lock().denial(now)
+    }
+
+    pub fn cooldown_until(&self, now: Instant) -> Option<Instant> {
+        self.lock().until.filter(|&until| until > now)
+    }
+
+    pub fn available_at(&self, now: Instant) -> Instant {
+        let state = self.lock();
+        let ready = state.until.unwrap_or(now).max(now);
+        if state.strikes != 0 && state.probing {
+            ready.max(now + CONCURRENCY_RETRY)
+        } else {
+            ready
+        }
+    }
+
+    pub fn admit(
+        self: &Arc<Self>,
+        admit: impl FnOnce() -> Result<Permit, AdmissionDenial>,
+    ) -> Result<Permit, AdmissionDenial> {
+        let (generation, probe) = {
+            let mut state = self.lock();
+            if let Some(denial) = state.denial(Instant::now()) {
+                return Err(denial);
+            }
+            let probe = if state.strikes == 0 {
+                None
+            } else if state.probing {
+                return Err(AdmissionDenial::Probe);
+            } else {
+                state.probing = true;
+                Some(Quota402Probe(self.clone()))
+            };
+            (state.generation, probe)
+        };
+        let mut permit = admit()?;
+        permit.4 = Some((generation, probe));
+        Ok(permit)
+    }
+}
+
+struct Quota402Probe(Arc<Resetless402>);
+
+impl Drop for Quota402Probe {
+    fn drop(&mut self) {
+        self.0.lock().probing = false;
+    }
+}
+
 pub(super) struct DeploymentLimits {
     /// The route's own state: the deployment cooldown (5xx, connection
     /// failure), strikes, probing and the in-flight count. Every leg of
@@ -320,6 +432,16 @@ impl DeploymentLimits {
     pub fn inflight(&self) -> Option<u32> {
         self.concurrent
             .map(|_| self.route.inflight.load(Ordering::Relaxed))
+    }
+
+    /// Read-only view of every window bound to this deployment: route-local,
+    /// credential-wide and named `shared_quota` windows alike. Shared windows
+    /// appear on each deployment that draws on them, which is their real scope.
+    pub fn window_snapshots(&self, now: Instant) -> Vec<WindowSnapshot> {
+        self.windows
+            .iter()
+            .map(|window| window.snapshot(now))
+            .collect()
     }
 
     /// Headroom left under the request-per-minute and concurrency limits.
@@ -650,7 +772,7 @@ impl DeploymentLimits {
         if self.cooldown_until(now).is_some() {
             return Err(AdmissionDenial::Cooldown);
         }
-        let mut probe = Permit(None, None, None, None);
+        let mut probe = Permit(None, None, None, None, None);
         if self.strikes_fresh(now) {
             if self
                 .route
@@ -678,9 +800,9 @@ impl DeploymentLimits {
                     Err(actual) => inflight = actual,
                 }
             }
-            Permit(Some(self.clone()), None, None, None)
+            Permit(Some(self.clone()), None, None, None, None)
         } else {
-            Permit(None, None, None, None)
+            Permit(None, None, None, None, None)
         };
         if let Some(gate) = &self.gate {
             if !gate.acquire() {
@@ -688,9 +810,10 @@ impl DeploymentLimits {
             }
             permit.2 = Some(gate.clone());
         }
-        let charged_in = self.charge_windows(tokens, Instant::now(), free)?;
+        let admitted_at = Instant::now();
+        let charged_in = self.charge_windows(tokens, admitted_at, free)?;
         permit.1 = probe.1.take();
-        permit.3 = Some((self.clone(), tokens, charged_in));
+        permit.3 = Some((self.clone(), tokens, charged_in, admitted_at));
         Ok(permit)
     }
 
@@ -733,13 +856,19 @@ impl DeploymentLimits {
         Ok(charged_in)
     }
 
-    /// Replaces the admission estimate of a leg's spend windows with the
-    /// cents the upstream reported. `estimated` is the token count the
-    /// admission charged; its cents are withdrawn and the reported cents
-    /// charged in their place, so the ledger holds what the request cost
-    /// rather than what it was expected to cost. A report without the
-    /// counters a price needs leaves the estimate in place.
-    pub fn settle(&self, estimated_tokens: u64, charged_in: &[i64], usage: &TokenUsage) {
+    /// Replaces the admission estimate of a leg's token and spend windows
+    /// with what the upstream reported. `estimated` is the token count the
+    /// admission charged; its cost is withdrawn and the reported tokens or
+    /// cents charged in their place, so the ledger holds what the request
+    /// used rather than what it was expected to use. A report without the
+    /// counters a window needs leaves the estimate in place.
+    pub fn settle(
+        &self,
+        estimated_tokens: u64,
+        charged_in: &[i64],
+        admitted_at: Instant,
+        usage: &TokenUsage,
+    ) {
         let now = Instant::now();
         for (window, charged) in self.windows.iter().zip(charged_in) {
             let Some(actual) = window.unit.reported_cost(usage) else {
@@ -752,8 +881,7 @@ impl DeploymentLimits {
             if !guard.belongs_to(*charged) {
                 continue;
             }
-            guard.refund(window.unit.cost(estimated_tokens));
-            guard.charge(now, actual);
+            guard.settle_charge(admitted_at, window.unit.cost(estimated_tokens), actual, now);
         }
     }
 }
@@ -790,7 +918,8 @@ impl Unit {
     fn reported_cost(self, usage: &TokenUsage) -> Option<u64> {
         let price = match self {
             Self::UsdCents(price) => price,
-            _ => return None,
+            Self::Tokens => return Some(usage.input_tokens?.saturating_add(usage.output_tokens?)),
+            Self::Requests => return None,
         };
         let input = usage.input_tokens?;
         let output = usage.output_tokens?;
@@ -842,6 +971,20 @@ enum WindowKind {
 struct Usage {
     entries: VecDeque<(Instant, u64)>,
     total: u64,
+}
+
+/// One quota window as the operator surface reports it: the configured
+/// ceiling, what a window has spent, what is left, and when the oldest charge
+/// leaves the sliding window.
+#[derive(Serialize, Clone)]
+pub(crate) struct WindowSnapshot {
+    pub span_secs: u64,
+    pub unit: &'static str,
+    pub limit: u64,
+    pub used: u64,
+    pub remaining: u64,
+    /// Milliseconds until the oldest charge expires; `None` when unused.
+    pub reset_in_ms: Option<u64>,
 }
 
 struct FixedUsage {
@@ -924,34 +1067,56 @@ impl WindowGuard<'_> {
         }
     }
 
-    /// Withdraws up to `cost` charged most recently: the settle of an
-    /// admission estimate that overcharged. Sliding windows drop from the
-    /// newest entry; fixed windows only carry a total, so they subtract.
-    fn refund(&mut self, cost: u64) {
+    /// Replaces one admission's estimate with its reported cost. A sliding
+    /// charge is edited in place, so it keeps its admission time and never
+    /// takes from a newer request; one that already aged out only adds what
+    /// the estimate missed. Fixed windows carry a total, so they subtract.
+    fn settle_charge(&mut self, admitted_at: Instant, estimate: u64, actual: u64, now: Instant) {
         match self {
             Self::Sliding(used) => {
-                let mut left = cost;
-                while left > 0 {
-                    let Some(take) = used.entries.back_mut().map(|last| {
-                        let take = last.1.min(left);
-                        last.1 -= take;
-                        take
-                    }) else {
-                        break;
-                    };
-                    left -= take;
-                    used.total -= take;
-                    if used.entries.back().is_some_and(|last| last.1 == 0) {
-                        used.entries.pop_back();
+                let own = used
+                    .entries
+                    .iter()
+                    .rposition(|&(at, cost)| at == admitted_at && cost == estimate);
+                match own {
+                    Some(index) => {
+                        used.entries[index].1 = actual;
+                        used.total = used.total - estimate + actual;
+                    }
+                    None => {
+                        let missed = actual.saturating_sub(estimate);
+                        if missed > 0 {
+                            used.entries.push_back((now, missed));
+                            used.total += missed;
+                        }
                     }
                 }
             }
-            Self::Fixed(used) => used.total = used.total.saturating_sub(cost),
+            Self::Fixed(used) => used.total = used.total.saturating_sub(estimate) + actual,
         }
     }
 }
 
 impl Window {
+    /// A read-only snapshot of this window for the admin quota view.
+    fn snapshot(&self, now: Instant) -> WindowSnapshot {
+        let guard = self.lock(now);
+        let used = guard.total();
+        let reset = (used > 0).then(|| self.free_at(&guard, used, now));
+        WindowSnapshot {
+            span_secs: self.span.as_secs(),
+            unit: match self.unit {
+                Unit::Requests => "requests",
+                Unit::Tokens => "tokens",
+                Unit::UsdCents(_) => "usd_cents_micro",
+            },
+            limit: self.max,
+            used,
+            remaining: self.ceiling().saturating_sub(used),
+            reset_in_ms: reset.map(|at| (at.duration_since(now).as_millis() as u64).max(1)),
+        }
+    }
+
     /// The level admission stops at: the park level while it is below the
     /// cap, so a parked allowance never creeps toward billing; the cap
     /// itself for a window without a park level.
@@ -1196,17 +1361,25 @@ pub(super) struct Permit(
     /// The limits charged at admission, the token count they were charged
     /// for, and the fixed window each charge landed in, so a response's
     /// reported usage settles the estimate in the right window.
-    Option<(Arc<DeploymentLimits>, u64, Vec<i64>)>,
+    Option<(Arc<DeploymentLimits>, u64, Vec<i64>, Instant)>,
+    Option<(u64, Option<Quota402Probe>)>,
 );
 
 impl Permit {
+    pub fn resetless_402_generation(&self) -> Option<u64> {
+        self.4.as_ref().map(|(generation, _)| *generation)
+    }
+
     /// A `Send` closure that settles this admission against a reported
     /// usage, for a response whose usage arrives later (a stream).
     pub fn settle_hook(&self) -> Option<SettleHook> {
-        self.3.clone().map(|(limits, tokens, charged_in)| {
-            Box::new(move |usage: &TokenUsage| limits.settle(tokens, &charged_in, usage))
-                as SettleHook
-        })
+        self.3
+            .clone()
+            .map(|(limits, tokens, charged_in, admitted_at)| {
+                Box::new(move |usage: &TokenUsage| {
+                    limits.settle(tokens, &charged_in, admitted_at, usage)
+                }) as SettleHook
+            })
     }
 }
 
@@ -1269,6 +1442,25 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn resetless_402_from_an_old_admission_does_not_consume_the_next_probe() {
+        let quota = Arc::new(Resetless402::default());
+        let limits = Arc::new(DeploymentLimits::new(QuotaSpec::default()));
+        let admit = || quota.admit(|| limits.admit_with_reason(0, true)).unwrap();
+        let first = admit();
+        let old = admit();
+        quota.refused(first.resetless_402_generation().unwrap(), MINUTE, HOUR);
+        tokio::time::advance(MINUTE).await;
+        quota.refused(old.resetless_402_generation().unwrap(), MINUTE, HOUR);
+        assert_eq!(quota.denial(Instant::now()), None);
+        let probe = admit();
+        quota.refused(probe.resetless_402_generation().unwrap(), MINUTE, HOUR);
+        assert_eq!(
+            quota.cooldown_until(Instant::now()),
+            Some(Instant::now() + 2 * MINUTE)
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn provider_retry_and_proactive_reset_respect_the_cooldown_cap() {
@@ -1966,6 +2158,29 @@ mod tests {
         let _ = second;
     }
 
+    /// A token window meters what the upstream reported, not the admission
+    /// estimate: a request that omitted its output limit is charged only its
+    /// input at admission, and the settle adds the generated tokens, so a free
+    /// daily allowance cannot be overrun by output the estimate never saw.
+    #[test]
+    fn token_window_settles_the_admission_estimate_to_the_reported_usage() {
+        let window = Window::for_credential(QuotaSpec {
+            tpd: Some(10_000),
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let permit = limits.admit(1_000).expect("an empty day admits");
+        permit.settle_hook().expect("a charged admission settles")(&TokenUsage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(8_000),
+            ..TokenUsage::default()
+        });
+        assert!(
+            limits.admit(2_000).is_none(),
+            "9,000 reported tokens leave no room for 2,000 more"
+        );
+    }
+
     /// A parked free allowance recovers by itself when its window resets:
     /// the ledger stops at the park level, and the next anchored window
     /// starts from zero. The clock is paused, so the test advances across
@@ -2098,6 +2313,30 @@ mod tests {
         limits
             .admit(1)
             .expect("the rate limit clears with the minute");
+    }
+
+    /// A token settle that lands after its sliding charge aged out must not
+    /// refund a newer request's charge: that request's tokens still meter
+    /// the minute, so a third request over the cap is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_token_settle_leaves_newer_sliding_charges_alone() {
+        let window = Window::for_credential(QuotaSpec {
+            tpm: Some(1_000),
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let first = limits.admit(600).expect("an empty minute admits");
+        tokio::time::advance(MINUTE + Duration::from_secs(1)).await;
+        let _second = limits.admit(600).expect("the first charge aged out");
+        first.settle_hook().expect("a charged admission settles")(&TokenUsage {
+            input_tokens: Some(50),
+            output_tokens: Some(50),
+            ..TokenUsage::default()
+        });
+        assert!(
+            limits.admit(800).is_none(),
+            "the second request's 600 tokens still meter the minute"
+        );
     }
 
     /// A response that settles after its fixed window reset refunds nothing
@@ -2452,5 +2691,87 @@ mod tests {
             idle.admit_with_reason(2_000, false).is_ok(),
             "a billed binding reads the same window as soft when idle"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_window_snapshot_reports_usable_remaining() {
+        let window = Window::for_credential(QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: FixedUnit::Tokens,
+                max: 1_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            park_at_percent: 90,
+            ..QuotaSpec::default()
+        });
+        let limits = Arc::new(DeploymentLimits::with_shared(QuotaSpec::default(), &window));
+        let snapshot = || {
+            limits
+                .window_snapshots(Instant::now())
+                .into_iter()
+                .find(|window| window.unit == "tokens" && window.span_secs == 86_400)
+                .expect("fixed token window")
+        };
+
+        let _permit = limits.admit(900).expect("exactly the park level fits");
+        assert_eq!(
+            limits.admit_with_reason(1, false).err(),
+            Some(AdmissionDenial::FixedTokens),
+            "the park level is the admission ceiling"
+        );
+        let parked = snapshot();
+        assert_eq!(
+            (parked.limit, parked.used, parked.remaining),
+            (1_000, 900, 0)
+        );
+        let reset = parked.reset_in_ms.expect("a used window reports its reset");
+        assert!(
+            (1..=86_400_000).contains(&reset),
+            "reset_in_ms should sit inside the fixed window, got {reset}"
+        );
+    }
+
+    /// The admin quota view must report a window's ceiling, live spend,
+    /// remaining headroom and, once used, when it resets; an unused window
+    /// has no reset. This is the value the operator surface serializes.
+    #[tokio::test(start_paused = true)]
+    async fn window_snapshot_reports_limit_used_remaining_and_reset() {
+        let spec = QuotaSpec {
+            rpm: Some(2),
+            ..QuotaSpec::default()
+        };
+        let limits = Arc::new(DeploymentLimits::new(spec));
+        let rpm_snapshot = |now| {
+            limits
+                .window_snapshots(now)
+                .into_iter()
+                .find(|window| window.unit == "requests" && window.span_secs == 60)
+                .expect("requests-per-minute window")
+        };
+
+        let fresh = rpm_snapshot(Instant::now());
+        assert_eq!((fresh.limit, fresh.used, fresh.remaining), (2, 0, 2));
+        assert_eq!(fresh.reset_in_ms, None, "an unused window has no reset");
+
+        let permit = limits
+            .admit_with_reason(0, false)
+            .expect("the first request fits");
+        let used = rpm_snapshot(Instant::now());
+        assert_eq!((used.limit, used.used, used.remaining), (2, 1, 1));
+        let reset = used.reset_in_ms.expect("a used window reports its reset");
+        assert!(
+            (1..=60_000).contains(&reset),
+            "reset_in_ms should sit inside the minute window, got {reset}"
+        );
+
+        // The charge leaves the sliding window after one span: the view is
+        // full again and reports no pending reset.
+        drop(permit);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let expired = rpm_snapshot(Instant::now());
+        assert_eq!((expired.limit, expired.used, expired.remaining), (2, 0, 2));
+        assert_eq!(expired.reset_in_ms, None);
     }
 }

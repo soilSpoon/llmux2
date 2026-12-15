@@ -21,7 +21,9 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
+use limits::{
+    CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Resetless402, Window, WindowSource,
+};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
@@ -127,6 +129,7 @@ struct RouteTrace {
     /// conversion failure from a gateway bug.
     build_error: Option<&'static str>,
     current_leg_status: Option<u16>,
+    resetless_402_generation: Option<u64>,
     candidates_total: Option<usize>,
     candidates_considered: usize,
     candidate_skip_reasons: BTreeMap<&'static str, u64>,
@@ -200,6 +203,7 @@ struct Binding {
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
     consecutive_5xx: AtomicU32,
+    resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
     /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
     /// which the budget guard, a spent balance and the file all write: a
@@ -231,11 +235,13 @@ struct Binding {
 
 impl Binding {
     /// When this binding can take another send: the later of the provider
-    /// limits, the observed upstream budget, and a budget-guard park. All
-    /// three have to be carried into every wait, or the retry hint silently
-    /// loses one of them.
+    /// limits, the observed upstream budget and any local park.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
         let ready = self.limits.available_at(now, tokens, self.free);
+        let ready = self
+            .resetless_402
+            .as_ref()
+            .map_or(ready, |quota| ready.max(quota.available_at(now)));
         let ready = self
             .observed
             .spent_until(now)
@@ -253,10 +259,34 @@ impl Binding {
             self.observed
                 .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
-        match &self.credit {
+        let admit = || match &self.credit {
             Some(credit) => credit.admit(admit),
             None => admit(),
+        };
+        match &self.resetless_402 {
+            Some(quota) => quota.admit(admit),
+            None => admit(),
         }
+    }
+
+    fn cooldown_skip(&self, now: Instant) -> Option<SkipReason> {
+        if let Some(denial) = self
+            .resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+        {
+            return Some(deny_reason(denial));
+        }
+        self.limits
+            .cooldown_until(now)
+            .map(|_| SkipReason::Cooldown)
+    }
+
+    fn quota_402_parked(&self, now: Instant) -> bool {
+        self.resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+            == Some(limits::AdmissionDenial::Quota402Parked)
     }
 
     /// A repaired resend is another upstream send on the route, so it passes
@@ -272,6 +302,7 @@ impl Binding {
             })
         };
         self.budget_parked_until(SystemTime::now()).is_none()
+            && self.cooldown_skip(Instant::now()).is_none()
             && match &self.credit {
                 Some(credit) => credit.admit(admit).is_ok(),
                 None => admit().is_ok(),
@@ -502,6 +533,12 @@ fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
     park_lanes().lane(path).auth_write_pending(key)
 }
 
+/// Whether an auth clear for this credential is waiting to be written.
+fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
+    let key = auth_pending_key("", Some(credential));
+    park_lanes().lane(path).auth_clear_pending(&key)
+}
+
 /// A queued park row with the number of writes it has lost. A row gets
 /// one retry: the second loss is reported.
 struct QueuedPark {
@@ -549,6 +586,10 @@ struct ParkLane {
     /// uses this to tell "not committed yet" apart from "committed, then
     /// removed".
     auth_pending: Mutex<HashMap<String, usize>>,
+    /// Auth clears queued or being written, by credential key. A poll uses
+    /// this to keep an admin re-enable in force while the rows it clears are
+    /// still in the file.
+    auth_clear_pending: Mutex<HashMap<String, usize>>,
     /// The next queue sequence number. Numbers are lane-wide, not per
     /// credential, so a clear can fence every row submitted before it.
     next_seq: AtomicU64,
@@ -570,6 +611,7 @@ impl ParkLanes {
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
                 auth_pending: Mutex::new(HashMap::new()),
+                auth_clear_pending: Mutex::new(HashMap::new()),
                 next_seq: AtomicU64::new(1),
                 auth_cleared: Mutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -589,19 +631,21 @@ impl ParkLane {
             ParkOperation::Row(row) => auth_pending_key_for_row(row),
             ParkOperation::ClearAuth(_) => None,
         };
-        // Count the auth row before it can be written. The drain task may
-        // receive, write and untrack it before a later increment runs; an
-        // untrack of a count that does not exist is a no-op, and the later
-        // increment would leave the key pending forever, so a poll would
-        // never release a park the operator cleared. The count is rolled
-        // back when the send fails and the row will never be written.
+        let clear_key = match &operation {
+            ParkOperation::Row(_) => None,
+            ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
+        };
+        // Count each auth operation before it can be written. The drain task
+        // may receive, write and untrack it before a later increment runs;
+        // an untrack of a count that does not exist is a no-op, and the
+        // later increment would leave the key pending forever. The count is
+        // rolled back when the send fails and the operation never reaches the
+        // writer.
         if let Some(key) = &pending_key {
-            *self
-                .auth_pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .entry(key.clone())
-                .or_insert(0) += 1;
+            Self::count_pending(&self.auth_pending, key);
+        }
+        if let Some(key) = &clear_key {
+            Self::count_pending(&self.auth_clear_pending, key);
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.sender.try_send(QueuedPark {
@@ -610,7 +654,10 @@ impl ParkLane {
             attempts: 0,
         }) {
             if let Some(key) = &pending_key {
-                self.untrack_auth_key(key);
+                Self::untrack_pending(&self.auth_pending, key);
+            }
+            if let Some(key) = &clear_key {
+                Self::untrack_pending(&self.auth_clear_pending, key);
             }
             let (id, reason) = match err {
                 tokio::sync::mpsc::error::TrySendError::Full(queued) => (
@@ -644,11 +691,16 @@ impl ParkLane {
         true
     }
 
-    fn untrack_auth_key(&self, key: &str) {
-        let mut pending = self
-            .auth_pending
+    fn count_pending(pending: &Mutex<HashMap<String, usize>>, key: &str) {
+        *pending
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(key.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    fn untrack_pending(pending: &Mutex<HashMap<String, usize>>, key: &str) {
+        let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(count) = pending.get_mut(key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -657,14 +709,18 @@ impl ParkLane {
         }
     }
 
-    fn untrack_auth_row(&self, operation: &ParkOperation) {
-        let ParkOperation::Row(row) = operation else {
-            return;
-        };
-        let Some(key) = auth_pending_key_for_row(row) else {
-            return;
-        };
-        self.untrack_auth_key(&key);
+    fn untrack_auth_operation(&self, operation: &ParkOperation) {
+        match operation {
+            ParkOperation::Row(row) => {
+                if let Some(key) = auth_pending_key_for_row(row) {
+                    Self::untrack_pending(&self.auth_pending, &key);
+                }
+            }
+            ParkOperation::ClearAuth(credential) => {
+                let key = auth_pending_key("", Some(credential));
+                Self::untrack_pending(&self.auth_clear_pending, &key);
+            }
+        }
     }
 
     fn auth_cleared_at(&self, key: &str) -> Option<u64> {
@@ -687,6 +743,14 @@ impl ParkLane {
 
     fn auth_write_pending(&self, key: &str) -> bool {
         self.auth_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .is_some_and(|count| *count > 0)
+    }
+
+    fn auth_clear_pending(&self, key: &str) -> bool {
+        self.auth_clear_pending
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .get(key)
@@ -741,7 +805,7 @@ impl ParkLane {
                     attempts: queued.attempts + 1,
                 };
                 if self.sender.try_send(retry).is_err() {
-                    self.untrack_auth_row(&queued.operation);
+                    self.untrack_auth_operation(&queued.operation);
                     self.report_loss(
                         path,
                         &id,
@@ -750,7 +814,7 @@ impl ParkLane {
                     );
                 }
             } else {
-                self.untrack_auth_row(&queued.operation);
+                self.untrack_auth_operation(&queued.operation);
                 self.report_loss(
                     path,
                     &id,
@@ -787,7 +851,7 @@ impl ParkLane {
             match writer.write_batch(&batch) {
                 Ok(()) => {
                     for queued in &batch {
-                        self.untrack_auth_row(&queued.operation);
+                        self.untrack_auth_operation(&queued.operation);
                     }
                 }
                 Err(err) => self.requeue_or_report(&path, batch, &err),
@@ -905,10 +969,17 @@ impl BalanceSpentWriter {
     }
 
     /// The file work of [`record`](Self::record), on a blocking thread:
-    /// every operation of the batch in queue order. Contiguous rows share
-    /// one write when possible; a clear is flushed after the rows before
-    /// it and before the rows after it. On a failure the caller retries
-    /// the batch once; every operation is idempotent.
+    /// every operation of the batch in the lane's sequence order, which is
+    /// the order its rows were submitted in. Contiguous rows share one
+    /// write when possible; a clear is flushed after the rows before it and
+    /// before the rows after it. The order is restored here, not read off
+    /// the batch: a failed write puts its rows back on the queue behind
+    /// rows submitted after it, so a batch can arrive later than the lane's
+    /// sequence. Applying the batch in sequence order keeps the file's
+    /// operations in the order they were decided: a retried clear is
+    /// written before the newer auth row it was submitted ahead of, instead
+    /// of after it, where it would erase that row. On a failure the caller
+    /// retries the batch once; every operation is idempotent.
     fn write_batch(&self, batch: &[QueuedPark]) -> std::io::Result<()> {
         fn flush(
             path: &std::path::Path,
@@ -925,9 +996,11 @@ impl BalanceSpentWriter {
         }
 
         let lane = self.lanes.lane(&self.path);
+        let mut ordered: Vec<&QueuedPark> = batch.iter().collect();
+        ordered.sort_by_key(|queued| queued.seq);
         let mut leg_rows = Vec::new();
         let mut auth_rows = Vec::new();
-        for queued in batch {
+        for queued in ordered {
             match &queued.operation {
                 ParkOperation::Row((id, upstream_model, reason, until, credential)) => {
                     if *reason == ParkReason::Auth {
@@ -1415,6 +1488,8 @@ impl Executor {
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: AtomicU32::new(0),
+                    resetless_402: matches!(dep.billing, Billing::Free | Billing::Included)
+                        .then(Arc::default),
                     file_parked_until: Arc::new(AtomicU64::new(0)),
                     auth_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
@@ -1933,6 +2008,47 @@ impl Executor {
     /// (a ledger is read at build; a candidate is not a park). Returns how
     /// many legs changed.
     pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
+        // A poll reads the file and then applies it, in two steps. A write
+        // that commits between them is a newer decision than this snapshot,
+        // so this input may be older than the file: applying it would
+        // reinstall an auth park an admin re-enable cleared, or erase an
+        // auth park a refusal just committed. The writer holds the file's
+        // lock through its commit, so read the file again under that lock
+        // and apply the state no commit can be newer than. When the lock
+        // cannot be confirmed within its bound, or the locked read fails,
+        // the older input is not a fallback: this apply changes nothing.
+        let (file, _read_lock) = match self.leg_state_path.as_deref() {
+            Some(path) => {
+                let lock = match llmux_types::leg_state::leg_state_read_lock(path) {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => {
+                        eprintln!(
+                            "llmux: leg state file {} writer lock timed out; nothing applied",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "llmux: leg state file {} writer lock failed; nothing applied: {err}",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                };
+                match LegStateFile::read_strict(path) {
+                    Ok((fresh, _)) => (fresh, Some(lock)),
+                    Err(err) => {
+                        eprintln!(
+                            "llmux: leg state file {} re-read failed; nothing applied: {err}",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                }
+            }
+            None => (file.clone(), None),
+        };
         let mut changed = 0;
         for (idx, binding) in self.bindings.iter().enumerate() {
             let id = self.cfg.deployments[idx].id.as_ref();
@@ -1942,11 +2058,18 @@ impl Executor {
                 parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
             let dep = &self.cfg.deployments[idx];
             let credential = dep.credential.as_ref();
+            let clear_pending = self
+                .leg_state_path
+                .as_ref()
+                .is_some_and(|path| auth_clear_pending(path, credential));
             // An auth row belongs to the credential it names: one that
             // names another credential parks nothing on this leg. Current
             // files keep it in `[[auth]]`; rows in `[[leg]]` are the older
-            // spelling and are read for rollback compatibility.
+            // spelling and are read for rollback compatibility. While the
+            // credential's clear is still queued, a row the poll can still
+            // read is stale input: the admin re-enable stays in force.
             let own_legacy_auth_row = legacy_auth_row
+                && !clear_pending
                 && row
                     .is_none_or(|row| row.credential.as_deref().is_none_or(|id| id == credential));
             let legacy_auth_until = if own_legacy_auth_row {
@@ -1954,18 +2077,21 @@ impl Executor {
             } else {
                 0
             };
-            let auth_until = file
-                .auth
-                .iter()
-                .find(|auth| auth.id == id)
-                .filter(|auth| {
-                    auth.credential
-                        .as_deref()
-                        .is_none_or(|row| row == credential)
-                })
-                .map_or(legacy_auth_until, |auth| {
-                    legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
-                });
+            let auth_until = if clear_pending {
+                0
+            } else {
+                file.auth
+                    .iter()
+                    .find(|auth| auth.id == id)
+                    .filter(|auth| {
+                        auth.credential
+                            .as_deref()
+                            .is_none_or(|row| row == credential)
+                    })
+                    .map_or(legacy_auth_until, |auth| {
+                        legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
+                    })
+            };
             // The file's auth park and the runtime's share the auth slot:
             // an auth row that left the file, or that names another
             // credential now, releases the leg. Dropping the row is the
@@ -2024,6 +2150,7 @@ impl Executor {
                     || binding.budget_parked_until(SystemTime::now()).is_some()
                     || binding.auth_parked_until() > 0
                     || expired
+                    || binding.quota_402_parked(Instant::now())
                 {
                     LegState::Parked
                 } else {
@@ -2331,6 +2458,11 @@ impl Executor {
                 model.deployments.iter().filter_map(move |&idx| {
                     let dep = &self.cfg.deployments[index(idx)];
                     let binding = &self.bindings[index(idx)];
+                    let local_cooldown = binding
+                        .resetless_402
+                        .as_ref()
+                        .and_then(|quota| quota.cooldown_until(now));
+                    let upstream_cooldown = binding.limits.cooldown_until(now);
                     Some(
                         binding.stats.as_ref()?.snapshot(
                             &model.name,
@@ -2338,12 +2470,16 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
-                                cooldown_ms: binding
-                                    .limits
-                                    .cooldown_until(now)
+                                cooldown_ms: local_cooldown
+                                    .max(upstream_cooldown)
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
-                                cooldown_scope: binding.limits.cooldown_scope(now),
+                                cooldown_scope: if local_cooldown > upstream_cooldown {
+                                    Some("deployment")
+                                } else {
+                                    binding.limits.cooldown_scope(now)
+                                },
                                 in_flight: binding.limits.inflight(),
+                                quota_windows: binding.limits.window_snapshots(now),
                             },
                         ),
                     )
@@ -2769,11 +2905,17 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let resetless_402 = binding
+                    .resetless_402
+                    .as_ref()
+                    .zip(trace.resetless_402_generation)
+                    .map(|(quota, generation)| (quota.clone(), generation));
                 let events = stream::unfold(
                     Some((
                         events,
                         binding.stats.clone(),
                         binding.limits.clone(),
+                        resetless_402,
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
@@ -2806,6 +2948,7 @@ impl Executor {
                             mut events,
                             stats,
                             limits,
+                            resetless_402,
                             observed,
                             key_peers,
                             mut idle,
@@ -2826,6 +2969,7 @@ impl Executor {
                                             events,
                                             stats,
                                             limits,
+                                            resetless_402,
                                             observed,
                                             key_peers,
                                             idle,
@@ -2839,11 +2983,17 @@ impl Executor {
                                 Some(Err(err)) => err,
                                 None => {
                                     limits.succeeded();
+                                    if let Some((quota, generation)) = &resetless_402 {
+                                        quota.reset(*generation);
+                                    }
                                     return None;
                                 }
                             },
                             () = &mut idle => UpstreamError::Timeout,
                         };
+                        if let Some((quota, generation)) = &resetless_402 {
+                            quota.reset(*generation);
+                        }
                         if let Some(stats) = &stats {
                             stats.record_stream_error(error.kind());
                         }
@@ -2984,6 +3134,7 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::NotProvisioned => "not_provisioned",
         SkipReason::OutputTokenLimit => "output_token_limit",
         SkipReason::BudgetParked => "budget_parked",
+        SkipReason::Quota402Parked => "quota_402_parked",
     }
 }
 
@@ -2998,10 +3149,10 @@ fn epoch_nanos(at: SystemTime) -> u64 {
 /// one that landed after the caller's own check — and a quota or concurrency
 /// limit otherwise.
 fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
-    if denial == limits::AdmissionDenial::Cooldown {
-        SkipReason::Cooldown
-    } else {
-        SkipReason::AdmissionLimited
+    match denial {
+        limits::AdmissionDenial::Cooldown => SkipReason::Cooldown,
+        limits::AdmissionDenial::Quota402Parked => SkipReason::Quota402Parked,
+        _ => SkipReason::AdmissionLimited,
     }
 }
 
