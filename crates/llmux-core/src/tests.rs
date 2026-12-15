@@ -4164,6 +4164,7 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
         .unwrap()
         .push_back(UpstreamError::DeploymentQuotaExhausted {
             reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+            body: bytes::Bytes::new(),
         });
     let routed = executor
         .execute(GatewayRequest {
@@ -4697,7 +4698,10 @@ async fn exhausted_quota_cools_every_deployment_on_the_credential() {
 #[tokio::test]
 async fn deployment_quota_exhaustion_cools_only_the_refusing_deployment() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::DeploymentQuotaExhausted { reset_at: None }],
+        vec![UpstreamError::DeploymentQuotaExhausted {
+            reset_at: None,
+            body: bytes::Bytes::new(),
+        }],
         false,
         [None; 3],
         &[("a", &[0]), ("b", &[1, 2])],
@@ -8672,11 +8676,13 @@ async fn a_free_tier_402_parks_only_the_leg_that_answered() {
     let routed = executor.execute(request()).await.unwrap();
     // The request is served, by the next candidate: no buyer refusal.
     assert_eq!(routed.deployment.as_ref(), "dep1");
-    // Only the leg that answered parks, with the 402 reason.
+    // Only the leg that answered parks, named for what it was: a free-tier
+    // refusal, not a spent balance (the doctor and the leg-state file say
+    // which one).
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
     assert_eq!(
         executor.ledger_park_reason("dep0"),
-        Some(ParkReason::Balance402)
+        Some(ParkReason::FreeTierRefused)
     );
     // The same credential's other leg is untouched.
     assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));

@@ -140,7 +140,10 @@ pub struct FreeQuotaLedger {
 
 impl FreeQuotaLedger {
     /// The hourly ceiling in force: the stated one, else one eighth of the
-    /// day cap. `0` when there is no cap to share (nothing is metered).
+    /// day cap, rounded up so a metered cap always has one. `0` only when
+    /// there is no cap to share (nothing is metered), or when the operator
+    /// states `Some(0)` to turn it off: truncating a small cap to 0 would
+    /// silently do the same and leave a busy hour free to take the day.
     ///
     /// The default is the gateway's own: the Google Free Tier publishes no
     /// RPM or RPD figure (project-scoped, reset at Pacific midnight), so a
@@ -150,7 +153,7 @@ impl FreeQuotaLedger {
     pub fn effective_hourly_cap(&self) -> u64 {
         match self.hourly_cap {
             Some(stated) => stated,
-            None => self.cap / 8,
+            None => self.cap.div_ceil(8),
         }
     }
 }
@@ -192,6 +195,14 @@ pub enum ParkReason {
     /// A 402 without a subscription marker: the balance ran out.
     #[serde(rename = "balance_402")]
     Balance402,
+    /// A 402 whose body carries the free-tier quota metric: the free tier
+    /// does not serve this model on this key, or its free allowance there
+    /// is spent. A verdict about one model on one key, not a spent
+    /// balance, so the doctor and the state file name it apart from
+    /// [`ParkReason::Balance402`]; the credential's other legs keep
+    /// serving.
+    #[serde(rename = "free_tier_refused")]
+    FreeTierRefused,
     /// A 402 whose body says the model needs a subscription.
     SubscriptionOnly,
     /// A free leg answered 5xx again and again: parked for a fixed time,
@@ -226,6 +237,7 @@ impl ParkReason {
     /// writer moves it to `park_cause` (see [`LegStateFile::to_toml`]).
     pub const REFUSED_BY_OLDER_BUILD: &'static [ParkReason] = &[
         ParkReason::HourlyCap,
+        ParkReason::FreeTierRefused,
         ParkReason::Auth,
         ParkReason::CheckinRequired,
     ];
@@ -272,6 +284,7 @@ impl ParkReason {
             Self::HourlyCap => RecoverySignal::LedgerReset,
             Self::Expired => RecoverySignal::LaterFreeUntil,
             Self::Balance402 => RecoverySignal::CredentialRecheck,
+            Self::FreeTierRefused => RecoverySignal::CredentialRecheck,
             Self::Auth => RecoverySignal::AuthSucceeded,
             Self::SubscriptionOnly => RecoverySignal::Operator,
             Self::Server5xx => RecoverySignal::ParkExpired,
@@ -927,7 +940,6 @@ impl LedgerReset {
 }
 
 /// One known free capacity: what a provider grants for free, in which unit,
-/// One known free capacity: what a provider grants for free, in which unit,
 /// when it fills up again, and the document that says so. The table
 /// [`FREE_CAPS`] is the single place these facts live; a leg without a row
 /// is not ledgered (no cap is invented).
@@ -1296,6 +1308,10 @@ mod tests {
             (ParkReason::Quota90, RecoverySignal::LedgerReset),
             (ParkReason::Expired, RecoverySignal::LaterFreeUntil),
             (ParkReason::Balance402, RecoverySignal::CredentialRecheck),
+            (
+                ParkReason::FreeTierRefused,
+                RecoverySignal::CredentialRecheck,
+            ),
             (ParkReason::Auth, RecoverySignal::AuthSucceeded),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
             (ParkReason::Server5xx, RecoverySignal::ParkExpired),
@@ -2064,9 +2080,14 @@ observed_at = 2026-12-04T00:00:00Z
                 format!("\"{wire}\"")
             );
         }
-        // The three values the older build lacks: these a park row may
-        // not name in `reason`.
-        for absent in ["hourly_cap", "auth", "checkin_required"] {
+        // The values the older build lacks: these a park row may not name
+        // in `reason`.
+        for absent in [
+            "hourly_cap",
+            "auth",
+            "checkin_required",
+            "free_tier_refused",
+        ] {
             assert!(
                 serde_json::from_str::<ReasonBeforeTheNewParks>(&format!("\"{absent}\"")).is_err()
             );
@@ -2557,5 +2578,40 @@ observed_at = 2026-12-04T00:00:00Z
         std::fs::write(&path, "not = [toml").unwrap();
         assert!(LegStateFile::drop_legs(&path, &["numes-b".into()]).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = [toml");
+    }
+
+    /// The hourly ceiling is protection for every cap that is metered: a
+    /// small day cap (1 to 7 in the ledger's unit) must not compute to 0,
+    /// because 0 is the sentinel that turns the ceiling off. An operator
+    /// who states `Some(0)` still gets it off.
+    #[test]
+    fn a_metered_cap_always_keeps_an_hourly_ceiling() {
+        let mut ledger = FreeQuotaLedger {
+            cap: 0,
+            unit: LedgerUnit::Requests,
+            reset: LedgerReset::DailyUtc,
+            free_until: None,
+            account_requirement: None,
+            account_eligible: None,
+            daily_checkin_required: false,
+            hourly_cap: None,
+        };
+        // No cap to share: nothing is metered, so nothing is enforced.
+        assert_eq!(ledger.effective_hourly_cap(), 0);
+        for cap in [1u64, 2, 7, 8, 15, 56, 1_000, 100_000_000] {
+            ledger.cap = cap;
+            let hourly = ledger.effective_hourly_cap();
+            assert!(hourly > 0, "cap {cap} keeps an hourly ceiling: {hourly}");
+            assert!(hourly <= cap, "cap {cap}: the hour never exceeds the day");
+            assert!(
+                hourly * 8 >= cap,
+                "cap {cap}: eight hours at the ceiling still cover the day"
+            );
+        }
+        // The stated ceiling wins, including the explicit off switch.
+        ledger.hourly_cap = Some(0);
+        assert_eq!(ledger.effective_hourly_cap(), 0);
+        ledger.hourly_cap = Some(3);
+        assert_eq!(ledger.effective_hourly_cap(), 3);
     }
 }

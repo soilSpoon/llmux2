@@ -1692,16 +1692,35 @@ impl Executor {
     /// gateway applied ends. No path writes nothing; a file that cannot be
     /// read or written is reported, never fatal to the request, which
     /// already has its answer. The row's end only ever moves later.
+    fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        self.record_park(id, upstream_model, ParkReason::Balance402, until);
+    }
+
+    /// Write one park row through the runtime writer, under the merge rule
+    /// that a shorter park never replaces a longer one already in the file.
+    fn record_park(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+    ) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, reason, until);
+        }
+    }
+
     /// Park one leg after a 402 whose body carries the free-tier quota
     /// metric: the free tier does not serve this model on this key, or its
     /// free allowance is spent. Only this leg parks, for a re-check; the
     /// credential's other legs are untouched. The ledger's reason record
-    /// is kept so the doctor can show why.
+    /// is kept so the doctor can show why, and it is the free-tier reason,
+    /// not a spent balance, so the two are told apart in the state file.
     pub fn park_free_tier_refused(&self, dep: &llmux_types::Deployment, upstream_model: &str) {
         let now = SystemTime::now();
         let until = Some(now + self.ledger_recheck);
-        self.park_deployment(&dep.id, ParkReason::Balance402, until);
-        self.record_balance_spent(&dep.id, upstream_model, until);
+        self.park_deployment(&dep.id, ParkReason::FreeTierRefused, until);
+        self.record_park(&dep.id, upstream_model, ParkReason::FreeTierRefused, until);
         if let Some(idx) = self
             .cfg
             .deployments
@@ -1709,14 +1728,8 @@ impl Executor {
             .position(|other| other.id == dep.id)
         {
             if let Some(meter) = self.ledger_index[idx] {
-                self.ledgers[meter].set_reason(dep.id.as_ref(), ParkReason::Balance402, now);
+                self.ledgers[meter].set_reason(dep.id.as_ref(), ParkReason::FreeTierRefused, now);
             }
-        }
-    }
-
-    fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
-        if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, ParkReason::Balance402, until);
         }
     }
 

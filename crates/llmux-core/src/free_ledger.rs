@@ -195,9 +195,7 @@ impl Ledger {
             }
             begin = next;
         }
-        begin
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs())
+        window_secs(begin)
     }
 
     /// Whether the account must still check in for the current window:
@@ -617,9 +615,7 @@ impl Ledger {
             begin = next;
         }
         self.used.store(0, Ordering::Relaxed);
-        *start = begin
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
+        *start = window_secs(begin);
         self.release_parks_passed(begin, was_started);
         true
     }
@@ -721,6 +717,19 @@ impl Ledger {
 fn hour_of(at: SystemTime) -> u64 {
     at.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() / 3600 * 3600)
+}
+
+/// Epoch seconds that name a window start, rounded up. A window that
+/// begins at a fractional second (an `At` reset may carry one) is named by
+/// the first whole second not before it, so a new window never carries the
+/// same name as the one it follows: with truncation, a charge just after
+/// such a reset was recorded in the window the next tick ended, and that
+/// tick cleared the park the charge had set.
+fn window_secs(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            since.as_secs() + u64::from(since.subsec_nanos() > 0)
+        })
 }
 
 /// The start of the clock hour after `at`.
@@ -1040,6 +1049,39 @@ mod tests {
         assert_eq!(tokens.reason_on("dep", dec(11)), Some(ParkReason::Quota90));
         assert!(tokens.tick(dec(10) + Duration::from_secs(14 * 3600)));
         assert_eq!(slot.load(Ordering::Relaxed), 0, "the reset releases it");
+    }
+
+    /// An `At` reset may carry a fraction of a second (an RFC 3339
+    /// instant with fractional seconds). The window is named in whole
+    /// seconds, so the new window must not fall back onto the second the
+    /// old window ended at: that put the fresh park in the window the tick
+    /// was ending, and every tick cleared it, reopening a leg whose usage
+    /// was still over the line.
+    #[test]
+    fn a_fractional_one_time_reset_does_not_reopen_the_park_it_set() {
+        let reset_at = dec(10) + Duration::from_millis(500);
+        let tokens = Ledger::at(
+            "fractional",
+            &spec_without_hourly(100, LedgerUnit::Tokens, LedgerReset::At(reset_at)),
+            0,
+            RECHECK,
+            None,
+            None,
+            dec(10),
+        );
+        let slot: ParkSlot = Arc::new(AtomicU64::new(0));
+        tokens.cover(slot.clone(), "dep");
+        // The first charge after the reset belongs to the new window and
+        // reaches the park line.
+        let after = reset_at + Duration::from_millis(100);
+        assert!(tokens.charge_and_park(95, after));
+        assert_eq!(tokens.reason_on("dep", after), Some(ParkReason::Quota90));
+        // The tick after it must find the window open, keep the park and
+        // keep the usage it counted.
+        assert!(!tokens.tick(after + Duration::from_millis(100)));
+        assert_ne!(slot.load(Ordering::Relaxed), 0, "the park stands");
+        assert_eq!(tokens.used(), 95, "the window is not reset twice");
+        assert!(tokens.at_park());
     }
 
     /// A spec whose hour ceiling is off, for the tests about the day's

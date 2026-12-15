@@ -19,7 +19,14 @@ pub enum UpstreamError {
     /// The credential still has capacity, but this deployment cannot serve
     /// until its own provider window resets.
     #[error("deployment quota exhausted")]
-    DeploymentQuotaExhausted { reset_at: Option<SystemTime> },
+    DeploymentQuotaExhausted {
+        reset_at: Option<SystemTime>,
+        /// The response body, kept for the request log (R3) as on
+        /// `QuotaExhausted`: a deployment refusal names the model and the
+        /// allowance in words ("the free tier of the model has been
+        /// exhausted"), and that is the operator's evidence.
+        body: Bytes,
+    },
     /// A 402 from the provider: the credential cannot pay for this request.
     /// `subscription_only` is true when the body says the model needs a
     /// subscription; such a leg is never revived by a periodic re-check.

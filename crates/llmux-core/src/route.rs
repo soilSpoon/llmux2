@@ -871,7 +871,7 @@ impl Executor {
                 match &attempt.result {
                     Err(GatewayError::Client(
                         UpstreamError::QuotaExhausted { reset_at: None, .. }
-                        | UpstreamError::DeploymentQuotaExhausted { reset_at: None },
+                        | UpstreamError::DeploymentQuotaExhausted { reset_at: None, .. },
                     )) if trace.current_leg_status
                         == Some(http::StatusCode::PAYMENT_REQUIRED.as_u16()) =>
                     {

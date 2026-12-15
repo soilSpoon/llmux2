@@ -1492,6 +1492,7 @@ fn classify_error_details(
         {
             UpstreamError::DeploymentQuotaExhausted {
                 reset_at: quota_reset(now, false, false, wait_raw),
+                body: body.clone(),
             }
         }
         429 if usage_limit => UpstreamError::QuotaExhausted {
@@ -1580,6 +1581,7 @@ fn classify_error_details(
             UpstreamError::DeploymentQuotaExhausted {
                 reset_at: theos_refresh_at(details, now)
                     .or_else(|| quota_reset(now, false, false, wait_raw)),
+                body: body.clone(),
             }
         }
         403 if matches!(code, "rate_limit_exceeded") || matches!(kind, "rate_limit_exceeded") => {
@@ -3388,7 +3390,7 @@ mod tests {
                 ),
                 now
             ),
-            UpstreamError::DeploymentQuotaExhausted { reset_at: None }
+            UpstreamError::DeploymentQuotaExhausted { reset_at: None, .. }
         ));
         assert!(matches!(
             classify_error(
@@ -3576,6 +3578,15 @@ mod tests {
             assert!(
                 matches!(error, UpstreamError::DeploymentQuotaExhausted { .. }),
                 "{status}: {error:?}"
+            );
+            // The refusal is about one model on one account, and the body
+            // is the only evidence the operator gets: it reaches the log.
+            let UpstreamError::DeploymentQuotaExhausted { body, .. } = &error else {
+                panic!("{status}: not a deployment quota refusal: {error:?}");
+            };
+            assert!(
+                String::from_utf8_lossy(body).contains("free tier of the model has been exhausted"),
+                "{status}: the refusal keeps its body, got {body:?}"
             );
         }
     }

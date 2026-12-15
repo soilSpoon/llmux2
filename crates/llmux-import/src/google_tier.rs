@@ -64,13 +64,10 @@ pub fn judge(status: u16, body: &str) -> Option<GoogleTier> {
             let root: Value = serde_json::from_str(body).ok()?;
             let text = root.to_string();
             let names_metric = text.contains("_free_tier_input_token_count");
-            // `limit: 0` as the metric's quota, as a JSON field or inside
-            // the measured message text ("..._token_count, limit: 0,
-            // model: ..."); a bare "limit" elsewhere in the body does not
-            // count.
             // `limit: 0` as the metric's quota: a structured field
-            // anywhere in the body, or inside the measured message
-            // text. A nonzero limit never counts.
+            // anywhere in the body, or inside the measured message text
+            // ("..._token_count, limit: 0, model: ..."). A nonzero limit
+            // never counts, and a bare "limit" elsewhere does not.
             fn zero_limit_field(value: &Value) -> bool {
                 match value {
                     Value::Object(map) => map.iter().any(|(key, val)| {

@@ -424,11 +424,14 @@ impl UpstreamErrorSummary {
             | UpstreamError::Server { status, body } => (status.as_u16(), Some(body)),
             // A 402 or a quota 429 keeps its body so the log says which
             // limit the provider meant (R3): the body is the evidence the
-            // tier verdict reads, without the key.
+            // tier verdict reads, without the key. A deployment-scoped
+            // quota refusal keeps it too: its body names the model and
+            // the allowance ("the free tier of the model has been
+            // exhausted").
             UpstreamError::QuotaExhausted { body, .. }
+            | UpstreamError::DeploymentQuotaExhausted { body, .. }
             | UpstreamError::BalanceSpent { body, .. } => (status?, Some(body)),
             UpstreamError::RateLimited { .. }
-            | UpstreamError::DeploymentQuotaExhausted { .. }
             | UpstreamError::NotProvisioned
             | UpstreamError::ClientVersion
             | UpstreamError::Auth { .. }
@@ -1203,6 +1206,28 @@ mod tests {
             Some(
                 r#"{"error":{"message":"max_tokens must be positive","type":"invalid_request_error"}}"#
             )
+        );
+        // A deployment quota refusal names the model and the account's
+        // allowance in its body; the log keeps it, like the other quota
+        // bodies (R3).
+        let deployment = UpstreamError::DeploymentQuotaExhausted {
+            reset_at: None,
+            body: bytes::Bytes::from_static(
+                br#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted."}}"#,
+            ),
+        };
+        let summary =
+            UpstreamErrorSummary::from_error(&deployment, &auth_secrets(&material), Some(403))
+                .expect("a deployment quota refusal keeps its body");
+        assert_eq!(summary.status, 403);
+        assert!(
+            summary
+                .body_head
+                .as_deref()
+                .unwrap_or("")
+                .contains("free tier of the model has been exhausted"),
+            "{}",
+            summary.body_head.as_deref().unwrap_or("")
         );
     }
 
