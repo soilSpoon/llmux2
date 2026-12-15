@@ -95,6 +95,28 @@ fn an_attempt_without_a_completed_scan_throttles_but_is_not_coverage() {
 }
 
 #[test]
+fn a_completed_scan_times_the_interval_from_its_read_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan-read.toml");
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    // The read finished at t0; the leg-state write that proves coverage
+    // finished one second later. The next read is still due at t0 + 900.
+    record_scan_attempt(&path, "kenari", t0).unwrap();
+    record_scan_coverage(&path, "kenari", t0 + Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        decision(&path, "kenari", 900, t0 + Duration::from_secs(899)),
+        ScanIntervalDecision::Skip {
+            fresh_coverage: true
+        }
+    );
+    assert_eq!(
+        decision(&path, "kenari", 900, t0 + Duration::from_secs(900)),
+        ScanIntervalDecision::ReadNow
+    );
+}
+
+#[test]
 fn a_legacy_scalar_is_an_attempt_not_retroactive_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scan-read.toml");

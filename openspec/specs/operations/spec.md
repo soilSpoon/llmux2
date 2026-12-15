@@ -1184,9 +1184,11 @@ unrecognized catalog shape or a later overlay/state-write failure, so the
 timer SHALL NOT retry that provider on every tick. A read the provider
 refuses with 429 SHALL likewise record an attempt. Neither record is
 coverage by itself. A scan SHALL record coverage only after its usable rows
-and every requested leg-state write complete. When a run is inside the
-minimum interval, it SHALL write `skipped-interval` only if fresh coverage
-was recorded inside that interval; otherwise it SHALL write
+and every requested leg-state write complete, and coverage SHALL NOT move
+that read's attempt timestamp, so the minimum interval starts when the read
+finished rather than when the later state write finished. When a run is
+inside the minimum interval, it SHALL write `skipped-interval` only if
+fresh coverage was recorded inside that interval; otherwise it SHALL write
 `skipped-interval-unverified`. A legacy scalar timestamp is an attempt only
 and SHALL NOT become retroactive coverage.
 

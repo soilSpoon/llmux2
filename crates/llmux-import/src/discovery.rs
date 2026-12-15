@@ -2478,7 +2478,11 @@ fn write_scan_time(
     let (mut attempts, mut coverage) = read_scan_time_tables(times);
     let secs = epoch_secs(now);
     let at = toml::Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX));
-    attempts.insert(provider.to_owned(), at.clone());
+    // Coverage records completion, not a new read: keep the attempt that
+    // starts the minimum interval, and only create one when none exists.
+    if !successful_coverage || !attempts.contains_key(provider) {
+        attempts.insert(provider.to_owned(), at.clone());
+    }
     if successful_coverage {
         coverage.insert(provider.to_owned(), at);
     }
@@ -2501,8 +2505,9 @@ pub fn record_scan_attempt(
     write_scan_time(path, provider, now, false)
 }
 
-/// Record that a provider scan completed its usable state update. Only this
-/// record may back `skipped-interval` coverage.
+/// Record that a provider scan completed its usable state update without
+/// moving the attempt that starts the minimum interval. Only this record may
+/// back `skipped-interval` coverage.
 pub fn record_scan_coverage(
     path: &std::path::Path,
     provider: &str,
