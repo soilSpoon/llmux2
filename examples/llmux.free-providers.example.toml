@@ -65,6 +65,10 @@ tpm = 250000
 tpd = 900000
 
 [[shared_quotas]]
+name = "experiential-free-launch"
+rpm = 10
+
+[[shared_quotas]]
 name = "packet-token-factory"
 rpm = 20
 
@@ -132,6 +136,23 @@ billing = "free"
 shared_quota = "experiential-free-core"
 priority = 0
 timeout_ms = 60000
+
+[[models]]
+name = "explabs-deepseek-v4.1-flash-1214-uncensored"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "explabs-deepseek-v4.1-flash-1214-uncensored"
+credential = "explabs-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash-1214-uncensored:free"
+billing = "free"
+shared_quota = "experiential-free-launch"
+priority = 0
+timeout_ms = 60000
+# No provider end date is published for the free launch: use a short
+# conservative expiry and let the daily scan extend it while it remains listed.
+expires_at = 2026-12-18T00:00:00Z
 
 [[models]]
 name = "deepseek-v4.1-flash"
@@ -362,6 +383,20 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "nvidia-qwen4-35b-a3b"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-qwen4-35b-a3b"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "qwen/qwen4-35b-a3b"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "nvidia-glm-5.3-flash"
 capabilities = { stream = true, max_context = 1048576 }
 
@@ -443,6 +478,20 @@ id = "nvidia-inkling-2-small"
 credential = "nvidia-key"
 base_url = "https://integrate.api.nvidia.com/v1"
 upstream_model = "thinkingmachines/inkling-2-small"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-inkling-2-mini"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-inkling-2-mini"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "thinkingmachines/inkling-2-mini"
 billing = "free"
 shared_quota = "nvidia-free"
 priority = 0

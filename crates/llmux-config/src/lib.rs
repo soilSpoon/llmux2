@@ -3486,6 +3486,7 @@ billing = "billed"
         let expected = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
+            "explabs-deepseek-v4.1-flash-1214-uncensored",
             "packet-deepseek-v4.1-flash",
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
@@ -3502,12 +3503,14 @@ billing = "billed"
             "nvidia-minimax-m3.1-flash",
             "nvidia-nemotron-3.5-super-vl",
             "nvidia-step-5-preview",
+            "nvidia-qwen4-35b-a3b",
             "nvidia-glm-5.3-flash",
             "nvidia-nemotron-3.5-lightning",
             "nvidia-laguna-xs-2.1",
             "nvidia-nemotron-3-ultra",
             "nvidia-nemotron-3-nano-omni",
             "nvidia-inkling-2-small",
+            "nvidia-inkling-2-mini",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
             "freemodel-grok-4.7",
@@ -3525,7 +3528,7 @@ billing = "billed"
                 .iter()
                 .filter(|dep| !dep.id.starts_with("morph-"))
                 .count(),
-            30,
+            33,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3554,6 +3557,12 @@ billing = "billed"
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // The XPLabs free launch has no provider end date; use the
+                // scan tracker's short conservative expiry instead of an
+                // open-ended promotional lane.
+                "explabs-deepseek-v4.1-flash-1214-uncensored" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_552_000)), "{}", dep.id)
+                }
                 // NVIDIA announced deprecation on 2026-12-14 and shutdown at
                 // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
                 "nvidia-mistral-large-4" => {
