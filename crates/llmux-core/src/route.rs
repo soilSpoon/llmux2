@@ -119,7 +119,11 @@ impl Plan<'_> {
         if binding.adapter.fallback_on_quota_exhausted() {
             return None;
         }
-        binding.limits.quota_cooldown_until(now).max(
+        let credential = binding.limits.quota_cooldown_until(now);
+        if binding.adapter.supports(self.req.format) == Support::No {
+            return credential;
+        }
+        credential.max(
             binding
                 .resetless_402
                 .as_ref()
