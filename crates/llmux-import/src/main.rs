@@ -297,20 +297,6 @@ fn scan_free_candidates(
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
-    // A timer that fires more often than the provider should be read: the
-    // last read time is kept per provider, and a run inside the minimum
-    // interval ends without contacting the provider.
-    if let Some(ScanInterval {
-        min_interval,
-        last_read: path,
-    }) = interval.as_ref()
-    {
-        if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
-            println!("scan-free {provider}: last read under {min_interval}s ago; not read");
-            write_scan_outcome(outcome_file.as_deref(), "skipped-interval");
-            return Ok(());
-        }
-    }
     let url_of = |value: Option<PathBuf>, default: &str| -> Result<String, String> {
         match value {
             Some(path) => path
@@ -445,6 +431,33 @@ fn scan_free_candidates(
         write_scan_outcome(outcome_file.as_deref(), "skipped-unconfigured");
         return Ok(());
     }
+    // The interval file is evidence only for a provider still connected in
+    // the active config and still in scope for this scan. Check that
+    // inventory first; otherwise a provider removed from the slot could make
+    // the timer look covered from a stale timestamp.
+    if let Some(ScanInterval {
+        min_interval,
+        last_read: path,
+    }) = interval.as_ref()
+    {
+        match discovery::scan_interval_decision(path, provider, *min_interval, SystemTime::now())? {
+            discovery::ScanIntervalDecision::Skip { fresh_coverage } => {
+                if fresh_coverage {
+                    println!(
+                        "scan-free {provider}: last completed scan under {min_interval}s ago; not read"
+                    );
+                    write_scan_outcome(outcome_file.as_deref(), "skipped-interval");
+                } else {
+                    println!(
+                        "scan-free {provider}: last attempt under {min_interval}s ago has no fresh completed scan; not read"
+                    );
+                    write_scan_outcome(outcome_file.as_deref(), "skipped-interval-unverified");
+                }
+                return Ok(());
+            }
+            discovery::ScanIntervalDecision::ReadNow => {}
+        }
+    }
     if scan.is_experlabs_metadata_only() && credential.is_none() {
         if let Some(targets) = experlabs_targets.as_ref() {
             let credentials: std::collections::BTreeSet<&str> = service_deployments
@@ -570,18 +583,28 @@ fn scan_free_candidates(
         match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
             Ok(reported) => reported,
             Err(err) => {
-                if err.is_provider_read() {
-                    write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
-                }
+                // A provider-scoped catalog outcome is true only after the
+                // operational cleanup that must accompany the failure has
+                // finished. If read-time bookkeeping or the Experiential
+                // fail-closed write fails, leave the outcome absent so the
+                // timer classifies an operational failure even when another
+                // provider has coverage.
+                let mut operational_failures = Vec::new();
                 // A 429 is a read the provider refused, not a read that never
-                // happened: record it, so the five-minute timer keeps to the
-                // fifteen-minute minimum instead of retrying every tick.
+                // happened: record the attempt, so the five-minute timer
+                // keeps to the fifteen-minute minimum instead of retrying
+                // every tick. It is not successful coverage.
                 if let Some(ScanInterval {
                     last_read: path, ..
                 }) = interval.as_ref()
                 {
                     if discovery::is_rate_limited(err.message()) {
-                        discovery::record_scan_read(path, provider, SystemTime::now())?;
+                        if let Err(record_err) =
+                            discovery::record_scan_attempt(path, provider, SystemTime::now())
+                        {
+                            operational_failures
+                                .push(format!("scan read-time write failed: {record_err}"));
+                        }
                     }
                 }
                 if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
@@ -592,11 +615,16 @@ fn scan_free_candidates(
                     credential.as_deref(),
                     err.message(),
                 ) {
-                    return Err(format!(
-                        "{err}; fail-closed leg-state write failed: {close_err}"
-                    ));
+                    operational_failures
+                        .push(format!("fail-closed leg-state write failed: {close_err}"));
                 }
-                return Err(err.to_string());
+                if operational_failures.is_empty() {
+                    if err.is_provider_read() {
+                        write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
+                    }
+                    return Err(err.to_string());
+                }
+                return Err(format!("{err}; {}", operational_failures.join("; ")));
             }
         };
     // The catalog read completed when `run_reported` did, whether its rows
@@ -607,7 +635,7 @@ fn scan_free_candidates(
         last_read: path, ..
     }) = interval.as_ref()
     {
-        discovery::record_scan_read(path, provider, SystemTime::now())?;
+        discovery::record_scan_attempt(path, provider, SystemTime::now())?;
     }
     if let Some(note) = unreadable {
         write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
@@ -688,6 +716,16 @@ fn scan_free_candidates(
         for change in &diff {
             eprintln!("leg state: {change:?}");
         }
+    }
+    // Coverage is separate from the attempt timestamp and is true only
+    // after every requested state update succeeded. If this bookkeeping
+    // write fails, no completion outcome is published either: that is an
+    // operational failure, not a partially usable scan.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval.as_ref()
+    {
+        discovery::record_scan_coverage(path, provider, SystemTime::now())?;
     }
     write_scan_outcome(outcome_file.as_deref(), "completed");
     Ok(())

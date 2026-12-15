@@ -618,3 +618,136 @@ exit 1
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pr357_missing_outcome_fails_even_when_another_provider_has_coverage() {
+    let (root, home, deploy) = discovery_fixture("missing-outcome-operational");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf completed > "$outcome_file"; fi
+    exit 0
+    ;;
+  experlabs)
+    echo 'llmux-import: scan-free experlabs: GET https://example.invalid/api/v1/credits: 503; fail-closed leg-state write failed: lock timeout' >&2
+    exit 1
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a missing outcome is operational and must fail even when openrouter completed"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr357_unverified_interval_skip_is_not_coverage() {
+    let (root, home, deploy) = discovery_fixture("unverified-interval-not-coverage");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf skipped-interval-unverified > "$outcome_file"; fi
+    exit 0
+    ;;
+  kenari)
+    if [ -n "$outcome_file" ]; then printf catalog-unreadable > "$outcome_file"; fi
+    echo 'llmux-import: scan-free kenari: GET https://kenari.id/api/v1/models: 404' >&2
+    exit 1
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a throttled 429 skip without a completed scan must not cover a failing catalog"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr357_unverified_interval_skip_still_allows_real_partial_coverage() {
+    let (root, home, deploy) = discovery_fixture("unverified-interval-partial");
+    write_fake_importer(
+        &deploy.join("bin/llmux-import"),
+        r#"#!/bin/bash
+provider="$2"
+outcome_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--scan-outcome-file" ]; then outcome_file="$2"; fi
+  shift
+done
+case "$provider" in
+  openrouter)
+    if [ -n "$outcome_file" ]; then printf skipped-interval-unverified > "$outcome_file"; fi
+    exit 0
+    ;;
+  kilo)
+    if [ -n "$outcome_file" ]; then printf completed > "$outcome_file"; fi
+    exit 0
+    ;;
+  *)
+    if [ -n "$outcome_file" ]; then printf skipped-unconfigured > "$outcome_file"; fi
+    exit 0
+    ;;
+esac
+"#
+        .to_string(),
+    );
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(rendered_discovery_script(&home))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "real completed coverage may carry a partial cycle while the throttled provider stays noncoverage: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("partial catalog scan failure"),
+        "the cycle is reported as partial, not clean: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

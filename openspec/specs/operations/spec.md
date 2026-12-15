@@ -1177,24 +1177,33 @@ an `api_key` credential already configured for a deployment of that service
 MAY supply the catalog key, an explicit `--scan-key-file` SHALL win, and the
 key value SHALL NOT appear in output.
 
-With `--scan-min-interval SECS` and `--scan-last-read PATH` a completed
-catalog read SHALL record the provider's read time before its rows are
-reconciled or written. An unrecognized catalog shape and a later overlay or
-state-write failure SHALL NOT erase that record: the provider was read, so
-the timer SHALL NOT retry it on every tick. A read the provider refuses
-with 429 SHALL likewise be recorded.
+With `--scan-min-interval SECS` and `--scan-last-read PATH` the scan SHALL
+record read attempts separately from successful coverage. A catalog read
+SHALL record its attempt once the provider read completes, including for an
+unrecognized catalog shape or a later overlay/state-write failure, so the
+timer SHALL NOT retry that provider on every tick. A read the provider
+refuses with 429 SHALL likewise record an attempt. Neither record is
+coverage by itself. A scan SHALL record coverage only after its usable rows
+and every requested leg-state write complete. When a run is inside the
+minimum interval, it SHALL write `skipped-interval` only if fresh coverage
+was recorded inside that interval; otherwise it SHALL write
+`skipped-interval-unverified`. A legacy scalar timestamp is an attempt only
+and SHALL NOT become retroactive coverage.
 
 With `--scan-outcome-file PATH` the scan SHALL write one machine-readable
 outcome token before exiting in these cases: `completed` after a successful
 scan, including any requested leg-state write; `skipped-interval` when the
-minimum read interval makes the run a no-op; `skipped-unconfigured` when the
-active config has no deployment for the service; and `catalog-unreadable`
-when the provider evidence cannot be fetched, decoded as a known catalog, or
-treated as complete. A usage error or an operational failure (for example a
-state-write failure) SHALL NOT be relabeled as a catalog outcome: the
-caller SHALL treat a missing, unreadable, or process-inconsistent outcome as
-an operational failure. The outcome file is control metadata only and SHALL
-NOT carry a credential, response body, or model-row payload.
+minimum read interval makes the run a no-op backed by fresh completed
+coverage; `skipped-interval-unverified` when the run is throttled without
+such coverage; `skipped-unconfigured` when the active config has no
+deployment for the service; and `catalog-unreadable` when the provider
+evidence cannot be fetched, decoded as a known catalog, or treated as
+complete. A usage error or an operational failure (for example a state-write
+failure, a scan-time bookkeeping failure, or a required fail-closed write
+failure) SHALL NOT be relabeled as a catalog outcome: the caller SHALL treat
+a missing, unreadable, or process-inconsistent outcome as an operational
+failure. The outcome file is control metadata only and SHALL NOT carry a
+credential, response body, or model-row payload.
 
 In its default promotion-scan mode the Experiential adapter keeps the
 promotion-marker page and the probe below; no other provider SHALL be
@@ -1654,9 +1663,10 @@ provider with no deployment in the active
 config SHALL be skipped before any catalog read. The service SHALL pass a
 per-provider `--scan-outcome-file` and use its token to classify the run:
 `completed` or `skipped-interval` is coverage, `skipped-unconfigured` is
-neutral, `catalog-unreadable` is a provider-scoped catalog failure, and a
-missing, unreadable, or process-inconsistent outcome is an operational
-failure. An optional
+neutral, `skipped-interval-unverified` is provider-scoped noncoverage,
+`catalog-unreadable` is a provider-scoped catalog failure, and a missing,
+unreadable, or process-inconsistent outcome is an operational failure. An
+optional
 `$HOME/llmux2/scan-keys/<provider>` file SHALL be passed as that one
 provider's `--scan-key-file`, taking precedence over a catalog key resolved
 from the active config. The service SHALL make zero
@@ -1703,6 +1713,14 @@ exiting nonzero.
 WHEN no connected provider scan completes or is fresh in its interval
 THEN the unit exits nonzero after the remaining provider scans ran, with
 each provider's catalog failure still visible.
+
+#### Scenario: A throttled failed attempt is not fresh coverage
+
+WHEN a provider's previous attempt inside the minimum interval was a 429 or
+another attempt with no completed usable scan, and no connected provider has
+completed or freshly covered state
+THEN the next throttled run SHALL write `skipped-interval-unverified`, every
+provider SHALL still be classified, and the unit SHALL exit nonzero.
 
 #### Scenario: Discovery applies without a redeploy
 

@@ -273,6 +273,66 @@ async fn pr289_scan_config_skips_an_unconfigured_private_provider() {
     );
 }
 
+/// A fresh read-time entry is not connection evidence. When the active slot
+/// no longer configures the provider, the scan must say unconfigured before
+/// the interval file can turn that removed provider into timer coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_stale_interval_for_removed_provider_is_skipped_unconfigured() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Json(catalog_server_body())
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        None,
+    );
+    let last_read = dir.path().join("scan-read.toml");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(&last_read, format!("numes = {now}\n")).unwrap();
+    let outcome_file = dir.path().join("numes.outcome");
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "numes".into(),
+        "--scan-page-url".into(),
+        format!("{}/api/v1/models", server.url()),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-min-interval".into(),
+        "900".into(),
+        "--scan-last-read".into(),
+        last_read.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 0, "no catalog read");
+    assert_eq!(
+        std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-unconfigured"
+    );
+}
+
 /// A connected key-only catalog already has its account credential in the
 /// gateway config. The scheduled scan uses that key instead of requiring a
 /// duplicate `--scan-key-file` drop-in; the key value is never printed.
@@ -661,6 +721,68 @@ async fn pr289_exact_free_id_scan_429_changes_no_leg() {
     );
     assert_eq!(
         std::fs::read_to_string(&outcome_file).expect("scan outcome"),
+        "skipped-interval-unverified",
+        "a timestamp backed only by a 429 is a throttled failure, not fresh coverage"
+    );
+}
+
+/// The opposite half of the interval contract: a skip backed by a scan that
+/// completed inside the interval is still genuine fresh coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_fresh_completed_scan_skip_is_interval_coverage() {
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/models",
+        get(|| async { Json(catalog_server_body()) }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://openrouter.ai/api/v1",
+        "vendor/alpha:free",
+        Some(&state_path),
+    );
+    let last_read = dir.path().join("scan-read.toml");
+    let first_outcome = dir.path().join("openrouter-first.outcome");
+    let second_outcome = dir.path().join("openrouter-second.outcome");
+    let url = format!("{}/api/v1/models", server.url());
+    let args = |outcome_file: &Path| -> Vec<String> {
+        vec![
+            "--scan-free".into(),
+            "openrouter".into(),
+            "--scan-page-url".into(),
+            url.clone(),
+            "--scan-config".into(),
+            config.display().to_string(),
+            "--scan-min-interval".into(),
+            "900".into(),
+            "--scan-last-read".into(),
+            last_read.display().to_string(),
+            "--scan-outcome-file".into(),
+            outcome_file.display().to_string(),
+        ]
+    };
+    let first = run_scan(args(&first_outcome)).await;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&first_outcome).expect("first scan outcome"),
+        "completed"
+    );
+
+    let second = run_scan(args(&second_outcome)).await;
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second_outcome).expect("second scan outcome"),
         "skipped-interval"
     );
 }
@@ -1513,6 +1635,126 @@ async fn pr355_escaped_price_key_underflow_does_not_revive_paid_legs() {
         RUNCRATE_1017_LEGS.len(),
         "an escaped price key must not revive the paid_now legs"
     );
+}
+
+/// A provider metadata failure is only a catalog outage after the required
+/// operational cleanup succeeds. If the fail-closed park cannot be written,
+/// no `catalog-unreadable` token may remain for the timer to tolerate.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_failed_fail_closed_park_leaves_no_catalog_outcome() {
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/credits",
+        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    std::fs::write(&state_path, "").unwrap();
+    let config = scan_config(
+        &dir,
+        "https://api.experientiallabs.ai/v1",
+        "deepseek-v4.1-flash",
+        Some(&state_path),
+    );
+    let outcome_file = dir.path().join("experlabs.outcome");
+    let _held_lock = leg_state_lock_file(&state_path);
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "experlabs".into(),
+        "--scan-probe-base".into(),
+        format!("{}/v1", server.url()),
+        "--scan-metadata-only".into(),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        !out.status.success(),
+        "the metadata failure and failed park write are not a successful scan"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fail-closed leg-state write failed"),
+        "the operational failure stays visible: {stderr}"
+    );
+    assert!(
+        !outcome_file.exists(),
+        "no catalog outcome may be published when the required park write failed: {}",
+        outcome_file.display()
+    );
+}
+
+/// A wrapped key is a local input error before any provider request. It must
+/// not be labelled a catalog outage, and the entitlement guard still parks
+/// the exact bare-flash target fail-closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr357_multiline_experlabs_key_is_usage_and_still_parks_fail_closed() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let server = TestServer::start(Router::new().route(
+        "/api/v1/credits",
+        get(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Json(json!({}))
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("leg-state.toml");
+    let config = scan_config(
+        &dir,
+        "https://api.experientiallabs.ai/v1",
+        "deepseek-v4.1-flash",
+        Some(&state_path),
+    );
+    let key_file = dir.path().join("wrapped.key");
+    std::fs::write(&key_file, "synthetic\nwrapped-key\n").unwrap();
+    let outcome_file = dir.path().join("experlabs.outcome");
+    let out = run_scan(vec![
+        "--scan-free".into(),
+        "experlabs".into(),
+        "--scan-probe-base".into(),
+        format!("{}/v1", server.url()),
+        "--scan-metadata-only".into(),
+        "--scan-key-file".into(),
+        key_file.display().to_string(),
+        "--scan-config".into(),
+        config.display().to_string(),
+        "--scan-outcome-file".into(),
+        outcome_file.display().to_string(),
+    ])
+    .await;
+    assert!(
+        !out.status.success(),
+        "a malformed key override is not a successful scan"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid key bytes") || stderr.contains("could not build"),
+        "the local construction error stays visible: {stderr}"
+    );
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "the malformed key must be rejected before any provider request"
+    );
+    assert!(
+        !outcome_file.exists(),
+        "a local malformed key must not publish catalog-unreadable or coverage"
+    );
+    let state = llmux_types::LegStateFile::load(&state_path)
+        .unwrap_or_else(|error| panic!("{}: {error}", state_path.display()));
+    let row = state.leg("serving-leg").expect("bare-flash target row");
+    assert_eq!(row.state, llmux_types::LegState::Parked);
+    assert_eq!(row.reason, Some(llmux_types::ParkReason::PaidNow));
 }
 
 /// When the active config has Experiential deployments but none sends the
