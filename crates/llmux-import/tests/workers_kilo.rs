@@ -215,7 +215,7 @@ fn official_replacements_and_rejected_openrouter_routes_never_get_fallback() {
             "https://api.anthropic.com/v1"
         );
     }
-    assert!(config.catch_all_exclude.iter().any(|p| p == "openrouter/*"));
+    assert!(config.catch_all.is_none());
     for name in [
         paid,
         "paid-alias",
@@ -224,12 +224,6 @@ fn official_replacements_and_rejected_openrouter_routes_never_get_fallback() {
         "rejected-combo",
     ] {
         assert!(!config.model_names.contains_key(name));
-        assert!(
-            config.catch_all_exclude.iter().any(|p| p == name
-                || p.strip_suffix('*')
-                    .is_some_and(|prefix| name.starts_with(prefix))),
-            "catch-all permits {name}"
-        );
     }
     assert_eq!(
         config.models[config.model_names["baseline"]]
@@ -271,15 +265,8 @@ fn nested_codex_namespaced_openai_combo_is_excluded_without_replacements() {
                 .to_string(),
             "https://api.openai.com/v1"
         );
-        assert!(
-            config
-                .catch_all_exclude
-                .iter()
-                .any(|pattern| pattern == name),
-            "catch-all permits {name}"
-        );
     }
-    assert!(config.catch_all.is_some());
+    assert!(config.catch_all.is_none());
     assert_eq!(
         config.models[config.model_names["baseline"]]
             .deployments
@@ -319,17 +306,7 @@ fn replacement_rewriting_preserves_source_codex_fallback_exclusions() {
     let text = fs::read_to_string(dir.path().join("out.toml")).unwrap();
     let config: toml::Value = toml::from_str(&text).unwrap();
     let models = config["models"].as_array().unwrap();
-    let catch_all = models
-        .iter()
-        .find(|m| m["name"].as_str() == Some("*"))
-        .unwrap();
-    let excluded = catch_all["exclude"].as_array().unwrap();
-    for name in [name, "nested-owner", "owner-alias", "mapped-owner"] {
-        assert!(
-            excluded.iter().any(|v| v.as_str() == Some(name)),
-            "missing exclusion {name}"
-        );
-    }
+    assert!(!models.iter().any(|m| m["name"].as_str() == Some("*")));
     for model in models
         .iter()
         .filter(|m| [name, "nested-owner"].contains(&m["name"].as_str().unwrap()))
@@ -382,7 +359,7 @@ fn workers_options_compose_with_explicit_omniroute_fallback() {
     assert_eq!(last.upstream_model.as_ref(), "workers");
     assert_eq!(last.base_url.to_string(), "http://127.0.0.1:20128/v1");
     assert!(last.priority > first.priority);
-    assert!(config.catch_all.is_some());
+    assert!(config.catch_all.is_none());
 }
 
 #[test]

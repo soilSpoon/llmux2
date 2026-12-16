@@ -36,7 +36,7 @@ fn fixture() -> Value {
             {"id":"near-kimi","name":"kimi-k2.7","models":["cfpd/moonshotai/kimi-k2.7"]},
             {"id":"near-mini","name":"ddgw/gpt-5.4-nano","models":["ddgw/gpt-5.4-nano"]},
             {"id":"near-deepseek","name":"deepseek-v4.1-flash","models":["ddgw/deepseek-v4.1-flash"]},
-            {"id":"near-gpt","name":"gpt-6-luna","models":["ddgw/gpt-6-luna"]},
+            {"id":"near-gpt","name":"gpt-6-luna","models":["cfpd/gpt-6-luna"]},
             {"id":"near-luna","name":"gpt-5.6-nano","models":["ddgw/gpt-5.6-nano"]}
         ],
         "modelAliases": {
@@ -119,18 +119,14 @@ fn user_approved_no_free_native_lane_models_fail_closed_exactly() {
     }
 
     let cfg = RuntimeConfig::parse(&text).unwrap();
-    let catch_all = cfg.catch_all.expect("global catch-all remains");
-    assert_eq!(cfg.models[catch_all].name.as_ref(), "*");
+    assert!(
+        cfg.catch_all.is_none(),
+        "omniroute-catch-all must not be emitted"
+    );
     for spelling in REMOVED {
         assert!(
             !cfg.model_names.contains_key(*spelling),
             "{spelling} still resolves to a servable catalog entry"
-        );
-        assert!(
-            cfg.catch_all_exclude
-                .iter()
-                .any(|excluded| excluded == spelling),
-            "{spelling} can still fall through to the OmniRoute catch-all"
         );
     }
     assert!(
@@ -397,13 +393,7 @@ fn interrupted_only_combo_collapses_and_cannot_fall_through() {
         !cfg.model_names.contains_key("interrupted-only"),
         "combo with only an interrupted direct upstream leg stayed servable"
     );
-    assert!(
-        cfg.catch_all_exclude
-            .iter()
-            .any(|excluded| excluded == "interrupted-only"),
-        "collapsed interrupted-only combo can fall through to the catch-all: {:?}",
-        cfg.catch_all_exclude
-    );
+    assert!(cfg.catch_all.is_none());
 }
 
 #[test]
@@ -507,13 +497,7 @@ fn structured_interrupted_step_collapses_without_blocking_other_providers() {
         !cfg.model_names.contains_key("structured-interrupted"),
         "structured interrupted step stayed servable"
     );
-    assert!(
-        cfg.catch_all_exclude
-            .iter()
-            .any(|excluded| excluded == "structured-interrupted"),
-        "structured interrupted combo can fall through: {:?}",
-        cfg.catch_all_exclude
-    );
+    assert!(cfg.catch_all.is_none());
     assert!(
         cfg.model_names.contains_key("gpt-5.4-mini"),
         "unrelated surviving combo with the colliding model name was removed"
@@ -575,11 +559,5 @@ fn mixed_combo_with_interrupted_leg_does_not_fall_back_to_original_combo() {
         upstreams.iter().all(|u| u != "mixed"),
         "mixed falls back to the original OmniRoute combo and can reselect the interrupted leg: {upstreams:?}"
     );
-    assert!(
-        cfg.catch_all_exclude
-            .iter()
-            .any(|excluded| excluded == "mixed"),
-        "mixed can fall through to the original OmniRoute combo: {:?}",
-        cfg.catch_all_exclude
-    );
+    assert!(cfg.catch_all.is_none());
 }
