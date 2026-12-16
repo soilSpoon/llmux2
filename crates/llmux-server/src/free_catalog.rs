@@ -204,7 +204,13 @@ pub(crate) async fn poll_once(
                         source: None,
                         models: Vec::new(),
                     });
-                entry.source = Some(source);
+                // A repoint to a source serving identical models is still a
+                // change: the cache must follow the source the loader checks,
+                // or the overlay rejects this catalog until the models move.
+                if entry.source.as_deref() != Some(source.as_str()) {
+                    entry.source = Some(source);
+                    changed = true;
+                }
                 if entry.models != models {
                     entry.models = models;
                     changed = true;

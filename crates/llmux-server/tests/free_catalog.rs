@@ -316,3 +316,34 @@ async fn a_restart_serves_the_cache_before_the_first_fetch() {
         "cached lane must serve from the first build: {names:?}"
     );
 }
+
+#[tokio::test]
+async fn a_repointed_catalog_serving_the_same_models_keeps_them() {
+    env();
+    let dir = tempfile::tempdir().unwrap();
+    let body = zen_catalog(vec![zen_entry("big-pickle", "chat", Some(0.0), Some(0.0))]);
+    let catalog_a = catalog_server(body.clone()).await;
+    let app_a = start_app(&config("opencode_zen", &catalog_a.url), dir.path()).await;
+    let http = client();
+    let names = until_models(&http, &app_a.url(), |names| {
+        names.iter().any(|name| name == "opencode-big-pickle")
+    })
+    .await;
+    assert!(
+        names.iter().any(|name| name == "opencode-big-pickle"),
+        "first source must discover: {names:?}"
+    );
+    drop(app_a);
+
+    // The operator repoints the id at a mirror serving the identical set.
+    let catalog_b = catalog_server(body).await;
+    let app_b = start_app(&config("opencode_zen", &catalog_b.url), dir.path()).await;
+    let names = until_models(&http, &app_b.url(), |names| {
+        names.iter().any(|name| name == "opencode-big-pickle")
+    })
+    .await;
+    assert!(
+        names.iter().any(|name| name == "opencode-big-pickle"),
+        "a repoint serving the same models must follow its new source: {names:?}"
+    );
+}
