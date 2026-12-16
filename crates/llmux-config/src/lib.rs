@@ -231,6 +231,160 @@ pub struct CreditPool {
     pub valid_until: Option<SystemTime>,
 }
 
+/// A provider whose machine-readable catalog marks its free models, read by
+/// the server's discovery loop. The kind fixes the catalog's default URL,
+/// the deployment adapter and the answer shape the parser reads; adding a
+/// provider means adding a kind here and its parser in llmux-server.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum FreeCatalogKind {
+    /// <https://opencode.ai/inference/v1/models>: free when `type` is chat
+    /// and every price the entry states is an explicit zero.
+    #[serde(rename = "opencode_zen")]
+    OpenCodeZen,
+    /// <https://ai-gateway.kilo.ai/api/v1/models>: free on an explicit
+    /// `isFree == true`, minus entries whose `expiration_date` has passed.
+    #[serde(rename = "kilo")]
+    Kilo,
+}
+
+impl FreeCatalogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "opencode_zen",
+            Self::Kilo => "kilo",
+        }
+    }
+
+    pub fn default_catalog_url(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "https://opencode.ai/inference/v1/models",
+            Self::Kilo => "https://ai-gateway.kilo.ai/api/v1/models",
+        }
+    }
+
+    pub fn default_prefix(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "opencode",
+            Self::Kilo => "kilo",
+        }
+    }
+
+    pub fn default_provider(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => provider::OPENCODE,
+            Self::Kilo => provider::OPENAI_COMPAT,
+        }
+    }
+
+    /// The discovered deployments' upstream base URL when the spec does not
+    /// override it. Explicit even where the provider adapter carries the same
+    /// default: a credentialed catalog's deployments take their provider from
+    /// the credential, which has no such default.
+    pub fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCodeZen => Some(provider::OPENCODE_BASE_URL),
+            Self::Kilo => Some("https://ai-gateway.kilo.ai/api/v1"),
+        }
+    }
+}
+
+/// One `[[free_catalogs]]` entry, resolved: the catalog the server polls and
+/// the shape every discovered free model is registered with.
+#[derive(Clone)]
+pub struct FreeCatalogSpec {
+    pub id: Arc<str>,
+    pub kind: FreeCatalogKind,
+    pub catalog_url: String,
+    /// First part of every generated model and deployment name.
+    pub prefix: Arc<str>,
+    pub provider: ProviderKind,
+    pub base_url: Option<String>,
+    /// Anonymous when absent: the deployment is generated with `auth = "none"`.
+    pub credential: Option<Arc<str>>,
+    pub shared_quota: Option<Arc<str>>,
+    pub priority: i32,
+    pub timeout_ms: Option<u64>,
+    pub poll_interval: Duration,
+}
+
+/// The discovery loop's last known good result, persisted as JSON beside the
+/// config file (`llmux-free-catalogs.json`). The config loader registers
+/// these models without any network access; the server's discovery loop is
+/// the only writer, and only a successful fetch whose answer parses
+/// fail-closed ever replaces it.
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct FreeCatalogCache {
+    #[serde(default)]
+    pub catalogs: BTreeMap<String, CachedCatalog>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct CachedCatalog {
+    pub fetched_at: String,
+    /// `<kind>:<catalog_url>` of the source these models came from. A spec
+    /// whose source differs never inherits them: a catalog id the operator
+    /// repoints starts empty until its own first verified fetch.
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub models: Vec<CachedFreeModel>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct CachedFreeModel {
+    pub upstream_id: String,
+    pub max_context: Option<u32>,
+    /// RFC 3339 instant the free offer ends, when the catalog states one.
+    pub expires_at: Option<String>,
+}
+
+impl FreeCatalogCache {
+    /// The cache file's one location: beside the config file, so the loader,
+    /// the discovery loop and a restarted process never read different sets.
+    pub fn path_for(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("llmux-free-catalogs.json")
+    }
+
+    /// Read the cache; a missing or malformed file is an empty cache. A
+    /// malformed cache only withholds discovered free lanes, which is the
+    /// safe direction: it never registers anything.
+    pub fn read(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Replace the cache file atomically, so a loader never reads a half
+    /// written one.
+    pub fn write(&self, path: &Path) -> Result<(), std::io::Error> {
+        let staging = path.with_extension("json.tmp");
+        fs::write(
+            &staging,
+            serde_json::to_vec(self).expect("cache serializes"),
+        )?;
+        fs::rename(staging, path)
+    }
+}
+
+/// Letters a generated model name keeps; everything else becomes a dash, so
+/// `z-ai/glm-5.3:free` reads `z-ai-glm-5.3-free`.
+fn sanitize_discovered_id(upstream_id: &str) -> String {
+    upstream_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 pub struct RuntimeConfig {
     pub server: ServerConfig,
     pub routing: RoutingConfig,
@@ -285,6 +439,9 @@ pub struct RuntimeConfig {
     /// traffic ranks them below stated free legs; the server logs the list
     /// at load and reload.
     pub free_allowance_unknown: Box<[Arc<str>]>,
+    /// `[[free_catalogs]]`: provider catalogs the server's discovery loop
+    /// polls for free models, in config order.
+    pub free_catalogs: Box<[FreeCatalogSpec]>,
 }
 
 pub struct ConfigInventory {
@@ -650,8 +807,7 @@ impl ConfigInventory {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
-        Self::parse(&content)
+        load_raw(path)?.into_inventory()
     }
 
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
@@ -713,8 +869,7 @@ impl RuntimeConfig {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
-        Self::parse(&content)
+        load_raw(path)?.into_runtime()
     }
 
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
@@ -845,6 +1000,156 @@ fn parse_raw(content: &str) -> Result<RawConfig, ConfigError> {
     })
 }
 
+/// Parse a config file and fold in the discovery cache: every free model
+/// the server's discovery loop last verified becomes an ordinary
+/// `[[models]]` entry here, so validation, indexing and the billing checks
+/// treat a discovered lane exactly like a written one. No network access:
+/// the cache is the last known good set, and a missing or malformed one
+/// simply registers nothing.
+fn load_raw(path: impl AsRef<Path>) -> Result<RawConfig, ConfigError> {
+    let content = fs::read_to_string(path.as_ref()).map_err(ConfigError::Read)?;
+    let mut raw = parse_raw(&content)?;
+    if !raw.free_catalogs.is_empty() {
+        let cache = FreeCatalogCache::read(&FreeCatalogCache::path_for(path.as_ref()));
+        raw.apply_free_catalog_overlay(&cache, SystemTime::now());
+    }
+    Ok(raw)
+}
+
+impl RawConfig {
+    /// Append one canonical model with one free deployment per cached
+    /// catalog entry. A name the static config (or an earlier catalog)
+    /// already carries is skipped: the written config always wins, and a
+    /// model is never registered twice.
+    fn apply_free_catalog_overlay(&mut self, cache: &FreeCatalogCache, now: SystemTime) {
+        let mut model_names: HashSet<String> = self
+            .models
+            .iter()
+            .flat_map(|model| {
+                model
+                    .aliases
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(model.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut deployment_ids: HashSet<String> = self
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter().map(|dep| dep.id.clone()))
+            .collect();
+        for catalog in &self.free_catalogs {
+            let (Some(cached), Some(kind)) =
+                (cache.catalogs.get(&catalog.id), catalog.catalog_kind())
+            else {
+                continue;
+            };
+            // A cache written for a different source under the same id is
+            // not this catalog's last known good set.
+            let source = format!(
+                "{}:{}",
+                kind.as_str(),
+                catalog
+                    .catalog_url
+                    .as_deref()
+                    .unwrap_or_else(|| kind.default_catalog_url())
+            );
+            if cached
+                .source
+                .as_deref()
+                .is_some_and(|cached| cached != source)
+            {
+                continue;
+            }
+            let prefix = catalog
+                .prefix
+                .clone()
+                .unwrap_or_else(|| kind.default_prefix().to_owned());
+            for entry in &cached.models {
+                // An expiry at or before now — or one that does not parse,
+                // which a cache only the fetcher writes should never carry —
+                // keeps the lane out.
+                if entry.expires_at.as_deref().is_some_and(
+                    |stamp| match time::OffsetDateTime::parse(
+                        stamp,
+                        &time::format_description::well_known::Rfc3339,
+                    ) {
+                        Ok(end) => SystemTime::from(end) <= now,
+                        Err(_) => true,
+                    },
+                ) {
+                    continue;
+                }
+                let name = format!("{}-{}", prefix, sanitize_discovered_id(&entry.upstream_id));
+                if model_names.contains(&name) || deployment_ids.contains(&name) {
+                    continue;
+                }
+                model_names.insert(name.clone());
+                deployment_ids.insert(name.clone());
+                self.models.push(RawModel {
+                    name: name.clone(),
+                    exclude: None,
+                    allowed_keys: None,
+                    aliases: Vec::new(),
+                    capabilities: Capabilities {
+                        stream: true,
+                        max_context: entry.max_context,
+                    },
+                    context_overflow: ContextOverflow::default(),
+                    deployments: vec![RawDeployment {
+                        headers: HashMap::new(),
+                        fallback: false,
+                        id: name,
+                        credential: catalog.credential.clone(),
+                        auth: if catalog.credential.is_some() {
+                            None
+                        } else {
+                            Some(DeploymentAuth::None)
+                        },
+                        // A credentialed deployment takes its provider from
+                        // the credential; naming both is a config error.
+                        provider: if catalog.credential.is_some() {
+                            None
+                        } else {
+                            Some(
+                                catalog
+                                    .provider
+                                    .clone()
+                                    .unwrap_or_else(|| kind.default_provider().to_owned()),
+                            )
+                        },
+                        base_url: catalog
+                            .base_url
+                            .clone()
+                            .or_else(|| kind.default_base_url().map(str::to_owned)),
+                        upstream_model: entry.upstream_id.clone(),
+                        strip_request_fields: Box::default(),
+                        priority: catalog.priority.unwrap_or(0),
+                        quota: QuotaSpec::default(),
+                        shared_quota: catalog.shared_quota.clone(),
+                        timeout_ms: catalog.timeout_ms,
+                        max_context: entry.max_context,
+                        nonstream_max_output_tokens: None,
+                        // The offer's own end rides on the leg, so an
+                        // expired free offer goes ineligible at its instant
+                        // even before the next successful poll.
+                        expires_at: entry
+                            .expires_at
+                            .as_deref()
+                            .and_then(|stamp| stamp.parse().ok()),
+                        priority_boost: None,
+                        priority_boost_until: None,
+                        free_until: None,
+                        free_until_source: None,
+                        billing: Billing::Free,
+                    }],
+                });
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
@@ -871,6 +1176,39 @@ struct RawConfig {
     model_upgrades: Vec<RawModelUpgrade>,
     #[serde(default)]
     budget_guards: Vec<RawBudgetGuard>,
+    /// `[[free_catalogs]]` — provider catalogs whose free models register
+    /// themselves at runtime, fed by the discovery cache.
+    #[serde(default)]
+    free_catalogs: Vec<RawFreeCatalog>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFreeCatalog {
+    id: String,
+    kind: String,
+    catalog_url: Option<String>,
+    prefix: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    credential: Option<String>,
+    shared_quota: Option<String>,
+    priority: Option<i32>,
+    timeout_ms: Option<u64>,
+    poll_interval_secs: Option<u64>,
+}
+
+impl RawFreeCatalog {
+    /// The parsed kind, when it names a supported catalog. An unknown kind
+    /// is a validation error caught in `resolve_free_catalogs`; overlay
+    /// generation simply skips the entry until then.
+    fn catalog_kind(&self) -> Option<FreeCatalogKind> {
+        match self.kind.as_str() {
+            "opencode_zen" => Some(FreeCatalogKind::OpenCodeZen),
+            "kilo" => Some(FreeCatalogKind::Kilo),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1465,6 +1803,7 @@ impl RawConfig {
             models,
             model_upgrades: raw_model_upgrades,
             budget_guards: raw_budget_guards,
+            free_catalogs: raw_free_catalogs,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
         if server.max_request_bytes == 0 {
@@ -2416,8 +2755,21 @@ impl RawConfig {
             })
             .collect();
 
+        let free_catalogs = resolve_free_catalogs(
+            raw_free_catalogs,
+            &shared_quotas,
+            &credit_pools,
+            &api_keys,
+            &oauth,
+            &nous,
+            &dahl,
+            &autoclaw,
+            &acp_agents,
+        )?;
+
         let mut config = RuntimeConfig {
             budget_guards,
+            free_catalogs,
             free_allowance_unknown: Box::new([]),
             shared_quotas,
             credit_pools,
@@ -2959,6 +3311,135 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(ms))
 }
 
+/// Validate the `[[free_catalogs]]` entries into their resolved specs. The
+/// two hard rules: a catalog URL is never `openrouter.ai` (the one provider
+/// whose free-marker shape this gateway never trusts) nor anything but HTTPS
+/// or a loopback HTTP endpoint, and a credential the entries name must be a
+/// declared one. What a catalog entry means for billing is the fetcher's
+/// fail-closed decision, not this validation's.
+#[allow(clippy::too_many_arguments)]
+fn resolve_free_catalogs(
+    raw: Vec<RawFreeCatalog>,
+    shared_quotas: &HashMap<Arc<str>, QuotaSpec>,
+    credit_pools: &HashMap<Arc<str>, CreditPool>,
+    api_keys: &HashMap<Arc<str>, ApiKey>,
+    oauth: &HashMap<Arc<str>, OAuthCredential>,
+    nous: &HashMap<Arc<str>, NousPortalCredential>,
+    dahl: &HashMap<Arc<str>, DahlCredential>,
+    autoclaw: &HashMap<Arc<str>, AutoClawPortalCredential>,
+    acp_agents: &HashMap<Arc<str>, AcpAgentSpec>,
+) -> Result<Box<[FreeCatalogSpec]>, ConfigError> {
+    let mut ids: HashSet<Arc<str>> = HashSet::new();
+    let mut prefixes: HashSet<Arc<str>> = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let id: Arc<str> = entry.id.as_str().into();
+        if id.is_empty() || !ids.insert(id.clone()) {
+            return Err(invalid("free catalog ids must be nonempty and unique"));
+        }
+        let kind = match entry.kind.as_str() {
+            "opencode_zen" => FreeCatalogKind::OpenCodeZen,
+            "kilo" => FreeCatalogKind::Kilo,
+            other => {
+                return Err(invalid(&format!(
+                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo"
+                )))
+            }
+        };
+        let catalog_url = entry
+            .catalog_url
+            .as_deref()
+            .unwrap_or_else(|| kind.default_catalog_url());
+        let uri = upstream_uri(catalog_url).map_err(|_| {
+            invalid("free catalog catalog_url must be HTTPS (HTTP only for loopback), without credentials, query or fragment")
+        })?;
+        if is_openrouter_host(uri.host().unwrap_or_default()) {
+            return Err(invalid(
+                "free catalog catalog_url must not be openrouter.ai: its free-marker shape is never trusted for runtime discovery",
+            ));
+        }
+        let prefix: Arc<str> = entry
+            .prefix
+            .as_deref()
+            .unwrap_or_else(|| kind.default_prefix())
+            .into();
+        if prefix.is_empty()
+            || !prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(invalid(
+                "free catalog prefix must be nonempty ASCII alphanumerics, dashes, dots or underscores",
+            ));
+        }
+        if !prefixes.insert(prefix.clone()) {
+            return Err(invalid("free catalog prefixes must be unique"));
+        }
+        let credential: Option<Arc<str>> = entry.credential.as_deref().map(Arc::from);
+        if let Some(credential) = &credential {
+            let known = api_keys.contains_key(credential)
+                || oauth.contains_key(credential)
+                || nous.contains_key(credential)
+                || dahl.contains_key(credential)
+                || autoclaw.contains_key(credential)
+                || acp_agents.contains_key(credential);
+            if !known {
+                return Err(invalid("free catalog references an unknown credential"));
+            }
+        }
+        let base_url = entry
+            .base_url
+            .as_deref()
+            .map(|url| {
+                let uri = upstream_uri(url).map_err(|_| {
+                    invalid("free catalog base_url must be HTTPS (HTTP only for loopback), without credentials, query or fragment")
+                })?;
+                // The deployments a catalog generates point here, so the
+                // openrouter ban must cover it too, normalized the same way.
+                if is_openrouter_host(uri.host().unwrap_or_default()) {
+                    return Err(invalid(
+                        "free catalog base_url must not be openrouter.ai: its free-marker shape is never trusted for runtime discovery",
+                    ));
+                }
+                Ok(uri.to_string())
+            })
+            .transpose()?;
+        if let Some(group) = &entry.shared_quota {
+            if !shared_quotas.contains_key(group.as_str())
+                && !credit_pools.contains_key(group.as_str())
+            {
+                return Err(invalid(
+                    "free catalog references an unknown shared_quota; the discovered legs would fail every reload once registered",
+                ));
+            }
+        }
+        let poll_secs = entry.poll_interval_secs.unwrap_or(3600);
+        if poll_secs == 0 {
+            return Err(invalid("free catalog poll_interval_secs must be positive"));
+        }
+        out.push(FreeCatalogSpec {
+            id,
+            kind,
+            catalog_url: catalog_url.to_owned(),
+            prefix,
+            provider: ProviderKind(
+                entry
+                    .provider
+                    .as_deref()
+                    .unwrap_or_else(|| kind.default_provider())
+                    .into(),
+            ),
+            base_url,
+            credential,
+            shared_quota: entry.shared_quota.as_deref().map(Arc::from),
+            priority: entry.priority.unwrap_or(0),
+            timeout_ms: entry.timeout_ms,
+            poll_interval: Duration::from_secs(poll_secs),
+        });
+    }
+    Ok(out.into_boxed_slice())
+}
+
 /// The endpoint a deployment that omits `base_url` routes to.
 fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
     match provider.0.as_ref() {
@@ -2969,6 +3450,13 @@ fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
         provider::AWS_QUICK => Some(provider::AWS_QUICK_BASE_URL),
         _ => None,
     }
+}
+
+/// `openrouter.ai` or any subdomain of it, case- and trailing-dot-normalized:
+/// the DNS names `WWW.OPENROUTER.AI` and `openrouter.ai.` are the same host.
+fn is_openrouter_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "openrouter.ai" || host.ends_with(".openrouter.ai")
 }
 
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {

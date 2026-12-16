@@ -47,6 +47,42 @@ limits and stats machinery covers them.
   goal is to burn the free window first — the quota-expiry-first ordering
   already prefers allowances that lapse sooner.
 
+### Runtime free-catalog discovery
+
+Providers with a machine-readable free catalog (OpenCode Zen, Kilo) no longer
+need a config edit per model addition or removal: a `[[free_catalogs]]` entry
+makes the server poll the provider's catalog itself.
+
+```toml
+[[free_catalogs]]
+id = "zen"
+kind = "opencode_zen"          # catalog shape and free-marker rule, fixed in code
+shared_quota = "opencode-free" # every discovered leg draws on this family
+poll_interval_secs = 3600      # default; how often the catalog is re-read
+```
+
+- **Fail closed, always.** Only a model whose free signal is explicit in the
+  provider's own metadata is registered `billing = "free"` — Zen: chat type
+  with an explicit zero input and output price (any stated cache price zero);
+  Kilo: an explicit `isFree` true whose `expiration_date` has not passed. A
+  missing, ambiguous or unparseable signal never registers, so nothing
+  discovered can leak into paid spend.
+- **Last known good.** The discovered set is persisted to
+  `llmux-free-catalogs.json` beside the config file. A failed, timed-out or
+  malformed fetch changes nothing: the cached set keeps serving, and a
+  restart serves the cache from its first build. A changed set rebuilds
+  routing through the same path as `/admin/reload`.
+- **Static config wins.** A written `[[models]]` entry of the same generated
+  name (`<prefix>-<sanitized upstream id>`) shadows the discovered one, so an
+  operator can always pin or override a lane. Once discovery is enabled the
+  matching static entries can simply be dropped.
+- **Never OpenRouter.** `openrouter.ai` and its subdomains are rejected as
+  catalog URLs at config load.
+- New providers join by adding a `kind` (its catalog default, deployment
+  adapter and parsing rule) in code; XPLabs, NVIDIA NIM and freemodel.in are
+  candidates once their catalogs carry an explicit machine-readable free
+  marker.
+
 ### Offers tracked on 2026-12-16
 
 The scan checked six sources and configured **36 temporary/free deployments**

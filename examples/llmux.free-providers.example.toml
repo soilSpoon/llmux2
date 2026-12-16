@@ -109,6 +109,29 @@ usage_format = "morph_ultra_allowance"
 internal_budget_usd = 10.0
 poll_interval_secs = 300
 
+# Runtime free-catalog discovery: the server polls each provider's own
+# machine-readable catalog and registers every model whose free signal is
+# explicit (Zen: chat type with zero prices; Kilo: an explicit isFree with no
+# expired expiration_date). Additions and removals apply within one poll
+# interval with no config edit; a failed fetch keeps the last known good set
+# (cached in llmux-free-catalogs.json beside this file). A static entry of
+# the same generated name wins, so the written zen and kilo legs below are
+# what runs until they are dropped in favor of discovery; they are kept here
+# during the migration because discovery-generated names for org-namespaced
+# kilo ids (kilo-z-ai-glm-5.3-free) differ from the hand-written ones
+# (kilo-glm-5.3-free).
+[[free_catalogs]]
+id = "zen"
+kind = "opencode_zen"
+shared_quota = "opencode-free"
+poll_interval_secs = 3600
+
+[[free_catalogs]]
+id = "kilo"
+kind = "kilo"
+shared_quota = "kilo-anonymous"
+poll_interval_secs = 3600
+
 [[models]]
 name = "explabs-gpt-6-luna"
 capabilities = { stream = true, max_context = 1050000 }

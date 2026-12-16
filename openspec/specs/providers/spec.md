@@ -153,6 +153,42 @@ WHEN a mixed free/paid provider account holds paid credit
 THEN only its free models carry deployments, and paid models are never served
 on that credit — even when every free leg is exhausted.
 
+### Requirement: Runtime free-catalog discovery
+
+For a provider whose catalog marks its free models machine-readably, the
+gateway SHALL discover additions and removals at runtime from
+`[[free_catalogs]]` entries rather than operator-edited per-model config.
+Each entry names a `kind` whose parsing rule is fixed in code (OpenCode Zen
+first, Kilo second); a catalog URL is HTTPS or loopback HTTP and SHALL never
+be `openrouter.ai` or its subdomains. The fetcher SHALL fail closed: only a
+model whose free signal is explicit in the provider's own metadata (Zen: chat
+type with an explicit zero input and output price, any stated cache price
+zero; Kilo: an explicit `isFree` true with no expiry at or before now) may be
+registered as a `billing = "free"` leg, and a missing, ambiguous or
+unparseable signal SHALL never register. The last known good discovered set
+SHALL be persisted beside the config file and a failed or malformed fetch
+SHALL leave routing exactly as it was. Generated names SHALL yield to the
+written config: a static model or deployment of the same name wins and the
+discovered duplicate is skipped.
+
+#### Scenario: A catalog addition appears without a config edit
+
+WHEN a provider catalog gains an explicitly free chat model
+THEN within one poll interval the gateway offers it as a free leg under the
+catalog's prefix, with no edit of the config file.
+
+#### Scenario: A failed fetch changes nothing
+
+WHEN the catalog endpoint times out, answers non-200, or returns malformed
+JSON
+THEN the gateway keeps serving exactly the last known good discovered set and
+logs the failure.
+
+#### Scenario: A priced model never enters free routing
+
+WHEN a catalog entry carries a positive price, no price, or a non-chat type
+THEN it is never registered as a free leg.
+
 ### Requirement: OpenCode CLI-shaped anonymous inference
 
 An `opencode` deployment SHALL use the native provider adapter, accept

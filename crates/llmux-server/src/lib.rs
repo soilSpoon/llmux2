@@ -6,6 +6,7 @@ mod budget_guard;
 mod catalog;
 mod char_filter;
 mod dashboard;
+mod free_catalog;
 mod lifecycle;
 #[cfg(unix)]
 mod notify;
@@ -97,6 +98,10 @@ struct AppState {
     /// by the adapter every build (startup or reload) installs, so an
     /// observed value reaches request headers without a second refresh.
     tracker: DeepAiCodeTracker,
+    /// Wakes the free-catalog discovery loop after a reload: its own
+    /// `Notify`, because one shared permit across several waiters can be
+    /// consumed by the wrong loop and leave discovery asleep for good.
+    free_catalog_wake: Arc<tokio::sync::Notify>,
     /// Wakes the leg state poll after a reload, apart from `budget_wake`:
     /// one reload's `notify_one` stores one permit, and with three workers
     /// on one `Notify` the leg poll could lose it and stay asleep — for
@@ -305,6 +310,7 @@ async fn app_with(
     );
     ledger::spawn(Arc::downgrade(&state));
     leg_state_poll::spawn(Arc::downgrade(&state));
+    free_catalog::spawn(Arc::downgrade(&state));
     version_tracker::spawn(tracker);
     Ok(router)
 }
@@ -630,6 +636,7 @@ async fn app_with_state(
         budget_wake: Arc::default(),
         tracker,
         leg_state_wake: Arc::default(),
+        free_catalog_wake: Arc::default(),
     });
     let mut router = Router::new()
         // The body stays exactly `ok` for deploy, guard, alert and probe; the
