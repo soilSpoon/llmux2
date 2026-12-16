@@ -17,6 +17,7 @@ fn run() -> Result<(), String> {
     let mut morph_ultra = false;
     let mut fallback = None;
     let mut key = None;
+    let mut retire_omniroute_fallback = false;
     let mut excluded = None;
     let mut listen = None;
     let mut overlay = None;
@@ -55,6 +56,13 @@ fn run() -> Result<(), String> {
                 return Err("duplicate argument".into());
             }
             morph_ultra = true;
+            continue;
+        }
+        if arg == "--retire-omniroute-fallback" {
+            if retire_omniroute_fallback {
+                return Err("duplicate argument".into());
+            }
+            retire_omniroute_fallback = true;
             continue;
         }
         if arg == "--scan-metadata-only" {
@@ -140,7 +148,7 @@ fn run() -> Result<(), String> {
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--retire-omniroute-fallback] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -180,9 +188,13 @@ fn run() -> Result<(), String> {
     }
     let input = input.ok_or("--input is required")?;
     let output = output.ok_or("--output is required")?;
-    let fallback = match (fallback.as_deref(), key.as_deref()) {
-        (None, None) => None,
-        (Some(url), Some(key)) => Some(llmux_import::OmniRouteFallback {
+    let fallback = match (
+        retire_omniroute_fallback,
+        fallback.as_deref(),
+        key.as_deref(),
+    ) {
+        (true, _, _) | (false, None, None) => None,
+        (false, Some(url), Some(key)) => Some(llmux_import::OmniRouteFallback {
             base_url: url.to_str().ok_or("--omniroute-fallback must be UTF-8")?,
             key: key.to_str().ok_or("--omniroute-key must be UTF-8")?,
         }),

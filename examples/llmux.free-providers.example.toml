@@ -299,6 +299,48 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "opencode-flint-v1.1-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "opencode-flint-v1.1-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "flint-v1.1-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-subq-savant-1.4-free"
+capabilities = { stream = true, max_context = 4194304 }
+
+[[models.deployments]]
+id = "opencode-subq-savant-1.4-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "subq-savant-1.4-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-muse-ember-1.1-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-muse-ember-1.1-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "muse-ember-1.1-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "nvidia-kimi-k3.1-pro"
 capabilities = { stream = true, max_context = 1048576 }
 
@@ -632,16 +674,24 @@ timeout_ms = 60000
 # official published limits, verified against live generation on 2026-12-16.
 
 # Cloudflare Workers AI: 10,000 neurons/day free allocation, resetting at
-# 00:00 UTC [CF1]. Neurons are not tokens, so the shared fixed window uses
-# the most expensive configured lane's output rate (~0.291 neurons/token for
-# qwen3.8-27b): 30,000 tokens/day can never exceed the neuron allowance
-# under any input/output mix. Keep the account on Workers Free so overage
-# billing is impossible; on Workers Paid usage beyond the allocation is
-# billed, and this guard is the only client-side backstop. Every lane below
-# answered a live chat generation with the operator's token on 2026-12-16.
-# llama-3.2-11b-vision-instruct and apertus-v1.5-8b are free-catalog lanes
-# that this account cannot serve (a click-through agreement and an account
-# restriction respectively), so they are not configured.
+# 00:00 UTC [CF1]. These lanes REQUIRE a Workers Free account: on Workers
+# Free the allocation is a hard provider-side cap and requests fail once it
+# is spent, so no billing is possible. On Workers Paid this configuration is
+# NOT safe: llmux2 reserves estimated input plus the request's
+# max_output_tokens (zero when the caller omits it) and settles actual usage
+# only after the reply, so one in-flight request without an output cap can
+# cross the allowance before the window blocks further admissions. Do not
+# point a paid account at these lanes; the fixed window below shapes usage
+# on Workers Free, it is not a paid-account backstop. Neurons are not
+# tokens, so the shared fixed window uses the most expensive configured
+# lane's output rate (~0.291 neurons/token for qwen3.8-27b): 30,000
+# admitted tokens/day cannot exceed the neuron allowance under any
+# input/output mix. Every lane below answered a live chat generation with
+# the operator's token on 2026-12-16 and has a per-model neuron rate in the
+# official pricing table; mistral-7b-instruct-v0.2-lora serves live but has
+# no published rate, so it is not configured, and neither are
+# llama-3.2-11b-vision-instruct (click-through agreement) or apertus-v1.5-8b
+# (account-restricted).
 [[credentials]]
 id = "cloudflare-key"
 kind = "api_key"
@@ -819,23 +869,6 @@ shared_quota = "cloudflare-free"
 priority = 0
 timeout_ms = 60000
 max_context = 128000
-
-[[models]]
-name = "cf-mistral-7b-instruct-v0.2-lora"
-capabilities = { stream = true, max_context = 15000 }
-
-[[models.deployments]]
-id = "cf-mistral-7b-instruct-v0.2-lora"
-credential = "cloudflare-key"
-# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
-# for secrets only, not URLs.
-base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
-upstream_model = "@cf/mistral/mistral-7b-instruct-v0.2-lora"
-billing = "free"
-shared_quota = "cloudflare-free"
-priority = 0
-timeout_ms = 60000
-max_context = 15000
 
 [[models]]
 name = "cf-gemma-sea-lion-v4-27b-it"

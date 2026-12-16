@@ -3498,6 +3498,9 @@ billing = "billed"
             "opencode-mimo-v2.6-flash-free",
             "opencode-nemotron-3.5-lightning-free",
             "opencode-nemotron-3.5-super-vl-free",
+            "opencode-flint-v1.1-free",
+            "opencode-subq-savant-1.4-free",
+            "opencode-muse-ember-1.1-free",
             "nvidia-kimi-k3.1-pro",
             "nvidia-mistral-large-4",
             "nvidia-nemotron-3.5-bolt-e4b",
@@ -3530,7 +3533,6 @@ billing = "billed"
             "cf-qwen2.5-coder-32b-instruct",
             "cf-glm-4.7-flash",
             "cf-mistral-small-3.1-24b-instruct",
-            "cf-mistral-7b-instruct-v0.2-lora",
             "cf-gemma-sea-lion-v4-27b-it",
             "cf-granite-4.0-h-micro",
             "cf-phonellm-mini-alpha-2",
@@ -3553,7 +3555,7 @@ billing = "billed"
                         && !dep.id.starts_with("kilo-")
                 })
                 .count(),
-            33,
+            36,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
@@ -3633,6 +3635,15 @@ billing = "billed"
             assert!(seen.contains(id), "example config is missing {id}");
         }
         assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| dep.id.starts_with("opencode-"))
+                .count(),
+            10,
+            "every zero-priced chat lane in the OpenCode catalog is configured"
+        );
+        assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
         );
@@ -3642,9 +3653,9 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        // 13 live-verified Workers AI chat lanes plus 7 documented Kilo
+        // 12 live-verified Workers AI chat lanes plus 7 documented Kilo
         // anonymous free lanes join the scan inventory.
-        for (prefix, count) in [("cf-", 13), ("kilo-", 7)] {
+        for (prefix, count) in [("cf-", 12), ("kilo-", 7)] {
             assert_eq!(
                 parsed
                     .deployments
