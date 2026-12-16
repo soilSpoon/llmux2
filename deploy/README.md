@@ -423,12 +423,27 @@ dead routes stop being advertised without manual pruning. The service runs
   `file:` references;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
-- shreds `export.json` (plaintext credentials) on every exit, including a failed or aborted import;
+- reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
+  set `LLMUX_IMPORT_SNAPSHOT=/absolute/private/path` in `import.env` to override it);
+- shreds only the legacy transient `~/llmux2/export.json` on every exit,
+  including a failed or aborted import;
 - skips the run entirely when no sweep output exists yet.
 
-Refresh the OmniRoute export before each run via an `ExecStartPre` drop-in
-on `llmux2-prune.service` (the export contains credentials). Deploy follows
-the normal slot-swap rules; rollback is a redeploy of the known-good config.
+Before retiring OmniRoute, save a final export using the same site filters
+as before (such as removing self-references). Keep the snapshot outside
+version control in an owner-only location (file mode `0600`). It contains
+plaintext credentials; keep it separate from the transient `export.json`,
+not a link to it. Remove the site-specific `llmux2-prune.service` drop-in
+that dumps from the container and any site-local `sync-ci2-models.sh` call
+in the installed prune wrapper when installing the updated wrapper. For a
+manual regeneration, pass the snapshot as `--input` or set
+`LLMUX_IMPORT_SNAPSHOT` when invoking `llmux-import`.
+
+If neither a snapshot override nor a default snapshot is present, prune
+can still use a legacy transient export supplied by an older drop-in.
+If its input is unavailable the import fails and prune does not deploy.
+Deploy follows the normal slot-swap rules; rollback is a redeploy of the
+known-good config.
 
 ## Runtime leg state and how each change reaches the running server
 

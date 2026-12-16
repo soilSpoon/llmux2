@@ -65,6 +65,39 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join("llmux2");
+    let snapshot = dir.join("export.snapshot.json");
+    let contents = b"{\"credentials\":[]}";
+    fs::rename(dir.join("export.json"), &snapshot).unwrap();
+    fixture.stub(
+        "llmux-import",
+        "test -s \"${LLMUX_IMPORT_SNAPSHOT:-}\" || exit 1\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
+    );
+    fixture.stub(
+        "llmux2-deploy",
+        "echo deployed >> \"$HOME/llmux2/deploy.log\"\n",
+    );
+    fixture.stub("sync-ci2-models.sh", "touch \"$HOME/llmux2/keysync-ran\"\n");
+    for _ in 0..2 {
+        let output = fixture.run();
+        assert!(
+            output.status.success(),
+            "prune failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&snapshot).unwrap(), contents);
+        assert!(!fixture.export_exists());
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("deploy.log")).unwrap(),
+        "deployed\ndeployed\n"
+    );
+    assert!(!dir.join("keysync-ran").exists());
+}
+
+#[test]
 fn the_export_is_shredded_when_the_import_fails() {
     let fixture = Fixture::new();
     fixture.stub("llmux-import", "exit 1\n");

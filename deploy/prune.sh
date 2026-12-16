@@ -41,7 +41,6 @@ trusted="$dir/llmux-$slot.toml"
 # reuses identical secret files and aborts on any that differ.
 rm -f "$dir/llmux-next.toml"
 import_args=(
-    --input "$dir/export.json"
     --output "$dir/llmux-next.toml"
     --secrets-dir "$dir/secrets"
     --exclude-models "$dir/dead-models.json"
@@ -49,6 +48,11 @@ import_args=(
     --overlay "$dir/site.toml"
     --trusted-config "$trusted"
 )
+if [[ -z "${LLMUX_IMPORT_SNAPSHOT:-}" && ! -e "$dir/export.snapshot.json" && -f "$dir/export.json" ]]; then
+    import_args+=(--input "$dir/export.json")
+else
+    export LLMUX_IMPORT_SNAPSHOT="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
+fi
 if ((${#IMPORT_FLAGS[@]})); then
     import_args+=("${IMPORT_FLAGS[@]}")
 fi
