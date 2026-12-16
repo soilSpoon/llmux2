@@ -347,3 +347,32 @@ async fn a_repointed_catalog_serving_the_same_models_keeps_them() {
         "a repoint serving the same models must follow its new source: {names:?}"
     );
 }
+
+#[tokio::test]
+async fn malformed_or_nonfree_cache_prices_never_register() {
+    env();
+    let dir = tempfile::tempdir().unwrap();
+    let mut malformed = zen_entry("malformed-cache", "chat", Some(0.0), Some(0.0));
+    malformed["cost"]["text"]["input"]["cache"]["read"] = json!("1");
+    let mut nonzero = zen_entry("nonzero-cache", "chat", Some(0.0), Some(0.0));
+    nonzero["cost"]["text"]["input"]["cache"]["read"] = json!(0.5);
+    let mut valid = zen_entry("valid-free", "chat", Some(0.0), Some(0.0));
+    valid["cost"]["text"]["input"]["cache"]["read"] = json!(0.0);
+    let catalog = catalog_server(zen_catalog(vec![malformed, nonzero, valid])).await;
+    let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
+    let http = client();
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|name| name == "opencode-valid-free")
+    })
+    .await;
+    assert!(
+        names.iter().any(|name| name == "opencode-valid-free"),
+        "explicit zero cache price must register: {names:?}"
+    );
+    for rejected in ["opencode-malformed-cache", "opencode-nonzero-cache"] {
+        assert!(
+            !names.iter().any(|name| name == rejected),
+            "{rejected} must never enter free routing: {names:?}"
+        );
+    }
+}

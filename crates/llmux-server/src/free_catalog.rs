@@ -42,8 +42,11 @@ fn zen_entry_free(entry: &Value) -> bool {
     // lanes today show.
     if let Some(cache) = input.and_then(|input| input.get("cache")) {
         for field in ["read", "write"] {
-            if let Some(price) = cache.get(field).and_then(Value::as_f64) {
-                if price != 0.0 {
+            // A stated price must be a readable zero: a nonzero price is
+            // not free, and a present value that does not parse is
+            // ambiguous metadata, which never registers.
+            if let Some(price) = cache.get(field) {
+                if price.as_f64() != Some(0.0) {
                     return false;
                 }
             }
@@ -167,19 +170,28 @@ async fn fetch(spec: &FreeCatalogSpec) -> Result<Vec<CachedFreeModel>, String> {
     let request = http::Request::get(uri)
         .body(Full::new(axum::body::Bytes::new()))
         .map_err(|err| err.to_string())?;
-    let response = match tokio::time::timeout(FETCH_TIMEOUT, http_client().request(request)).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => return Err(err.to_string()),
+    // The timeout spans the body too: headers that arrive fast and a body
+    // that stalls must not block every later catalog and poll forever.
+    let answer = tokio::time::timeout(FETCH_TIMEOUT, async move {
+        let response = http_client()
+            .request(request)
+            .await
+            .map_err(|err| err.to_string())?;
+        if response.status() != http::StatusCode::OK {
+            return Err(format!("catalog answered {}", response.status()));
+        }
+        Limited::new(response.into_body(), MAX_CATALOG_BODY)
+            .collect()
+            .await
+            .map_err(|err| err.to_string())
+            .map(|collected| collected.to_bytes())
+    })
+    .await;
+    let body = match answer {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) => return Err(err),
         Err(_) => return Err("catalog fetch timed out".to_owned()),
     };
-    if response.status() != http::StatusCode::OK {
-        return Err(format!("catalog answered {}", response.status()));
-    }
-    let body = Limited::new(response.into_body(), MAX_CATALOG_BODY)
-        .collect()
-        .await
-        .map_err(|err| err.to_string())?
-        .to_bytes();
     parse_catalog(spec.kind, &body, OffsetDateTime::now_utc())
 }
 
@@ -244,6 +256,11 @@ pub(crate) async fn poll_once(
 /// the catalog adds or drops appears or disappears with no config edit.
 pub(crate) fn spawn(state: Weak<AppState>) {
     tokio::spawn(async move {
+        // A rebuild the active state rejected stays pending: the next poll
+        // retries it even when the catalog itself no longer changes, so a
+        // fixed cause (a malformed leg-state file, say) is all recovery
+        // takes.
+        let mut rebuild_pending = false;
         loop {
             let Some(app) = state.upgrade() else { return };
             let (specs, config_path) = {
@@ -266,12 +283,18 @@ pub(crate) fn spawn(state: Weak<AppState>) {
                 match poll_once(&specs, &cache_path).await {
                     Ok(true) => {
                         eprintln!("llmux-server: free catalog set changed; rebuilding routing");
-                        if let Err((_, err)) = crate::admin::perform_reload(&app).await {
-                            eprintln!("llmux-server: free catalog rebuild rejected: {err}");
-                        }
+                        rebuild_pending = true;
                     }
                     Ok(false) => {}
                     Err(err) => eprintln!("llmux-server: free catalog poll: {err}"),
+                }
+                if rebuild_pending {
+                    match crate::admin::perform_reload(&app).await {
+                        Ok(_) => rebuild_pending = false,
+                        Err((_, err)) => {
+                            eprintln!("llmux-server: free catalog rebuild rejected: {err}")
+                        }
+                    }
                 }
             } else {
                 // An embedded app without a config file cannot rebuild;
