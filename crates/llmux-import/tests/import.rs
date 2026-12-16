@@ -766,6 +766,46 @@ fn identical_secrets_are_reused_on_re_import() {
 }
 
 #[test]
+fn cli_imports_from_a_saved_snapshot_unless_an_explicit_input_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("export.snapshot.json");
+    fs::write(&snapshot, FIXTURE).unwrap();
+    let output = dir.path().join("llmux.toml");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .env("LLMUX_IMPORT_SNAPSHOT", &snapshot)
+        .arg("--output")
+        .arg(&output);
+    let result = command.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let snapshot_config = fs::read_to_string(&output).unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    assert_eq!(config.models.len(), 15);
+    assert_eq!(fs::read_to_string(&snapshot).unwrap(), FIXTURE);
+
+    fs::remove_file(&snapshot).unwrap();
+    fs::remove_file(&output).unwrap();
+    let missing = command.output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("LLMUX_IMPORT_SNAPSHOT"));
+    assert!(!output.exists());
+
+    let input = dir.path().join("explicit.json");
+    fs::write(&input, FIXTURE).unwrap();
+    let explicit = command.arg("--input").arg(&input).output().unwrap();
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    assert_eq!(fs::read_to_string(output).unwrap(), snapshot_config);
+}
+
+#[test]
 fn cli_reports_without_leaking_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("export.json");
