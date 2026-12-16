@@ -1400,3 +1400,65 @@ fn approved_upgrade_shape_exceptions_still_route_exact_first() {
         ECO_UPSTREAM
     ));
 }
+
+fn parse_variant_upgrade_upstream(
+    request: &str,
+    supply: &str,
+    upstream: &str,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "variant-supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://variant.example/v1"
+upstream_model = "{upstream}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+supply_deployments = ["variant-supply"]
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+#[test]
+fn eco_upgrade_supply_is_checked_against_the_ultimate_request() {
+    let error = parse_variant_upgrade_upstream(
+        "deepseek-v4.1-flash-1017-fast",
+        "deepseek-v4.1-flash-1017",
+        ECO_UPSTREAM,
+    )
+    .err()
+    .unwrap_or_else(|| panic!("an unlisted fast variant must not reach the eco upstream"));
+    assert!(
+        error.to_string().contains("eco upstream"),
+        "the rejection should name the eco boundary: {error}"
+    );
+
+    assert!(
+        parse_variant_upgrade_upstream(
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017",
+        )
+        .is_ok(),
+        "the genuine same-snapshot supply stays accepted"
+    );
+    assert!(
+        parse_variant_upgrade_upstream(
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            ECO_UPSTREAM,
+        )
+        .is_ok(),
+        "an approved request may use the eco upstream through an explicit upgrade"
+    );
+}
