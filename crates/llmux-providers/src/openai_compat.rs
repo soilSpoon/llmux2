@@ -1593,6 +1593,14 @@ fn classify_error_details(
             UpstreamError::ContextLength
         }
         _ if is_model_not_found(status, details) => UpstreamError::ModelNotFound { status, body },
+        // HTTP 410 Gone: the provider retired this model. NVIDIA answered
+        // exactly this (an RFC 7807 body saying the model "has reached its
+        // end of life") for `mistralai/mistral-large-4-1t-a52b` on
+        // 2026-12-16. The credential and the buyer's request are fine, so it
+        // is a fact about the model, like a missing id: the leg is
+        // incompatible and the request fails over. Read as a plain 4xx it
+        // ended the buyer's request on a dead leg.
+        410 => UpstreamError::ModelNotFound { status, body },
         // A 404 that is not a model lookup, or a 422, is the deployment
         // refusing this request: its path or request shape is not served
         // there. The buyer's request is well-formed (the same body is
@@ -2340,6 +2348,35 @@ mod tests {
             classify(404, br#"{"error":{"code":"model_not_found"}}"#),
             UpstreamError::ModelNotFound {
                 status: StatusCode::NOT_FOUND,
+                ..
+            }
+        ));
+    }
+
+    /// A provider that retired a model answers HTTP 410 with an RFC 7807
+    /// problem body ("has reached its end of life"); NVIDIA answered exactly
+    /// this for `mistralai/mistral-large-4-1t-a52b` on 2026-12-16. The
+    /// credential and the buyer's request are fine, so it is a fact about
+    /// the model like a missing id: the leg is incompatible and the request
+    /// fails over. Classified as a plain 4xx (`BadRequest`) it ends the
+    /// buyer's request on a dead leg instead.
+    #[test]
+    fn a_model_retired_at_the_provider_is_a_model_not_found() {
+        assert!(matches!(
+            classify(
+                410,
+                r#"{"type":"about:blank","title":"Gone","status":410,"detail":"The model 'mistralai/mistral-large-4-1t-a52b' has reached its end of life on 2026-12-15T09:00:00Z and is no longer available."}"#
+            ),
+            UpstreamError::ModelNotFound {
+                status: StatusCode::GONE,
+                ..
+            }
+        ));
+        // A 410 with no body to read names the same fact.
+        assert!(matches!(
+            classify(410, ""),
+            UpstreamError::ModelNotFound {
+                status: StatusCode::GONE,
                 ..
             }
         ));

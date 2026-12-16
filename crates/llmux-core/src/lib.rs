@@ -205,9 +205,12 @@ struct Binding {
     consecutive_5xx: AtomicU32,
     resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
-    /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
-    /// which the budget guard, a spent balance and the file all write: a
-    /// poll that no longer sees the file's park clears only its own.
+    /// the Unix epoch; 0 is none. The runtime also writes it for a cause
+    /// whose row a relist clears (gone): the row and this slot are then
+    /// one park until a poll no longer sees the row. Kept apart from
+    /// budget_parked_until, which the budget guard, a spent balance and
+    /// the file all write: a poll that no longer sees the file's park
+    /// clears only its own.
     file_parked_until: Arc<AtomicU64>,
     /// The end of the auth park, as nanoseconds since the Unix epoch; 0 is
     /// none. Kept apart from both slots above: an auth failure is about the
@@ -1705,6 +1708,27 @@ impl Executor {
     fn record_5xx_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
         if let Some(writer) = self.balance_spent_writer() {
             writer.record(id, upstream_model, ParkReason::Server5xx, Some(until));
+        }
+    }
+
+    /// Record a leg whose upstream says its model is gone (HTTP 410, or an
+    /// answer the provider states is model_not_found) in the runtime leg
+    /// state file: a parked row with reason gone and no end, because only
+    /// a catalog relist (or an operator dropping the row) revives it. The
+    /// in-memory park goes in the file's slot, the same one a poll clears
+    /// when the row leaves the file: the budget guard's slot would keep
+    /// the leg parked for the life of the process, which is the one thing
+    /// the row's recovery signal cannot end. Same writer and same merge
+    /// rule as the spent-balance row: an end already in the file is never
+    /// shortened.
+    fn record_gone(&self, id: &str, upstream_model: &str) {
+        if let Some(idx) = self.binding_index(id) {
+            self.bindings[idx]
+                .file_parked_until
+                .fetch_max(epoch_nanos(park_until(None)), Ordering::Relaxed);
+        }
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Gone, None);
         }
     }
 

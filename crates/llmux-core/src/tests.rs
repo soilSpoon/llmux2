@@ -9288,6 +9288,217 @@ async fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
         .is_some_and(|until| until > SystemTime::now()));
 }
 
+// --- A free leg whose model is gone upstream is parked -----------------
+//
+// A provider that retired a model answers HTTP 410 with an RFC 7807 body
+// ("has reached its end of life"). The buyer's request is not malformed and
+// the credential is fine: the leg is incompatible with the model and the
+// request fails over. The leg must also stop being a candidate without an
+// operator watching a failing route, so a free or included-capacity
+// deployment is recorded `gone` in the runtime leg state file. A catch-all
+// leg (`upstream_model = "*"`) is not parked: only the model the adapter
+// resolved is gone, and the row is keyed by the leg alone.
+
+/// The answer NVIDIA gave for the retired `mistralai/mistral-large-4-1t-a52b`
+/// on 2026-12-16, as the classifier hands it to the router.
+fn model_gone() -> UpstreamError {
+    UpstreamError::ModelNotFound {
+        status: StatusCode::GONE,
+        body: Bytes::from_static(
+            br#"{"type":"about:blank","title":"Gone","status":410,"detail":"The model has reached its end of life and is no longer available."}"#,
+        ),
+    }
+}
+
+/// `dep0` and `dep1` both serve "model" and are both free: a request the
+/// first one cannot serve fails over to the second.
+async fn free_leg_gone_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    for idx in [0, 1] {
+        cfg.deployments[idx].billing = Billing::Free;
+        cfg.deployments[idx].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+    }
+    (executor, adapter, server)
+}
+
+#[tokio::test]
+async fn a_free_leg_whose_model_is_gone_fails_over_and_is_parked() {
+    let (mut executor, adapter, _server) = free_leg_gone_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.errors.lock().unwrap().push_back(model_gone());
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep1",
+        "the request is served, not ended by the dead leg"
+    );
+    assert!(
+        adapter.errors.lock().unwrap().is_empty(),
+        "dep0 answered the gone model"
+    );
+    // The park takes effect in memory at once: no reload or poll is needed
+    // before the next request stops considering this leg.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .expect("a park row for the leg whose model is gone");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(
+        row.reason,
+        Some(ParkReason::Gone),
+        "the row names the model gone"
+    );
+    assert_eq!(row.parked_until, None, "only a catalog relist revives it");
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+    // The file row is what routing reads: it is applied at startup or by the
+    // next poll, and the leg leaves the candidate set from then on.
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the parked leg sent nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_billed_leg_whose_model_is_gone_fails_over_without_a_park() {
+    // A billed leg keeps today's behaviour: the 410 fails over and is not
+    // a park, because the operator may serve that model elsewhere.
+    let (mut executor, adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.errors.lock().unwrap().push_back(model_gone());
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    assert!(!path.exists(), "a billed leg writes no park row");
+}
+
+#[tokio::test]
+async fn a_catch_all_free_leg_whose_one_model_is_gone_is_not_parked() {
+    let (mut executor, adapter, _server) = free_leg_gone_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].upstream_model = Arc::from("*");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.errors.lock().unwrap().push_back(model_gone());
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.leg("dep0").is_none(),
+        "one model's end does not close a catch-all leg: {file:?}"
+    );
+}
+
+/// A catalog relist is the gone park's recovery signal: when the provider
+/// stops listing the retired model, its row leaves the leg state file and
+/// the next poll makes the leg a candidate again, with no restart and no
+/// reload. That only works if the runtime park lives in the slot a poll
+/// clears, so with every other candidate parked by hand the revived leg is
+/// the one that serves.
+#[tokio::test]
+async fn a_catalog_relist_revives_a_leg_parked_because_its_model_is_gone() {
+    let (mut executor, adapter, _server) = free_leg_gone_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.errors.lock().unwrap().push_back(model_gone());
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the dead leg leaves the candidate set at once"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        llmux_types::LegStateFile::load(&path)
+            .unwrap()
+            .leg("dep0")
+            .is_some_and(|row| row.reason == Some(ParkReason::Gone)),
+        "the 410 wrote the gone row"
+    );
+    // The relist no longer lists the retired model, so its row leaves the
+    // file; this is the recovery signal the row names.
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let relisted = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&relisted);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a relist revives a gone park with no restart"
+    );
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the revived leg is a candidate again"
+    );
+    // The other candidate is parked by hand, so the request can only be
+    // served by the revived leg: a park no relist clears ends it here.
+    assert!(executor.park_deployment("dep1", ParkReason::Manual, None));
+    let next = executor.execute(request()).await.unwrap();
+    assert_eq!(next.deployment.as_ref(), "dep0");
+}
+
 /// A streaming request the upstream answers with HTTP 200 but not as an
 /// event stream is the gateway's own refusal (`NonSseStream`), not an
 /// upstream 5xx: however many in a row, a free leg is never parked for it,
