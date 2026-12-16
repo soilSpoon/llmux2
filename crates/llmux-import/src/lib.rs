@@ -855,7 +855,8 @@ fn combo_has_only_dropped_unofficial_steps(
     combos: &HashMap<String, Value>,
     combo: &Value,
     nodes: &[Value],
-    visited: &mut HashSet<String>,
+    explicit_dead: &HashSet<String>,
+    stack: &mut Vec<String>,
 ) -> bool {
     let steps = array(combo, "models");
     !steps.is_empty()
@@ -885,12 +886,21 @@ fn combo_has_only_dropped_unofficial_steps(
                 ""
             };
             if !target.is_empty() {
-                if !visited.insert(target.to_owned()) {
+                if explicit_dead.contains(target) || stack.iter().any(|seen| seen == target) {
                     return false;
                 }
-                return combos.get(target).is_some_and(|nested| {
-                    combo_has_only_dropped_unofficial_steps(combos, nested, nodes, visited)
+                stack.push(target.to_owned());
+                let result = combos.get(target).is_some_and(|nested| {
+                    combo_has_only_dropped_unofficial_steps(
+                        combos,
+                        nested,
+                        nodes,
+                        explicit_dead,
+                        stack,
+                    )
                 });
+                stack.pop();
+                return result;
             }
             if raw.is_empty() {
                 return false;
@@ -2361,10 +2371,16 @@ pub fn import_with_options(
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
         if let Some(provider) = codex_provider.as_ref() {
-            let mut visited = HashSet::from([name.clone()]);
+            let mut stack = vec![name.clone()];
             if deployments.is_empty()
                 && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
-                && combo_has_only_dropped_unofficial_steps(lookup, combo, nodes, &mut visited)
+                && combo_has_only_dropped_unofficial_steps(
+                    lookup,
+                    combo,
+                    nodes,
+                    &explicit_dead,
+                    &mut stack,
+                )
             {
                 let codex_combo =
                     HashMap::from([(name.clone(), json!({"models":[provider.step(&name)]}))]);
