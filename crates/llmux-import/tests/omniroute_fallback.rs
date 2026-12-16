@@ -46,6 +46,35 @@ fn run(root: &Value, args: &[&str]) -> (tempfile::TempDir, std::process::Output)
 }
 
 #[test]
+fn retire_omniroute_fallback_overrides_legacy_flags() {
+    let (dir, result) = run(
+        &fixture(),
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+            "--retire-omniroute-fallback",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+    assert!(config
+        .models
+        .iter()
+        .any(|model| model.name.as_ref() == "public"));
+    assert!(config.models.iter().all(|model| model.name.as_ref() != "*"));
+    assert!(config.deployments.iter().all(|leg| !leg.fallback));
+    assert!(!fs::read_to_string(dir.path().join("out.toml"))
+        .unwrap()
+        .contains("omniroute-fallback"));
+}
+
+#[test]
 fn openrouter_routes_are_excluded_from_fallback_without_replacements() {
     let mut root = fixture();
     root["providerNodes"] = json!([{"id":"relay","prefix":"proxy","type":"openai-compatible","baseUrl":"https://openrouter.ai/api/v1"}]);
