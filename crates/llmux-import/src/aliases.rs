@@ -18,6 +18,14 @@ pub(super) const REVIEWED_EXACT_ALIASES: &[(&str, &str)] = &[
     ("cfpd/deepseek-v4.1-flash", "deepseek-v4.1-flash"),
 ];
 
+/// Reviewed Gemini 2.5 -> native Gemini 3.x aliases from the OmniRoute
+/// retirement audit. Attached when the native Gemini target model exists and
+/// the source name has no same-version native deployment of its own.
+pub(super) const REVIEWED_GEMINI_ALIASES: &[(&str, &str)] = &[
+    ("gemini-2.5-flash", "gemini/gemini-3.8-flash"),
+    ("gemini-2.5-pro", "gemini/gemini-3.1-pro-preview"),
+];
+
 /// Ordered meaningful suffixes on a name's leaf (last `/` segment), matched
 /// outermost-first — `vendor/x-fast-low` yields `["low", "fast"]`.
 pub(super) fn meaningful_suffixes(name: &str) -> Vec<&'static str> {
@@ -328,6 +336,53 @@ pub(super) fn apply_reviewed_exact_aliases(
         if models.len() != before {
             warnings.push(format!(
                 "direct {name}: collision; reviewed exact alias wins"
+            ));
+        }
+        for resolved in aliases.values_mut() {
+            if resolved == name {
+                *resolved = (*target).to_owned();
+            }
+        }
+        aliases.insert((*name).to_owned(), (*target).to_owned());
+    }
+}
+
+pub(super) fn apply_reviewed_gemini_aliases(
+    root: &Value,
+    dead: &HashSet<String>,
+    models: &mut Vec<Value>,
+    aliases: &mut BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    for (name, target) in REVIEWED_GEMINI_ALIASES {
+        if dead.contains(*name)
+            || dead.contains(*target)
+            || source_reservation(root, name)
+            || !models.iter().any(|model| {
+                string(model, "name") == *target && !array(model, "deployments").is_empty()
+            })
+        {
+            continue;
+        }
+        let has_native_same_version = models.iter().any(|model| {
+            string(model, "name") == *name
+                && array(model, "deployments").iter().any(|dep| {
+                    !dep["fallback"].as_bool().unwrap_or(false)
+                        && llmux_config::model_identity_conflict(
+                            name,
+                            string(dep, "upstream_model"),
+                        )
+                        .is_none()
+                })
+        });
+        if has_native_same_version {
+            continue;
+        }
+        let before = models.len();
+        models.retain(|model| string(model, "name") != *name);
+        if models.len() != before {
+            warnings.push(format!(
+                "model {name}: aliased to native {target} (replaced version-conflicting legs)"
             ));
         }
         for resolved in aliases.values_mut() {

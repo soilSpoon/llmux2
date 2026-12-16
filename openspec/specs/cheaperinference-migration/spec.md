@@ -427,14 +427,31 @@ deployment, a unique ID, and an upstream model equal to the llmux model name.
 WHEN an imported model can reach Codex or has `allowed_keys`
 THEN the importer adds no OmniRoute deployment to that model.
 
-#### Scenario: Codex IDs excluded from catch-all
+#### Scenario: No catch-all model emitted
 
 WHEN fallback flags are provided
-THEN the importer emits a `*` model with `upstream_model = "*"`
-AND excludes Codex provider aliases and node prefixes, every Codex-reaching
-combo and model alias, enabled mapping patterns that can reach Codex, and the
-names and aliases of every allowed-key model, even if Codex connections were
-not imported.
+THEN the importer emits no `*` (`omniroute-catch-all`) model with
+`upstream_model = "*"`, so unknown or excluded model IDs fail closed instead of
+falling through to OmniRoute.
+
+#### Scenario: Native Codex GPT routes stay owner-only
+
+WHEN an active Codex OAuth connection (`codex` or `cx`) is imported
+THEN the seven retired OmniRoute GPT models (`gpt-5.6-luna`, `gpt-5.6-sol`,
+`gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`)
+emit native `openai_responses` legs against
+`https://chatgpt.com/backend-api/codex` with `allowed_keys` restricted solely
+to unrestricted owner gateway keys (never restricted buyer keys or fallback
+pools), and are dropped with a warning if only restricted buyer keys exist.
+
+#### Scenario: Gemini 2.5 routes alias to native Gemini legs
+
+WHEN native `gemini/gemini-3.8-flash` or `gemini/gemini-3.1-pro-preview`
+deployments are imported and `gemini-2.5-flash` or `gemini-2.5-pro` have no
+same-version native deployments of their own
+THEN `gemini-2.5-flash` aliases to `gemini/gemini-3.8-flash` and
+`gemini-2.5-pro` aliases to `gemini/gemini-3.1-pro-preview` with no
+OmniRoute fallback leg.
 
 #### Scenario: Unsafe mapping cannot be expressed
 
@@ -925,8 +942,13 @@ lane. The WO-189 rows are `kimi-k2.6`, `moonshotai/kimi-k2.6`,
 `cloudflare-direct/moonshotai/kimi-k2.6`, `cfp/moonshotai/kimi-k2.6`,
 `cfpd/moonshotai/kimi-k2.6`, `cloudflare-playground/moonshotai/kimi-k2.6`,
 `ddgw/gpt-5.4-mini`, and `duckduckgo-web/ddgw/gpt-5.4-mini`. The WO-188 rows
-are `gpt-5.6-luna` and `duckduckgo-web/ddgw/gpt-5.6-luna`. Those rows are deliberate free-lane-constraint
-parked/rejected candidates under current evidence, not conditional candidates
+are `gpt-5.6-luna` and `duckduckgo-web/ddgw/gpt-5.6-luna` (when an active
+native Codex OAuth connection is imported, `gpt-5.6-luna` may be served only
+through its owner-gated native Codex leg, never via `ddgw/` or buyer keys).
+The OmniRoute retirement unofficial-bridge rows are `ddgw/gpt-6-luna`,
+`duckduckgo-web/ddgw/gpt-6-luna`, and
+`cloudflare-playground/deepseek-ai/deepseek-v4-pro-0813`. Those rows are deliberate free-lane-constraint
+parked/rejected candidates or unofficial-bridge removals under current evidence, not conditional candidates
 or accidental omissions. Each exact row SHALL be excluded
 even when it is absent from `--exclude-models`: no servable model entry,
 alias, deployment, generated OmniRoute fallback leg, or catalog

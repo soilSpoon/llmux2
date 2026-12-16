@@ -839,6 +839,13 @@ fn interrupted_direct_model(
     model: &str,
     nodes: &[Value],
 ) -> bool {
+    if matches!(
+        provider,
+        upstream::ProviderIdentity::Builtin(id) if matches!(id.as_str(), "codex" | "cx")
+    ) && model == "gpt-5.6-luna"
+    {
+        return false;
+    }
     approved_drops::lookup(raw).is_some()
         || approved_drops::lookup(model).is_some()
         || approved_drops::lookup(&format!("{provider}/{model}")).is_some()
@@ -1550,6 +1557,23 @@ fn no_importable_models_error(warnings: &[String]) -> String {
     }
 }
 
+/// Seven GPT models migrated off OmniRoute combos onto native Codex OAuth legs
+/// (`openai_responses` -> `https://chatgpt.com/backend-api/codex`).
+///
+/// Per OpenAI Terms of Use and Codex CLI OAuth documentation, personal ChatGPT
+/// / Codex OAuth is restricted to the owner's individual account; every emitted
+/// model is gated via `allowed_keys` to unrestricted owner gateway keys only
+/// and is never exposed to restricted buyer keys or fallback pools.
+const NATIVE_CODEX_GPT_MODELS: &[&str] = &[
+    "gpt-5.6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+];
+
 pub fn import_with_options(
     input: &str,
     output: &Path,
@@ -1561,6 +1585,7 @@ pub fn import_with_options(
         .iter()
         .map(|drop| drop.spelling.to_owned())
         .collect();
+    let mut explicit_dead: HashSet<String> = HashSet::new();
     if let Some(path) = options.exclude_models {
         let listed = serde_json::from_str::<Vec<String>>(
             &fs::read_to_string(path)
@@ -1577,6 +1602,7 @@ pub fn import_with_options(
                 path.display()
             )
         })?;
+        explicit_dead.extend(listed.iter().cloned());
         dead.extend(listed);
     }
     let nous = match (options.nous_state, options.nous_models) {
@@ -2198,6 +2224,34 @@ pub fn import_with_options(
             entry.insert(model);
         }
     }
+    let has_codex_oauth = connections.iter().any(|c| {
+        matches!(
+            &c.provider,
+            upstream::ProviderIdentity::Builtin(id) if matches!(id.as_str(), "codex" | "cx")
+        ) && c.kind == KIND_OPENAI_RESPONSES
+            && c.credential.is_some()
+    });
+    if has_codex_oauth {
+        if !explicit_dead.contains("gpt-5.6-luna") {
+            dead.remove("gpt-5.6-luna");
+        }
+        for &codex_model in NATIVE_CODEX_GPT_MODELS {
+            fallback_blocked.insert(codex_model.to_owned());
+            if !dead.contains(codex_model)
+                && !combos.contains_key(codex_model)
+                && !synthetic.contains_key(codex_model)
+            {
+                synthetic.insert(
+                    codex_model.to_owned(),
+                    json!({
+                        "name": codex_model,
+                        "models": [{"kind": "model", "model": format!("codex/{codex_model}")}]
+                    }),
+                );
+                order.push(codex_model.to_owned());
+            }
+        }
+    }
     let mut models = Vec::new();
     // `[[shared_quotas]]` families collected while expanding: rows whose cap
     // is one account-wide allowance bind the family instead of per-leg quota.
@@ -2252,6 +2306,29 @@ pub fn import_with_options(
             fallback_blocked: &mut fallback_blocked,
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
+        if has_codex_oauth
+            && deployments.is_empty()
+            && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
+        {
+            let codex_combo = HashMap::from([(
+                name.clone(),
+                json!({"models":[{"kind":"model","model":format!("codex/{name}")}]}),
+            )]);
+            Expander {
+                context: &mut context,
+                combos: &codex_combo,
+                connections: &connections,
+                nodes: array(&root, "providerNodes"),
+                warnings: &mut warnings,
+                shared_quotas: &mut shared_quotas,
+                remaining_steps: 16,
+                exhausted: false,
+                policy: &policy,
+                dead: &dead,
+                fallback_blocked: &mut fallback_blocked,
+            }
+            .expand(&name, &mut Vec::new(), &mut deployments);
+        }
         // Discovered DeepAI Code legs are catalog-free and expand before the
         // free-first sort, so they join the free group ahead of billed legs.
         if let Some(state) = &policy.deepai_code {
@@ -2433,6 +2510,7 @@ pub fn import_with_options(
         &mut aliases,
         &mut warnings,
     );
+    aliases::apply_reviewed_gemini_aliases(&root, &dead, &mut models, &mut aliases, &mut warnings);
     aliases::attach(&mut models, aliases, &mut warnings);
     context.report(&mut warnings);
     if let (Some(options), Some(exclusions)) = (fallback, fallback_exclusions) {
@@ -2522,6 +2600,7 @@ pub fn import_with_options(
         return Err(no_importable_models_error(&warnings));
     }
     let mut client_keys = Vec::new();
+    let mut owner_client_keys = Vec::new();
     let mut key_policies = Vec::new();
     for (i, key) in array(&root, "apiKeys").iter().enumerate() {
         if key["isActive"] == false || !valid_secret(key["key"].as_str().unwrap_or("")) {
@@ -2577,12 +2656,15 @@ pub fn import_with_options(
                 ));
             }
             warnings.push(warning);
+        } else {
+            owner_client_keys.push(key_ref.clone());
         }
         client_keys.push(key_ref);
     }
     let client_count = client_keys.len();
     if client_keys.is_empty() {
         client_keys.push("env:LLMUX_CLIENT_KEY".into());
+        owner_client_keys.push("env:LLMUX_CLIENT_KEY".into());
         warnings.push(
             "no active client keys; set LLMUX_CLIENT_KEY before starting llmux-server".into(),
         );
@@ -2596,12 +2678,26 @@ pub fn import_with_options(
         .map(|credential| string(credential, "id").to_owned())
         .collect();
     if !owner_oauth.is_empty() {
-        for model in &mut models {
-            if array(model, "deployments")
-                .iter()
-                .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
-            {
-                model["allowed_keys"] = json!(client_keys);
+        if owner_client_keys.is_empty() {
+            let before = models.len();
+            models.retain(|model| {
+                !array(model, "deployments")
+                    .iter()
+                    .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
+            });
+            if models.len() != before {
+                warnings.push(
+                    "dropped Codex OAuth models because no unrestricted owner gateway key was imported; Codex is personal-account only and cannot be exposed to restricted buyer keys".into(),
+                );
+            }
+        } else {
+            for model in &mut models {
+                if array(model, "deployments")
+                    .iter()
+                    .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
+                {
+                    model["allowed_keys"] = json!(owner_client_keys);
+                }
             }
         }
     }
@@ -2654,7 +2750,10 @@ pub fn import_with_options(
                 {
                     deployments.retain(|deployment| {
                         let upstream = string(deployment, "upstream_model");
-                        let keep = approved_drops::lookup(upstream).is_none();
+                        let native_codex_luna = has_codex_oauth
+                            && upstream == "gpt-5.6-luna"
+                            && owner_oauth.contains(string(deployment, "credential"));
+                        let keep = native_codex_luna || approved_drops::lookup(upstream).is_none();
                         if !keep {
                             dropped.push(upstream.to_owned());
                         }

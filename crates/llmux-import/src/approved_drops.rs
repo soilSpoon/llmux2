@@ -13,6 +13,11 @@ const WO189_REASON: &str = "no compliant free exact native lane";
 const WO188_APPROVAL: &str = "WO-188 user constraint: free lanes only";
 const PARKED_REASON: &str =
     "no adoptable free exact native lane; candidates parked/rejected under current evidence";
+const RETIREMENT_APPROVAL: &str = "OmniRoute retirement: official providers only";
+const UNOFFICIAL_DDGW_REASON: &str =
+    "unofficial DuckDuckGo web bridge removed for OmniRoute retirement";
+const UNOFFICIAL_CFPD_REASON: &str =
+    "unofficial Cloudflare Playground bridge removed for OmniRoute retirement";
 
 pub(crate) const USER_APPROVED_DROPS: &[ApprovedDrop] = &[
     ApprovedDrop {
@@ -64,6 +69,21 @@ pub(crate) const USER_APPROVED_DROPS: &[ApprovedDrop] = &[
         spelling: "duckduckgo-web/ddgw/gpt-5.6-luna",
         approval: WO188_APPROVAL,
         reason: PARKED_REASON,
+    },
+    ApprovedDrop {
+        spelling: "ddgw/gpt-6-luna",
+        approval: RETIREMENT_APPROVAL,
+        reason: UNOFFICIAL_DDGW_REASON,
+    },
+    ApprovedDrop {
+        spelling: "duckduckgo-web/ddgw/gpt-6-luna",
+        approval: RETIREMENT_APPROVAL,
+        reason: UNOFFICIAL_DDGW_REASON,
+    },
+    ApprovedDrop {
+        spelling: "cloudflare-playground/deepseek-ai/deepseek-v4-pro-0813",
+        approval: RETIREMENT_APPROVAL,
+        reason: UNOFFICIAL_CFPD_REASON,
     },
 ];
 
