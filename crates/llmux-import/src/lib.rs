@@ -839,11 +839,7 @@ fn interrupted_direct_model(
     model: &str,
     nodes: &[Value],
 ) -> bool {
-    if matches!(
-        provider,
-        upstream::ProviderIdentity::Builtin(id) if matches!(id.as_str(), "codex" | "cx")
-    ) && model == "gpt-5.6-luna"
-    {
+    if matches!(provider.as_str(), "codex" | "cx") && model == "gpt-5.6-luna" {
         return false;
     }
     approved_drops::lookup(raw).is_some()
@@ -2224,14 +2220,15 @@ pub fn import_with_options(
             entry.insert(model);
         }
     }
-    let has_codex_oauth = connections.iter().any(|c| {
-        matches!(
-            &c.provider,
-            upstream::ProviderIdentity::Builtin(id) if matches!(id.as_str(), "codex" | "cx")
-        ) && c.kind == KIND_OPENAI_RESPONSES
-            && c.credential.is_some()
-    });
-    if has_codex_oauth {
+    let codex_provider = connections
+        .iter()
+        .find(|c| {
+            matches!(c.provider.as_str(), "codex" | "cx")
+                && c.kind == KIND_OPENAI_RESPONSES
+                && c.credential.is_some()
+        })
+        .map(|c| c.provider.clone());
+    if let Some(provider) = codex_provider.as_ref() {
         if !explicit_dead.contains("gpt-5.6-luna") {
             dead.remove("gpt-5.6-luna");
         }
@@ -2245,7 +2242,7 @@ pub fn import_with_options(
                     codex_model.to_owned(),
                     json!({
                         "name": codex_model,
-                        "models": [{"kind": "model", "model": format!("codex/{codex_model}")}]
+                        "models": [provider.step(codex_model)]
                     }),
                 );
                 order.push(codex_model.to_owned());
@@ -2306,28 +2303,25 @@ pub fn import_with_options(
             fallback_blocked: &mut fallback_blocked,
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
-        if has_codex_oauth
-            && deployments.is_empty()
-            && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
-        {
-            let codex_combo = HashMap::from([(
-                name.clone(),
-                json!({"models":[{"kind":"model","model":format!("codex/{name}")}]}),
-            )]);
-            Expander {
-                context: &mut context,
-                combos: &codex_combo,
-                connections: &connections,
-                nodes: array(&root, "providerNodes"),
-                warnings: &mut warnings,
-                shared_quotas: &mut shared_quotas,
-                remaining_steps: 16,
-                exhausted: false,
-                policy: &policy,
-                dead: &dead,
-                fallback_blocked: &mut fallback_blocked,
+        if let Some(provider) = codex_provider.as_ref() {
+            if deployments.is_empty() && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str()) {
+                let codex_combo =
+                    HashMap::from([(name.clone(), json!({"models":[provider.step(&name)]}))]);
+                Expander {
+                    context: &mut context,
+                    combos: &codex_combo,
+                    connections: &connections,
+                    nodes: array(&root, "providerNodes"),
+                    warnings: &mut warnings,
+                    shared_quotas: &mut shared_quotas,
+                    remaining_steps: 16,
+                    exhausted: false,
+                    policy: &policy,
+                    dead: &dead,
+                    fallback_blocked: &mut fallback_blocked,
+                }
+                .expand(&name, &mut Vec::new(), &mut deployments);
             }
-            .expand(&name, &mut Vec::new(), &mut deployments);
         }
         // Discovered DeepAI Code legs are catalog-free and expand before the
         // free-first sort, so they join the free group ahead of billed legs.
@@ -2766,7 +2760,7 @@ pub fn import_with_options(
                 {
                     deployments.retain(|deployment| {
                         let upstream = string(deployment, "upstream_model");
-                        let native_codex_luna = has_codex_oauth
+                        let native_codex_luna = codex_provider.is_some()
                             && upstream == "gpt-5.6-luna"
                             && owner_oauth.contains(string(deployment, "credential"));
                         let keep = native_codex_luna || approved_drops::lookup(upstream).is_none();

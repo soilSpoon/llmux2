@@ -615,3 +615,49 @@ fn mixed_model_keeps_non_codex_deployments_when_only_restricted_buyer_keys_exist
         "Codex-only models must still be dropped"
     );
 }
+
+#[test]
+fn node_backed_codex_oauth_connection_still_emits_native_seven_gpt_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("llmux.toml");
+    let secrets = dir.path().join("secrets");
+
+    let root = json!({
+        "providerNodes": [
+            {
+                "id": "codex",
+                "name": "Codex Node",
+                "baseUrl": "https://chatgpt.com/backend-api/codex"
+            }
+        ],
+        "providerConnections": [
+            {
+                "id": "codex-personal",
+                "provider": "codex",
+                "authType": "oauth",
+                "refreshToken": "synthetic-codex-refresh",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            }
+        ],
+        "combos": [],
+        "apiKeys": [{"id": "owner", "key": "synthetic-owner-key"}]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&secrets),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::parse(&fs::read_to_string(&out).unwrap()).unwrap();
+    for model_name in SEVEN_CODEX_GPT_MODELS {
+        assert!(
+            cfg.model_names.contains_key(model_name),
+            "node-backed Codex OAuth must emit {model_name}"
+        );
+    }
+}
