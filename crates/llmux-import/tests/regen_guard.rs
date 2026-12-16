@@ -1617,7 +1617,10 @@ fn a_legacy_antigravity_route_on_a_custom_host_does_not_abort_regeneration() {
     let dir = tempfile::tempdir().unwrap();
     let trusted = trusted_single(false, None)
         .replace("provider = \"openai_compat\"", "provider = \"antigravity\"")
-        .replace("https://deepai.example/v1", "https://legacy-antigravity.example/v1");
+        .replace(
+            "https://deepai.example/v1",
+            "https://legacy-antigravity.example/v1",
+        );
     let trusted = write(dir.path(), "trusted.toml", &trusted);
     let output_path = dir.path().join("out.toml");
     let output = run_import(dir.path(), &trusted, &output_path, &[]);

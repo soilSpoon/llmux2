@@ -603,8 +603,9 @@ fn a_google_host_connection_with_a_session_cookie_is_skipped_without_failing_the
         .push(json!({"name":"google-cookie","models":["gck/deepseek/test"]}));
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.toml");
-    let report = llmux_import::import(&root.to_string(), &output, None)
-        .expect("a forbidden Gemini-session header must skip that connection, not abort the export");
+    let report = llmux_import::import(&root.to_string(), &output, None).expect(
+        "a forbidden Gemini-session header must skip that connection, not abort the export",
+    );
     assert!(report
         .warnings
         .iter()
