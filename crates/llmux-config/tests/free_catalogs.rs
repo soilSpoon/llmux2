@@ -165,6 +165,7 @@ fn cached_free_models_load_as_free_legs() {
         deployment.shared_quota.as_ref().map(AsRef::as_ref),
         Some("opencode-free")
     );
+    assert!(!deployment.balance_consuming);
 }
 
 #[test]

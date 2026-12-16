@@ -9,18 +9,36 @@ pub enum UpstreamError {
     #[error("rate limited")]
     RateLimited { retry_after: Option<Duration> },
     #[error("quota exhausted")]
-    QuotaExhausted { reset_at: Option<SystemTime> },
+    QuotaExhausted {
+        reset_at: Option<SystemTime>,
+        /// The response body, kept so the request log (R3) can record what
+        /// the provider said about the limit without the key. Not matched
+        /// on; `reset_at` is the field routing reads.
+        body: Bytes,
+    },
     /// The credential still has capacity, but this deployment cannot serve
     /// until its own provider window resets.
     #[error("deployment quota exhausted")]
-    DeploymentQuotaExhausted { reset_at: Option<SystemTime> },
+    DeploymentQuotaExhausted {
+        reset_at: Option<SystemTime>,
+        /// The response body, kept for the request log (R3) as on
+        /// `QuotaExhausted`: a deployment refusal names the model and the
+        /// allowance in words ("the free tier of the model has been
+        /// exhausted"), and that is the operator's evidence.
+        body: Bytes,
+    },
     /// A 402 from the provider: the credential cannot pay for this request.
     /// `subscription_only` is true when the body says the model needs a
     /// subscription; such a leg is never revived by a periodic re-check.
     /// Without it the balance ran out and the free-limit ledger (G6)
     /// re-checks the credential on a timer. Counts as `QuotaExhausted`.
     #[error("balance spent")]
-    BalanceSpent { subscription_only: bool },
+    BalanceSpent {
+        subscription_only: bool,
+        /// The response body, kept for the request log (R3) as on
+        /// `QuotaExhausted`.
+        body: Bytes,
+    },
     /// The credential is valid but the provider does not provision API
     /// access for this deployment (for example a plan without an API
     /// allowance). Retrying can never succeed until the config or the

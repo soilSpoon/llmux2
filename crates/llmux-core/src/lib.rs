@@ -1696,8 +1696,43 @@ impl Executor {
     /// read or written is reported, never fatal to the request, which
     /// already has its answer. The row's end only ever moves later.
     fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        self.record_park(id, upstream_model, ParkReason::Balance402, until);
+    }
+
+    /// Write one park row through the runtime writer, under the merge rule
+    /// that a shorter park never replaces a longer one already in the file.
+    fn record_park(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+    ) {
         if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, ParkReason::Balance402, until);
+            writer.record(id, upstream_model, reason, until);
+        }
+    }
+
+    /// Park one leg after a 402 whose body carries the free-tier quota
+    /// metric: the free tier does not serve this model on this key, or its
+    /// free allowance is spent. Only this leg parks, for a re-check; the
+    /// credential's other legs are untouched. The ledger's reason record
+    /// is kept so the doctor can show why, and it is the free-tier reason,
+    /// not a spent balance, so the two are told apart in the state file.
+    pub fn park_free_tier_refused(&self, dep: &llmux_types::Deployment, upstream_model: &str) {
+        let now = SystemTime::now();
+        let until = Some(now + self.ledger_recheck);
+        self.park_deployment(&dep.id, ParkReason::FreeTierRefused, until);
+        self.record_park(&dep.id, upstream_model, ParkReason::FreeTierRefused, until);
+        if let Some(idx) = self
+            .cfg
+            .deployments
+            .iter()
+            .position(|other| other.id == dep.id)
+        {
+            if let Some(meter) = self.ledger_index[idx] {
+                self.ledgers[meter].set_reason(dep.id.as_ref(), ParkReason::FreeTierRefused, now);
+            }
         }
     }
 
@@ -1962,7 +1997,7 @@ impl Executor {
                 continue;
             }
             let until = epoch_nanos(park_until(row.parked_until));
-            if row.reason == Some(ParkReason::Auth) {
+            if row.park_reason() == Some(ParkReason::Auth) {
                 // An auth park row belongs to the credential it names: a
                 // redeploy that put another credential on the same leg id
                 // must not inherit it. A row with no credential (an older
@@ -2057,7 +2092,7 @@ impl Executor {
             let row = file.leg.iter().find(|row| row.id == id);
             let parked = row.is_some_and(|row| row.state == LegState::Parked);
             let legacy_auth_row =
-                parked && row.is_some_and(|row| row.reason == Some(ParkReason::Auth));
+                parked && row.is_some_and(|row| row.park_reason() == Some(ParkReason::Auth));
             let dep = &self.cfg.deployments[idx];
             let credential = dep.credential.as_ref();
             let clear_pending = self
@@ -2853,6 +2888,7 @@ impl Executor {
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
                                     &sent.secrets(),
+                                    Some(upstream_status),
                                 ),
                                 upstream_request_id: trace
                                     .upstream_request_id
@@ -3004,18 +3040,20 @@ impl Executor {
                                 // account still has to stop taking requests.
                                 rate_limited(billing, &limits, &key_peers, *retry_after, cooldown);
                             }
-                            UpstreamError::DeploymentQuotaExhausted { reset_at } => {
+                            UpstreamError::DeploymentQuotaExhausted { reset_at, .. } => {
                                 cool_deployment(
                                     &limits, *reset_at, cooldown.0, cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::QuotaExhausted { reset_at } => {
+                            UpstreamError::QuotaExhausted { reset_at, .. } => {
                                 cool_credential(
                                     &limits, &observed, &key_peers, *reset_at, cooldown.0,
                                     cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::BalanceSpent { subscription_only } => {
+                            UpstreamError::BalanceSpent {
+                                subscription_only, ..
+                            } => {
                                 // The stream already opened: the leg cannot
                                 // move. The spent balance is still recorded
                                 // in the leg state file, as on the complete
@@ -3806,6 +3844,34 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
     match dep.priority_boost_until {
         Some(until) if now < until => dep.priority_boost.unwrap_or(0),
         _ => dep.priority,
+    }
+}
+
+/// How long before a free leg's offer lapses routing drains it first: an
+/// allowance that expires unused is wasted, so inside this window the leg
+/// outranks the others whatever its `priority`. A leg that spends money, or
+/// draws on a balance, is never drained: there is no allowance to use up
+/// before a deadline.
+pub const DRAIN_BEFORE_EXPIRY: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether the leg's free offer lapses within [`DRAIN_BEFORE_EXPIRY`].
+/// Reads `effective_expiry`, so a provider-announced `free_until` drains
+/// the leg exactly as a configured `expires_at` does.
+fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
+    // A leg that draws on a balance spends money however it is billed:
+    // the drain exists to use up an allowance before it lapses, and a
+    // balance is not an allowance. The leg keeps its ordinary order.
+    if dep.billing.spends_money() || dep.balance_consuming {
+        return false;
+    }
+    match llmux_types::effective_expiry(dep) {
+        Some(at) => {
+            now < at
+                && at
+                    .duration_since(now)
+                    .is_ok_and(|left| left <= DRAIN_BEFORE_EXPIRY)
+        }
+        None => false,
     }
 }
 

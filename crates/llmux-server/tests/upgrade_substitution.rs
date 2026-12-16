@@ -904,6 +904,251 @@ async fn approved_deepseek_free_only_skips_billed_exact_and_uses_free_upgrade() 
     );
 }
 
+/// RFC 3339 UTC stamp of `now + hours`, for a deployment's `expires_at`.
+fn hours_from_now(hours: u64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + hours;
+    // Civil date from days since the epoch (Howard Hinnant's algorithm).
+    let days = i64::try_from(secs / 86_400).unwrap();
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let secs_of_day = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    )
+}
+
+/// The request-log rows, once the one row of a single request is written.
+async fn logged_rows(log_path: &std::path::Path) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = fs::read_to_string(log_path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<Value>>();
+        if rows.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    rows
+}
+
+/// An upgrade pair whose supply leg lapses within a day, on two synthetic
+/// upstreams that record the model each was asked for.
+struct DrainingUpgradePair {
+    exact_seen: Arc<Mutex<Vec<String>>>,
+    upgrade_seen: Arc<Mutex<Vec<String>>>,
+    _exact: TestServer,
+    _upgrade: TestServer,
+    gateway: TestServer,
+    /// Kept alive for the request log, which is written after the response.
+    _dir: tempfile::TempDir,
+    log_path: std::path::PathBuf,
+}
+
+impl DrainingUpgradePair {
+    /// `exact_closed` gives the exact leg a credential that starts
+    /// disabled in config, which closes the leg without removing it.
+    async fn start(exact_closed: bool) -> Self {
+        async fn ok(
+            State(seen): State<Arc<Mutex<Vec<String>>>>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            seen.lock()
+                .unwrap()
+                .push(body["model"].as_str().unwrap().to_owned());
+            Json(
+                json!({"id":"ok","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+            )
+        }
+        let exact_seen = Arc::new(Mutex::new(Vec::new()));
+        let upgrade_seen = Arc::new(Mutex::new(Vec::new()));
+        let exact = TestServer::start(
+            Router::new()
+                .route("/v1/chat/completions", post(ok))
+                .with_state(exact_seen.clone()),
+        )
+        .await
+        .unwrap();
+        let upgrade = TestServer::start(
+            Router::new()
+                .route("/v1/chat/completions", post(ok))
+                .with_state(upgrade_seen.clone()),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("client"), "synthetic-client").unwrap();
+        let log_path = dir.path().join("requests.jsonl");
+        fs::write(dir.path().join("exact-closed"), "synthetic-exact-closed").unwrap();
+        let config = format!(
+            r#"
+[server]
+client_keys = ["file:{dir}/client"]
+request_log = "{log}"
+{exact_credential}
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "exact"
+{exact_credential_ref}
+{exact_provider}
+base_url = "{exact}/v1"
+upstream_model = "muse-spark-1.2"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+priority = 0
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "upgrade"
+auth = "none"
+provider = "openai_compat"
+base_url = "{upgrade}/v1"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+expires_at = {expiry}
+priority = 10
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#,
+            dir = dir.path().display(),
+            log = log_path.display(),
+            exact = exact.url(),
+            upgrade = upgrade.url(),
+            expiry = hours_from_now(23),
+            exact_credential = if exact_closed {
+                format!(
+                    "[[credentials]]\nid = \"exact-closed\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}/exact-closed\"\ndisabled = true\n",
+                    dir.path().display()
+                )
+            } else {
+                String::new()
+            },
+            exact_credential_ref = if exact_closed {
+                "credential = \"exact-closed\""
+            } else {
+                "auth = \"none\""
+            },
+            exact_provider = if exact_closed {
+                ""
+            } else {
+                "provider = \"openai_compat\"\n"
+            },
+        );
+        let gateway = TestServer::start(
+            llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        Self {
+            exact_seen,
+            upgrade_seen,
+            _exact: exact,
+            _upgrade: upgrade,
+            gateway,
+            _dir: dir,
+            log_path,
+        }
+    }
+
+    /// One chat request for the requested model; the response status.
+    async fn post(&self) -> StatusCode {
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let response = client
+            .request(
+                Request::post(format!("{}/v1/chat/completions", self.gateway.url()))
+                    .header(header::AUTHORIZATION, "Bearer synthetic-client")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(
+                        json!({"model":"muse-spark-1.2","messages":[{"role":"user","content":"hi"}]})
+                            .to_string(),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        response.into_body().collect().await.unwrap();
+        status
+    }
+}
+
+/// 2026-11-30 decision (MODEL-IDENTITY-RULES.md, as the Chief of Staff
+/// quoted it): "같은 버전 공급이 있으면 그쪽이 먼저이고, 상위 버전은
+/// 그다음 순서다." Same-version supply goes first and a higher version
+/// comes next. The drain-before-expiry promotion orders legs only among
+/// candidates of the same exactness, so an upgrade leg that lapses within
+/// a day still waits behind a same-version leg, and is not called.
+#[tokio::test]
+async fn same_version_supply_precedes_an_upgrade_leg_expiring_within_a_day() {
+    let pair = DrainingUpgradePair::start(false).await;
+    assert_eq!(pair.post().await, StatusCode::OK);
+    assert_eq!(
+        *pair.exact_seen.lock().unwrap(),
+        ["muse-spark-1.2"],
+        "the same-version leg serves the request"
+    );
+    assert_eq!(
+        *pair.upgrade_seen.lock().unwrap(),
+        Vec::<String>::new(),
+        "the upgrade leg that lapses within a day is not called"
+    );
+    let rows = logged_rows(&pair.log_path).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["model"], "muse-spark-1.2");
+    assert_eq!(rows[0]["upstream_model"], "muse-spark-1.2");
+    assert_eq!(rows[0]["legs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(rows[0]["legs"][0]["upstream_model"], "muse-spark-1.2");
+    assert_eq!(rows[0]["legs"][0]["outcome"], "routed");
+}
+
+/// When the same-version leg is unusable (its credential is disabled in
+/// config here), the upgrade leg serves the request: its own expiry inside
+/// the drain window changes nothing about that.
+#[tokio::test]
+async fn an_upgrade_leg_serves_when_the_same_version_leg_is_closed() {
+    let pair = DrainingUpgradePair::start(true).await;
+    assert_eq!(pair.post().await, StatusCode::OK);
+    assert_eq!(
+        *pair.exact_seen.lock().unwrap(),
+        Vec::<String>::new(),
+        "a closed leg is not called"
+    );
+    assert_eq!(
+        *pair.upgrade_seen.lock().unwrap(),
+        ["muse-spark-1.3"],
+        "the upgrade leg serves the request"
+    );
+    let rows = logged_rows(&pair.log_path).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["model"], "muse-spark-1.2");
+    assert_eq!(rows[0]["upstream_model"], "muse-spark-1.3");
+    assert_eq!(rows[0]["legs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(rows[0]["legs"][0]["upstream_model"], "muse-spark-1.3");
+    assert_eq!(rows[0]["legs"][0]["outcome"], "routed");
+}
 #[tokio::test]
 async fn variant_direct_base_upstream_is_a_substitute_not_exact() {
     use axum::extract::OriginalUri;

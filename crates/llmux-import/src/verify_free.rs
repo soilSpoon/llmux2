@@ -904,6 +904,7 @@ mod tests {
             priority_boost: None,
             priority_boost_until: None,
             billing: Billing::Free,
+            balance_consuming: false,
         }
     }
 
@@ -995,6 +996,7 @@ mod tests {
             id: "leg".into(),
             state: llmux_types::LegState::Active,
             reason: None,
+            park_cause: None,
             parked_until: None,
             free_until: Some(now() - Duration::from_secs(60)),
             free_until_source: Some("expiration_date".into()),
