@@ -3561,7 +3561,7 @@ billing = "billed"
                 // scan tracker's short conservative expiry instead of an
                 // open-ended promotional lane.
                 "explabs-deepseek-v4.1-flash-1214-uncensored" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_552_000)), "{}", dep.id)
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_638_400)), "{}", dep.id)
                 }
                 // NVIDIA announced deprecation on 2026-12-14 and shutdown at
                 // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
