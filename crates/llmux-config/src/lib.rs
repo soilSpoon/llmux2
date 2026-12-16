@@ -2,6 +2,8 @@
 
 mod model_identity;
 
+use model_identity::{eco_upstream_identity_exception, is_eco_upstream_model};
+
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
     known_variant_upstream_mismatch, model_identity_conflict, snapshot_retarget,
@@ -2720,6 +2722,23 @@ impl RawConfig {
                     selected
                 }
             };
+            for &idx in &supply_deployments {
+                let deployment = &deployments[idx.0 as usize];
+                if is_eco_upstream_model(deployment.upstream_model.as_ref())
+                    && !eco_upstream_identity_exception(
+                        upgrade.request.as_str(),
+                        deployment.upstream_model.as_ref(),
+                    )
+                {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} supply deployment {} uses eco upstream {} but the request model is not an approved eco exception",
+                        upgrade.request,
+                        upgrade.supply,
+                        deployment.id.as_ref(),
+                        deployment.upstream_model.as_ref(),
+                    )));
+                }
+            }
             if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
                 || variant_substitution_pair(&upgrade.request, &upgrade.supply)
             {

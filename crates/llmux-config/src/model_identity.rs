@@ -231,8 +231,12 @@ pub const ECO_UPSTREAM_MODEL: &str = "deepseek-v4.1-flash-eco";
 /// Whether `canonical` (request) may be served by the eco `upstream`, compared
 /// with the same normalization the identity rule applies (ASCII case,
 /// namespace, `:tag`, and `-`/`_`/`.` separators).
-fn eco_upstream_identity_exception(canonical: &str, upstream: &str) -> bool {
-    if normalized_tokens(upstream) != normalized_tokens(ECO_UPSTREAM_MODEL) {
+pub(crate) fn is_eco_upstream_model(upstream: &str) -> bool {
+    normalized_tokens(upstream) == normalized_tokens(ECO_UPSTREAM_MODEL)
+}
+
+pub(crate) fn eco_upstream_identity_exception(canonical: &str, upstream: &str) -> bool {
+    if !is_eco_upstream_model(upstream) {
         return false;
     }
     let canonical_tokens = normalized_tokens(canonical);
