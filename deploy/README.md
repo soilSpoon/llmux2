@@ -425,8 +425,8 @@ dead routes stop being advertised without manual pruning. The service runs
   regenerated config never takes the port alone;
 - reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
   set `LLMUX_IMPORT_SNAPSHOT=/absolute/private/path` in `import.env` to override it);
-- shreds only the legacy transient `~/llmux2/export.json` on every exit,
-  including a failed or aborted import;
+- shreds the legacy transient `~/llmux2/export.json` on every exit when
+  selected as a fallback, including a failed or aborted import;
 - skips the run entirely when no sweep output exists yet.
 
 Before retiring OmniRoute, save a final export using the same site filters

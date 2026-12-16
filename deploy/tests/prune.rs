@@ -98,6 +98,40 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
 }
 
 #[test]
+fn prune_preserves_a_snapshot_that_uses_the_legacy_export_file() {
+    for snapshot_name in ["archive.json", "export.json"] {
+        let fixture = Fixture::new();
+        let dir = fixture.home.join("llmux2");
+        let snapshot = dir.join(snapshot_name);
+        if snapshot_name != "export.json" {
+            fs::hard_link(dir.join("export.json"), &snapshot).unwrap();
+        }
+        fs::write(
+            dir.join("import.env"),
+            format!("IMPORT_FLAGS=()\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/{snapshot_name}\"\n"),
+        )
+        .unwrap();
+        fixture.stub(
+            "llmux-import",
+            "test -s \"${LLMUX_IMPORT_SNAPSHOT:-}\" || exit 1\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
+        );
+        fixture.stub("llmux2-deploy", "exit 0\n");
+
+        let output = fixture.run();
+        assert!(
+            output.status.success(),
+            "prune failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(&snapshot).ok().as_deref(),
+            Some(b"{\"credentials\":[]}".as_slice()),
+            "prune removed or damaged the retained snapshot {snapshot_name}"
+        );
+    }
+}
+
+#[test]
 fn the_export_is_shredded_when_the_import_fails() {
     let fixture = Fixture::new();
     fixture.stub("llmux-import", "exit 1\n");

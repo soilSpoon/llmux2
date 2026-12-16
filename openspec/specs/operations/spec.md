@@ -958,8 +958,9 @@ never delete secrets
 the deployed config still references. Prune SHALL accept a retained export
 snapshot without refreshing it from OmniRoute. The import CLI SHALL use
 `LLMUX_IMPORT_SNAPSHOT` as its input path when `--input` is omitted. Prune
-SHALL shred only the legacy transient export on every exit — success, failure,
-or abort — and deploy the installed release binary only after a successful import.
+SHALL shred the legacy transient export on every exit — success, failure, or
+abort — when selected as a fallback, and deploy the installed release binary
+only after a successful import.
 
 #### Scenario: OmniRoute is stopped
 
