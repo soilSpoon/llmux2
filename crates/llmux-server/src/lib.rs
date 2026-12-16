@@ -6,6 +6,7 @@ mod budget_guard;
 mod catalog;
 mod char_filter;
 mod dashboard;
+mod free_catalog;
 mod lifecycle;
 #[cfg(unix)]
 mod notify;
@@ -305,6 +306,7 @@ async fn app_with(
     );
     ledger::spawn(Arc::downgrade(&state));
     leg_state_poll::spawn(Arc::downgrade(&state));
+    free_catalog::spawn(Arc::downgrade(&state));
     version_tracker::spawn(tracker);
     Ok(router)
 }

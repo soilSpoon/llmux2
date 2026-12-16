@@ -447,6 +447,7 @@ async fn fixture_full_billing_cooldown(
         })
         .collect();
     let cfg = RuntimeConfig {
+        free_catalogs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -2569,6 +2570,7 @@ async fn fixture_shared_group_credit(
         })
         .collect();
     let cfg = RuntimeConfig {
+        free_catalogs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -3470,6 +3472,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
     leg.billing = Billing::Free;
     leg.shared_quota = Some("coding".into());
     let config = |pools: HashMap<Arc<str>, llmux_config::CreditPool>| RuntimeConfig {
+            free_catalogs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
