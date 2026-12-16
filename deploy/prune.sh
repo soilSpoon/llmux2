@@ -26,7 +26,7 @@ snapshot_uses_legacy_export() {
 }
 
 shred_legacy_export() {
-    if use_legacy_export || snapshot_uses_legacy_export; then
+    if use_legacy_export; then
         if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]] && command -v shred >/dev/null; then
             shred -u "$dir/export.json" 2>/dev/null || rm -f "$dir/export.json"
         else
@@ -42,6 +42,7 @@ IMPORT_FLAGS=()
 
 if snapshot_uses_legacy_export; then
     echo "llmux2-prune: export.json is reserved for the transient export; use a separate snapshot file" >&2
+    trap - EXIT
     exit 1
 fi
 

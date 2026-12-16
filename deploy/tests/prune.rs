@@ -127,10 +127,12 @@ fn prune_rejects_a_snapshot_that_uses_the_legacy_export_file() {
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("export.json is reserved"));
         assert!(!dir.join("llmux-next.toml").exists(), "import must not run");
-        assert!(!fixture.export_exists());
-        if snapshot_name != "export.json" {
-            assert_eq!(fs::read(snapshot).unwrap(), b"{\"credentials\":[]}");
-        }
+        assert_eq!(
+            fs::read(dir.join("export.json")).ok().as_deref(),
+            Some(b"{\"credentials\":[]}".as_slice()),
+            "prune removed or damaged export.json while rejecting the snapshot"
+        );
+        assert_eq!(fs::read(snapshot).unwrap(), b"{\"credentials\":[]}");
     }
 }
 
@@ -152,7 +154,7 @@ fn the_export_is_shredded_when_import_env_fails() {
 
 #[test]
 fn a_retained_snapshot_is_preserved_when_import_env_fails() {
-    for snapshot_name in ["export.snapshot.json", "archive.json"] {
+    for snapshot_name in ["export.snapshot.json", "archive.json", "export.json"] {
         let fixture = Fixture::new();
         let dir = fixture.home.join("llmux2");
         let snapshot = dir.join(snapshot_name);
@@ -167,7 +169,11 @@ fn a_retained_snapshot_is_preserved_when_import_env_fails() {
         fs::write(dir.join("import.env"), import_env).unwrap();
         let output = fixture.run();
         assert_eq!(output.status.code(), Some(1));
-        assert_eq!(fs::read(snapshot).unwrap(), b"{\"credentials\":[]}");
+        assert_eq!(
+            fs::read(snapshot).ok().as_deref(),
+            Some(b"{\"credentials\":[]}".as_slice()),
+            "failed import.env removed or damaged the declared snapshot {snapshot_name}"
+        );
     }
 }
 
