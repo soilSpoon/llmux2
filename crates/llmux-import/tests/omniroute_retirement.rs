@@ -698,7 +698,7 @@ fn explicit_model_alias_and_combo_mapping_win_over_codex_seeding() {
         },
         "modelComboMappings": [
             {
-                "pattern": "gpt-6.1-sol",
+                "pattern": "gpt-6.1-*",
                 "comboId": "c-api",
                 "enabled": true
             }

@@ -150,12 +150,15 @@ pub(super) fn prepare(
     names.extend(
         REVIEWED_EXACT_ALIASES
             .iter()
-            .map(|(name, _)| (*name).to_owned())
+            .map(|(name, _)| *name)
+            .chain(REVIEWED_GEMINI_ALIASES.iter().map(|(name, _)| *name))
+            .chain(crate::NATIVE_CODEX_GPT_MODELS.iter().copied())
             .filter(|name| {
                 mappings
                     .iter()
                     .any(|row| matches(string(row, "pattern"), name))
-            }),
+            })
+            .map(str::to_owned),
     );
     if official_replacements {
         names.extend(
