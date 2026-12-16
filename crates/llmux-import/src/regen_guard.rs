@@ -590,7 +590,7 @@ fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Resul
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if current == trusted {
+    if !current.is_empty() && current.is_subset(&trusted) {
         Ok(())
     } else {
         Err(format!(

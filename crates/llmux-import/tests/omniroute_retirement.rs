@@ -412,3 +412,72 @@ fn unofficial_ddgw_cloudflare_playground_and_omniroute_catch_all_are_removed() {
         );
     }
 }
+
+#[test]
+fn narrowing_codex_allowed_keys_passes_trusted_config_regeneration() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets");
+    let first_out = dir.path().join("trusted.toml");
+    let second_out = dir.path().join("regenerated.toml");
+
+    let root = json!({
+        "providerConnections": [
+            {
+                "id": "codex-personal",
+                "provider": "codex",
+                "authType": "oauth",
+                "refreshToken": "synthetic-codex-refresh",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            }
+        ],
+        "combos": [
+            {
+                "id": "c-sol",
+                "name": "gpt-5.6-sol",
+                "models": ["codex/gpt-5.6-sol"]
+            }
+        ],
+        "apiKeys": [
+            {"id": "owner", "key": "synthetic-owner-key"},
+            {
+                "id": "buyer",
+                "key": "synthetic-buyer-key",
+                "modelAccessMode": "restricted",
+                "allowedModels": ["gpt-5.6-sol"]
+            }
+        ]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &first_out,
+        Some(&secrets),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+
+    // Simulate a pre-PR trusted config where gpt-5.6-sol had both owner and
+    // buyer keys in allowed_keys plus a free leg so regen_guard inspects it.
+    let trusted_text = fs::read_to_string(&first_out).unwrap();
+    let parsed: toml::Value = toml::from_str(&trusted_text).unwrap();
+    let owner_ref = parsed["server"]["client_keys"][0].as_str().unwrap();
+    let buyer_ref = parsed["server"]["client_keys"][1].as_str().unwrap();
+    let widened = trusted_text.replace(
+        &format!("allowed_keys = [\"{owner_ref}\"]"),
+        &format!("allowed_keys = [\"{owner_ref}\", \"{buyer_ref}\"]"),
+    );
+    fs::write(&first_out, widened).unwrap();
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &second_out,
+        Some(&secrets),
+        &ImportOptions {
+            trusted_config: Some(&first_out),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("narrowing allowed_keys from trusted config must succeed");
+}
