@@ -425,15 +425,18 @@ dead routes stop being advertised without manual pruning. The service runs
   regenerated config never takes the port alone;
 - reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
   set `LLMUX_IMPORT_SNAPSHOT=/absolute/private/path` in `import.env` to override it);
-- shreds the legacy transient `~/llmux2/export.json` on every exit when
-  selected as a fallback, including a failed or aborted import;
+- cleans up the legacy transient `~/llmux2/export.json` when selected as
+  a fallback or rejected as a snapshot, including on an early failure.
+  If the file has multiple hard links, prune removes only the transient
+  name without overwriting the shared data;
 - skips the run entirely when no sweep output exists yet.
 
 Before retiring OmniRoute, save a final export using the same site filters
 as before (such as removing self-references). Keep the snapshot outside
 version control in an owner-only location (file mode `0600`). It contains
-plaintext credentials; keep it separate from the transient `export.json`,
-not a link to it. Remove the site-specific `llmux2-prune.service` drop-in
+plaintext credentials. The name `~/llmux2/export.json` is reserved for
+transient exports; prune rejects a snapshot at that path or a link to
+the same file. Remove the site-specific `llmux2-prune.service` drop-in
 that dumps from the container and any site-local `sync-ci2-models.sh` call
 in the installed prune wrapper when installing the updated wrapper. For a
 manual regeneration, pass the snapshot as `--input` or set

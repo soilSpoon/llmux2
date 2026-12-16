@@ -99,36 +99,38 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
 }
 
 #[test]
-fn prune_preserves_a_snapshot_that_uses_the_legacy_export_file() {
-    for snapshot_name in ["archive.json", "export.json"] {
+fn prune_rejects_a_snapshot_that_uses_the_legacy_export_file() {
+    for snapshot_name in ["archive.json", "export.snapshot.json", "export.json"] {
         let fixture = Fixture::new();
         let dir = fixture.home.join("llmux2");
         let snapshot = dir.join(snapshot_name);
         if snapshot_name != "export.json" {
             fs::hard_link(dir.join("export.json"), &snapshot).unwrap();
         }
-        fs::write(
-            dir.join("import.env"),
-            format!("IMPORT_FLAGS=()\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/{snapshot_name}\"\n"),
-        )
-        .unwrap();
-        fixture.stub(
-            "llmux-import",
-            "test -s \"${LLMUX_IMPORT_SNAPSHOT:-}\" || exit 1\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
-        );
+        if snapshot_name != "export.snapshot.json" {
+            fs::write(
+                dir.join("import.env"),
+                format!(
+                    "IMPORT_FLAGS=()\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/{snapshot_name}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        fixture.stub("llmux-import", "touch \"$HOME/llmux2/llmux-next.toml\"\n");
         fixture.stub("llmux2-deploy", "exit 0\n");
 
         let output = fixture.run();
         assert!(
-            output.status.success(),
-            "prune failed: {}",
+            !output.status.success(),
+            "prune accepted a snapshot using the reserved legacy export: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(
-            fs::read(&snapshot).ok().as_deref(),
-            Some(b"{\"credentials\":[]}".as_slice()),
-            "prune removed or damaged the retained snapshot {snapshot_name}"
-        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("export.json is reserved"));
+        assert!(!dir.join("llmux-next.toml").exists(), "import must not run");
+        assert!(!fixture.export_exists());
+        if snapshot_name != "export.json" {
+            assert_eq!(fs::read(snapshot).unwrap(), b"{\"credentials\":[]}");
+        }
     }
 }
 
@@ -150,13 +152,11 @@ fn the_export_is_shredded_when_import_env_fails() {
 
 #[test]
 fn a_retained_snapshot_is_preserved_when_import_env_fails() {
-    for snapshot_name in ["export.snapshot.json", "archive.json", "export.json"] {
+    for snapshot_name in ["export.snapshot.json", "archive.json"] {
         let fixture = Fixture::new();
         let dir = fixture.home.join("llmux2");
         let snapshot = dir.join(snapshot_name);
-        if snapshot_name != "export.json" {
-            fs::hard_link(dir.join("export.json"), &snapshot).unwrap();
-        }
+        fs::write(&snapshot, b"{\"credentials\":[]}").unwrap();
         let import_env = if snapshot_name == "export.snapshot.json" {
             "IMPORT_FLAGS=()\nfalse\n".to_string()
         } else {
@@ -169,6 +169,27 @@ fn a_retained_snapshot_is_preserved_when_import_env_fails() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(fs::read(snapshot).unwrap(), b"{\"credentials\":[]}");
     }
+}
+
+#[test]
+fn cleanup_preserves_hard_linked_bytes_when_import_env_fails_before_selecting_a_snapshot() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join("llmux2");
+    let archive = dir.join("archive.json");
+    fs::hard_link(dir.join("export.json"), &archive).unwrap();
+    fs::write(
+        dir.join("import.env"),
+        b"IMPORT_FLAGS=()\nfalse\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/archive.json\"\n",
+    )
+    .unwrap();
+
+    assert_eq!(fixture.run().status.code(), Some(1));
+    assert!(!fixture.export_exists());
+    assert_eq!(
+        fs::read(archive).unwrap(),
+        b"{\"credentials\":[]}",
+        "legacy cleanup damaged the hard-linked archive"
+    );
 }
 
 #[test]
