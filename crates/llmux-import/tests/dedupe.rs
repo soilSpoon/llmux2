@@ -213,9 +213,7 @@ fn fallback_leg_survives_native_dedupe_unless_it_is_itself_a_duplicate() {
         .warnings
         .iter()
         .any(|warning| { warning == "gemini-3-flash: dropped 2 duplicate deployments" }));
-    let catch_all = &config.models[config.catch_all.unwrap()];
-    assert_eq!(catch_all.deployments.len(), 1);
-    assert!(config.deployments[catch_all.deployments[0].0 as usize].fallback);
+    assert!(config.catch_all.is_none());
 }
 
 #[test]

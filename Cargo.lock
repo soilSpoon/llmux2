@@ -976,6 +976,8 @@ dependencies = [
  "http",
  "llmux-types",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "time",
  "toml",
@@ -1154,6 +1156,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "time",
  "tokio",
  "uuid",
 ]

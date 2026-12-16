@@ -955,8 +955,22 @@ settings and site-added credentials/models; a `[[credentials]]` overlay row
 whose `id` matches an emitted credential SHALL merge its fields into that
 row — this is how a site marks an emitted credential `disabled`), and SHALL
 never delete secrets
-the deployed config still references. The prune SHALL shred the credential
-export on every exit — success, failure, or abort — and deploy the installed release binary.
+the deployed config still references. Prune SHALL accept a retained export
+snapshot without refreshing it from OmniRoute. The import CLI SHALL use
+`LLMUX_IMPORT_SNAPSHOT` as its input path when `--input` is omitted. Prune
+SHALL reserve `export.json` for the legacy transient export and reject a
+snapshot resolving to that file without deleting it. Prune SHALL clean up
+the transient export on every exit — success, failure, or abort — when
+selected as a fallback. Cleanup SHALL unlink a multiply linked transient
+file without overwriting its contents. Prune SHALL deploy the installed
+release binary only after a successful import.
+
+#### Scenario: OmniRoute is stopped
+
+WHEN the sweep output and a saved export snapshot are available but OmniRoute
+is stopped
+THEN prune regenerates and deploys without contacting the container or syncing
+its API key models, and leaves the snapshot intact for the next run.
 
 #### Scenario: A full sweep finds the long tail
 
