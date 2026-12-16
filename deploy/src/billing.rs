@@ -61,16 +61,17 @@ fn name(billing: Billing) -> &'static str {
         Billing::Free => "free",
         Billing::Billed => "billed",
         Billing::OwnedSubscription => "owned_subscription",
+        Billing::Included => "included",
     }
 }
 
-pub(super) fn check(root: &Path, slot: &str, candidate: &[u8], acks: &[String]) -> Result<()> {
+pub(super) fn check(root: &Path, slot: &str, candidate: &[u8], acks: &[String]) -> Result<Vec<u8>> {
     let live = fs::read(root.join(format!("llmux-{slot}.toml")))
         .map_err(|error| format!("cannot read configuration for active slot {slot}: {error}"))?;
-    let live = classes(&live).map_err(|error| format!("active slot {slot}: {error}"))?;
+    let live_classes = classes(&live).map_err(|error| format!("active slot {slot}: {error}"))?;
     let candidate =
         classes(candidate).map_err(|error| format!("candidate configuration: {error}"))?;
-    let changes: Vec<_> = live
+    let changes: Vec<_> = live_classes
         .iter()
         .filter_map(|(id, &before)| {
             let &after = candidate.get(id)?;
@@ -82,7 +83,7 @@ pub(super) fn check(root: &Path, slot: &str, candidate: &[u8], acks: &[String]) 
         unmatched_acks.remove(format!("{id}:{before}:{after}").as_str())
     });
     if all_acknowledged && unmatched_acks.is_empty() {
-        return Ok(());
+        return Ok(live);
     }
     if changes.is_empty() {
         return Err("remove --ack-billing-change: no billing classes changed".into());

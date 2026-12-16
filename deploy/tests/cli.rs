@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 struct Home(PathBuf);
 impl Home {
@@ -48,6 +48,7 @@ fn executable(path: &Path, text: &str) {
 }
 
 const CHAT_OK: (u16, &str) = (200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+const WORKERS_ONE_TOKEN: &str = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":70,"completion_tokens":1,"total_tokens":71}}"#;
 type ModelReply = (&'static str, (u16, &'static str));
 
 fn serve_handoff_probe(
@@ -104,6 +105,11 @@ fn serve_handoff_probe(
             assert_eq!(free_only, !billed_probe);
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let model = body["model"].as_str().unwrap();
+            if model.starts_with("workers-probe-") {
+                assert_eq!(body["max_tokens"], 1);
+                assert_eq!(body["stream"], false);
+                assert_eq!(body["messages"][0]["content"], "Hi");
+            }
             let (_, (status, reply)) = models.iter().find(|(id, _)| *id == model).unwrap();
             chat = Some(model.to_owned());
             (*status, (*reply).to_owned())
@@ -157,6 +163,31 @@ fn handoff_probe_fixture(
     options: &[&str],
     routes: &[(&str, &str, Option<&str>)],
 ) -> (Output, String, Vec<String>) {
+    handoff_probe_fixture_with_log(
+        legacy,
+        models,
+        use_candidate_key,
+        billing,
+        config_extra,
+        options,
+        routes,
+        None,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handoff_probe_fixture_with_log(
+    legacy: bool,
+    models: Vec<ModelReply>,
+    use_candidate_key: bool,
+    billing: &'static str,
+    config_extra: &str,
+    options: &[&str],
+    routes: &[(&str, &str, Option<&str>)],
+    request_log: Option<&str>,
+    live_extra: &str,
+) -> (Output, String, Vec<String>) {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
@@ -166,6 +197,10 @@ fn handoff_probe_fixture(
         ("client.key", "synthetic-test-key")
     };
     let mut toml = format!("[server]\nclient_keys = ['file:{key_file}', 'file:restricted.key']\n");
+    if let Some(log) = request_log {
+        toml.push_str("request_log = 'requests.jsonl'\n");
+        fs::write(root.join("requests.jsonl"), log).unwrap();
+    }
     fs::write(root.join(key_file), format!("{key}\n")).unwrap();
     fs::write(root.join("key-copy"), format!("{key}\r\n")).unwrap();
     fs::write(root.join("restricted.key"), "synthetic-restricted-key\n").unwrap();
@@ -179,16 +214,20 @@ fn handoff_probe_fixture(
         if let Some((_, _, Some(reference))) = route {
             toml.push_str(&format!("allowed_keys = ['{reference}']\n"));
         }
+        let auth = if model.starts_with("workers-probe-") {
+            "credential = 'workers'"
+        } else {
+            "auth = 'none'\nprovider = 'openai_compat'"
+        };
         toml.push_str(&format!(
             "[[models.deployments]]\nid = '{model}-leg'\n\
-             auth = 'none'\nprovider = 'openai_compat'\nbase_url = '{upstream}'\n\
+             {auth}\nbase_url = '{upstream}'\n\
              upstream_model = '{model}'\nbilling = '{billing}'\n",
         ));
     }
     toml.push_str(config_extra);
-    for name in ["llmux.toml", "llmux-a.toml"] {
-        fs::write(root.join(name), &toml).unwrap();
-    }
+    fs::write(root.join("llmux.toml"), &toml).unwrap();
+    fs::write(root.join("llmux-a.toml"), toml + live_extra).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -392,6 +431,327 @@ fn handoff_probe_skips_workers_ai_even_when_a_model_has_another_free_leg() {
     assert_eq!(chats, ["safe"]);
 }
 
+fn handoff_workers_probe(
+    first: (u16, &'static str),
+    log: Option<&str>,
+) -> (Output, String, Vec<String>) {
+    handoff_workers_probe_with_live_extra(first, log, "")
+}
+
+fn handoff_workers_probe_with_live_extra(
+    first: (u16, &'static str),
+    log: Option<&str>,
+    live_extra: &str,
+) -> (Output, String, Vec<String>) {
+    const MODELS: [&str; 4] = [
+        "workers-probe-one",
+        "workers-probe-two",
+        "workers-probe-three",
+        "workers-probe-four",
+    ];
+    const URL: &str = "https://api.cloudflare.com/client/v4/accounts/synthetic/ai/v1";
+    let mut models = MODELS.map(|model| (model, CHAT_OK));
+    models[0].1 = first;
+    handoff_probe_fixture_with_log(
+        false,
+        models.to_vec(),
+        false,
+        "free",
+        "\n[[credentials]]\nid = 'workers'\nkind = 'api_key'\nprovider = 'openai_compat'\nkey = 'synthetic'\n\
+         [credentials.quota]\nfixed = [{ unit = 'tokens', max = 6500, span_secs = 86400, anchor = '1970-01-01T00:00:00Z' }]\n",
+        &[],
+        &MODELS.map(|model| (model, URL, None)),
+        log,
+        live_extra,
+    )
+}
+
+fn workers_usage(day_offset: u64, deployment: &str, tokens: Option<u64>) -> String {
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    serde_json::json!({
+        "ts_ms": now - day_offset * 86_400_000,
+        "outcome": "routed",
+        "deployment": deployment,
+        "legs": [{"deployment": deployment, "outcome": "routed"}],
+        "usage": tokens.map(|input_tokens| serde_json::json!({"input_tokens": input_tokens})),
+    })
+    .to_string()
+        + "\n"
+}
+
+#[test]
+fn handoff_probe_uses_one_tiny_workers_request_with_headroom() {
+    let log = workers_usage(1, "workers-probe-one-leg", Some(6500))
+        + &workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_accepts_workers_one_token_without_visible_content() {
+    let whitespace = r#"{"choices":[{"message":{"content":" \n"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}"#;
+    for reply in [WORKERS_ONE_TOKEN, whitespace] {
+        assert_workers_probe_accepts(reply);
+    }
+}
+
+fn assert_workers_probe_accepts(reply: &'static str) {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_accepts_workers_output_tokens_without_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":""}}],"usage":{"input_tokens":70,"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_null_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":" "},"finish_reason":null}],"usage":{"completion_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_null_content() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_missing_content() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_reasoning_without_content() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"role":"assistant","reasoning_content":"one token"}}],"usage":{"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_accepts_workers_nonfailure_finish_reason() {
+    assert_workers_probe_accepts(
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"eos"}],"usage":{"output_tokens":1}}"#,
+    );
+}
+
+#[test]
+fn handoff_probe_rejects_workers_empty_replies_without_successful_output() {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    for reply in [
+        "{",
+        r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":0}}"#,
+        r#"{"choices":[{"message":{"content":""}}],"usage":{"output_tokens":0}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}],"usage":{"output_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"content_filter"}],"usage":{"output_tokens":1}}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":false}],"usage":{"output_tokens":1}}"#,
+        r#"{"error":{"message":"failed"},"choices":[{"message":{"content":""},"finish_reason":"length"}],"usage":{"completion_tokens":1}}"#,
+    ] {
+        let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+        assert!(!output.status.success(), "{reply}");
+        assert_eq!(chats, ["workers-probe-one"]);
+        assert!(!calls.contains("stop llmux2@a.service"));
+    }
+}
+
+#[test]
+fn handoff_probe_rejects_workers_model_refusal() {
+    let reply = r#"{"choices":[{"message":{"content":null,"refusal":"request refused"},"finish_reason":"stop"}],"usage":{"output_tokens":1}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_rejects_workers_failed_finish_reason() {
+    let reply = r#"{"choices":[{"message":{"content":null},"finish_reason":"failed"}],"usage":{"output_tokens":1}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_logs_refusal_metadata_without_reply_text_or_credentials() {
+    let reply = r#"{"choices":[{"message":{"content":"  ","reasoning":"private reasoning","reasoning_content":"never-print","refusal":"private refusal"},"finish_reason":"content_filter"},{"message":{"content":false},"finish_reason":"synthetic-test-key"}],"usage":{"prompt_tokens":70,"output_tokens":1,"synthetic-test-key":99}}"#;
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((200, reply), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for hidden in [
+        "never-print",
+        "private reasoning",
+        "private refusal",
+        "synthetic-test-key",
+    ] {
+        assert!(!stderr.contains(hidden), "{stderr}");
+    }
+    let fields = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("llmux2: readiness chat refusal: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let fields: serde_json::Value = serde_json::from_str(fields).unwrap();
+    assert_eq!(fields["status"], 200);
+    assert_eq!(
+        fields["usage"],
+        serde_json::json!({"prompt_tokens":70,"output_tokens":1})
+    );
+    assert_eq!(fields["other_usage_keys"], 1);
+    assert_eq!(fields["choices"][0]["finish_reason"], "content_filter");
+    assert_eq!(fields["choices"][0]["content_type"], "string");
+    assert_eq!(fields["choices"][0]["content_length"], 2);
+    assert_eq!(
+        fields["choices"][0]["message_fields"],
+        serde_json::json!(["content", "reasoning", "reasoning_content", "refusal"])
+    );
+    assert_eq!(fields["choices"][0]["refusal_length"], 15);
+    assert_eq!(fields["choices"][1]["finish_reason"], "other");
+    assert_eq!(fields["choices"][1]["content_type"], "boolean");
+}
+
+#[test]
+fn handoff_probe_skips_workers_when_siblings_share_nearly_spent_cap() {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(3000))
+        + &workers_usage(0, "workers-probe-three-leg", Some(2851));
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert!(!output.status.success());
+    assert!(chats.is_empty());
+    assert!(!calls.contains("stop llmux2@a.service"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+}
+
+#[test]
+fn handoff_probe_counts_workers_usage_from_removed_siblings() {
+    let old_only = "
+[[models]]
+name = 'removed'
+[[models.deployments]]
+id = 'removed-workers-leg'
+credential = 'workers'
+base_url = 'https://api.cloudflare.com/client/v4/accounts/synthetic/ai/v1'
+upstream_model = 'removed'
+billing = 'free'
+";
+    let log = workers_usage(0, "removed-workers-leg", Some(5851));
+    let (output, calls, chats) =
+        handoff_workers_probe_with_live_extra(CHAT_OK, Some(&log), old_only);
+    assert!(!output.status.success());
+    assert!(chats.is_empty());
+    assert!(!calls.contains("stop llmux2@a.service"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+}
+
+#[test]
+fn handoff_probe_oversized_log_counts_workers_usage_at_the_reserve() {
+    let mut log = oversized_workers_log_padding();
+    let prefix_len = log.len();
+    for (tokens, should_probe) in [(5850, true), (5851, false)] {
+        log.truncate(prefix_len);
+        log.push_str(&workers_usage(0, "workers-probe-two-leg", Some(tokens)));
+        let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+        if should_probe {
+            assert_eq!(chats, ["workers-probe-one"], "{output:?}");
+        } else {
+            assert!(chats.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+        }
+        assert_eq!(output.status.success(), should_probe);
+        assert_eq!(calls.contains("stop llmux2@a.service"), should_probe);
+    }
+}
+
+fn oversized_workers_log_padding() -> String {
+    let mut row = workers_usage(1, "workers-probe-one-leg", Some(6500));
+    assert_eq!(row.pop(), Some('\n'));
+    row.push_str(&" ".repeat(64 << 10));
+    row.push('\n');
+    row.repeat(540)
+}
+
+#[test]
+fn handoff_probe_oversized_log_allows_workers_when_no_sibling_routed_today() {
+    let log = oversized_workers_log_padding() + &workers_usage(0, "ordinary-leg", None);
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert_eq!(chats, ["workers-probe-one"], "{output:?}");
+    assert!(output.status.success());
+    assert!(calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_oversized_log_counts_late_stream_near_start() {
+    let mut log = workers_usage(0, "ordinary-leg", None);
+    log.push_str(&workers_usage(0, "workers-probe-two-leg", Some(5851)));
+    log.push_str(&oversized_workers_log_padding());
+    log.push_str(&workers_usage(1, "workers-probe-three-leg", Some(1)));
+    let (output, calls, chats) = handoff_workers_probe(CHAT_OK, Some(&log));
+    assert!(!output.status.success());
+    assert!(chats.is_empty());
+    assert!(!calls.contains("stop llmux2@a.service"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daily token headroom"));
+}
+
+#[test]
+fn handoff_probe_skips_workers_when_usage_is_unknown() {
+    let incomplete = workers_usage(0, "workers-probe-four-leg", None);
+    let unterminated = workers_usage(0, "workers-probe-four-leg", Some(1));
+    for log in [
+        None,
+        Some(""),
+        Some(incomplete.as_str()),
+        Some(unterminated.trim_end()),
+    ] {
+        let (output, calls, chats) = handoff_workers_probe(CHAT_OK, log);
+        assert!(!output.status.success());
+        assert!(chats.is_empty());
+        assert!(!calls.contains("stop llmux2@a.service"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("daily token usage unavailable"));
+    }
+}
+
+#[test]
+fn handoff_probe_does_not_retry_on_another_workers_leg() {
+    let log = workers_usage(0, "workers-probe-two-leg", Some(50));
+    let (output, calls, chats) = handoff_workers_probe((502, "{}"), Some(&log));
+    assert!(!output.status.success());
+    assert_eq!(chats, ["workers-probe-one"]);
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
 #[test]
 fn handoff_probe_uses_only_specified_free_models_in_order() {
     let (output, calls, chats) = handoff_probe_case_options(
@@ -440,6 +800,16 @@ fn handoff_probe_rejects_200_without_a_chat_message() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no completion"));
     assert_eq!(chats, ["probe"]);
     assert!(calls.contains("stop llmux2@b.service"));
+    assert!(!calls.contains("stop llmux2@a.service"));
+}
+
+#[test]
+fn handoff_probe_keeps_requiring_visible_content_for_ordinary_free_routes() {
+    let (output, calls, chats) =
+        handoff_probe_case(false, vec![("probe", (200, WORKERS_ONE_TOKEN))]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no completion"));
+    assert_eq!(chats, ["probe"]);
     assert!(!calls.contains("stop llmux2@a.service"));
 }
 
@@ -545,6 +915,18 @@ fn cli_help_and_argument_errors_do_not_touch_the_host() {
             "expected one argument",
         ),
         (false, vec!["deploy", "--other"], "unrecognized arguments"),
+        // The operator-only bypass takes no value and is consumed on its own;
+        // a value attached to it is not a recognized spelling.
+        (
+            false,
+            vec!["deploy", "--allow-free-model-drop", "--other"],
+            "unrecognized arguments: --other",
+        ),
+        (
+            false,
+            vec!["deploy", "--allow-free-model-drop=true"],
+            "unrecognized arguments: --allow-free-model-drop=true",
+        ),
         (false, vec!["status", "extra"], "unrecognized arguments"),
         (true, vec!["status"], "unrecognized arguments"),
     ] {
@@ -656,7 +1038,7 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir(&root).unwrap();
-    home.systemctl("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2\" in\nis-active) if [ \"$3\" = llmux2@a.service ]; then echo active; exit 0; else echo inactive; exit 3; fi;;\nshow) printf 'ActiveState=failed\\nNRestarts=0\\nMainPID=4321\\n';;\nesac\n");
+    home.systemctl("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/commands\"\ncase \"$2\" in\nis-active) if [ \"$3\" = llmux2@a.service ]; then echo active; exit 0; else echo inactive; exit 3; fi;;\nshow) command -p cp \"$HOME/llmux2/bin/llmux-server-b\" \"$HOME/staged-bin\"; printf 'ActiveState=failed\\nNRestarts=0\\nMainPID=4321\\n';;\nesac\n");
     let binary = home.0.join("source-bin");
     executable(
         &binary,
@@ -689,9 +1071,11 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
         .lines()
         .any(|line| line == "--user stop llmux2@a.service"));
     assert_eq!(
-        fs::read(home.0.join("llmux2/bin/llmux-server-b")).unwrap(),
+        fs::read(home.0.join("staged-bin")).unwrap(),
         fs::read(binary).unwrap()
     );
+    assert!(!root.join("bin/llmux-server-b").exists());
+    assert!(!root.join("llmux-b.toml").exists());
 }
 
 #[test]
@@ -699,7 +1083,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
     let home = Home::new();
     let root = home.0.join("llmux2");
     fs::create_dir_all(root.join("bin")).unwrap();
-    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) : > \"$HOME/started\"; exit 4;;\nesac\n");
+    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) command -p cp \"$HOME/llmux2/llmux-b.toml\" \"$HOME/started\"; exit 4;;\nesac\n");
     executable(
         &root.join("bin/llmux-server"),
         "#!/bin/sh\necho 127.0.0.1:8080\n",
@@ -749,9 +1133,10 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
     assert!(error.contains("systemctl start b failed"), "{error}");
     assert!(home.0.join("started").exists());
     assert_eq!(
-        fs::read_to_string(root.join("llmux-b.toml")).unwrap(),
+        fs::read_to_string(home.0.join("started")).unwrap(),
         config("billed", "free")
     );
+    assert!(!root.join("llmux-b.toml").exists());
 }
 
 #[test]

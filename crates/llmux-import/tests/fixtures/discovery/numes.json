@@ -1,0 +1,19 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "ergo-1.0:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   }
+  },
+  {
+   "id": "vendor/paid-model",
+   "pricing": {
+    "prompt": "0.000001",
+    "completion": "0.000002"
+   }
+  }
+ ]
+}

@@ -412,10 +412,16 @@ mod tests {
     fn only_definitive_rpc_failures_keep_a_persistent_child() {
         for err in [
             UpstreamError::RateLimited { retry_after: None },
-            UpstreamError::QuotaExhausted { reset_at: None },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: bytes::Bytes::new(),
+            },
             // A deployment-scoped quota refusal is also terminal for this turn,
             // so the same credential's child survives for the next attempt.
-            UpstreamError::DeploymentQuotaExhausted { reset_at: None },
+            UpstreamError::DeploymentQuotaExhausted {
+                reset_at: None,
+                body: bytes::Bytes::new(),
+            },
             UpstreamError::ModelNotFound {
                 status: StatusCode::NOT_FOUND,
                 body: Bytes::new(),
@@ -462,7 +468,10 @@ mod tests {
                 expires_at: None,
                 priority_boost: None,
                 priority_boost_until: None,
+                free_until: None,
+                free_until_source: None,
                 billing: Billing::Free,
+                balance_consuming: false,
             }
         }
 
@@ -904,7 +913,7 @@ done
             let adapter = AcpAgent::new(HashMap::from([("cli".into(), spec)]));
             let err = serve_err(&adapter, &dep("cli", "claude-sonnet-4.5"), chat_body()).await;
             assert!(
-                matches!(err, UpstreamError::QuotaExhausted { reset_at: None }),
+                matches!(err, UpstreamError::QuotaExhausted { reset_at: None, .. }),
                 "{err}"
             );
         }

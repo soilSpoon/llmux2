@@ -3,17 +3,19 @@
 mod model_identity;
 
 pub use model_identity::{
-    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception, model_identity_conflict,
-    snapshot_retarget, upgrade_substitution_conflict, IdentityConflict,
+    approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
+    known_variant_upstream_mismatch, model_identity_conflict, snapshot_retarget,
+    upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
     UpgradeSubstitutionConflict, ECO_UPSTREAM_IDENTITY_EXCEPTIONS, ECO_UPSTREAM_MODEL,
     SERVING_VARIANTS, SKU_TOKENS,
 };
 
 use http::{HeaderName, Uri};
 use llmux_types::{
-    provider, AcpAgentSpec, AcpSessionMode, Billing, CanonicalModel, Capabilities,
-    ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind, NousState,
-    ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass, DEFAULT_TRIP_429S,
+    provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
+    CatalogVerdict, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
+    FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
+    DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -27,6 +29,9 @@ use std::{
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Default period between balance re-checks of one parked credential.
+const DEFAULT_LEDGER_RECHECK_SECS: u64 = 6 * 3600;
+const DEFAULT_LEG_STATE_POLL_INTERVAL_SECS: u64 = 60;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_REQUEST_BODY_MEMORY_BYTES: u64 = 1024 * 1024;
@@ -73,7 +78,45 @@ pub struct ServerConfig {
     pub remote_images: RemoteImages,
     /// Decoded byte cap for inline `data:` and Anthropic base64 images. `None` is unlimited.
     pub max_image_bytes: Option<u64>,
+    /// Where the runtime leg state file lives. `None` means
+    /// `llmux-leg-state.toml` next to the active config file.
+    pub leg_state_path: Option<PathBuf>,
+    /// Where client-version trackers keep their state, one file per tracked
+    /// provider (`deepai_code.json`). Set, the gateway tracks the lane value
+    /// DeepAI Code insists on (`X-DeepAI-Code-Theos`) instead of sending the
+    /// deployment header's configured value, and a 426 re-reads it once.
+    /// `None` sends the configured header, as before.
+    pub client_version_state_dir: Option<PathBuf>,
+    /// How often a credential parked by a balance 402 is re-checked by the
+    /// free-limit ledger: the park lasts this long and then releases the
+    /// legs for one attempt.
+    pub ledger_recheck: Duration,
+    /// How often the runtime leg state file is re-read while running, so a
+    /// park, a recovery or a billing correction written by discovery applies
+    /// without a reload or a redeploy. `None` turns the re-read off: the
+    /// file is then read at start and on `/admin/reload` only.
+    pub leg_state_poll_interval: Option<Duration>,
+    /// Character filters that strip CJK ideographs, kana and Cyrillic from
+    /// ordinary prose of a streamed or completed response. Empty (the
+    /// default) keeps every response byte-identical to the unfiltered path.
+    pub char_filters: Box<[CharFilterRule]>,
 }
+
+/// One `[[server.char_filters]]` entry: which requests it applies to and
+/// which unmarked proper nouns survive it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CharFilterRule {
+    /// Glob patterns on the requested model name. Empty matches every model.
+    pub models: Box<[String]>,
+    /// Indices into `server.client_keys`. Empty matches every key.
+    pub keys: Box<[usize]>,
+    /// Names, up to [`CHAR_FILTER_NAME_MAX_CHARS`] characters each, kept
+    /// verbatim when they appear without quotes or code marks.
+    pub names: Box<[String]>,
+}
+
+/// Longest name the look-ahead compares, in characters.
+pub const CHAR_FILTER_NAME_MAX_CHARS: usize = 8;
 
 /// Whether chat requests may carry an http(s) image URL.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -144,6 +187,15 @@ pub enum UsageFormat {
     /// `days[].models[]` token counts (Morph account usage).
     #[default]
     Morph,
+    /// `GET <usage_url>` returning the account's plan allowance for today
+    /// as `ultraDailyAllowance {date, limit, spent, resetsAt}` (Morph Ultra,
+    /// <https://docs.morphllm.com/api-reference/endpoint/account-usage-get>).
+    /// The guard parks its legs once `limit - spent` is at or below the
+    /// guard's `internal_budget_usd`, read as the reserve to keep. `spent`
+    /// covers the whole account, so no per-model prices are needed and no
+    /// `external_models` split applies; a `null` allowance (the key is not
+    /// on the plan) parks the legs until the source reports one again.
+    MorphUltraAllowance,
 }
 
 /// Daily internal-spend guard on one account credential. The account's daily
@@ -167,6 +219,173 @@ pub struct BudgetGuard {
     pub poll_interval: Duration,
 }
 
+/// Synthetic trusted budget input for one named shared-credit pool. The
+/// optional fields are intentionally not filled in by the gateway: when an
+/// operator leaves one absent the pool is incomplete and admission must fail
+/// closed rather than infer a provider ledger shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreditPool {
+    pub name: Arc<str>,
+    pub budget_micros: Option<u64>,
+    pub reserve_micros_per_request: u64,
+    pub reset_at: Option<SystemTime>,
+    pub valid_until: Option<SystemTime>,
+}
+
+/// A provider whose machine-readable catalog marks its free models, read by
+/// the server's discovery loop. The kind fixes the catalog's default URL,
+/// the deployment adapter and the answer shape the parser reads; adding a
+/// provider means adding a kind here and its parser in llmux-server.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum FreeCatalogKind {
+    /// <https://opencode.ai/inference/v1/models>: free when `type` is chat
+    /// and every price the entry states is an explicit zero.
+    #[serde(rename = "opencode_zen")]
+    OpenCodeZen,
+    /// <https://ai-gateway.kilo.ai/api/v1/models>: free on an explicit
+    /// `isFree == true`, minus entries whose `expiration_date` has passed.
+    #[serde(rename = "kilo")]
+    Kilo,
+}
+
+impl FreeCatalogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "opencode_zen",
+            Self::Kilo => "kilo",
+        }
+    }
+
+    pub fn default_catalog_url(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "https://opencode.ai/inference/v1/models",
+            Self::Kilo => "https://ai-gateway.kilo.ai/api/v1/models",
+        }
+    }
+
+    pub fn default_prefix(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "opencode",
+            Self::Kilo => "kilo",
+        }
+    }
+
+    pub fn default_provider(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => provider::OPENCODE,
+            Self::Kilo => provider::OPENAI_COMPAT,
+        }
+    }
+
+    /// The discovered deployments' upstream base URL when the spec does not
+    /// override it. Explicit even where the provider adapter carries the same
+    /// default: a credentialed catalog's deployments take their provider from
+    /// the credential, which has no such default.
+    pub fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCodeZen => Some(provider::OPENCODE_BASE_URL),
+            Self::Kilo => Some("https://ai-gateway.kilo.ai/api/v1"),
+        }
+    }
+}
+
+/// One `[[free_catalogs]]` entry, resolved: the catalog the server polls and
+/// the shape every discovered free model is registered with.
+#[derive(Clone)]
+pub struct FreeCatalogSpec {
+    pub id: Arc<str>,
+    pub kind: FreeCatalogKind,
+    pub catalog_url: String,
+    /// First part of every generated model and deployment name.
+    pub prefix: Arc<str>,
+    pub provider: ProviderKind,
+    pub base_url: Option<String>,
+    /// Anonymous when absent: the deployment is generated with `auth = "none"`.
+    pub credential: Option<Arc<str>>,
+    pub shared_quota: Option<Arc<str>>,
+    pub priority: i32,
+    pub timeout_ms: Option<u64>,
+    pub poll_interval: Duration,
+}
+
+/// The discovery loop's last known good result, persisted as JSON beside the
+/// config file (`llmux-free-catalogs.json`). The config loader registers
+/// these models without any network access; the server's discovery loop is
+/// the only writer, and only a successful fetch whose answer parses
+/// fail-closed ever replaces it.
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct FreeCatalogCache {
+    #[serde(default)]
+    pub catalogs: BTreeMap<String, CachedCatalog>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct CachedCatalog {
+    pub fetched_at: String,
+    /// `<kind>:<catalog_url>` of the source these models came from. A spec
+    /// whose source differs never inherits them: a catalog id the operator
+    /// repoints starts empty until its own first verified fetch.
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub models: Vec<CachedFreeModel>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct CachedFreeModel {
+    pub upstream_id: String,
+    pub max_context: Option<u32>,
+    /// RFC 3339 instant the free offer ends, when the catalog states one.
+    pub expires_at: Option<String>,
+}
+
+impl FreeCatalogCache {
+    /// The cache file's one location: beside the config file, so the loader,
+    /// the discovery loop and a restarted process never read different sets.
+    pub fn path_for(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("llmux-free-catalogs.json")
+    }
+
+    /// Read the cache; a missing or malformed file is an empty cache. A
+    /// malformed cache only withholds discovered free lanes, which is the
+    /// safe direction: it never registers anything.
+    pub fn read(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Replace the cache file atomically, so a loader never reads a half
+    /// written one.
+    pub fn write(&self, path: &Path) -> Result<(), std::io::Error> {
+        let staging = path.with_extension("json.tmp");
+        fs::write(
+            &staging,
+            serde_json::to_vec(self).expect("cache serializes"),
+        )?;
+        fs::rename(staging, path)
+    }
+}
+
+/// Letters a generated model name keeps; everything else becomes a dash, so
+/// `z-ai/glm-5.3:free` reads `z-ai-glm-5.3-free`.
+fn sanitize_discovered_id(upstream_id: &str) -> String {
+    upstream_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 pub struct RuntimeConfig {
     pub server: ServerConfig,
     pub routing: RoutingConfig,
@@ -175,6 +394,9 @@ pub struct RuntimeConfig {
     pub oauth: HashMap<Arc<str>, OAuthCredential>,
     pub nous: HashMap<Arc<str>, NousPortalCredential>,
     pub dahl: HashMap<Arc<str>, DahlCredential>,
+    /// AutoClaw signed-in accounts keyed by credential id; the `autoclaw`
+    /// adapter's `autoclaw_portal` source reads and rotates their state files.
+    pub autoclaw: HashMap<Arc<str>, AutoClawPortalCredential>,
     /// Agent-CLI process specs keyed by credential id; the `acp_agent` adapter
     /// spawns the declared child per credential.
     pub acp_agents: HashMap<Arc<str>, AcpAgentSpec>,
@@ -184,6 +406,9 @@ pub struct RuntimeConfig {
     /// one set of windows shared within its scope (credential, or provider
     /// plus base URL for anonymous legs).
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// Named synthetic shared-credit pools, bound by the same `shared_quota`
+    /// deployment field and scoped like a shared quota family.
+    pub credit_pools: HashMap<Arc<str>, CreditPool>,
     /// Account-wide guards for owned subscriptions, keyed by credential id.
     /// Every `owned_subscription` deployment's credential has one.
     pub subscription_guards: HashMap<Arc<str>, SubscriptionGuard>,
@@ -204,15 +429,316 @@ pub struct RuntimeConfig {
     /// exception keeps every eligible same-version candidate ahead of upgrade
     /// supply.
     pub exact_first_upgrade_requests: std::collections::HashSet<usize>,
+    /// Direct deployments whose upstream IDs are not known to be another
+    /// version, snapshot, family or serving variant, keyed by exact-first
+    /// request model. Opaque upstream IDs stay in this exact class because
+    /// the operator's direct-deployment choice is the only evidence.
+    pub exact_first_matching_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
     /// `[[budget_guards]]`: daily internal-spend guards, in config order.
     pub budget_guards: Box<[BudgetGuard]>,
+    /// Free legs whose allowance the config does not state. Free-only
+    /// traffic ranks them below stated free legs; the server logs the list
+    /// at load and reload.
+    pub free_allowance_unknown: Box<[Arc<str>]>,
+    /// `[[free_catalogs]]`: provider catalogs the server's discovery loop
+    /// polls for free models, in config order.
+    pub free_catalogs: Box<[FreeCatalogSpec]>,
 }
 
 pub struct ConfigInventory {
     pub request_log: Option<PathBuf>,
     pub credentials: HashMap<Arc<str>, CredentialInventory>,
     pub shared_quotas: HashMap<Arc<str>, QuotaSpec>,
+    /// The credit pools that state a budget, by name. A free leg bound to
+    /// one of them states an allowance.
+    pub budgeted_credit_pools: HashSet<Arc<str>>,
     pub models: Vec<ModelInventory>,
+    /// The `models`/`blocked` glob lists of every free-only key policy.
+    /// The catalog offers a free-only key exactly the allowed names that
+    /// are not blocked and have a free leg; tools that read only the
+    /// inventory (the doctor) need the lists to recompute that offer.
+    pub free_only_policies: Vec<FreeOnlyListPolicy>,
+    /// The global `server.deny` list: a name it matches is not in the
+    /// catalog, whatever a key's list says.
+    pub deny: Vec<String>,
+    /// The `[[model_upgrades]]` pairs, request name to supply name and the
+    /// supply deployments each pair opens. Supply a pair routes a request to
+    /// counts as supply for the request's name, as in the server's catalog;
+    /// `supply_deployments` is `None` only when the pair opens every
+    /// deployment of its supply model, as the runtime loader resolves an
+    /// omitted list.
+    pub model_upgrades: Vec<ModelUpgradeInventory>,
+}
+
+/// One `[[model_upgrades]]` pair as the inventory reads it.
+pub struct ModelUpgradeInventory {
+    /// The exact request model name.
+    pub request: String,
+    /// The exact supply model name.
+    pub supply: String,
+    /// The supply deployments the pair opens, by id. `None` opens every
+    /// deployment of the supply model.
+    pub supply_deployments: Option<Vec<Arc<str>>>,
+}
+
+/// A leg whose `billing` contradicts the class its provider's own metadata
+/// states for its model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BillingDisagreement {
+    pub deployment: Arc<str>,
+    /// The provider key of the metadata table (`apinex`, `kenari`, ...).
+    pub provider: &'static str,
+    pub upstream_model: Arc<str>,
+    /// What the provider's metadata says the model is.
+    pub verdict: CatalogVerdict,
+    /// What the config registers the leg as.
+    pub billing: Billing,
+}
+
+/// A model name a free-only key's list advertises that has no leg the key
+/// could use without the list naming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvertisedWithoutFreeLeg {
+    pub name: Arc<str>,
+    pub deployments: Vec<Arc<str>>,
+}
+
+impl ConfigInventory {
+    /// Every leg whose `billing` contradicts the class
+    /// [`llmux_types::known_tiers`] settles for its provider and upstream
+    /// id: free capacity that is not free, which free-only routing chooses
+    /// and skips, or free capacity registered billed, which it never
+    /// chooses. A model no row settles is never named: an unknown class is
+    /// not a contradiction.
+    pub fn billing_disagreements(&self) -> Vec<BillingDisagreement> {
+        self.models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .filter_map(|dep| {
+                let verdict = llmux_types::known_tiers::billing_disagreement(
+                    &dep.base_url,
+                    &dep.upstream_model,
+                    dep.billing,
+                )
+                // A leg the operator marked as drawing on a balance is not
+                // free supply, whatever list its model is on.
+                .or_else(|| {
+                    (dep.balance_consuming && !dep.billing.spends_money())
+                        .then_some(CatalogVerdict::Billed)
+                })?;
+                Some(BillingDisagreement {
+                    deployment: Arc::clone(&dep.id),
+                    provider: llmux_types::known_tiers::provider_for_base_url(&dep.base_url)
+                        .unwrap_or("-"),
+                    upstream_model: Arc::clone(&dep.upstream_model),
+                    verdict,
+                    billing: dep.billing,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a leg is supply a free-only request could use, as far as
+    /// the config can tell: eligible for the key, not fallback, not a
+    /// catch-all, on a credential the config does not disable, not expired,
+    /// and — when marked `free` — stating an allowance (free-only traffic
+    /// skips a free leg whose allowance is unknown). Included and owned
+    /// subscription capacity has its own plan or guard ceiling. A runtime
+    /// park or cooldown is not visible here; the server's catalog applies it.
+    fn is_free_leg(
+        &self,
+        dep: &DeploymentInventory,
+        now: SystemTime,
+        owned_subscription: bool,
+    ) -> bool {
+        dep.billing.eligible(true, owned_subscription)
+            && !dep.fallback
+            && dep.upstream_model.as_ref() != "*"
+            && self
+                .credentials
+                .get(dep.credential.as_deref().unwrap_or_default())
+                .is_none_or(|credential| !credential.disabled)
+            && dep.effective_expiry().is_none_or(|end| now < end)
+            && (dep.billing != Billing::Free || self.free_leg_states_an_allowance(dep))
+    }
+
+    /// Every model name a free-only key's list advertises that has no leg
+    /// the key could use, as the server's `/v1/models` decides it. It
+    /// follows the server's `/v1/models`: a name the global `server.deny`
+    /// list matches is not offered, whatever the key's list says; an empty
+    /// `models` list offers only the names that have a free leg, so it
+    /// advertises nothing without one; a `models` entry (exact or glob)
+    /// offers the name. Free supply is a free or included leg, or the one an
+    /// approved `[[model_upgrades]]` pair routes the name to. A name in
+    /// `billed_allow` is supply the key may use on purpose, so it is not
+    /// reported while an allowed billed leg is unexpired; once every one has
+    /// expired it is, like any other name with no usable leg.
+    pub fn advertised_without_free_leg(&self) -> Vec<AdvertisedWithoutFreeLeg> {
+        self.advertised_without_free_leg_at(SystemTime::now())
+    }
+
+    /// [`Self::advertised_without_free_leg`] at `now`, for a report that
+    /// names its reference time.
+    pub fn advertised_without_free_leg_at(&self, now: SystemTime) -> Vec<AdvertisedWithoutFreeLeg> {
+        self.models
+            .iter()
+            .filter(|model| {
+                if self.denied(&model.name) {
+                    return false;
+                }
+                self.free_only_policies.iter().any(|policy| {
+                    policy.allows(&model.name)
+                        && !policy.models.is_empty()
+                        && !self.has_free_supply(&model.name, now, policy.owned_subscription)
+                        && !(policy
+                            .billed_allow
+                            .iter()
+                            .any(|id| id.as_str() == &*model.name)
+                            && self.has_usable_billed_supply(&model.name, now))
+                })
+            })
+            .map(|model| AdvertisedWithoutFreeLeg {
+                name: Arc::clone(&model.name),
+                deployments: model
+                    .deployments
+                    .iter()
+                    .map(|dep| Arc::clone(&dep.id))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Whether the global `server.deny` list hides `name`.
+    fn denied(&self, name: &str) -> bool {
+        self.deny.iter().any(|pattern| glob_match(pattern, name))
+    }
+
+    /// The deployments of `supply` that `selected` opens: every deployment
+    /// when the pair names none, otherwise only the ones it names.
+    fn upgrade_supply_legs<'a>(
+        &'a self,
+        supply: &'a str,
+        selected: Option<&'a [Arc<str>]>,
+    ) -> impl Iterator<Item = &'a DeploymentInventory> + 'a {
+        self.models
+            .iter()
+            .find(|model| model.name.as_ref() == supply)
+            .into_iter()
+            .flat_map(|model| model.deployments.iter())
+            .filter(move |dep| {
+                selected.is_none_or(|ids| ids.iter().any(|id| id.as_ref() == dep.id.as_ref()))
+            })
+    }
+
+    /// Whether a free-only request for `name` has free supply at `now`: a
+    /// free leg of the name, or of a name an approved upgrade pair routes
+    /// it to, that is usable as far as the config can tell. Owned
+    /// subscription legs count only for a key that opted into them.
+    fn has_free_supply(&self, name: &str, now: SystemTime, owned_subscription: bool) -> bool {
+        let free_leg = self
+            .models
+            .iter()
+            .find(|model| model.name.as_ref() == name)
+            .is_some_and(|model| {
+                model
+                    .deployments
+                    .iter()
+                    .any(|dep| self.is_free_leg(dep, now, owned_subscription))
+            });
+        free_leg
+            || self
+                .model_upgrades
+                .iter()
+                .filter(|upgrade| upgrade.request == name)
+                // One hop, as the server routes it: only the supply legs the
+                // pair opens, never every deployment of the supply model.
+                .any(|upgrade| {
+                    self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref())
+                        .any(|dep| self.is_free_leg(dep, now, owned_subscription))
+                })
+    }
+
+    /// Whether `name` or the one-hop upgrade supply it routes to has an
+    /// unexpired billed leg, matching the server's candidate set for a
+    /// `billed_allow` exception.
+    fn has_usable_billed_supply(&self, name: &str, now: SystemTime) -> bool {
+        let usable = |dep: &DeploymentInventory| {
+            dep.billing == Billing::Billed && dep.effective_expiry().is_none_or(|end| now < end)
+        };
+        self.models
+            .iter()
+            .find(|model| model.name.as_ref() == name)
+            .is_some_and(|model| model.deployments.iter().any(usable))
+            || self
+                .model_upgrades
+                .iter()
+                .filter(|upgrade| upgrade.request == name)
+                .any(|upgrade| {
+                    self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref())
+                        .any(usable)
+                })
+    }
+}
+
+/// The part of a free-only key's policy that decides which model names
+/// its catalog offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FreeOnlyListPolicy {
+    pub models: Vec<String>,
+    pub blocked: Vec<String>,
+    /// Exact names the key may serve on a billed leg (`billed_allow`): the
+    /// one way a free-only key uses a billed leg on purpose.
+    pub billed_allow: Vec<String>,
+    /// Whether this free-only key opted into `owned_subscription` legs.
+    pub owned_subscription: bool,
+}
+
+impl KeyPolicy {
+    /// Whether the policy's lists admit `model`: an empty `models` list
+    /// allows every name; a `blocked` match always wins. Glob syntax is
+    /// the server's (`*` spans any run, `?` one character).
+    pub fn allows(&self, model: &str) -> bool {
+        (self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model)))
+            && !self.blocked.iter().any(|p| glob_match(p, model))
+    }
+}
+
+impl FreeOnlyListPolicy {
+    pub fn allows(&self, model: &str) -> bool {
+        (self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model)))
+            && !self.blocked.iter().any(|p| glob_match(p, model))
+    }
+}
+
+/// Glob: `*` spans any run (including `/`), `?` one character, other
+/// characters literal. Case-sensitive: model ids keep their case end to end.
+/// The `*` arm must run before literal equality so a `*` in the text does
+/// not consume the pattern's star without recording a backtrack point.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let (mut star, mut star_t) = (usize::MAX, 0);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = p;
+            star_t = t;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 pub struct CredentialInventory {
@@ -241,13 +767,57 @@ pub struct DeploymentInventory {
     pub expires_at: Option<SystemTime>,
     pub priority_boost: Option<i32>,
     pub priority_boost_until: Option<SystemTime>,
+    pub free_until: Option<SystemTime>,
+    pub free_until_source: Option<Arc<str>>,
     pub billing: Billing,
+    /// The provider's meter prices this leg's rows although it is marked
+    /// `free`: a prepaid balance, not an unlimited benefit, pays for it.
+    pub balance_consuming: bool,
+    /// A fallback leg serves only when no regular leg can; it is hidden
+    /// supply for a plain lookup.
+    pub fallback: bool,
+}
+
+impl DeploymentInventory {
+    /// The instant a leg stops serving: the earlier of `expires_at` and
+    /// `free_until`, matching [`llmux_types::effective_expiry`] for the
+    /// runtime deployment.
+    pub fn effective_expiry(&self) -> Option<SystemTime> {
+        match (self.expires_at, self.free_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
 }
 
 impl ConfigInventory {
+    /// Whether a free leg states an allowance, read from the same places
+    /// the router reads: the leg's quota, its credential's, its shared
+    /// group's, or the budget of the credit pool it draws on. A doctor row
+    /// says a free leg is reachable by free-only traffic only when this
+    /// holds and the leg has not expired.
+    pub fn free_leg_states_an_allowance(&self, dep: &DeploymentInventory) -> bool {
+        llmux_types::leg_states_an_allowance(llmux_types::AllowanceSources {
+            leg: &dep.quota,
+            credential: dep
+                .credential
+                .as_ref()
+                .and_then(|credential| self.credentials.get(credential))
+                .map(|credential| &credential.quota),
+            shared: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.shared_quotas.get(group)),
+            pool_budget: dep
+                .shared_quota
+                .as_ref()
+                .map(|group| self.budgeted_credit_pools.contains(group)),
+        })
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
-        Self::parse(&content)
+        load_raw(path)?.into_inventory()
     }
 
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
@@ -284,10 +854,32 @@ pub struct DahlCredential {
     pub request_timeout: Duration,
 }
 
+/// A signed-in AutoClaw desktop account.
+pub struct AutoClawPortalCredential {
+    pub state_path: PathBuf,
+    /// Client identifier and key the desktop app signs requests with, from
+    /// `env:`/`file:` references.
+    pub app_id: Arc<str>,
+    pub app_key: Arc<str>,
+    pub refresh_skew: Duration,
+    pub request_timeout: Duration,
+}
+
 impl RuntimeConfig {
+    /// Where the runtime leg state file lives: `server.leg_state_path`, else
+    /// `llmux-leg-state.toml` next to the active config file, else that name
+    /// in the working directory. One rule for the server, `/admin/reload`
+    /// and the `--verify-free` doctor, so they never read different files.
+    pub fn leg_state_path(&self, config_path: Option<&std::path::Path>) -> std::path::PathBuf {
+        self.server
+            .leg_state_path
+            .clone()
+            .or_else(|| config_path.map(llmux_types::LegStateFile::default_path))
+            .unwrap_or_else(|| std::path::PathBuf::from("llmux-leg-state.toml"))
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let content = fs::read_to_string(path).map_err(ConfigError::Read)?;
-        Self::parse(&content)
+        load_raw(path)?.into_runtime()
     }
 
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
@@ -307,7 +899,7 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
     ) -> bool {
-        self.has_structural_leg(name, now, live_enabled, false)
+        self.has_structural_leg(name, now, live_enabled, false, |_| true)
     }
 
     /// Exact deployments plus explicitly configured upgrade supply. The
@@ -328,6 +920,33 @@ impl RuntimeConfig {
     /// counting when the request's key opted into them. Keeps an owned-only
     /// model reachable for an opted-in free-only key while an unoffered name
     /// stays unknown instead of a retryable 429.
+    /// Whether a free leg states the allowance free-only traffic relies on:
+    /// a token or priced spend cap on the leg, its credential, its shared
+    /// group, or the budget of the credit pool it draws on, and no expiry
+    /// already passed.
+    pub fn free_allowance_stated(&self, dep: &Deployment, now: SystemTime) -> bool {
+        llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+            && llmux_types::leg_states_an_allowance(self.allowance_sources(dep))
+    }
+
+    /// The places a leg's allowance can be stated, resolved against this
+    /// config's credential quotas, shared quotas and credit pools.
+    fn allowance_sources<'a>(&'a self, dep: &'a Deployment) -> llmux_types::AllowanceSources<'a> {
+        llmux_types::AllowanceSources {
+            leg: &dep.quota,
+            credential: self.credential_quotas.get(dep.credential.as_ref()),
+            shared: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.shared_quotas.get(group)),
+            pool_budget: dep
+                .shared_quota
+                .as_ref()
+                .and_then(|group| self.credit_pools.get(group))
+                .map(|pool| pool.budget_micros.is_some()),
+        }
+    }
+
     pub fn has_structural_offered_leg(
         &self,
         name: &str,
@@ -335,7 +954,31 @@ impl RuntimeConfig {
         live_enabled: impl Fn(&str) -> bool,
         owned_subscription: bool,
     ) -> bool {
-        self.has_structural_leg(name, now, live_enabled, owned_subscription)
+        self.has_structural_leg(name, now, live_enabled, owned_subscription, |_| true)
+    }
+
+    /// Whether `name` is offered to this request and at least one offering
+    /// leg's account meets the offer's terms. A free leg a ledger meters
+    /// lends free-only traffic an allowance only while the account qualifies,
+    /// so a model whose only free legs are unconfirmed is unknown (404), not
+    /// a retryable 429 that a later request could succeed on. Runtime parking
+    /// is not part of this test: a parked but otherwise offered model stays
+    /// offered and the executor answers it.
+    pub fn has_offered_leg_with_account(
+        &self,
+        name: &str,
+        now: SystemTime,
+        live_enabled: impl Fn(&str) -> bool,
+        owned_subscription: bool,
+        account_qualifies: impl Fn(DeploymentIdx) -> bool,
+    ) -> bool {
+        self.has_structural_leg(
+            name,
+            now,
+            live_enabled,
+            owned_subscription,
+            account_qualifies,
+        )
     }
 
     fn has_structural_leg(
@@ -344,6 +987,7 @@ impl RuntimeConfig {
         now: SystemTime,
         live_enabled: impl Fn(&str) -> bool,
         owned_subscription: bool,
+        account_qualifies: impl Fn(DeploymentIdx) -> bool,
     ) -> bool {
         // The catch-all is never a lookup name, so it can never count.
         self.model_names.get(name).is_some_and(|&index| {
@@ -353,7 +997,8 @@ impl RuntimeConfig {
                     && dep.billing.eligible(true, owned_subscription)
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
-                    && dep.expires_at.is_none_or(|end| now < end)
+                    && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
+                    && account_qualifies(idx)
             })
         })
     }
@@ -363,6 +1008,157 @@ fn parse_raw(content: &str) -> Result<RawConfig, ConfigError> {
     toml::from_str(content).map_err(|err| ConfigError::Parse {
         offset: err.span().map_or(0, |span| span.start),
     })
+}
+
+/// Parse a config file and fold in the discovery cache: every free model
+/// the server's discovery loop last verified becomes an ordinary
+/// `[[models]]` entry here, so validation, indexing and the billing checks
+/// treat a discovered lane exactly like a written one. No network access:
+/// the cache is the last known good set, and a missing or malformed one
+/// simply registers nothing.
+fn load_raw(path: impl AsRef<Path>) -> Result<RawConfig, ConfigError> {
+    let content = fs::read_to_string(path.as_ref()).map_err(ConfigError::Read)?;
+    let mut raw = parse_raw(&content)?;
+    if !raw.free_catalogs.is_empty() {
+        let cache = FreeCatalogCache::read(&FreeCatalogCache::path_for(path.as_ref()));
+        raw.apply_free_catalog_overlay(&cache, SystemTime::now());
+    }
+    Ok(raw)
+}
+
+impl RawConfig {
+    /// Append one canonical model with one free deployment per cached
+    /// catalog entry. A name the static config (or an earlier catalog)
+    /// already carries is skipped: the written config always wins, and a
+    /// model is never registered twice.
+    fn apply_free_catalog_overlay(&mut self, cache: &FreeCatalogCache, now: SystemTime) {
+        let mut model_names: HashSet<String> = self
+            .models
+            .iter()
+            .flat_map(|model| {
+                model
+                    .aliases
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(model.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut deployment_ids: HashSet<String> = self
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter().map(|dep| dep.id.clone()))
+            .collect();
+        for catalog in &self.free_catalogs {
+            let (Some(cached), Some(kind)) =
+                (cache.catalogs.get(&catalog.id), catalog.catalog_kind())
+            else {
+                continue;
+            };
+            // A cache written for a different source under the same id is
+            // not this catalog's last known good set.
+            let source = format!(
+                "{}:{}",
+                kind.as_str(),
+                catalog
+                    .catalog_url
+                    .as_deref()
+                    .unwrap_or_else(|| kind.default_catalog_url())
+            );
+            if cached
+                .source
+                .as_deref()
+                .is_some_and(|cached| cached != source)
+            {
+                continue;
+            }
+            let prefix = catalog
+                .prefix
+                .clone()
+                .unwrap_or_else(|| kind.default_prefix().to_owned());
+            for entry in &cached.models {
+                // An expiry at or before now — or one that does not parse,
+                // which a cache only the fetcher writes should never carry —
+                // keeps the lane out.
+                if entry.expires_at.as_deref().is_some_and(
+                    |stamp| match time::OffsetDateTime::parse(
+                        stamp,
+                        &time::format_description::well_known::Rfc3339,
+                    ) {
+                        Ok(end) => SystemTime::from(end) <= now,
+                        Err(_) => true,
+                    },
+                ) {
+                    continue;
+                }
+                let name = format!("{}-{}", prefix, sanitize_discovered_id(&entry.upstream_id));
+                if model_names.contains(&name) || deployment_ids.contains(&name) {
+                    continue;
+                }
+                model_names.insert(name.clone());
+                deployment_ids.insert(name.clone());
+                self.models.push(RawModel {
+                    name: name.clone(),
+                    exclude: None,
+                    allowed_keys: None,
+                    aliases: Vec::new(),
+                    capabilities: Capabilities {
+                        stream: true,
+                        max_context: entry.max_context,
+                    },
+                    context_overflow: ContextOverflow::default(),
+                    deployments: vec![RawDeployment {
+                        headers: HashMap::new(),
+                        fallback: false,
+                        id: name,
+                        credential: catalog.credential.clone(),
+                        auth: if catalog.credential.is_some() {
+                            None
+                        } else {
+                            Some(DeploymentAuth::None)
+                        },
+                        // A credentialed deployment takes its provider from
+                        // the credential; naming both is a config error.
+                        provider: if catalog.credential.is_some() {
+                            None
+                        } else {
+                            Some(
+                                catalog
+                                    .provider
+                                    .clone()
+                                    .unwrap_or_else(|| kind.default_provider().to_owned()),
+                            )
+                        },
+                        base_url: catalog
+                            .base_url
+                            .clone()
+                            .or_else(|| kind.default_base_url().map(str::to_owned)),
+                        upstream_model: entry.upstream_id.clone(),
+                        strip_request_fields: Box::default(),
+                        priority: catalog.priority.unwrap_or(0),
+                        quota: QuotaSpec::default(),
+                        shared_quota: catalog.shared_quota.clone(),
+                        timeout_ms: catalog.timeout_ms,
+                        max_context: entry.max_context,
+                        nonstream_max_output_tokens: None,
+                        // The offer's own end rides on the leg, so an
+                        // expired free offer goes ineligible at its instant
+                        // even before the next successful poll.
+                        expires_at: entry
+                            .expires_at
+                            .as_deref()
+                            .and_then(|stamp| stamp.parse().ok()),
+                        priority_boost: None,
+                        priority_boost_until: None,
+                        free_until: None,
+                        free_until_source: None,
+                        billing: Billing::Free,
+                        balance_consuming: false,
+                    }],
+                });
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -379,6 +1175,9 @@ struct RawConfig {
     /// bind to with `shared_quota`.
     #[serde(default)]
     shared_quotas: Vec<RawSharedQuota>,
+    /// `[[credit_pools]]` — synthetic trusted inputs for shared-credit pools.
+    #[serde(default)]
+    credit_pools: Vec<RawCreditPool>,
     /// `[[subscription_guards]]` — the conservative account ceiling every
     /// `owned_subscription` leg's credential must declare.
     #[serde(default)]
@@ -388,6 +1187,39 @@ struct RawConfig {
     model_upgrades: Vec<RawModelUpgrade>,
     #[serde(default)]
     budget_guards: Vec<RawBudgetGuard>,
+    /// `[[free_catalogs]]` — provider catalogs whose free models register
+    /// themselves at runtime, fed by the discovery cache.
+    #[serde(default)]
+    free_catalogs: Vec<RawFreeCatalog>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFreeCatalog {
+    id: String,
+    kind: String,
+    catalog_url: Option<String>,
+    prefix: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    credential: Option<String>,
+    shared_quota: Option<String>,
+    priority: Option<i32>,
+    timeout_ms: Option<u64>,
+    poll_interval_secs: Option<u64>,
+}
+
+impl RawFreeCatalog {
+    /// The parsed kind, when it names a supported catalog. An unknown kind
+    /// is a validation error caught in `resolve_free_catalogs`; overlay
+    /// generation simply skips the entry until then.
+    fn catalog_kind(&self) -> Option<FreeCatalogKind> {
+        match self.kind.as_str() {
+            "opencode_zen" => Some(FreeCatalogKind::OpenCodeZen),
+            "kilo" => Some(FreeCatalogKind::Kilo),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -446,6 +1278,16 @@ struct RawSharedQuota {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCreditPool {
+    name: String,
+    budget_micros: Option<u64>,
+    reserve_micros_per_request: u64,
+    reset_at: Option<toml::value::Datetime>,
+    valid_until: Option<toml::value::Datetime>,
+}
+
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawServer {
     listen: SocketAddr,
@@ -465,8 +1307,13 @@ struct RawServer {
     end_user_from_body: Option<bool>,
     remote_images: RemoteImages,
     max_image_bytes: Option<u64>,
+    leg_state_path: Option<PathBuf>,
+    client_version_state_dir: Option<PathBuf>,
+    ledger_recheck_secs: Option<u64>,
+    leg_state_poll_interval_secs: Option<u64>,
     key_policies: Vec<RawKeyPolicy>,
     deny: Vec<String>,
+    char_filters: Vec<RawCharFilter>,
 }
 
 fn default_request_body_spool_dir() -> PathBuf {
@@ -497,10 +1344,23 @@ impl Default for RawServer {
             end_user_from_body: None,
             remote_images: RemoteImages::Allow,
             max_image_bytes: None,
+            leg_state_path: None,
+            client_version_state_dir: None,
+            ledger_recheck_secs: None,
+            leg_state_poll_interval_secs: None,
             key_policies: Vec::new(),
             deny: Vec::new(),
+            char_filters: Vec::new(),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCharFilter {
+    models: Option<Vec<String>>,
+    key: Option<String>,
+    names: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -624,6 +1484,28 @@ enum RawCredential {
         #[serde(default)]
         disabled: bool,
     },
+    /// A signed-in AutoClaw desktop account. The state file holds the tokens
+    /// and device id; the client `app_id`/`app_key` the app signs with are
+    /// secret references. `provider` must be `autoclaw`.
+    #[serde(rename = "autoclaw_portal")]
+    AutoClawPortal {
+        id: String,
+        provider: String,
+        state_file: String,
+        app_id: String,
+        app_key: String,
+        refresh_skew_ms: Option<u64>,
+        request_timeout_ms: Option<u64>,
+        /// Exact upstream model ids this credential's account covers. When set,
+        /// every deployment referencing the credential must name one of them.
+        allowed_upstream_models: Option<Vec<String>>,
+        #[serde(default)]
+        quota: QuotaSpec,
+        /// Start disabled: routing skips every deployment on this credential
+        /// until the admin API re-enables it or the config changes.
+        #[serde(default)]
+        disabled: bool,
+    },
     /// A locally spawned agent CLI the gateway manages as a child and speaks
     /// ACP JSON-RPC to. `provider` must be `acp_agent`.
     AcpAgent {
@@ -715,8 +1597,15 @@ struct RawDeployment {
     expires_at: Option<toml::value::Datetime>,
     priority_boost: Option<i32>,
     priority_boost_until: Option<toml::value::Datetime>,
+    free_until: Option<toml::value::Datetime>,
+    free_until_source: Option<String>,
     #[serde(default)]
     billing: Billing,
+    /// Set when the provider's usage meter shows a price on this leg's
+    /// rows: a prepaid balance pays for it. A marker only; routing still
+    /// goes by `billing`.
+    #[serde(default)]
+    balance_consuming: bool,
 }
 
 #[derive(Deserialize)]
@@ -731,7 +1620,9 @@ impl RawConfig {
             server,
             credentials,
             shared_quotas: raw_shared_quotas,
+            credit_pools: raw_credit_pools,
             models,
+            model_upgrades,
             ..
         } = self;
         let mut credential_inventories = HashMap::new();
@@ -768,6 +1659,13 @@ impl RawConfig {
                     disabled,
                     ..
                 }
+                | RawCredential::AutoClawPortal {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    ..
+                }
                 | RawCredential::AcpAgent {
                     id,
                     provider,
@@ -791,6 +1689,19 @@ impl RawConfig {
         let shared_quotas: HashMap<Arc<str>, QuotaSpec> = raw_shared_quotas
             .into_iter()
             .map(|group| (Arc::from(group.name.as_str()), group.quota))
+            .collect();
+        // A credit pool binds through the same `shared_quota` field, so the
+        // inventory accepts its names too; its windows are not request-limit
+        // windows and are not exported. Only which pools state a budget is
+        // kept, the one fact the doctor's allowance check needs from a pool.
+        let credit_pool_names: HashSet<Arc<str>> = raw_credit_pools
+            .iter()
+            .map(|pool| Arc::from(pool.name.as_str()))
+            .collect();
+        let budgeted_credit_pools: HashSet<Arc<str>> = raw_credit_pools
+            .iter()
+            .filter(|pool| pool.budget_micros.is_some())
+            .map(|pool| Arc::from(pool.name.as_str()))
             .collect();
         let mut inventory_models = Vec::new();
         for model in models {
@@ -821,11 +1732,9 @@ impl RawConfig {
                     .ok_or_else(|| invalid("deployment requires base_url"))
                     .and_then(upstream_uri)?
                     .to_string();
-                if deployment
-                    .shared_quota
-                    .as_deref()
-                    .is_some_and(|name| !shared_quotas.contains_key(name))
-                {
+                if deployment.shared_quota.as_deref().is_some_and(|name| {
+                    !shared_quotas.contains_key(name) && !credit_pool_names.contains(name)
+                }) {
                     return Err(invalid("deployment references an unknown shared_quota"));
                 }
                 let expires_at = deployment
@@ -836,6 +1745,11 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) = free_until_pair(
+                    &id,
+                    deployment.free_until,
+                    deployment.free_until_source.clone(),
+                )?;
                 inventory_deployments.push(DeploymentInventory {
                     id,
                     credential,
@@ -848,7 +1762,11 @@ impl RawConfig {
                     expires_at,
                     priority_boost: deployment.priority_boost,
                     priority_boost_until,
+                    free_until,
+                    free_until_source,
                     billing: deployment.billing,
+                    balance_consuming: deployment.balance_consuming,
+                    fallback: deployment.fallback,
                 });
             }
             inventory_models.push(ModelInventory {
@@ -859,9 +1777,32 @@ impl RawConfig {
         }
         Ok(ConfigInventory {
             request_log: server.request_log,
+            deny: server.deny,
+            model_upgrades: model_upgrades
+                .into_iter()
+                .map(|upgrade| ModelUpgradeInventory {
+                    request: upgrade.request,
+                    supply: upgrade.supply,
+                    supply_deployments: upgrade
+                        .supply_deployments
+                        .map(|ids| ids.into_iter().map(Arc::from).collect()),
+                })
+                .collect(),
             credentials: credential_inventories,
             shared_quotas,
+            budgeted_credit_pools,
             models: inventory_models,
+            free_only_policies: server
+                .key_policies
+                .iter()
+                .filter(|policy| policy.free_only.unwrap_or(false))
+                .map(|policy| FreeOnlyListPolicy {
+                    models: policy.models.clone().unwrap_or_default(),
+                    blocked: policy.blocked.clone().unwrap_or_default(),
+                    billed_allow: policy.billed_allow.clone().unwrap_or_default(),
+                    owned_subscription: policy.owned_subscription.unwrap_or(false),
+                })
+                .collect(),
         })
     }
 }
@@ -874,10 +1815,12 @@ impl RawConfig {
             cooldown,
             credentials,
             shared_quotas: raw_shared_quotas,
+            credit_pools: raw_credit_pools,
             subscription_guards: raw_subscription_guards,
             models,
             model_upgrades: raw_model_upgrades,
             budget_guards: raw_budget_guards,
+            free_catalogs: raw_free_catalogs,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
         if server.max_request_bytes == 0 {
@@ -924,6 +1867,7 @@ impl RawConfig {
         }
         let end_user = end_user_settings(&server)?;
         let key_policies = resolve_key_policies(server.key_policies, &client_keys)?;
+        let char_filters = resolve_char_filters(server.char_filters, &client_keys)?;
         if server.deny.iter().any(|pattern| pattern.is_empty()) {
             return Err(invalid("server.deny patterns must be nonempty"));
         }
@@ -960,6 +1904,7 @@ impl RawConfig {
         let mut oauth = HashMap::new();
         let mut nous = HashMap::new();
         let mut dahl = HashMap::new();
+        let mut autoclaw = HashMap::new();
         let mut acp_agents = HashMap::new();
         let mut shared_quotas = HashMap::new();
         for group in raw_shared_quotas {
@@ -972,15 +1917,51 @@ impl RawConfig {
                 ]
                 .contains(&Some(0))
                 || invalid_fixed_windows(&group.quota)
+                || unpriced_spend_window(&group.quota)
             {
                 return Err(invalid(
-                    "shared quota supports positive rpm, rpd, tpm, tpd and fixed windows only",
+                    "shared quota supports positive rpm, rpd, tpm, tpd and fixed windows only; a usd_cents window needs a price",
                 ));
             }
             let name: Arc<str> = group.name.as_str().into();
             if name.is_empty() || shared_quotas.insert(name.clone(), group.quota).is_some() {
                 return Err(invalid("shared quota names must be nonempty and unique"));
             }
+        }
+        let mut credit_pools = HashMap::new();
+        for pool in raw_credit_pools {
+            let name: Arc<str> = pool.name.as_str().into();
+            if name.is_empty()
+                || credit_pools.contains_key(&name)
+                || shared_quotas.contains_key(&name)
+            {
+                return Err(invalid(
+                    "credit pool names must be nonempty, unique, and distinct from shared quotas",
+                ));
+            }
+            if pool.reserve_micros_per_request == 0 {
+                return Err(invalid(
+                    "credit pool reserve_micros_per_request must be positive",
+                ));
+            }
+            let reset_at = pool
+                .reset_at
+                .map(|stamp| rfc3339(&name, "reset_at", stamp))
+                .transpose()?;
+            let valid_until = pool
+                .valid_until
+                .map(|stamp| rfc3339(&name, "valid_until", stamp))
+                .transpose()?;
+            credit_pools.insert(
+                name.clone(),
+                CreditPool {
+                    name,
+                    budget_micros: pool.budget_micros,
+                    reserve_micros_per_request: pool.reserve_micros_per_request,
+                    reset_at,
+                    valid_until,
+                },
+            );
         }
         let mut credential_quotas = HashMap::new();
         let mut credential_disabled = HashSet::new();
@@ -1019,6 +2000,14 @@ impl RawConfig {
                     allowed_upstream_models,
                     ..
                 }
+                | RawCredential::AutoClawPortal {
+                    id,
+                    provider,
+                    quota,
+                    disabled,
+                    allowed_upstream_models,
+                    ..
+                }
                 | RawCredential::AcpAgent {
                     id,
                     provider,
@@ -1036,9 +2025,10 @@ impl RawConfig {
             };
             if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                 || invalid_fixed_windows(&quota)
+                || unpriced_spend_window(&quota)
             {
                 return Err(invalid(
-                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only",
+                    "credential quota supports positive rpm, rpd, tpm, tpd, concurrent and fixed windows only; a usd_cents window needs a price",
                 ));
             }
             if id.is_empty() || provider.is_empty() || provider_kinds.contains_key(id.as_str()) {
@@ -1077,7 +2067,9 @@ impl RawConfig {
                     provider: provider.clone(),
                     oauth: matches!(
                         credential,
-                        RawCredential::Oauth { .. } | RawCredential::NousPortal { .. }
+                        RawCredential::Oauth { .. }
+                            | RawCredential::NousPortal { .. }
+                            | RawCredential::AutoClawPortal { .. }
                     ),
                 },
             );
@@ -1248,6 +2240,42 @@ impl RawConfig {
                         id,
                         NousPortalCredential {
                             state_path,
+                            refresh_skew: Duration::from_millis(refresh_skew_ms),
+                            request_timeout: timeout(request_timeout_ms.unwrap_or(30_000))?,
+                        },
+                    );
+                }
+                RawCredential::AutoClawPortal {
+                    state_file,
+                    app_id,
+                    app_key,
+                    refresh_skew_ms,
+                    request_timeout_ms,
+                    ..
+                } => {
+                    let state_path = PathBuf::from(&state_file);
+                    if state_file.is_empty() || !state_path.is_absolute() {
+                        return Err(invalid(
+                            "autoclaw_portal state_file must be an absolute path",
+                        ));
+                    }
+                    if AutoClawState::load(&state_path).is_err() {
+                        return Err(invalid("autoclaw_portal state_file is missing or unreadable; it holds the signed-in account's tokens"));
+                    }
+                    let refresh_skew_ms = refresh_skew_ms.unwrap_or(300_000);
+                    if refresh_skew_ms > MAX_TIMEOUT_MS {
+                        return Err(invalid(
+                            "autoclaw_portal refresh_skew_ms must be at most 86400000",
+                        ));
+                    }
+                    let app_id = resolve_secret(&app_id)?;
+                    let app_key = resolve_secret(&app_key)?;
+                    autoclaw.insert(
+                        id,
+                        AutoClawPortalCredential {
+                            state_path,
+                            app_id,
+                            app_key,
                             refresh_skew: Duration::from_millis(refresh_skew_ms),
                             request_timeout: timeout(request_timeout_ms.unwrap_or(30_000))?,
                         },
@@ -1490,18 +2518,34 @@ impl RawConfig {
                 if dep.nonstream_max_output_tokens == Some(0) {
                     return Err(invalid("nonstream_max_output_tokens must be positive"));
                 }
+                // An omitted base URL is the provider default; the marker
+                // is judged only against the URL as written.
+                let free_marked = dep
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|base_url| free_marked(base_url, &dep.upstream_model));
+                // A free-marked upstream model is free for everyone, so a
+                // plan marker on it would hide the cheaper classification.
+                if dep.billing != Billing::Free && free_marked {
+                    return Err(invalid(&format!(
+                        "deployment {id} upstream_model '{}' is a free-marked upstream model; register it with billing = \"free\" or drop the marker",
+                        dep.upstream_model
+                    )));
+                }
                 let quota = &dep.quota;
                 if [quota.rpm, quota.rpd, quota.tpm, quota.tpd, quota.concurrent].contains(&Some(0))
                     || invalid_fixed_windows(quota)
+                    || unpriced_spend_window(quota)
                 {
-                    return Err(invalid("configured limits must be positive"));
+                    return Err(invalid(
+                        "configured limits must be positive; a usd_cents window needs a price",
+                    ));
                 }
                 let shared_quota = dep
                     .shared_quota
                     .map(|name| {
                         let name: Arc<str> = name.as_str().into();
-                        shared_quotas
-                            .contains_key(&name)
+                        (shared_quotas.contains_key(&name) || credit_pools.contains_key(&name))
                             .then_some(name)
                             .ok_or_else(|| invalid("deployment references an unknown shared_quota"))
                     })
@@ -1516,6 +2560,8 @@ impl RawConfig {
                     .priority_boost_until
                     .map(|stamp| boost_until(&id, stamp))
                     .transpose()?;
+                let (free_until, free_until_source) =
+                    free_until_pair(&id, dep.free_until, dep.free_until_source.clone())?;
                 if dep.priority_boost.is_some() && priority_boost_until.is_none() {
                     return Err(invalid(&format!(
                         "deployment {id} priority_boost requires priority_boost_until"
@@ -1542,9 +2588,12 @@ impl RawConfig {
                     max_context: dep.max_context.or(model.capabilities.max_context),
                     nonstream_max_output_tokens: dep.nonstream_max_output_tokens,
                     expires_at,
+                    free_until,
+                    free_until_source,
                     priority_boost: dep.priority_boost,
                     priority_boost_until,
                     billing: dep.billing,
+                    balance_consuming: dep.balance_consuming,
                 });
             }
 
@@ -1557,6 +2606,7 @@ impl RawConfig {
             });
         }
 
+        consistent_free_billing(&deployments)?;
         let mut model_upgrade_deployments: HashMap<usize, Vec<DeploymentIdx>> = HashMap::new();
         let mut exact_first_upgrade_requests = HashSet::new();
         let mut upgrade_pairs = HashSet::new();
@@ -1590,9 +2640,12 @@ impl RawConfig {
                     conflict.reason()
                 )));
             }
-            let approved_shape_exception =
-                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply);
-            if approved_shape_exception
+            // An exception or variant pair opens only the supply legs the
+            // operator names; it never falls back to every supply deployment.
+            let named_legs_required =
+                approved_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                    || variant_substitution_pair(&upgrade.request, &upgrade.supply);
+            if named_legs_required
                 && upgrade
                     .supply_deployments
                     .as_ref()
@@ -1667,7 +2720,9 @@ impl RawConfig {
                     selected
                 }
             };
-            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply) {
+            if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
+                || variant_substitution_pair(&upgrade.request, &upgrade.supply)
+            {
                 exact_first_upgrade_requests.insert(request_idx);
             }
             model_upgrade_deployments
@@ -1698,10 +2753,44 @@ impl RawConfig {
         let subscription_guards =
             resolve_subscription_guards(raw_subscription_guards, &provider_kinds, &deployments)?;
         let budget_guards = budget_guards(raw_budget_guards, &api_keys, &deployments)?;
+        let exact_first_matching_deployments = exact_first_upgrade_requests
+            .iter()
+            .map(|&request_idx| {
+                let request_name = canonical_models[request_idx].name.as_ref();
+                let matching = canonical_models[request_idx]
+                    .deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        !known_variant_upstream_mismatch(
+                            request_name,
+                            deployments[idx.0 as usize].upstream_model.as_ref(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                (request_idx, matching)
+            })
+            .collect();
 
-        Ok(RuntimeConfig {
+        let free_catalogs = resolve_free_catalogs(
+            raw_free_catalogs,
+            &shared_quotas,
+            &credit_pools,
+            &api_keys,
+            &oauth,
+            &nous,
+            &dahl,
+            &autoclaw,
+            &acp_agents,
+        )?;
+
+        let mut config = RuntimeConfig {
             budget_guards,
+            free_catalogs,
+            free_allowance_unknown: Box::new([]),
             shared_quotas,
+            credit_pools,
             subscription_guards,
             credential_quotas,
             credential_disabled,
@@ -1714,6 +2803,19 @@ impl RawConfig {
                 max_request_bytes,
                 request_body_memory_bytes,
                 request_body_spool_dir: server.request_body_spool_dir,
+                leg_state_path: server.leg_state_path,
+                client_version_state_dir: server.client_version_state_dir,
+                char_filters,
+                ledger_recheck: Duration::from_secs(
+                    server
+                        .ledger_recheck_secs
+                        .unwrap_or(DEFAULT_LEDGER_RECHECK_SECS),
+                ),
+                leg_state_poll_interval: match server.leg_state_poll_interval_secs {
+                    Some(0) => None,
+                    Some(secs) => Some(Duration::from_secs(secs)),
+                    None => Some(Duration::from_secs(DEFAULT_LEG_STATE_POLL_INTERVAL_SECS)),
+                },
                 request_body_spool_budget_bytes: server.request_body_spool_budget_bytes,
                 shutdown_timeout: timeout(server.shutdown_timeout_ms)?,
                 drain_grace: Duration::from_millis(server.drain_grace_ms),
@@ -1739,6 +2841,7 @@ impl RawConfig {
             oauth,
             nous,
             dahl,
+            autoclaw,
             acp_agents,
             credential_meta,
             model_names,
@@ -1749,7 +2852,10 @@ impl RawConfig {
             deployments: deployments.into_boxed_slice(),
             model_upgrade_deployments,
             exact_first_upgrade_requests,
-        })
+            exact_first_matching_deployments,
+        };
+        config.free_allowance_unknown = unknown_free_allowance(&config);
+        Ok(config)
     }
 }
 
@@ -1976,6 +3082,59 @@ fn resolve_key_policies(
     Ok(policies.into_boxed_slice())
 }
 
+/// Resolve `[[server.char_filters]]` entries. A `key` must be one configured
+/// client key; a name must be a nonempty string of at most
+/// [`CHAR_FILTER_NAME_MAX_CHARS`] characters. A name whose first character
+/// the filter would not remove is accepted and simply never consulted.
+fn resolve_char_filters(
+    raw: Vec<RawCharFilter>,
+    client_keys: &[Arc<str>],
+) -> Result<Box<[CharFilterRule]>, ConfigError> {
+    let mut rules = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let models_present = entry.models.is_some();
+        let models = entry.models.unwrap_or_default();
+        if models.iter().any(|pattern| pattern.is_empty()) {
+            return Err(invalid("server.char_filters patterns must be nonempty"));
+        }
+        let keys = match entry.key {
+            Some(reference) => {
+                let resolved = resolve_secret(&reference)?;
+                let Some(index) = client_keys
+                    .iter()
+                    .position(|key| key.as_ref() == resolved.as_ref())
+                else {
+                    return Err(invalid(
+                        "server.char_filters keys must be entries of server.client_keys",
+                    ));
+                };
+                vec![index].into_boxed_slice()
+            }
+            None => Box::new([]),
+        };
+        let names = entry.names.unwrap_or_default();
+        if names
+            .iter()
+            .any(|name| name.is_empty() || name.chars().count() > CHAR_FILTER_NAME_MAX_CHARS)
+        {
+            return Err(invalid(
+                "server.char_filters names must be 1 to 8 characters long",
+            ));
+        }
+        if !models_present && keys.is_empty() {
+            return Err(invalid(
+                "server.char_filters entries need a models list or a key",
+            ));
+        }
+        rules.push(CharFilterRule {
+            models: models.into(),
+            keys,
+            names: names.into(),
+        });
+    }
+    Ok(rules.into_boxed_slice())
+}
+
 struct EndUserSettings {
     header: Option<HeaderName>,
     salt: Option<Arc<str>>,
@@ -2049,6 +3208,35 @@ fn boost_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemT
     rfc3339(deployment, "priority_boost_until", stamp)
 }
 
+fn free_until(deployment: &str, stamp: toml::value::Datetime) -> Result<SystemTime, ConfigError> {
+    rfc3339(deployment, "free_until", stamp)
+}
+
+/// A free end date and the source that announced it, parsed as one unit
+/// because each is meaningless without the other: a date with no source
+/// cannot be traced, and a source with no date describes nothing.
+fn free_until_pair(
+    deployment: &str,
+    stamp: Option<toml::value::Datetime>,
+    source: Option<String>,
+) -> Result<(Option<SystemTime>, Option<Arc<str>>), ConfigError> {
+    match (stamp, source) {
+        (Some(stamp), Some(source)) if !source.trim().is_empty() => {
+            Ok((Some(free_until(deployment, stamp)?), Some(source.into())))
+        }
+        (Some(_), Some(_)) => Err(invalid(&format!(
+            "deployment {deployment} free_until_source must be nonempty"
+        ))),
+        (Some(_), None) => Err(invalid(&format!(
+            "deployment {deployment} free_until requires free_until_source"
+        ))),
+        (None, Some(_)) => Err(invalid(&format!(
+            "deployment {deployment} free_until_source requires free_until"
+        ))),
+        (None, None) => Ok((None, None)),
+    }
+}
+
 /// Fixed quota windows must meter a positive amount over a positive span; a
 /// zero span would divide by zero in the engine and a zero cap only ever
 /// parks the leg, both operator errors rather than real limits.
@@ -2057,6 +3245,49 @@ fn invalid_fixed_windows(quota: &QuotaSpec) -> bool {
         .fixed
         .iter()
         .any(|window| window.max == 0 || window.span_secs == 0)
+}
+
+/// Hosts whose own model ids mark free capacity with a name suffix: an
+/// OpenRouter-style `:free` variant, or a leaf ending in `-free`. Each row is
+/// the provider's documented marker (`llmux-import`'s free-conditions table
+/// asserts free on the same suffix for OpenRouter; Kenari and 100milionseek
+/// were confirmed by the 2026-12-04 production scan). A `:free` on any other
+/// host is an unreviewed name and says nothing about billing, so it is not
+/// judged here.
+const FREE_MARKED_HOSTS: &[&str] = &["openrouter.ai", "api.kenari.dev", "100milionseek.com"];
+
+/// Whether a leg's upstream model id carries its provider's free marker on a
+/// host where that marker is known to mean free. A leg named this way is free
+/// capacity by the provider's definition, so registering it as
+/// `billing = "billed"` silently drops it from free-only routing; the
+/// 2026-12-04 production scan found five such legs. A billed leg on a
+/// free-marked name is a config error: the leg must say `billing = "free"`
+/// or the name must drop the marker.
+fn free_marked(base_url: &str, upstream_model: &str) -> bool {
+    let leaf = upstream_model.rsplit('/').next().unwrap_or(upstream_model);
+    if !(leaf.ends_with(":free") || (leaf.ends_with("-free") && leaf.len() > "-free".len())) {
+        return false;
+    }
+    // The loader sees the URL as written; `http::Uri` is built after parse.
+    let host = base_url
+        .rsplit("://")
+        .next()
+        .unwrap_or(base_url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    FREE_MARKED_HOSTS.contains(&host)
+}
+
+/// Refuses a `usd_cents` quota window without a price, or a price on a
+/// window that does not meter spend: the ledger cannot turn tokens into
+/// cents without one and would count nothing.
+fn unpriced_spend_window(quota: &QuotaSpec) -> bool {
+    quota.fixed.iter().any(|window| match window.unit {
+        FixedUnit::UsdCents => window.price.is_none(),
+        _ => window.price.is_some(),
+    })
 }
 
 fn rfc3339(
@@ -2098,6 +3329,135 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(ms))
 }
 
+/// Validate the `[[free_catalogs]]` entries into their resolved specs. The
+/// two hard rules: a catalog URL is never `openrouter.ai` (the one provider
+/// whose free-marker shape this gateway never trusts) nor anything but HTTPS
+/// or a loopback HTTP endpoint, and a credential the entries name must be a
+/// declared one. What a catalog entry means for billing is the fetcher's
+/// fail-closed decision, not this validation's.
+#[allow(clippy::too_many_arguments)]
+fn resolve_free_catalogs(
+    raw: Vec<RawFreeCatalog>,
+    shared_quotas: &HashMap<Arc<str>, QuotaSpec>,
+    credit_pools: &HashMap<Arc<str>, CreditPool>,
+    api_keys: &HashMap<Arc<str>, ApiKey>,
+    oauth: &HashMap<Arc<str>, OAuthCredential>,
+    nous: &HashMap<Arc<str>, NousPortalCredential>,
+    dahl: &HashMap<Arc<str>, DahlCredential>,
+    autoclaw: &HashMap<Arc<str>, AutoClawPortalCredential>,
+    acp_agents: &HashMap<Arc<str>, AcpAgentSpec>,
+) -> Result<Box<[FreeCatalogSpec]>, ConfigError> {
+    let mut ids: HashSet<Arc<str>> = HashSet::new();
+    let mut prefixes: HashSet<Arc<str>> = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let id: Arc<str> = entry.id.as_str().into();
+        if id.is_empty() || !ids.insert(id.clone()) {
+            return Err(invalid("free catalog ids must be nonempty and unique"));
+        }
+        let kind = match entry.kind.as_str() {
+            "opencode_zen" => FreeCatalogKind::OpenCodeZen,
+            "kilo" => FreeCatalogKind::Kilo,
+            other => {
+                return Err(invalid(&format!(
+                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo"
+                )))
+            }
+        };
+        let catalog_url = entry
+            .catalog_url
+            .as_deref()
+            .unwrap_or_else(|| kind.default_catalog_url());
+        let uri = upstream_uri(catalog_url).map_err(|_| {
+            invalid("free catalog catalog_url must be HTTPS (HTTP only for loopback), without credentials, query or fragment")
+        })?;
+        if is_openrouter_host(uri.host().unwrap_or_default()) {
+            return Err(invalid(
+                "free catalog catalog_url must not be openrouter.ai: its free-marker shape is never trusted for runtime discovery",
+            ));
+        }
+        let prefix: Arc<str> = entry
+            .prefix
+            .as_deref()
+            .unwrap_or_else(|| kind.default_prefix())
+            .into();
+        if prefix.is_empty()
+            || !prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(invalid(
+                "free catalog prefix must be nonempty ASCII alphanumerics, dashes, dots or underscores",
+            ));
+        }
+        if !prefixes.insert(prefix.clone()) {
+            return Err(invalid("free catalog prefixes must be unique"));
+        }
+        let credential: Option<Arc<str>> = entry.credential.as_deref().map(Arc::from);
+        if let Some(credential) = &credential {
+            let known = api_keys.contains_key(credential)
+                || oauth.contains_key(credential)
+                || nous.contains_key(credential)
+                || dahl.contains_key(credential)
+                || autoclaw.contains_key(credential)
+                || acp_agents.contains_key(credential);
+            if !known {
+                return Err(invalid("free catalog references an unknown credential"));
+            }
+        }
+        let base_url = entry
+            .base_url
+            .as_deref()
+            .map(|url| {
+                let uri = upstream_uri(url).map_err(|_| {
+                    invalid("free catalog base_url must be HTTPS (HTTP only for loopback), without credentials, query or fragment")
+                })?;
+                // The deployments a catalog generates point here, so the
+                // openrouter ban must cover it too, normalized the same way.
+                if is_openrouter_host(uri.host().unwrap_or_default()) {
+                    return Err(invalid(
+                        "free catalog base_url must not be openrouter.ai: its free-marker shape is never trusted for runtime discovery",
+                    ));
+                }
+                Ok(uri.to_string())
+            })
+            .transpose()?;
+        if let Some(group) = &entry.shared_quota {
+            if !shared_quotas.contains_key(group.as_str())
+                && !credit_pools.contains_key(group.as_str())
+            {
+                return Err(invalid(
+                    "free catalog references an unknown shared_quota; the discovered legs would fail every reload once registered",
+                ));
+            }
+        }
+        let poll_secs = entry.poll_interval_secs.unwrap_or(3600);
+        if poll_secs == 0 {
+            return Err(invalid("free catalog poll_interval_secs must be positive"));
+        }
+        out.push(FreeCatalogSpec {
+            id,
+            kind,
+            catalog_url: catalog_url.to_owned(),
+            prefix,
+            provider: ProviderKind(
+                entry
+                    .provider
+                    .as_deref()
+                    .unwrap_or_else(|| kind.default_provider())
+                    .into(),
+            ),
+            base_url,
+            credential,
+            shared_quota: entry.shared_quota.as_deref().map(Arc::from),
+            priority: entry.priority.unwrap_or(0),
+            timeout_ms: entry.timeout_ms,
+            poll_interval: Duration::from_secs(poll_secs),
+        });
+    }
+    Ok(out.into_boxed_slice())
+}
+
 /// The endpoint a deployment that omits `base_url` routes to.
 fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
     match provider.0.as_ref() {
@@ -2108,6 +3468,13 @@ fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
         provider::AWS_QUICK => Some(provider::AWS_QUICK_BASE_URL),
         _ => None,
     }
+}
+
+/// `openrouter.ai` or any subdomain of it, case- and trailing-dot-normalized:
+/// the DNS names `WWW.OPENROUTER.AI` and `openrouter.ai.` are the same host.
+fn is_openrouter_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "openrouter.ai" || host.ends_with(".openrouter.ai")
 }
 
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
@@ -2123,6 +3490,68 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
         }
     }
     Err(invalid("base_url must be HTTPS (HTTP is allowed only for loopback) with no credentials, query or fragment"))
+}
+
+/// Morph upstream ids the Ultra plan includes without per-token billing
+/// ("No token meter", docs.morphllm.com/ultra-plan). Inclusion is a property
+/// of the account's seat, not of the model, so the loader cannot tell a free
+/// Ultra leg from a list-price leg on its own; it only enforces that one
+/// credential is not split between the two readings of the same supply.
+const ULTRA_INCLUDED_UPSTREAM_MODELS: &[&str] =
+    &["morph-kimik31", "morph-dsv41flash", "morph-dsv41flash-1017"];
+
+fn ultra_included_model(base_url: &http::Uri, upstream_model: &str) -> bool {
+    let host = base_url.host().unwrap_or_default();
+    host.eq_ignore_ascii_case("api.morphllm.com")
+        && ULTRA_INCLUDED_UPSTREAM_MODELS.contains(&upstream_model)
+}
+
+/// Refuses a credential whose Morph Ultra-included legs disagree on billing:
+/// once one of them is declared `free`, a sibling marked `billed` is the
+/// mislabel that hides free supply from free-only traffic. A credential that
+/// marks every included leg `billed` (a non-Ultra seat paying list price) is
+/// left alone, and so are anonymous legs that share no credential.
+fn consistent_free_billing(deployments: &[Deployment]) -> Result<(), ConfigError> {
+    let included = |dep: &&Deployment| {
+        !dep.credential.is_empty() && ultra_included_model(&dep.base_url, &dep.upstream_model)
+    };
+    let mut declared_free: HashMap<&str, &Deployment> = HashMap::new();
+    for dep in deployments
+        .iter()
+        .filter(included)
+        .filter(|dep| dep.billing == Billing::Free)
+    {
+        declared_free.entry(dep.credential.as_ref()).or_insert(dep);
+    }
+    for dep in deployments
+        .iter()
+        .filter(included)
+        .filter(|dep| dep.billing.spends_money())
+    {
+        if let Some(free) = declared_free.get(dep.credential.as_ref()) {
+            return Err(invalid(&format!(
+                "deployment {} marks Morph Ultra-included supply ({}) as billed while {} on credential {} marks {} as free; one credential must read the same supply one way",
+                dep.id, dep.upstream_model, free.id, dep.credential, free.upstream_model
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The free legs whose allowance the config does not state: no token cap,
+/// no priced spend cap, no budgeted credit pool, or an expiry already
+/// passed. Free-only traffic ranks them below free legs with a stated
+/// allowance; the list is the operator's cue to add the cap or drop the
+/// `free` mark. Nothing is changed or refused.
+fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
+    let now = SystemTime::now();
+    config
+        .deployments
+        .iter()
+        .filter(|dep| dep.billing == Billing::Free)
+        .filter(|dep| !config.free_allowance_stated(dep, now))
+        .map(|dep| dep.id.clone())
+        .collect()
 }
 
 fn deployment_headers(
@@ -2171,7 +3600,8 @@ pub fn validate_deployment_header(
         && (name == http::header::AUTHORIZATION
             || (provider == provider::ANTHROPIC && name == provider::ANTHROPIC_KEY_HEADER)
             || ((provider == provider::DEEPAI || provider == provider::DEEPAI_CODE)
-                && name == provider::DEEPAI_KEY_HEADER)))
+                && name == provider::DEEPAI_KEY_HEADER)
+            || (provider == provider::AUTOCLAW && name == "x-authorization")))
     {
         return Err(invalid("forbidden deployment header"));
     }
@@ -2217,6 +3647,65 @@ fn resolve_reference(reference: &str) -> Result<String, ConfigError> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn inventory_accepts_credit_pool_bindings_like_the_runtime_loader() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let input = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[credit_pools]]
+name = "coding"
+reserve_micros_per_request = 1000
+budget_micros = 1000000
+reset_at = 2099-01-01T00:00:00Z
+valid_until = 2099-01-01T00:00:00Z
+
+[[models]]
+name = "claude-sonnet-5.5"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "claude-sonnet-5.5"
+shared_quota = "coding"
+priority = 0
+"#;
+        RuntimeConfig::parse(input).expect("the runtime loader accepts credit pools");
+        ConfigInventory::parse(input)
+            .expect("the inventory must accept a config the runtime loader accepts");
+    }
+
+    #[test]
+    fn inventory_still_rejects_an_unknown_shared_quota_name() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let input = r#"
+[[credentials]]
+id = "opendesign"
+kind = "api_key"
+provider = "openai_compat"
+key = "synthetic-opendesign-key"
+
+[[models]]
+name = "claude-sonnet-5.5"
+[[models.deployments]]
+id = "sonnet-coding"
+credential = "opendesign"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "claude-sonnet-5.5"
+shared_quota = "nowhere"
+priority = 0
+"#;
+        assert!(ConfigInventory::parse(input).is_err());
+    }
+    #[test]
     fn structural_free_leg_ignores_billed_fallback_disabled_and_expired_legs() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
@@ -2253,24 +3742,29 @@ credential = "off"
 base_url = "http://127.0.0.1:1/v1"
 upstream_model = "up"
 billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 "#
             .to_owned(),
-            leg("free", "billing = \"free\"").replace(
+            // Every free leg states an allowance: the ledger only lets a free
+            // leg with a stated cap count as free capacity, and this test is
+            // about billing, fallback, expiry and disabled credentials.
+            leg("free", "billing = \"free\"\n{CAP}").replace(
                 "name = \"free\"",
                 "name = \"free\"\naliases = [\"free-alias\"]",
             ),
             leg("billed", "billing = \"billed\""),
             leg("unmarked", ""),
-            leg("fallback-free", "billing = \"free\"\nfallback = true"),
+            leg("fallback-free", "billing = \"free\"\n{CAP}\nfallback = true"),
             leg(
                 "dated",
-                "billing = \"free\"\nexpires_at = 2030-01-01T00:00:00Z",
+                "billing = \"free\"\n{CAP}\nexpires_at = 2030-01-01T00:00:00Z",
             ),
-            leg("*", "billing = \"free\"")
+            leg("*", "billing = \"free\"\n{CAP}")
                 .replace("upstream_model = \"up\"", "upstream_model = \"*\"")
                 .replace("id = \"*-leg\"", "id = \"catch-all\""),
         ]
-        .concat();
+        .concat()
+        .replace("{CAP}", "quota = { fixed = [ { unit = \"tokens\", max = 100000000, span_secs = 86400, anchor = \"2026-12-01T00:00:00Z\" } ] }");
         let config = RuntimeConfig::parse(&text).unwrap();
         let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let after = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
@@ -2480,75 +3974,142 @@ billing = "billed"
             ("NVIDIA_API_KEY", "example-nvidia-key"),
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
-            ("OPENROUTER_API_KEY", "example-openrouter-key"),
+            ("MORPH_API_KEY", "example-morph-key"),
+            ("CLOUDFLARE_API_TOKEN", "example-cloudflare-token"),
         ] {
             std::env::set_var(name, value);
         }
         let example = include_str!("../../../examples/llmux.free-providers.example.toml");
         let parsed =
             RuntimeConfig::parse(example).expect("the shipped free-provider example must load");
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
+            "the shipped free-provider example must not route through OpenRouter"
+        );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let expected = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
+            "explabs-deepseek-v4.1-flash-1214-uncensored",
             "packet-deepseek-v4.1-flash",
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
             "opencode-big-pickle",
-            "opencode-seaglass-alpha-free",
             "opencode-iceman-free",
             "opencode-deepseek-v4.1-flash-free",
-            "opencode-flint-40b-free",
             "opencode-hy4-flash-free",
             "opencode-mimo-v2.6-flash-free",
             "opencode-nemotron-3.5-lightning-free",
             "opencode-nemotron-3.5-super-vl-free",
+            "opencode-flint-v1.1-free",
+            "opencode-subq-savant-1.4-free",
+            "opencode-muse-ember-1.1-free",
             "nvidia-kimi-k3.1-pro",
             "nvidia-mistral-large-4",
             "nvidia-nemotron-3.5-bolt-e4b",
             "nvidia-minimax-m3.1-flash",
             "nvidia-nemotron-3.5-super-vl",
             "nvidia-step-5-preview",
+            "nvidia-qwen4-35b-a3b",
             "nvidia-glm-5.3-flash",
             "nvidia-nemotron-3.5-lightning",
             "nvidia-laguna-xs-2.1",
             "nvidia-nemotron-3-ultra",
             "nvidia-nemotron-3-nano-omni",
+            "nvidia-inkling-2-small",
+            "nvidia-inkling-2-mini",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
-            "freemodel-grok-4.6",
             "freemodel-grok-4.7",
             "freemodel-claude-haiku-5.5",
             "freemodel-glm-5.3-flash",
             "freemodel-deepseek-v4.1-flash-1017",
-            "openrouter-ernie-5.5-flash-preview",
-            "openrouter-lfm-3-1.7b",
-            "openrouter-flint-v1.0",
-            "openrouter-nemotron-3.5-super-vl",
-            "openrouter-nemotron-3.5-lightning",
-            "openrouter-nemotron-3-ultra",
-            "openrouter-nemotron-3-nano-omni",
-            "openrouter-gemma-4-26b-a4b-it",
-            "openrouter-gemma-4-31b-it",
-            "openrouter-free-router",
+            "morph-kimik31",
+            "morph-dsv41flash",
+            "morph-dsv41flash-1017",
+            "cf-gpt-oss-120b",
+            "cf-gpt-oss-20b",
+            "cf-llama-3.3-70b-instruct-fp8-fast",
+            "cf-llama-4-scout-17b",
+            "cf-gemma-4-26b-a4b-it",
+            "cf-qwen3.8-27b",
+            "cf-qwen2.5-coder-32b-instruct",
+            "cf-glm-4.7-flash",
+            "cf-mistral-small-3.1-24b-instruct",
+            "cf-gemma-sea-lion-v4-27b-it",
+            "cf-granite-4.0-h-micro",
+            "cf-phonellm-mini-alpha-2",
+            "kilo-auto-free",
+            "kilo-glm-5.3-free",
+            "kilo-flint-v1.1-free",
+            "kilo-nemotron-3.5-lightning-free",
+            "kilo-nemotron-3.5-super-vl-free",
+            "kilo-nemotron-3-ultra-free",
+            "kilo-nemotron-3-nano-omni-free",
         ];
         assert_eq!(parsed.deployments.len(), expected.len());
+        assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| {
+                    !dep.id.starts_with("morph-")
+                        && !dep.id.starts_with("cf-")
+                        && !dep.id.starts_with("kilo-")
+                })
+                .count(),
+            36,
+            "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
+        );
+        // Morph Ultra: three free legs on one plan allowance. The USD guard
+        // reads the account's `ultraDailyAllowance`; the abliterated model
+        // is metered and must not appear as a free leg.
+        let ultra = &parsed.budget_guards[0];
+        assert_eq!(ultra.id.as_ref(), "morph-ultra-allowance");
+        assert_eq!(ultra.usage_format, UsageFormat::MorphUltraAllowance);
+        assert_eq!(ultra.credential.as_ref(), "morph-ultra-key");
+        assert_eq!(ultra.internal_budget_usd, 10.0);
+        assert!(ultra.prices.is_empty() && ultra.external_models.is_empty());
+        assert!(
+            parsed.shared_quotas.contains_key("morph-ultra-free"),
+            "the three legs share one client-side rpm family"
+        );
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|dep| !dep.id.contains("abliterated")),
+            "a metered Morph model is never a free leg"
+        );
         let mut seen = HashSet::new();
         for dep in parsed.deployments.iter() {
             seen.insert(dep.id.to_string());
             assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
             assert!(dep.shared_quota.is_some(), "{}", dep.id);
             match dep.id.as_ref() {
+                // The XPLabs free launch has no provider end date; use the
+                // scan tracker's short conservative expiry instead of an
+                // open-ended promotional lane.
+                "explabs-deepseek-v4.1-flash-1214-uncensored" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_638_400)), "{}", dep.id)
+                }
+                // NVIDIA announced deprecation on 2026-12-14 and shutdown at
+                // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
+                "nvidia-mistral-large-4" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
+                }
+                // Parked 2026-12-09: the build.nvidia.com page no longer resolves
+                // to a model page with a Free Endpoint marker.
+                "nvidia-glm-5.3-flash" => {
+                    assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
+                }
                 "packet-deepseek-v4.1-flash"
                 | "packet-minimax-m3.1-flash"
                 | "packet-qwen2.5-1.5b-instruct" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
-                }
-                // Parked 2026-12-01: the build.nvidia.com pages for these two
-                // lost their Free Endpoint marker, so they are kept but
-                // expired rather than silently serving billable traffic.
-                "nvidia-kimi-k3.1-pro" | "nvidia-glm-5.3-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_796_083_200)), "{}", dep.id)
                 }
                 id if id.starts_with("opencode-") => {
                     assert_eq!(dep.expires_at, None, "{}", dep.id);
@@ -2562,12 +4123,32 @@ billing = "billed"
                 // The account's 3-parallel cap lives on the credential, shared
                 // by every freemodel leg, not on each deployment.
                 id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, None),
+                // Kilo lanes are documented anonymous access: no credential,
+                // per-IP allowance shared through one rpm family [K2].
+                id if id.starts_with("kilo-") => {
+                    assert!(dep.credential.is_empty(), "{}", dep.id);
+                    assert_eq!(dep.shared_quota.as_deref(), Some("kilo-anonymous"));
+                    assert_eq!(dep.base_url.host(), Some("ai-gateway.kilo.ai"));
+                }
+                id if id.starts_with("cf-") => {
+                    assert_eq!(dep.credential.as_ref(), "cloudflare-key");
+                    assert_eq!(dep.shared_quota.as_deref(), Some("cloudflare-free"));
+                }
                 _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
             }
         }
         for id in expected {
             assert!(seen.contains(id), "example config is missing {id}");
         }
+        assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| dep.id.starts_with("opencode-"))
+                .count(),
+            10,
+            "every zero-priced chat lane in the OpenCode catalog is configured"
+        );
         assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
@@ -2578,8 +4159,29 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpm, Some(20));
-        assert_eq!(parsed.shared_quotas["openrouter-free"].rpd, Some(50));
+        // 12 live-verified Workers AI chat lanes plus 7 documented Kilo
+        // anonymous free lanes join the scan inventory.
+        for (prefix, count) in [("cf-", 12), ("kilo-", 7)] {
+            assert_eq!(
+                parsed
+                    .deployments
+                    .iter()
+                    .filter(|dep| dep.id.starts_with(prefix))
+                    .count(),
+                count,
+                "{prefix}"
+            );
+        }
+        // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
+        // 180/hour — the closest bound that never exceeds the real cap.
+        assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
+        // Cloudflare free allocation: 10,000 neurons/day resetting 00:00 UTC
+        // [CF1]. The most expensive configured lane charges ~0.291 neurons
+        // per output token (qwen3.8-27b), so 30,000 tokens/day can never
+        // exceed the neuron allowance under any input/output mix.
+        let cf = &parsed.shared_quotas["cloudflare-free"];
+        assert_eq!(cf.fixed[0].max, 30_000);
+        assert_eq!(cf.fixed[0].span_secs, 86_400);
         for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
             assert!(
                 parsed.model_names.contains_key(name),
@@ -2588,7 +4190,11 @@ billing = "billed"
         }
         let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
         assert_eq!(deepseek.deployments.len(), 2);
+        assert!(seen.contains("freemodel-gpt-6-luna"));
         for (id, upstream) in [
+            ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
+            ("freemodel-gpt-6-luna", "gpt-6-luna"),
+            ("freemodel-grok-4.7", "grok-4.7"),
             ("explabs-gpt-6-luna", "gpt-6-luna:free"),
             ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
         ] {
@@ -2620,6 +4226,76 @@ billing = "billed"
             assert!(
                 RuntimeConfig::parse(&base.replace("upstream_model = \"upstream\"", bad)).is_err(),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_until_and_its_source_are_required_together() {
+        let base = config(REQUIRED);
+        let with = |fields: &str| {
+            RuntimeConfig::parse(&base.replace(
+                "upstream_model = \"upstream\"",
+                &format!("{fields}\nupstream_model = \"upstream\""),
+            ))
+        };
+        let both =
+            with("free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"")
+                .expect("date and source together");
+        assert_eq!(
+            both.deployments[0].free_until_source.as_deref(),
+            Some("kilo:expiration_date")
+        );
+        for (fields, why) in [
+            (
+                "free_until = 2030-01-01T00:00:00Z",
+                "a date without a source",
+            ),
+            (
+                "free_until_source = \"kilo:expiration_date\"",
+                "a source without a date",
+            ),
+            (
+                "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \" \"",
+                "a blank source",
+            ),
+        ] {
+            assert!(with(fields).is_err(), "{why} must be rejected");
+        }
+    }
+
+    #[test]
+    fn free_until_parses_as_metadata_and_bad_timestamps_are_rejected() {
+        let base = config(REQUIRED);
+        let parsed = RuntimeConfig::parse(&base.replace(
+            "upstream_model = \"upstream\"",
+            "free_until = 2030-01-01T00:00:00Z\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\"",
+        ))
+        .expect("RFC 3339 free_until");
+        let free_until = parsed.deployments[0].free_until.expect("free_until is set");
+        assert_eq!(
+            free_until
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_893_456_000
+        );
+        assert!(
+            RuntimeConfig::parse(&base).unwrap().deployments[0]
+                .free_until
+                .is_none(),
+            "an omitted free_until is unknown, never a default date"
+        );
+        for value in ["\"soon\"", "2030-01-01", "\"2030-01-01 00:00:00\""] {
+            assert!(
+                RuntimeConfig::parse(&base.replace(
+                    "upstream_model = \"upstream\"",
+                    &format!(
+                        "free_until = {value}\nfree_until_source = \"kilo:expiration_date\"\nupstream_model = \"upstream\""
+                    ),
+                ))
+                .is_err(),
+                "accepted free_until = {value}"
             );
         }
     }
@@ -2683,12 +4359,135 @@ billing = "billed"
         )
         .unwrap();
         assert_eq!(free.deployments[0].billing, Billing::Free);
-        for invalid in ["billing = \"paid\"", "billing = \"none\""] {
+        let included = RuntimeConfig::parse(&base.replace(
+            "upstream_model =",
+            "billing = \"included\"\nupstream_model =",
+        ))
+        .unwrap();
+        assert_eq!(included.deployments[0].billing, Billing::Included);
+        // Included capacity is still the operator's account: it keeps the
+        // credential and expiry rules a billed leg follows.
+        assert_eq!(
+            included.deployments[0].credential,
+            parsed.deployments[0].credential
+        );
+        for invalid in [
+            "billing = \"paid\"",
+            "billing = \"none\"",
+            "billing = \"metered\"",
+        ] {
             assert!(RuntimeConfig::parse(
                 &base.replace("upstream_model =", &format!("{invalid}\nupstream_model ="))
             )
             .is_err());
         }
+    }
+
+    /// A leg whose upstream model carries the provider's own free marker
+    /// (`:free`, a `-free` leaf) must not be registered as `billed`: a
+    /// free-only request would skip free capacity. The leg ids are the ones
+    /// the 2026-12-04 production scan found misclassified.
+    #[test]
+    fn free_marked_upstream_models_cannot_be_registered_as_billed() {
+        // Set the test secret `config()` relies on, so the only failure below
+        // is the billing lint and not a missing environment reference.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let leg = |credential: &str, base_url: &str, upstream: &str| {
+            format!(
+                r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "{credential}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "{upstream}"
+[[models.deployments]]
+id = "leg-{credential}"
+credential = "{credential}"
+base_url = "{base_url}"
+upstream_model = "{upstream}"
+"#
+            )
+        };
+        // Kenari hy4-flash:free and 100milionseek's three deepseek aliases.
+        let violations = [
+            ("kenari", "https://api.kenari.dev/v1", "hy4-flash:free"),
+            (
+                "100milionseek",
+                "https://100milionseek.com/v1",
+                "deepseek-v4.1-flash-free",
+            ),
+            (
+                "100milionseek",
+                "https://100milionseek.com/v1",
+                "moonshotai/deepseek-v4.1-flash-free",
+            ),
+            (
+                "100milionseek",
+                "https://100milionseek.com/v1",
+                "deepseek/deepseek-v4.1-flash-free",
+            ),
+            // OpenRouter's own `:free` variant suffix on a paid model name.
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "qwen/qwen3-14b:free",
+            ),
+        ];
+        for (credential, base_url, upstream) in violations {
+            let err = RuntimeConfig::parse(&leg(credential, base_url, upstream))
+                .err()
+                .expect("a free-marked upstream model must not load as billed");
+            assert!(
+                err.to_string().contains("free-marked upstream model"),
+                "{upstream}: {err}"
+            );
+        }
+        // Included and owned-subscription legs do not spend money per
+        // request, but a free-marked upstream model is free capacity:
+        // only `billing = "free"` may carry the marker.
+        for billing in ["included", "owned_subscription"] {
+            let marked = leg("kenari", "https://api.kenari.dev/v1", "hy4-flash:free").replace(
+                "upstream_model =",
+                &format!("billing = \"{billing}\"\nupstream_model ="),
+            );
+            let err = RuntimeConfig::parse(&marked)
+                .err()
+                .expect("a free-marked upstream model must not load as included");
+            assert!(
+                err.to_string().contains("free-marked upstream model"),
+                "{billing}: {err}"
+            );
+        }
+        // A `:free` name on a host whose marker is unreviewed (an import
+        // fixture's `openrouter.ai.evil.com`) says nothing about billing.
+        for (base_url, upstream) in [
+            (
+                "https://openrouter.ai.evil.com/api/v1",
+                "qwen/qwen3-14b:free",
+            ),
+            (
+                "https://not-a-known-host.example/v1",
+                "deepseek-v4.1-flash-free",
+            ),
+        ] {
+            assert!(
+                RuntimeConfig::parse(&leg("mystery", base_url, upstream)).is_ok(),
+                "{base_url} {upstream}: an unreviewed host keeps its billing"
+            );
+        }
+        // Marking the same leg free, or dropping the marker, keeps it loadable.
+        let fixed = leg("kenari", "https://kenari.example/v1", "hy4-flash:free")
+            .replace("upstream_model =", "billing = \"free\"\nupstream_model =");
+        assert!(RuntimeConfig::parse(&fixed).is_ok());
+        let plain = leg("kenari", "https://kenari.example/v1", "hy4-flash");
+        assert!(RuntimeConfig::parse(&plain).is_ok());
     }
 
     #[test]
@@ -2919,6 +4718,92 @@ upstream_model = "upstream"
     const REQUIRED: &str = r#"token_url = "https://example.com/token"
 client_id = "client"
 refresh_token = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET""#;
+
+    /// The `autoclaw_portal` kind loads by its documented name, resolves the
+    /// signing client values from references, and keeps the credential's own
+    /// `x-authorization` header out of the deployment's static headers.
+    #[test]
+    fn autoclaw_portal_credential_loads_and_guards_its_headers() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        // nextest runs each test in its own process, so set every variable
+        // this config reads here rather than relying on another test.
+        INIT.call_once(|| {
+            std::env::set_var("LLMUX_CONFIG_AUTOCLAW_TEST_SECRET", "synthetic-app-key");
+            std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret");
+        });
+        // No tempfile dev-dependency here: a private directory under the
+        // system temp dir, removed at the end of the test.
+        let dir = std::env::temp_dir().join(format!(
+            "llmux-config-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.json");
+        AutoClawState {
+            api_base_url: "https://autoglm-api.autoglm.ai".into(),
+            access_token: "h.e30.s".into(),
+            refresh_token: "r".into(),
+            device_id: "d".into(),
+        }
+        .save(&state)
+        .unwrap();
+        let app_id = dir.join("app-id");
+        std::fs::write(&app_id, "synthetic-app-id").unwrap();
+        let base = format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+[[credentials]]
+id = "autoclaw"
+kind = "autoclaw_portal"
+provider = "autoclaw"
+state_file = "{}"
+app_id = "file:{}"
+app_key = "env:LLMUX_CONFIG_AUTOCLAW_TEST_SECRET"
+[[models]]
+name = "model"
+[[models.deployments]]
+id = "d"
+credential = "autoclaw"
+base_url = "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw"
+upstream_model = "upstream"
+"#,
+            state.display(),
+            app_id.display()
+        );
+        let loaded = RuntimeConfig::parse(&base).unwrap();
+        let credential = &loaded.autoclaw["autoclaw"];
+        assert_eq!(credential.app_id.as_ref(), "synthetic-app-id");
+        assert_eq!(credential.app_key.as_ref(), "synthetic-app-key");
+        // The credential type carries no Debug, so the key cannot leak through
+        // a log line.
+        assert_eq!(credential.refresh_skew, Duration::from_millis(300_000));
+        // The token is the credential source's to send, never a static header.
+        assert!(RuntimeConfig::parse(&format!(
+            "{base}headers = {{ x-authorization = \"Bearer static\" }}\n"
+        ))
+        .is_err());
+        assert!(
+            RuntimeConfig::parse(&format!("{base}headers = {{ x-signature = \"public\" }}\n"))
+                .is_ok()
+        );
+        // Signing values must come from a reference, not the config file.
+        let literal_id = base.replace(
+            &format!("app_id = \"file:{}\"", app_id.display()),
+            "app_id = \"literal\"",
+        );
+        assert!(RuntimeConfig::parse(&literal_id).is_err(), "app_id");
+        let literal_key = base.replace(
+            "app_key = \"env:LLMUX_CONFIG_AUTOCLAW_TEST_SECRET\"",
+            "app_key = \"literal\"",
+        );
+        assert!(RuntimeConfig::parse(&literal_key).is_err(), "app_key");
+        // The state file must exist and be absolute.
+        let missing = base.replace(&state.display().to_string(), "/nonexistent/state.json");
+        assert!(RuntimeConfig::parse(&missing).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn catch_all_config_validation() {
@@ -3298,6 +5183,35 @@ strip_request_fields = {fields}
             "{err}"
         );
         assert!(RuntimeConfig::parse(&with("max_request_bytes = -1")).is_err());
+        assert!(
+            RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 1")).is_ok(),
+            "one second is a valid poll interval"
+        );
+    }
+
+    #[test]
+    fn leg_state_poll_defaults_on_and_zero_disables_it() {
+        let base = config(REQUIRED);
+        let with = |extra: &str| {
+            base.replace(
+                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+                &format!("client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n{extra}\n"),
+            )
+        };
+
+        let default = RuntimeConfig::parse(&base).unwrap();
+        assert_eq!(
+            default.server.leg_state_poll_interval,
+            Some(Duration::from_secs(60)),
+            "discovery is part of the shipped deployment, so runtime leg-state polling must not depend on a hand-edited config key"
+        );
+        let custom = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 300")).unwrap();
+        assert_eq!(
+            custom.server.leg_state_poll_interval,
+            Some(Duration::from_secs(300))
+        );
+        let disabled = RuntimeConfig::parse(&with("leg_state_poll_interval_secs = 0")).unwrap();
+        assert_eq!(disabled.server.leg_state_poll_interval, None);
     }
 
     #[test]
@@ -3795,5 +5709,1050 @@ external_models = ["DeepSeek V4.1 Flash"]
         assert!(RuntimeConfig::parse(&duplicate).is_err());
         let loopback = GUARD.replace("https://api.example.com", "http://127.0.0.1:9");
         assert!(RuntimeConfig::parse(&budget_guard_config(&loopback)).is_ok());
+    }
+
+    #[test]
+    fn free_named_leg_marked_billed_is_refused() {
+        // Morph Ultra includes some upstream ids without per-token billing.
+        // Whether a key is on an Ultra seat is not visible to the loader, so
+        // the rule is consistency per credential: once one Ultra-included
+        // leg of a credential declares `billing = "free"`, a sibling on the
+        // same supply marked `billed` is the mislabel that hid free legs
+        // from free-only traffic and is refused. A credential that marks
+        // every included leg `billed` (no Ultra seat) is left alone.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let legs = |first: &str, second: &str| {
+            format!(
+                r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-kimik31"
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "{first}"
+
+[[models]]
+name = "morph-dsv41flash-1017"
+[[models.deployments]]
+id = "morph-dsv41flash-1017"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-dsv41flash-1017"
+billing = "{second}"
+
+[[models]]
+name = "morph-v3-large"
+[[models.deployments]]
+id = "morph-v3-large"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-v3-large"
+billing = "billed"
+"#
+            )
+        };
+        let refused = match RuntimeConfig::parse(&legs("free", "billed")) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a billed sibling of a free Ultra-included leg must be refused"),
+        };
+        assert!(
+            refused.contains("marks Morph Ultra-included supply (morph-dsv41flash-1017) as billed"),
+            "refusal must name the billed sibling: {refused}"
+        );
+        // Both free: the list-price model on the same host and credential
+        // stays billed and is never part of the rule.
+        assert!(RuntimeConfig::parse(&legs("free", "free")).is_ok());
+        // No Ultra seat: every included leg pays list price and stays billed.
+        assert!(RuntimeConfig::parse(&legs("billed", "billed")).is_ok());
+    }
+
+    #[test]
+    fn a_billed_morph_kimik3_next_to_a_free_ultra_leg_loads() {
+        // `morph-kimik3` is a distinct model outside the Ultra-included
+        // scope (provider-quota spec): the same credential may serve the
+        // Ultra subset free and this model at list price.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "morph"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "morph-kimik31"
+[[models.deployments]]
+id = "morph-kimik31"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik31"
+billing = "free"
+
+[[models]]
+name = "morph-kimik3"
+[[models.deployments]]
+id = "morph-kimik3"
+credential = "morph"
+base_url = "https://api.morphllm.com/v1"
+upstream_model = "morph-kimik3"
+billing = "billed"
+"#;
+        RuntimeConfig::parse(text)
+            .expect("a billed out-of-scope model next to a free Ultra leg loads");
+    }
+
+    fn free_leg_config(quota: &str) -> String {
+        format!(
+            r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "dashscope"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "kimi-k2.7-code"
+[[models.deployments]]
+id = "dashscope-kimi-k27"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "kimi-k2.7-code"
+billing = "free"
+quota = {quota}
+"#
+        )
+    }
+
+    /// freemodel.in's reviewed row (F2: 30 RPM / 400K TPM / 33,333 tokens a
+    /// day, all sliding) states a token allowance even though it has no
+    /// anchored fixed window. A free leg with no window at all is still
+    /// unknown and lower priority for free-only traffic; the row's sliding
+    /// windows keep working as rate limits. A leg whose upstream model is a
+    /// different model than the one requested never reaches the ledger: the
+    /// loader refuses it (#228), so it cannot be configured at all.
+    #[test]
+    fn freemodel_sliding_token_windows_state_the_free_allowance() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let held = free_leg_config("{}").replace(
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            "https://freemodel.in/v1",
+        ) + r#"
+[[models]]
+name = "gpt-6-luna"
+[[models.deployments]]
+id = "freemodel-sliding-only"
+credential = "dashscope"
+base_url = "https://freemodel.in/v1"
+upstream_model = "free/gpt-6-luna"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+"#;
+        let config =
+            RuntimeConfig::parse(&held).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            ["dashscope-kimi-k27"],
+            "a free leg with no window is unknown; sliding tpm/tpd windows state the row's token allowance"
+        );
+        assert_eq!(
+            config.models.len(),
+            2,
+            "listing changes nothing: every model is still loaded"
+        );
+
+        // The third leak: the production leg that served claude-opus-4.6
+        // from an upstream named orcarouter-free-hy4-preview.
+        let mismatched = held
+            + r#"
+[[models]]
+name = "claude-opus-4.6"
+[[models.deployments]]
+id = "freemodel-mismatched"
+credential = "dashscope"
+base_url = "https://freemodel.in/v1"
+upstream_model = "orcarouter-free-hy4-preview"
+billing = "free"
+quota = { rpm = 30, tpm = 400000, tpd = 33333 }
+"#;
+        let refused = RuntimeConfig::parse(&mismatched).err().unwrap_or_else(|| {
+            panic!("a leg may not serve one model from another model's upstream")
+        });
+        assert!(
+            refused
+                .to_string()
+                .contains("freemodel-mismatched model identity mismatch"),
+            "{refused}"
+        );
+    }
+
+    /// The allowance a free leg needs is read from the same three places
+    /// at load time, in the inventory the doctor reads, and in the router:
+    /// the leg's own quota, its credential's, or its shared group's. A cap
+    /// on any one of them keeps the leg off the unknown list and lets the
+    /// inventory call it reachable; the leg itself may state nothing.
+    #[test]
+    fn a_credential_or_shared_cap_counts_as_the_free_legs_allowance() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let token_cap = r#"{ fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#;
+        let base = free_leg_config("{}").replace(
+            "key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\n",
+            &format!("key = \"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"\nquota = {token_cap}\n"),
+        );
+        let config =
+            RuntimeConfig::parse(&base).unwrap_or_else(|error| panic!("the config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the credential's cap is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&base).expect("the inventory loads");
+        let (_, leg) = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter().map(move |d| (model, d)))
+            .find(|(_, leg)| leg.id.as_ref() == "dashscope-kimi-k27")
+            .expect("the leg is in the inventory");
+        assert!(inventory.free_leg_states_an_allowance(leg));
+
+        // A credit pool's budget counts the same way, at load time and in
+        // the doctor's inventory. The leg states nothing itself.
+        let pool = |budget: &str| {
+            free_leg_config("{}")
+                .replace(
+                    "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+                    &format!(
+                        "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[credit_pools]]\nname = \"coding\"\nreserve_micros_per_request = 1000\n{budget}reset_at = 2099-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\n"
+                    ),
+                )
+                .replace(
+                    "upstream_model = \"kimi-k2.7-code\"\n",
+                    "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"coding\"\n",
+                )
+        };
+        fn find_leg(inventory: &ConfigInventory) -> &DeploymentInventory {
+            inventory
+                .models
+                .iter()
+                .flat_map(|model| model.deployments.iter())
+                .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
+                .expect("the leg is in the inventory")
+        }
+        let budgeted = pool("budget_micros = 10000\n");
+        let config = RuntimeConfig::parse(&budgeted)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the pool's budget is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&budgeted).expect("the inventory loads");
+        assert!(
+            inventory.free_leg_states_an_allowance(find_leg(&inventory)),
+            "the doctor reads the pool's budget as the leg's allowance"
+        );
+
+        // Control: the same pool without a budget states nothing.
+        let unbudgeted = pool("");
+        let config = RuntimeConfig::parse(&unbudgeted)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let unknown: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            unknown,
+            ["dashscope-kimi-k27"],
+            "a pool without a budget states no allowance"
+        );
+        let inventory = ConfigInventory::parse(&unbudgeted).expect("the inventory loads");
+        assert!(!inventory.free_leg_states_an_allowance(find_leg(&inventory)));
+
+        // A shared group's cap counts the same way. Its quota is flattened
+        // into the table, so the fixed windows are written directly.
+        let fixed = token_cap.trim_matches(|ch| ch == '{' || ch == '}').trim();
+        let shared = free_leg_config("{}").replace(
+            "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n",
+            &format!(
+                "client_keys = [\"env:LLMUX_CONFIG_OAUTH_TEST_SECRET\"]\n\n[[shared_quotas]]\nname = \"pool\"\n{fixed}\n"
+            ),
+        )
+        .replace(
+            "upstream_model = \"kimi-k2.7-code\"\n",
+            "upstream_model = \"kimi-k2.7-code\"\nshared_quota = \"pool\"\n",
+        );
+        let config = RuntimeConfig::parse(&shared)
+            .unwrap_or_else(|error| panic!("the shared config loads: {error}"));
+        assert!(
+            config.free_allowance_unknown.is_empty(),
+            "the shared group's cap is the leg's allowance: {:?}",
+            config.free_allowance_unknown
+        );
+        let inventory = ConfigInventory::parse(&shared).expect("the inventory loads");
+        let leg = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|leg| leg.id.as_ref() == "dashscope-kimi-k27")
+            .expect("the leg is in the inventory");
+        assert!(inventory.free_leg_states_an_allowance(leg));
+    }
+
+    /// A spend window needs a price: without one the ledger cannot turn
+    /// tokens into cents and would count nothing while the leg looks capped.
+    #[test]
+    fn usd_cents_window_without_price_is_refused() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let unpriced = free_leg_config(
+            r#"{ park_at_percent = 90, fixed = [ { unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }"#,
+        );
+        let refused = match RuntimeConfig::parse(&unpriced) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a usd_cents window without a price must be refused"),
+        };
+        assert!(
+            refused.contains("usd_cents window needs a price"),
+            "refusal must name the missing price: {refused}"
+        );
+        let priced = free_leg_config(
+            r#"{ park_at_percent = 90, fixed = [ { unit = "usd_cents", max = 7000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z", price = { input = 1000, output = 2000 } } ] }"#,
+        );
+        let config = RuntimeConfig::parse(&priced).expect("a priced spend window loads");
+        assert!(config.free_allowance_unknown.is_empty());
+        let mispriced = free_leg_config(
+            r#"{ fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z", price = { input = 1000, output = 2000 } } ] }"#,
+        );
+        assert!(
+            RuntimeConfig::parse(&mispriced).is_err(),
+            "a price on a token window is refused too"
+        );
+    }
+
+    /// The loader lists every free leg whose allowance it cannot state, and
+    /// changes nothing else: the leg stays in the config and the server
+    /// logs the list. A free leg with a token cap, or a priced spend cap,
+    /// is not on it; one with no cap or an expired offer is.
+    #[test]
+    fn free_legs_without_a_stated_allowance_are_listed_but_still_offered() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let mut config = free_leg_config("{}");
+        config.push_str(
+            r#"
+[[models]]
+name = "qwen3.8-27b"
+[[models.deployments]]
+id = "dashscope-qwen-capped"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "qwen3.8-27b"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "glm-5.3"
+[[models.deployments]]
+id = "dashscope-glm-expired"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "glm-5.3"
+billing = "free"
+expires_at = 2000-01-01T00:00:00Z
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "paid-model"
+[[models.deployments]]
+id = "dashscope-paid"
+credential = "dashscope"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+upstream_model = "paid-model"
+billing = "billed"
+"#,
+        );
+        let config = RuntimeConfig::parse(&config)
+            .unwrap_or_else(|error| panic!("the config loads: {error}"));
+        let listed: Vec<&str> = config
+            .free_allowance_unknown
+            .iter()
+            .map(|id| id.as_ref())
+            .collect();
+        assert_eq!(
+            listed,
+            ["dashscope-kimi-k27", "dashscope-glm-expired"],
+            "the uncapped and the expired free leg are listed; the capped and the billed are not"
+        );
+        assert_eq!(
+            config.models.len(),
+            4,
+            "listing changes nothing: every model is still loaded"
+        );
+        let now = SystemTime::now();
+        assert!(
+            config.has_structural_offered_leg("kimi-k2.7-code", now, |_| false, false),
+            "an uncapped free leg is lower priority for free-only traffic, not unoffered"
+        );
+        assert!(
+            config.has_structural_offered_leg("qwen3.8-27b", now, |_| false, false),
+            "a capped free leg stays offered"
+        );
+        assert!(
+            !config.has_structural_offered_leg("glm-5.3", now, |_| false, false),
+            "an expired free leg stays unoffered"
+        );
+        assert!(
+            !config.has_structural_offered_leg("paid-model", now, |_| false, false),
+            "a billed leg still makes no free offer"
+        );
+    }
+
+    /// The production shape of WO-SUPPLY-REPAIR L: a leg whose `billing`
+    /// says free while the provider's own metadata says the model needs a
+    /// subscription. It was the only free leg of its model, so the name was
+    /// advertised and every free-only request skipped it (534 requests).
+    #[test]
+    fn a_leg_whose_billing_contradicts_the_provider_metadata_is_named() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "gemini-3.1-pro-preview"
+[[models.deployments]]
+id = "apinex-free-gemini"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/gemini-3.1-pro"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "agrees-billed"
+[[models.deployments]]
+id = "apinex-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://apinex.bond/api/public/models"
+upstream_model = "free/hy4"
+billing = "billed"
+
+[[models]]
+name = "unknown-signal"
+[[models.deployments]]
+id = "elsewhere"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "free/anything"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        let names: Vec<_> = disagreements
+            .iter()
+            .map(|row| (row.deployment.as_ref(), row.verdict, row.billing))
+            .collect();
+        assert_eq!(
+            names,
+            [(
+                "apinex-free-gemini",
+                CatalogVerdict::SubscriptionOnly,
+                Billing::Free
+            )],
+            "a leg the table does not know, and a leg that agrees with it, are not named"
+        );
+        let row = &disagreements[0];
+        assert_eq!(row.provider, "apinex");
+        assert_eq!(row.upstream_model.as_ref(), "free/gemini-3.1-pro");
+    }
+
+    /// OpenDesign. The lint names a `free` billing on `glm-5.4` and not on
+    /// `hy4-flash`; `deepseek-v4-1-flash` agrees. That is the table as it
+    /// stands (`KNOWN_MODEL_TIERS`), and it is what this test pins. Red
+    /// before the rows: all three agreed as unknown.
+    ///
+    /// Evidence behind each row:
+    /// - `glm-5.4` is `Billed`: it is not on the documented unlimited list
+    ///   (`/model-credits/` §6), and its usage-meter rows carry a price
+    ///   (dashboard read 2026-12-04). Its exact ledger row was waived on
+    ///   2026-12-03 (`settlementWaived=true`, `chargeCredits=0`).
+    /// - `hy4-flash` is a `Free` candidate: not on that list under its own
+    ///   id, and only assumed to be the "HunYuan 4 Flash" the list names.
+    ///   Its exact ledger row was waived on 2026-12-03 in the same way. Its
+    ///   usage-meter rows carry a price too (same 2026-12-04 read); on that
+    ///   dashboard the row amounts and the balance drop did not reconcile,
+    ///   and which of the two is the actual deduction was not determined.
+    ///
+    /// Both models are unverified after 2026-12-03. This test asserts the
+    /// lint's current behaviour, not that `hy4-flash` is free: when a newer
+    /// exact ledger row or a balance drop settles the row, the table row and
+    /// this assertion change together.
+    #[test]
+    fn the_lint_names_a_free_glm_5_4_and_not_a_free_hy4_flash_at_opendesign() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "deepseek-v4-1-flash"
+[[models.deployments]]
+id = "opendesign-deepseek"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "deepseek-v4-1-flash"
+billing = "free"
+
+[[models]]
+name = "glm-5.4"
+[[models.deployments]]
+id = "opendesign-glm-5-4"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "glm-5.4"
+billing = "free"
+
+[[models]]
+name = "hy4-flash"
+[[models.deployments]]
+id = "opendesign-hy4-flash"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        let named: Vec<_> = disagreements
+            .iter()
+            .map(|row| row.upstream_model.as_ref())
+            .collect();
+        assert_eq!(named, vec!["glm-5.4"]);
+    }
+
+    /// A leg the provider's meter prices although it is marked free
+    /// carries the balance-consuming marker, so the ledger cap and its
+    /// source can be found from it. Red before the field: nothing told a
+    /// prepaid-balance leg from an unlimited benefit.
+    #[test]
+    fn a_priced_leg_marked_free_carries_the_balance_marker() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[models]]
+name = "glm-5.4"
+[[models.deployments]]
+id = "opendesign-glm-5-4"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "glm-5.4"
+billing = "free"
+balance_consuming = true
+expires_at = 2026-12-11T14:59:59Z
+quota = { fixed = [ { unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-04T00:00:00Z" } ] }
+
+[[models]]
+name = "deepseek-v4-1-flash"
+[[models.deployments]]
+id = "opendesign-deepseek-v4-1-flash"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "deepseek-v4-1-flash"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let glm = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|dep| dep.id.as_ref() == "opendesign-glm-5-4")
+            .expect("the leg is inventoried");
+        assert!(glm.balance_consuming);
+        assert!(
+            !glm.billing.spends_money(),
+            "a marker only: still free to routing"
+        );
+        let deepseek = inventory
+            .models
+            .iter()
+            .flat_map(|model| model.deployments.iter())
+            .find(|dep| dep.id.as_ref() == "opendesign-deepseek-v4-1-flash")
+            .expect("the leg is inventoried");
+        assert!(!deepseek.balance_consuming);
+        // The runtime config carries the same marker.
+        let runtime = RuntimeConfig::parse(config).expect("the runtime config loads");
+        let glm = runtime
+            .deployments
+            .iter()
+            .find(|dep| dep.id.as_ref() == "opendesign-glm-5-4")
+            .expect("the leg is loaded");
+        assert!(glm.balance_consuming);
+        assert!(!glm.billing.spends_money());
+        // A leg the lint does not name is free supply; a priced leg marked
+        // free is named, so it is not advertised as free whatever list its
+        // model is on. Signal source: the operator's reading of the
+        // provider dashboard (`balance_consuming = true`).
+        let disagreements = inventory.billing_disagreements();
+        let named: Vec<_> = disagreements
+            .iter()
+            .map(|row| row.deployment.as_ref())
+            .collect();
+        assert_eq!(named, ["opendesign-glm-5-4"]);
+    }
+
+    /// The same rule for a model the provider metadata calls paid: a leg
+    /// registered free would be advertised as free supply and can only
+    /// answer a billing error.
+    #[test]
+    fn a_paid_model_registered_free_is_named() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "hy4-flash"
+[[models.deployments]]
+id = "kenari-hy4-flash-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://api.kenari.dev/v1"
+upstream_model = "hy4-flash"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let disagreements = inventory.billing_disagreements();
+        assert_eq!(disagreements.len(), 1, "{disagreements:?}");
+        assert_eq!(
+            disagreements[0].deployment.as_ref(),
+            "kenari-hy4-flash-free"
+        );
+        assert_eq!(disagreements[0].verdict, CatalogVerdict::Billed);
+        assert_eq!(disagreements[0].billing, Billing::Free);
+    }
+
+    /// A free leg that states no allowance is skipped by free-only traffic,
+    /// as the server's catalog and the doctor count it. A name whose only
+    /// free leg is such a leg is advertised by its list with no supply.
+    #[test]
+    fn a_free_leg_without_a_stated_allowance_is_not_a_free_leg() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["no-allowance"]
+free_only = true
+
+[[models]]
+name = "no-allowance"
+[[models.deployments]]
+id = "no-allowance-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "no-allowance-upstream"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["no-allowance"]);
+    }
+
+    /// A leg the provider table knows no class for is never a disagreement:
+    /// an unknown signal is not a contradiction.
+    #[test]
+    fn an_unknown_provider_signal_is_not_a_disagreement() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "gemma"
+[[models.deployments]]
+id = "google-gemma"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+upstream_model = "gemma-4-26b-a4b-it"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        assert!(inventory.billing_disagreements().is_empty());
+    }
+    /// A name the global `server.deny` list hides is not in the catalog,
+    /// whatever a key's list says: the doctor must not report it as a name
+    /// advertised without supply.
+    #[test]
+    fn a_name_the_global_deny_list_hides_is_not_reported_as_advertised() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+deny = ["denied-model"]
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["denied-model"]
+free_only = true
+
+[[models]]
+name = "denied-model"
+[[models.deployments]]
+id = "denied-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "denied-upstream"
+billing = "billed"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "a denied name is not advertised: {advertised:?}"
+        );
+    }
+
+    /// Supply an approved upgrade brings in counts as supply: a name whose
+    /// only way to serve a free-only request is the free leg its
+    /// `[[model_upgrades]]` pair routes it to is offered by the catalog,
+    /// so the doctor must not name it.
+    #[test]
+    fn an_upgrade_only_or_included_leg_counts_as_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["muse-spark-1.2"]
+free_only = true
+
+[[models]]
+name = "muse-spark-1.2"
+[[models.deployments]]
+id = "muse-12-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.2"
+billing = "billed"
+
+[[models]]
+name = "muse-spark-1.3"
+[[models.deployments]]
+id = "muse-13-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "muse-spark-1.3"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[model_upgrades]]
+request = "muse-spark-1.2"
+supply = "muse-spark-1.3"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "upgrade supply is supply: {advertised:?}"
+        );
+    }
+
+    /// `supply_deployments` opens only the supply legs it names, exactly as
+    /// the server resolves the pair. A free leg of the supply model the
+    /// operator did not select is not supply, so the doctor still names the
+    /// request model; selecting it is supply, and the doctor stays quiet.
+    #[test]
+    fn only_the_supply_deployments_a_pair_names_count_as_supply() {
+        let config = |selected: &str| {
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["req"]
+free_only = true
+
+[[models]]
+name = "req"
+[[models.deployments]]
+id = "req-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "req"
+billing = "billed"
+
+[[models]]
+name = "supply"
+[[models.deployments]]
+id = "supply-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+[[models.deployments]]
+id = "supply-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+
+[[model_upgrades]]
+request = "req"
+supply = "supply"
+supply_deployments = ["{selected}"]
+"#
+            )
+        };
+        let unselected = ConfigInventory::parse(&config("supply-billed")).expect("it loads");
+        let advertised = unselected.advertised_without_free_leg();
+        assert_eq!(
+            advertised
+                .iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["req"],
+            "the free supply leg this pair does not select is not supply"
+        );
+        let selected = ConfigInventory::parse(&config("supply-free")).expect("it loads");
+        assert!(
+            selected.advertised_without_free_leg().is_empty(),
+            "the selected free supply leg is supply"
+        );
+    }
+
+    /// The same rule for a `billed_allow` exception: only the billed supply
+    /// legs the pair names keep the name from being reported.
+    #[test]
+    fn only_the_selected_billed_supply_leg_counts_for_an_allow_exception() {
+        let config = |selected: &str| {
+            format!(
+                r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid-only"]
+billed_allow = ["paid-only"]
+free_only = true
+
+[[models]]
+name = "paid-only"
+
+[[models]]
+name = "supply"
+[[models.deployments]]
+id = "supply-billed"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+[[models.deployments]]
+id = "supply-billed-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "supply"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+
+[[model_upgrades]]
+request = "paid-only"
+supply = "supply"
+supply_deployments = ["{selected}"]
+"#
+            )
+        };
+        let unselected =
+            ConfigInventory::parse(&config("supply-billed-expired")).expect("it loads");
+        let advertised = unselected.advertised_without_free_leg();
+        assert_eq!(
+            advertised
+                .iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["paid-only"],
+            "an expired billed leg the pair does select cannot serve the exception, and the
+             unexpired one it does not select must not be counted in its place"
+        );
+        let selected = ConfigInventory::parse(&config("supply-billed")).expect("it loads");
+        assert!(
+            selected.advertised_without_free_leg().is_empty(),
+            "the selected unexpired billed supply leg serves the exception"
+        );
+    }
+
+    /// A billed leg the key is allowed to use on purpose (`billed_allow`)
+    /// is still supply when it is the only leg and it has expired: the
+    /// catalog shows the name, and a request can only fail, so the doctor
+    /// names it.
+    #[test]
+    fn an_expired_only_billed_leg_with_an_allow_exception_is_still_reported() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid-only"]
+billed_allow = ["paid-only"]
+free_only = true
+
+[[models]]
+name = "paid-only"
+[[models.deployments]]
+id = "paid-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["paid-only"],
+            "a name whose every allowed billed leg has expired is advertised without usable supply"
+        );
+    }
+
+    /// A free-only key that opted into owned subscriptions can use an owned
+    /// leg, so the inventory's catalog check must count that leg as supply
+    /// just as the server's catalog does.
+    #[test]
+    fn an_opted_in_owned_subscription_counts_as_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["owned-only"]
+free_only = true
+owned_subscription = true
+
+[[credentials]]
+id = "sub"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_TEST_KEY"
+
+[[models]]
+name = "owned-only"
+[[models.deployments]]
+id = "owned-leg"
+credential = "sub"
+base_url = "https://example.com/v1"
+upstream_model = "owned-upstream"
+billing = "owned_subscription"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "an opted-in owned subscription is supply: {advertised:?}"
+        );
+    }
+
+    /// When a free-only key deliberately allows a billed name, an unexpired
+    /// billed leg of the approved upgrade supply is just as much supply as an
+    /// exact billed leg. An expired exact leg must not hide it.
+    #[test]
+    fn an_expired_exact_billed_leg_does_not_mask_an_unexpired_billed_upgrade() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["paid"]
+billed_allow = ["paid"]
+free_only = true
+
+[[models]]
+name = "paid"
+[[models.deployments]]
+id = "paid-expired"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-upstream"
+billing = "billed"
+expires_at = 2020-01-01T00:00:00Z
+
+[[models]]
+name = "paid-plus"
+[[models.deployments]]
+id = "paid-plus-live"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "paid-plus-upstream"
+billing = "billed"
+expires_at = 2099-01-01T00:00:00Z
+
+[[model_upgrades]]
+request = "paid"
+supply = "paid-plus"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "the live upgrade is allowed billed supply: {advertised:?}"
+        );
     }
 }

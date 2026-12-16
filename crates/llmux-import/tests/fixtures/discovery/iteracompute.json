@@ -1,0 +1,60 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "Auto",
+   "object": "model",
+   "created": 0,
+   "owned_by": "iteracompute",
+   "is_free": false,
+   "pricing": {
+    "currency": "USD",
+    "unit": "per_1m_tokens",
+    "input": "0.1",
+    "cached_input": "0.01",
+    "cache_write": null,
+    "output": "0.5",
+    "parameters": {
+     "cache_read_input_token_cost": 0.01,
+     "output_cost_per_token": 0.5,
+     "input_cost_per_token": 0.1
+    }
+   }
+  },
+  {
+   "id": "z-ai/glm-5.3",
+   "object": "model",
+   "created": 0,
+   "owned_by": "iteracompute",
+   "is_free": false,
+   "pricing": {
+    "currency": "USD",
+    "unit": "per_1m_tokens",
+    "input": "0.82",
+    "cached_input": "0.2",
+    "cache_write": null,
+    "output": "2.88",
+    "parameters": {
+     "cache_read_input_token_cost": 0.2,
+     "output_cost_per_token": 2.88,
+     "input_cost_per_token": 0.82
+    }
+   }
+  },
+  {
+   "id": "minimax/MiniMax-H3-Max",
+   "object": "model",
+   "created": 0,
+   "owned_by": "iteracompute",
+   "pricing": {
+    "currency": "USD",
+    "unit": "per_1m_tokens",
+    "input": null,
+    "cached_input": null,
+    "cache_write": null,
+    "output": null,
+    "parameters": {}
+   }
+  }
+ ]
+}

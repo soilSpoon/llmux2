@@ -337,6 +337,22 @@ apply, including connection overrides; generated config and warnings SHALL NOT
 contain credential values. Removing an ID or the reviewed row and regenerating
 config SHALL roll back that part or all of this policy.
 
+A reviewed secondary SHALL NOT declare its own billing. It SHALL take the
+same free/billed verdict the policy gives every other leg on its
+credential, so one credential is never read two ways (the loader refuses
+such a config). No Morph leg is free by model scope alone; an operator
+marks the account's plan free in the config. The importer SHALL NOT read a
+`billing` or `_reviewed_free` key from any step as a reviewed decision: a
+source step that carries either is assessed by the free/billed policy like
+any other step.
+
+#### Scenario: Morph secondary beside a plain Morph step
+
+WHEN `--openrouter-replacements` appends the `morph-kimik31` secondary and
+the same Morph connection also serves a plain `morph/*` combo step
+THEN both legs are billed at import and the generated config loads; the
+secondary is not marked free.
+
 #### Scenario: Reviewed secondary follows Experlabs
 - **WHEN** a non-round-robin Luna combo has surviving legs and an eligible Respan connection
 - **THEN** the missing reviewed IDs are appended in declared order on one connection, before fallback
@@ -348,6 +364,10 @@ config SHALL roll back that part or all of this policy.
 #### Scenario: Opt-in flag absent
 - **WHEN** `--openrouter-replacements` is absent, even with an eligible reviewed connection
 - **THEN** no secondary route is appended and the combo's source legs are unchanged
+
+#### Scenario: Source step claims the reviewed marker
+- **WHEN** a source combo step carries both `billing: "free"` and `_reviewed_free: true` on a node the policy bills
+- **THEN** the imported leg is billed, with or without `--openrouter-replacements`
 
 ### Requirement: Gemini OpenAI endpoint parameter compatibility
 
@@ -395,6 +415,15 @@ remain a reference in generated TOML. The URL SHALL obey gateway base URL
 validation: HTTPS, or HTTP only for loopback, without credentials, query, or
 fragment. Generated configuration SHALL pass the existing runtime config parser.
 Without these flags, existing import output SHALL remain byte-identical.
+The CLI SHALL also accept `--retire-omniroute-fallback` to ignore legacy
+fallback flags and disable generated fallback routes. Routes explicitly
+authored in the site overlay are unaffected.
+
+#### Scenario: Retirement takes precedence over legacy fallback flags
+
+WHEN the retirement switch and legacy fallback flags are supplied together
+THEN the importer emits no generated OmniRoute fallback legs, fallback
+credential, or catch-all.
 
 #### Scenario: Fallback leg is last
 
@@ -407,14 +436,31 @@ deployment, a unique ID, and an upstream model equal to the llmux model name.
 WHEN an imported model can reach Codex or has `allowed_keys`
 THEN the importer adds no OmniRoute deployment to that model.
 
-#### Scenario: Codex IDs excluded from catch-all
+#### Scenario: No catch-all model emitted
 
 WHEN fallback flags are provided
-THEN the importer emits a `*` model with `upstream_model = "*"`
-AND excludes Codex provider aliases and node prefixes, every Codex-reaching
-combo and model alias, enabled mapping patterns that can reach Codex, and the
-names and aliases of every allowed-key model, even if Codex connections were
-not imported.
+THEN the importer emits no `*` (`omniroute-catch-all`) model with
+`upstream_model = "*"`, so unknown or excluded model IDs fail closed instead of
+falling through to OmniRoute.
+
+#### Scenario: Native Codex GPT routes stay owner-only
+
+WHEN an active Codex OAuth connection (`codex` or `cx`) is imported
+THEN the seven retired OmniRoute GPT models (`gpt-5.6-luna`, `gpt-5.6-sol`,
+`gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`)
+emit native `openai_responses` legs against
+`https://chatgpt.com/backend-api/codex` with `allowed_keys` restricted solely
+to unrestricted owner gateway keys (never restricted buyer keys or fallback
+pools), and are dropped with a warning if only restricted buyer keys exist.
+
+#### Scenario: Gemini 2.5 routes alias to native Gemini legs
+
+WHEN native `gemini/gemini-3.8-flash` or `gemini/gemini-3.1-pro-preview`
+deployments are imported and `gemini-2.5-flash` or `gemini-2.5-pro` have no
+same-version native deployments of their own
+THEN `gemini-2.5-flash` aliases to `gemini/gemini-3.8-flash` and
+`gemini-2.5-pro` aliases to `gemini/gemini-3.1-pro-preview` with no
+OmniRoute fallback leg.
 
 #### Scenario: Unsafe mapping cannot be expressed
 
@@ -762,12 +808,24 @@ replacement introduces no new fallback bypass.
 
 ### Requirement: Reviewed official OpenRouter replacements
 
+The importer SHALL skip OpenRouter connections, including compatible nodes or
+endpoint overrides targeting `openrouter.ai`, before writing deployments or
+their credentials. It SHALL retain eligible non-OpenRouter legs in mixed combos,
+and SHALL NOT restore OpenRouter deployments from a trusted config or accept
+them in an overlay or as an OmniRoute fallback URL.
+
 With `--openrouter-replacements`, the importer SHALL route only reviewed
 OpenRouter model IDs through eligible connected official endpoints or
 opted-in Workers AI, using exact source-linked upstream IDs. It SHALL NOT
 retain original OpenRouter or unverified mirror fallback legs on those names.
 Unknown, unverified, and new-paid-key replacements SHALL be omitted with
-warnings. Without the flag, existing OpenRouter routing SHALL be preserved.
+warnings. Without the flag, reviewed substitutions are not applied.
+
+#### Scenario: Default import
+
+WHEN an export has builtin or custom OpenRouter connections
+THEN the default import emits no OpenRouter deployments or credentials and
+retains only the eligible non-OpenRouter legs of any mixed combo.
 
 #### Scenario: Replaced combo identity remains usable
 
@@ -795,17 +853,19 @@ THEN it is not rewritten onto an unrelated replacement connection.
 
 #### Scenario: Explicit OmniRoute fallback cannot bypass replacement policy
 
-WHEN `--omniroute-fallback` and `--openrouter-replacements` are both enabled
+WHEN `--omniroute-fallback` is enabled, with or without replacement
 THEN Codex exclusions are computed from the original source combos before
 rewriting, and OpenRouter namespaces, source aliases, mappings, and nested
 routes receive no OmniRoute fallback deployment and are excluded from the
 catch-all, whether their replacement was accepted or rejected.
+An inactive connection's OpenRouter URL override alone SHALL NOT exclude
+an otherwise non-OpenRouter provider namespace.
 
 #### Scenario: Compatibility and rollback
 
-WHEN an operator needs the previous Cloudflare or OpenRouter policy
-THEN removing their opt-in flags restores the previous replacement-only or
-source-routing behavior. Keyed Kilo remains fail-closed without pricing
+WHEN an operator removes the Cloudflare or OpenRouter replacement flag
+THEN the applicable substitutions are disabled, but OpenRouter connections are
+still skipped. Keyed Kilo remains fail-closed without pricing
 metadata; batch replacements are synchronous and preserve neither batch
 scheduling nor batch discounts.
 
@@ -891,8 +951,13 @@ lane. The WO-189 rows are `kimi-k2.6`, `moonshotai/kimi-k2.6`,
 `cloudflare-direct/moonshotai/kimi-k2.6`, `cfp/moonshotai/kimi-k2.6`,
 `cfpd/moonshotai/kimi-k2.6`, `cloudflare-playground/moonshotai/kimi-k2.6`,
 `ddgw/gpt-5.4-mini`, and `duckduckgo-web/ddgw/gpt-5.4-mini`. The WO-188 rows
-are `gpt-5.6-luna` and `duckduckgo-web/ddgw/gpt-5.6-luna`. Those rows are deliberate free-lane-constraint
-parked/rejected candidates under current evidence, not conditional candidates
+are `gpt-5.6-luna` and `duckduckgo-web/ddgw/gpt-5.6-luna` (when an active
+native Codex OAuth connection is imported, `gpt-5.6-luna` may be served only
+through its owner-gated native Codex leg, never via `ddgw/` or buyer keys).
+The OmniRoute retirement unofficial-bridge rows are `ddgw/gpt-6-luna`,
+`duckduckgo-web/ddgw/gpt-6-luna`, and
+`cloudflare-playground/deepseek-ai/deepseek-v4-pro-0813`. Those rows are deliberate free-lane-constraint
+parked/rejected candidates or unofficial-bridge removals under current evidence, not conditional candidates
 or accidental omissions. Each exact row SHALL be excluded
 even when it is absent from `--exclude-models`: no servable model entry,
 alias, deployment, generated OmniRoute fallback leg, or catalog

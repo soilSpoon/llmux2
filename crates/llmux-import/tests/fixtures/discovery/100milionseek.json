@@ -1,0 +1,13 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "some-model",
+   "quota_multiplier": 1
+  },
+  {
+   "id": "jev-1.13-free",
+   "quota_multiplier": 0.2
+  }
+ ]
+}

@@ -15,13 +15,43 @@
 set -euo pipefail
 
 dir="$HOME/llmux2"
-# The export carries plaintext credentials: shred it on every exit —
-# success, a failed or aborted import, or an early bail — so it never
-# outlives the run that consumed it.
-trap 'if command -v shred >/dev/null; then shred -u "$dir/export.json" 2>/dev/null || rm -f "$dir/export.json"; else rm -f "$dir/export.json"; fi' EXIT
+
+use_legacy_export() {
+    [[ -z "${LLMUX_IMPORT_SNAPSHOT:-}" && ! -e "$dir/export.snapshot.json" && -f "$dir/export.json" ]]
+}
+
+snapshot_uses_legacy_export() {
+    local snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
+    [[ "$snapshot" == "$dir/export.json" || "$snapshot" -ef "$dir/export.json" ]]
+}
+
+shred_legacy_export() {
+    if use_legacy_export; then
+        if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]] && command -v shred >/dev/null; then
+            shred -u "$dir/export.json" 2>/dev/null || rm -f "$dir/export.json"
+        else
+            rm -f "$dir/export.json"
+        fi
+    fi
+}
+
+trap shred_legacy_export EXIT
 IMPORT_FLAGS=()
 # shellcheck source=/dev/null
 [[ -f "$dir/import.env" ]] && source "$dir/import.env"
+
+if snapshot_uses_legacy_export; then
+    echo "llmux2-prune: export.json is reserved for the transient export; use a separate snapshot file" >&2
+    trap - EXIT
+    exit 1
+fi
+
+import_args=()
+if use_legacy_export; then
+    import_args+=(--input "$dir/export.json")
+else
+    export LLMUX_IMPORT_SNAPSHOT="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
+fi
 
 [[ -f "$dir/dead-models.json" ]] || { echo "llmux2-prune: no sweep output yet; nothing to do"; exit 0; }
 
@@ -40,8 +70,7 @@ trusted="$dir/llmux-$slot.toml"
 # idle slot, and the shared secrets directory stays live — the importer
 # reuses identical secret files and aborts on any that differ.
 rm -f "$dir/llmux-next.toml"
-import_args=(
-    --input "$dir/export.json"
+import_args+=(
     --output "$dir/llmux-next.toml"
     --secrets-dir "$dir/secrets"
     --exclude-models "$dir/dead-models.json"

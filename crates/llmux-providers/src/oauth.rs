@@ -3,13 +3,15 @@
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{header, HeaderValue, Request, Uri};
+use http::{header, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
     http_client, is_https_or_loopback_http, AuthError, AuthMaterial, CredentialSource, HttpClient,
 };
 use serde::Deserialize;
 use std::{
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -18,10 +20,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::Instant,
 };
+
+const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 
 /// Secrets are intentionally not Debug. No endpoint response is included in errors.
 pub struct OAuthConfig {
@@ -35,8 +39,7 @@ pub struct OAuthConfig {
     /// Token response field used as the bearer credential. Defaults to `access_token`;
     /// OIDC issuers may require `id_token` instead.
     pub token_field: String,
-    /// Best-effort atomic storage for rotated refresh tokens. Failures retain the
-    /// in-memory token, but the application may need to reauthorize after restart.
+    /// Shared source and best-effort atomic storage for rotated refresh tokens.
     pub refresh_token_path: Option<PathBuf>,
     pub refresh_skew: Duration,
     pub request_timeout: Duration,
@@ -80,7 +83,15 @@ struct TokenResponse {
 
 struct RefreshState {
     refresh_token: String,
-    succeeded: bool,
+    last_disk_token: Option<String>,
+    peer_token_pending: bool,
+    result: Result<(), AuthError>,
+}
+
+enum RefreshError {
+    Rejected,
+    TimedOut,
+    Failed,
 }
 
 struct Inner {
@@ -90,6 +101,8 @@ struct Inner {
     token: ArcSwapOption<Token>,
     generation: AtomicU64,
     state: Mutex<RefreshState>,
+    sidecar_open: Arc<Semaphore>,
+    token_read: Arc<Semaphore>,
     changed: Notify,
 }
 
@@ -120,6 +133,10 @@ impl OAuthCredentialSource {
             return Err(AuthError::RefreshFailed);
         }
         let refresh_token = std::mem::take(&mut config.refresh_token);
+        let last_disk_token = config
+            .refresh_token_path
+            .as_ref()
+            .map(|_| refresh_token.clone());
         let inner = Arc::new(Inner {
             config,
             uri,
@@ -129,8 +146,12 @@ impl OAuthCredentialSource {
             changed: Notify::new(),
             state: Mutex::new(RefreshState {
                 refresh_token,
-                succeeded: false,
+                last_disk_token,
+                peer_token_pending: false,
+                result: Err(AuthError::RefreshFailed),
             }),
+            sidecar_open: Arc::new(Semaphore::new(1)),
+            token_read: Arc::new(Semaphore::new(1)),
         });
         inner.refresh().await?;
         let task = tokio::spawn(background(Arc::downgrade(&inner)));
@@ -173,44 +194,136 @@ impl Inner {
     async fn refresh_generation(&self, generation: u64) -> Result<(), AuthError> {
         let mut state = self.state.lock().await;
         if self.generation.load(Ordering::Acquire) != generation {
-            return if state.succeeded {
-                Ok(())
+            return state.result;
+        }
+        let result = self.refresh_shared(&mut state).await;
+        state.result = result;
+        self.generation.fetch_add(1, Ordering::Release);
+        result
+    }
+
+    async fn refresh_shared(&self, state: &mut RefreshState) -> Result<(), AuthError> {
+        let timeout = self.config.request_timeout;
+        let preflight = Instant::now() + timeout;
+        let _file_lock = match self.config.refresh_token_path.clone() {
+            Some(path) => {
+                let permit = self
+                    .sidecar_open
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| AuthError::RefreshTimedOut)?;
+                tokio::time::timeout_at(preflight, lock_token_file(path, permit))
+                    .await
+                    .map_err(|_| AuthError::RefreshTimedOut)?
+            }
+            None => None,
+        };
+        self.reload_refresh_token(state, preflight).await?;
+        let deadline = Instant::now() + timeout;
+        let mut result = self.refresh_once(state, timeout).await;
+        if matches!(result, Err(RefreshError::Rejected))
+            && self.reload_refresh_token(state, deadline).await?
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            result = if remaining.is_zero() {
+                Err(RefreshError::TimedOut)
             } else {
-                Err(AuthError::RefreshFailed)
+                self.refresh_once(state, remaining).await
             };
         }
-        let result = tokio::time::timeout(
-            self.config.request_timeout,
-            self.fetch(&state.refresh_token),
-        )
-        .await;
-        state.succeeded = false;
-        if let Ok(Ok((mut response, started, success))) = result {
-            if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
-                state.refresh_token = rotated;
-                if let Some(path) = self.config.refresh_token_path.clone() {
-                    let token = state.refresh_token.clone();
-                    let _ = tokio::task::spawn_blocking(move || persist_token(&path, &token)).await;
+        result.map_err(|err| match err {
+            RefreshError::TimedOut if state.peer_token_pending => AuthError::RefreshTimedOut,
+            _ => AuthError::RefreshFailed,
+        })
+    }
+
+    async fn reload_refresh_token(
+        &self,
+        state: &mut RefreshState,
+        deadline: Instant,
+    ) -> Result<bool, AuthError> {
+        let Some(path) = self.config.refresh_token_path.clone() else {
+            return Ok(false);
+        };
+        let permit = self
+            .token_read
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError::RefreshTimedOut)?;
+        let read = tokio::task::spawn_blocking(move || -> io::Result<String> {
+            let _permit = permit;
+            let mut raw = String::new();
+            fs::File::open(path)?
+                .take(MAX_TOKEN_FILE_BYTES + 1)
+                .read_to_string(&mut raw)?;
+            Ok(raw)
+        });
+        let Ok(Ok(raw)) = tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| AuthError::RefreshTimedOut)?
+        else {
+            return Ok(false);
+        };
+        let token = raw.trim_end_matches(['\r', '\n']);
+        // An unchanged file can be behind memory after a failed write.
+        if raw.len() as u64 > MAX_TOKEN_FILE_BYTES
+            || token.is_empty()
+            || !token.bytes().all(|byte| byte.is_ascii_graphic())
+            || state.last_disk_token.as_deref() == Some(token)
+        {
+            return Ok(false);
+        }
+        state.last_disk_token = Some(token.to_owned());
+        if state.refresh_token == token {
+            return Ok(false);
+        }
+        state.refresh_token = token.to_owned();
+        state.peer_token_pending = true;
+        Ok(true)
+    }
+
+    async fn refresh_once(
+        &self,
+        state: &mut RefreshState,
+        timeout: Duration,
+    ) -> Result<(), RefreshError> {
+        let (mut response, started, success) =
+            match tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
+                .await
+                .map_err(|_| RefreshError::TimedOut)?
+            {
+                Err(RefreshError::Rejected) => {
+                    state.peer_token_pending = false;
+                    return Err(RefreshError::Rejected);
+                }
+                other => other?,
+            };
+        if let Some(rotated) = response.refresh_token.take().filter(|t| !t.is_empty()) {
+            state.refresh_token = rotated;
+            state.peer_token_pending = false;
+            if let Some(path) = self.config.refresh_token_path.clone() {
+                let token = state.refresh_token.clone();
+                if matches!(
+                    tokio::task::spawn_blocking(move || persist_token(&path, &token)).await,
+                    Ok(Ok(()))
+                ) {
+                    state.last_disk_token = Some(state.refresh_token.clone());
                 }
             }
-            if let Ok(token) = self.validate_response(response, started, success) {
-                self.token.store(Some(Arc::new(token)));
-                self.changed.notify_one();
-                state.succeeded = true;
-            }
         }
-        self.generation.fetch_add(1, Ordering::Release);
-        if state.succeeded {
-            Ok(())
-        } else {
-            Err(AuthError::RefreshFailed)
-        }
+        let token = self
+            .validate_response(response, started, success)
+            .map_err(|_| RefreshError::Failed)?;
+        state.peer_token_pending = false;
+        self.token.store(Some(Arc::new(token)));
+        self.changed.notify_one();
+        Ok(())
     }
 
     async fn fetch(
         &self,
         refresh_token: &str,
-    ) -> Result<(TokenResponse, Instant, bool), AuthError> {
+    ) -> Result<(TokenResponse, Instant, bool), RefreshError> {
         let mut fields = vec![
             ("grant_type", "refresh_token"),
             ("client_id", &self.config.client_id),
@@ -236,21 +349,27 @@ impl Inner {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::USER_AGENT, llmux_types::USER_AGENT)
             .body(Full::new(Bytes::from(body)))
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| RefreshError::Failed)?;
         let started = Instant::now();
         let response = self
             .http
             .request(request)
             .await
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| RefreshError::Failed)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(RefreshError::Rejected);
+        }
         let success = response.status().is_success();
         let bytes = Limited::new(response.into_body(), 64 * 1024)
             .collect()
             .await
-            .map_err(|_| AuthError::RefreshFailed)?
+            .map_err(|_| RefreshError::Failed)?
             .to_bytes();
         let response: TokenResponse =
-            serde_json::from_slice(&bytes).map_err(|_| AuthError::RefreshFailed)?;
+            serde_json::from_slice(&bytes).map_err(|_| RefreshError::Failed)?;
+        if response.error.as_deref() == Some("invalid_grant") {
+            return Err(RefreshError::Rejected);
+        }
         Ok((response, started, success))
     }
 
@@ -302,6 +421,39 @@ impl Inner {
 
 fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
+}
+
+async fn lock_token_file(path: PathBuf, permit: OwnedSemaphorePermit) -> Option<fs::File> {
+    let lock = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        open_token_lock(&path)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(fs::TryLockError::Error(_)) => return None,
+        }
+    }
+}
+
+fn open_token_lock(path: &Path) -> io::Result<fs::File> {
+    // The token file's inode changes on every atomic replacement.
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(lock_path)
 }
 
 async fn background(weak: Weak<Inner>) {
@@ -479,7 +631,171 @@ mod tests {
         endpoint.mode.store(3, Ordering::Relaxed);
         source.refresh().await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "rejected-rotated");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(dir.path().join("refresh.lock").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn oauth_shared_file_rotation_during_rejected_grant_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "initial").unwrap();
+        let server = TestServer::start(Router::new().route(
+            "/token",
+            post({
+                let path = path.clone();
+                move |body: String| {
+                    let path = path.clone();
+                    async move {
+                        let token = body
+                            .split('&')
+                            .find_map(|field| field.strip_prefix("refresh_token="));
+                        let access = match token {
+                            Some("initial") => "initial-access",
+                            Some("unlocked-rotation") => "new-access",
+                            _ => {
+                                return (
+                                    http::StatusCode::BAD_REQUEST,
+                                    serde_json::json!({"error":"invalid_grant"}).to_string(),
+                                )
+                            }
+                        };
+                        if token == Some("initial") && path.with_extension("reject").exists() {
+                            persist_token(&path, "unlocked-rotation").unwrap();
+                            return (http::StatusCode::UNAUTHORIZED, String::new());
+                        }
+                        (
+                            http::StatusCode::OK,
+                            serde_json::json!({"access_token":access,"token_type":"Bearer"})
+                                .to_string(),
+                        )
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+        let mut config = OAuthConfig::new(
+            format!("{}/token", server.url()),
+            "client".into(),
+            "initial".into(),
+        );
+        config.refresh_token_path = Some(path.clone());
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        std::fs::write(path.with_extension("reject"), "").unwrap();
+        source.refresh().await.unwrap();
+        let AuthMaterial::Header { value, .. } = source.current().unwrap() else {
+            panic!("expected bearer header");
+        };
+        assert_eq!(value, "Bearer new-access");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_sidecar_open_does_not_start_another_open() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        let sidecar = path.with_extension("lock");
+        let blocked_sidecar = dir.path().join("blocked.lock");
+        config.refresh_token_path = Some(path);
+        config.request_timeout = Duration::from_secs(1);
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+
+        fs::remove_file(&sidecar).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&sidecar)
+            .status()
+            .unwrap()
+            .success());
+        let first = source.refresh().await;
+
+        // A second open could succeed at the replacement path while the first
+        // worker is still blocked on the FIFO's inode.
+        fs::rename(&sidecar, &blocked_sidecar).unwrap();
+        let second = source.refresh().await;
+        let third = source.refresh().await;
+        let grants_while_blocked = endpoint.bodies.lock().await.len();
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&blocked_sidecar)
+            .unwrap();
+
+        assert!(matches!(first, Err(AuthError::RefreshTimedOut)));
+        assert!(
+            matches!(second, Err(AuthError::RefreshTimedOut))
+                && matches!(third, Err(AuthError::RefreshTimedOut)),
+            "another sidecar open ran while the first was blocked: {second:?}, {third:?}"
+        );
+        assert_eq!(grants_while_blocked, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match source.refresh().await {
+                    Err(AuthError::RefreshTimedOut) => tokio::task::yield_now().await,
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(endpoint.bodies.lock().await.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_token_file_read_releases_refresh_locks() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        config.refresh_token_path = Some(path.clone());
+        config.request_timeout = Duration::from_secs(1);
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+
+        fs::remove_file(&path).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let pipe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), source.refresh()).await;
+        let sidecar = open_token_lock(&path).unwrap();
+        let file_unlocked = sidecar.try_lock().is_ok();
+        let mutex_unlocked = source.inner.state.try_lock().is_ok();
+        drop(sidecar);
+
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "peer-refresh").unwrap();
+        let second = source.refresh().await;
+        drop(pipe);
+
+        assert!(
+            matches!(result, Ok(Err(AuthError::RefreshTimedOut))),
+            "stalled token read must return RefreshTimedOut before the pipe closes: {result:?}"
+        );
+        assert!(file_unlocked && mutex_unlocked);
+        assert!(
+            matches!(second, Err(AuthError::RefreshTimedOut)),
+            "a read is still in flight, so another read must not start: {second:?}"
+        );
+        assert_eq!(endpoint.bodies.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_token_file_does_not_replace_in_memory_token() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        fs::write(&path, "x".repeat(64 * 1024 + 1)).unwrap();
+        config.refresh_token_path = Some(path);
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        assert!(endpoint.bodies.lock().await[0].contains("refresh_token=refresh%2Fsecret"));
     }
 
     #[tokio::test]
@@ -491,6 +807,53 @@ mod tests {
         source.refresh().await.unwrap();
         assert!(endpoint.bodies.lock().await[1].contains("refresh_token=rotated"));
         assert!(source.current().is_ok());
+    }
+
+    #[tokio::test]
+    async fn unchanged_file_does_not_replace_an_unpersisted_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        let backup = dir.path().join("old");
+        fs::write(&path, "initial").unwrap();
+        let server = TestServer::start(Router::new().route(
+            "/token",
+            post({
+                let path = path.clone();
+                let backup = backup.clone();
+                move |body: String| {
+                    let path = path.clone();
+                    let backup = backup.clone();
+                    async move {
+                        if body.split('&').any(|field| field == "refresh_token=initial") {
+                            if backup.exists() {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    r#"{"error":"invalid_grant"}"#,
+                                );
+                            }
+                            fs::rename(&path, backup).unwrap();
+                            fs::create_dir(path).unwrap();
+                            return (StatusCode::OK, r#"{"access_token":"first","token_type":"Bearer","refresh_token":"rotated"}"#);
+                        }
+                        assert!(body.split('&').any(|field| field == "refresh_token=rotated"));
+                        (StatusCode::OK, r#"{"access_token":"next","token_type":"Bearer"}"#)
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+        let mut config = OAuthConfig::new(
+            format!("{}/token", server.url()),
+            "client".into(),
+            "initial".into(),
+        );
+        config.refresh_token_path = Some(path.clone());
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::hard_link(backup, &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "initial");
+        source.refresh().await.unwrap();
     }
 
     #[tokio::test]

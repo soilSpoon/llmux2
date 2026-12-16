@@ -2,8 +2,7 @@
 //! source; the footnote ids match `docs/free-providers.md`.
 //! The table gives the emitted config the limits a provider documents so the
 //! gateway throttles a free leg client-side instead of learning the cap from
-//! a 429, marks the free-by-definition cases (OpenRouter `:free` variants,
-//! Kilo anonymous access) free without an operator flag, and stamps
+//! a 429, marks Kilo anonymous access free without an operator flag, and stamps
 //! `expires_at` on time-boxed free offers so parked legs do not keep taking
 //! requests after the promo ends.
 //!
@@ -19,12 +18,11 @@ pub(super) struct Conditions {
     /// Exact base URL host the row applies to — substring matches would let
     /// `notfreemodel.in` or `openrouter.ai.evil.com` take another host's caps.
     pub host: &'static str,
-    /// Only legs whose upstream model leaf ends with this suffix qualify
-    /// (OpenRouter `*:free` variants).
-    pub model_suffix: Option<&'static str>,
     /// Only legs whose upstream model leaf starts with this prefix qualify
     /// (Cohere's Command A family, per [C1]).
     pub model_prefix: Option<&'static str>,
+    /// `model_prefix` names the whole model leaf, not a family prefix.
+    pub model_exact: bool,
     /// Only legs without a credential qualify (per-IP anonymous allowances).
     pub anonymous_only: bool,
     /// Whether matching alone marks the leg `billing = "free"` — only for
@@ -46,31 +44,47 @@ pub(super) struct Conditions {
 }
 
 const TABLE: &[Conditions] = &[
-    // OpenRouter :free variants without qualifying credits: 20 RPM / 50 RPD
-    // [O1-O2]. The `:free` suffix is the provider's own free marker, so it
-    // asserts free on its own.
-    Conditions {
-        host: "openrouter.ai",
-        model_suffix: Some(":free"),
-        model_prefix: None,
-        anonymous_only: false,
-        asserts_free: true,
-        quota: &[("rpm", 20), ("rpd", 50)],
-        shared: Some("openrouter-free"),
-        expires_at: None,
-    },
     // Kilo anonymous access: 200 requests/hour/IP [K2]. QuotaSpec has no
     // hourly window; rpm=3 admits at most 180/hour — the closest bound that
     // never exceeds the real cap. Keyed requests do not share the anonymous
     // allowance, so this is anonymous-only.
     Conditions {
         host: "ai-gateway.kilo.ai",
-        model_suffix: None,
         model_prefix: None,
+        model_exact: false,
         anonymous_only: true,
         asserts_free: true,
         quota: &[("rpm", 3)],
         shared: Some("kilo-anonymous"),
+        expires_at: None,
+    },
+    // Experiential free core: 10 requests and 250K input tokens per minute
+    // per model, 1M input+output tokens a day shared across the account
+    // [XE1]. Past the allowance calls continue on credits, so the shared
+    // daily bound stops below the ceiling. Only `xplabs::FREE` models reach
+    // a free leg on this host; free-only routing needs the token cap here.
+    Conditions {
+        host: "api.experientiallabs.ai",
+        model_prefix: None,
+        model_exact: false,
+        anonymous_only: false,
+        asserts_free: false,
+        quota: &[("rpm", 10), ("tpm", 250_000), ("tpd", 900_000)],
+        shared: Some("experiential-free-core"),
+        expires_at: None,
+    },
+    // Groq Free plan, `qwen/qwen3.8-27b`: 10 RPM / 100 RPD / 8K TPM / 200K
+    // TPD per organization [R1]. Limits differ per model, so the row matches
+    // that leaf exactly; plan-gated, so the free tag still needs
+    // --free-providers evidence naming the key.
+    Conditions {
+        host: "api.groq.com",
+        model_prefix: Some("qwen3.8-27b"),
+        model_exact: true,
+        anonymous_only: false,
+        asserts_free: false,
+        quota: &[("rpm", 10), ("rpd", 100), ("tpm", 8_000), ("tpd", 200_000)],
+        shared: None,
         expires_at: None,
     },
     // freemodel.in Free plan: 30 RPM / 400K TPM / 1M tokens per rolling
@@ -80,8 +94,8 @@ const TABLE: &[Conditions] = &[
     // so the free tag still needs --free-providers evidence.
     Conditions {
         host: "freemodel.in",
-        model_suffix: None,
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 30), ("tpm", 400_000), ("tpd", 33_333)],
@@ -94,8 +108,8 @@ const TABLE: &[Conditions] = &[
     // to `command-a*` leaves.
     Conditions {
         host: "api.cohere.ai",
-        model_suffix: None,
         model_prefix: Some("command-a"),
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 20)],
@@ -105,8 +119,8 @@ const TABLE: &[Conditions] = &[
     // SambaNova free tier: 20 RPM / 20 RPD / 200K TPD [S1].
     Conditions {
         host: "api.sambanova.ai",
-        model_suffix: None,
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[("rpm", 20), ("rpd", 20), ("tpd", 200_000)],
@@ -118,15 +132,39 @@ const TABLE: &[Conditions] = &[
     // expire at the start of the stated end date.
     Conditions {
         host: "api.packet.ai",
-        model_suffix: None,
         model_prefix: None,
+        model_exact: false,
         anonymous_only: false,
         asserts_free: false,
         quota: &[],
         shared: None,
         expires_at: Some("2026-12-16T00:00:00Z"),
     },
+    // Alibaba DashScope: each model has its own free token allowance and
+    // billing switches to pay-as-you-go once it is used [A1]. The cap and
+    // its reset are not yet reviewed, so the row states none: the importer
+    // keeps these legs billed (`policy::billed`) until a reviewed cap is
+    // added here; if one were marked free without a cap, the gateway would
+    // rank it below stated free legs.
+    Conditions {
+        host: "dashscope-intl.aliyuncs.com",
+        model_prefix: None,
+        model_exact: false,
+        anonymous_only: false,
+        asserts_free: false,
+        quota: &[],
+        shared: None,
+        expires_at: None,
+    },
 ];
+
+/// Whether the reviewed table states an allowance for this leg: a token
+/// or spend cap the gateway can meter. A row with no cap is a free offer
+/// whose end is unknown.
+pub(super) fn has_allowance(base_url: &str, model: &str) -> bool {
+    lookup(base_url, model, false)
+        .is_some_and(|cond| !cond.quota.is_empty() || cond.shared.is_some())
+}
 
 /// The conditions matching a leg, if any row applies.
 pub(super) fn lookup(base_url: &str, model: &str, anonymous: bool) -> Option<&'static Conditions> {
@@ -136,11 +174,11 @@ pub(super) fn lookup(base_url: &str, model: &str, anonymous: bool) -> Option<&'s
         host == cond.host
             && (!cond.anonymous_only || anonymous)
             && cond
-                .model_suffix
-                .is_none_or(|suffix| leaf.ends_with(suffix))
-            && cond
                 .model_prefix
-                .is_none_or(|prefix| leaf.starts_with(prefix))
+                .is_none_or(|prefix| match cond.model_exact {
+                    true => leaf == prefix,
+                    false => leaf.starts_with(prefix),
+                })
     })
 }
 

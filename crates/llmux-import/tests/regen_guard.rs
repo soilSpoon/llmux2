@@ -246,6 +246,45 @@ fn credentialed_trusted_config_still_restores_as_control() {
         .any(|deployment| deployment.id.as_ref() == "deepai-claude-haiku-5-5"));
 }
 
+/// A restored free route may bind a credit pool instead of a request-limit
+/// quota. Its pool definition must travel with the route, or regeneration
+/// rejects a config the runtime loader and the inventory both accept.
+#[test]
+fn trusted_free_route_on_a_credit_pool_is_restored_with_its_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replacen(
+        "upstream_model = \"claude-haiku-5-5\"\n",
+        "upstream_model = \"claude-haiku-5-5\"\nshared_quota = \"deepai-credit\"\n",
+        1,
+    );
+    let trusted_text = format!(
+        "{trusted_text}\n[[credit_pools]]\nname = \"deepai-credit\"\nreserve_micros_per_request = 1000\nbudget_micros = 1000000\nreset_at = 2099-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\n"
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let restored: toml::Value = toml::from_str(&std::fs::read_to_string(&output_path).unwrap())
+        .expect("the restored config must parse as TOML");
+    let pools = restored["credit_pools"]
+        .as_array()
+        .expect("credit_pools preserved");
+    assert!(pools
+        .iter()
+        .any(|pool| pool["name"].as_str() == Some("deepai-credit")));
+    let bound = restored["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .any(|route| {
+            route["id"].as_str() == Some("deepai-claude-haiku-5-5")
+                && route["shared_quota"].as_str() == Some("deepai-credit")
+        });
+    assert!(bound, "the restored route keeps its credit pool binding");
+    ConfigInventory::load(&output_path).expect("the restored inventory keeps its pool");
+}
+
 #[test]
 fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen() {
     let dir = tempfile::tempdir().unwrap();
@@ -446,13 +485,18 @@ fn trusted_with_base_url(base_url: &str) -> String {
 }
 
 #[test]
-fn direct_anthropic_host_case_spellings_are_not_resurrected() {
+fn forbidden_host_case_spellings_are_not_resurrected() {
     for (name, base_url) in [
         ("lowercase", "https://api.anthropic.com/v1"),
         ("uppercase", "https://API.ANTHROPIC.COM/v1"),
         ("mixed-case", "https://Api.Anthropic.Com/v1"),
         ("trailing-dot", "https://api.anthropic.com./v1"),
         ("uppercase-trailing-dot", "https://API.ANTHROPIC.COM./v1"),
+        ("openrouter", "https://openrouter.ai/api/v1"),
+        (
+            "openrouter-uppercased-trailing-dot",
+            "https://OPENROUTER.AI./api/v1",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let trusted = write(dir.path(), "trusted.toml", &trusted_with_base_url(base_url));
@@ -462,7 +506,7 @@ fn direct_anthropic_host_case_spellings_are_not_resurrected() {
         let inventory = ConfigInventory::load(&output_path).unwrap();
         assert!(
             model(&inventory, "claude-haiku-5.5").is_none(),
-            "{name}: direct Anthropic host spelling reactivated"
+            "{name}: forbidden host spelling reactivated"
         );
     }
 }

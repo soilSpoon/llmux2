@@ -1,0 +1,83 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "glm-4.7-flash",
+   "object": "model",
+   "created": 1768780800,
+   "owned_by": "zai",
+   "context_length": 200000,
+   "pricing": {
+    "input_cost": 0.0,
+    "output_cost": 0.0,
+    "input_price_unit": "token",
+    "output_price_unit": "token"
+   }
+  },
+  {
+   "id": "gemma-4-31b-it",
+   "object": "model",
+   "created": 1775088000,
+   "owned_by": "google_gemini_ai",
+   "context_length": 262144,
+   "pricing": {
+    "input_cost": 0.0,
+    "output_cost": 0.0,
+    "input_price_unit": "token",
+    "output_price_unit": "token"
+   }
+  },
+  {
+   "id": "span-01-free",
+   "object": "model",
+   "created": 1790208000,
+   "owned_by": "respan",
+   "context_length": null,
+   "pricing": {
+    "input_cost": 0.0,
+    "output_cost": 0.0,
+    "input_price_unit": "token",
+    "output_price_unit": "token"
+   }
+  },
+  {
+   "id": "gpt-6-luna",
+   "object": "model",
+   "created": 1790035200,
+   "owned_by": "openai",
+   "context_length": 1050000,
+   "pricing": {
+    "input_cost": 0.1,
+    "output_cost": 0.5,
+    "input_price_unit": "token",
+    "output_price_unit": "token"
+   }
+  },
+  {
+   "id": "gemini-4-neon",
+   "object": "model",
+   "created": 1794960000,
+   "owned_by": "google_gemini_ai",
+   "context_length": 1048576,
+   "pricing": {
+    "input_cost": 2.52,
+    "output_cost": 12.6,
+    "input_price_unit": "token",
+    "output_price_unit": "token"
+   }
+  },
+  {
+   "id": "gpt-6-luna-decisions",
+   "object": "model",
+   "created": 1791244800,
+   "owned_by": "openai",
+   "context_length": 1050000,
+   "pricing": {
+    "input_cost": 0.1,
+    "output_cost": 0.0,
+    "input_price_unit": "token",
+    "output_price_unit": "token"
+   }
+  }
+ ]
+}

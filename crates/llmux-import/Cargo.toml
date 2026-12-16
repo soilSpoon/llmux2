@@ -22,5 +22,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 axum.workspace = true
+llmux-server = { path = "../llmux-server" }
 llmux-testkit.workspace = true
 tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

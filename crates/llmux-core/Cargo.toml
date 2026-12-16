@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -19,6 +20,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 hyper.workspace = true

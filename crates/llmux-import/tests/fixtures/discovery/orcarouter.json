@@ -1,0 +1,85 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "deepseek/deepseek-v4-flash-free",
+   "object": "model",
+   "created": 1626777600,
+   "owned_by": "DeepSeek",
+   "pricing": {
+    "request": "0.000000"
+   },
+   "supported_endpoint_types": [
+    "openai"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-free",
+   "object": "model",
+   "created": 1626777600,
+   "owned_by": "DeepSeek",
+   "pricing": {
+    "prompt": "0.0000000000",
+    "completion": "0.0000000000",
+    "prompt_per_million": "0.000000",
+    "completion_per_million": "0.000000"
+   },
+   "supported_endpoint_types": [
+    "openai"
+   ]
+  },
+  {
+   "id": "tencent/hy3-free",
+   "object": "model",
+   "created": 1626777600,
+   "owned_by": "Tencent",
+   "pricing": {
+    "request": "0.000000"
+   },
+   "supported_endpoint_types": []
+  },
+  {
+   "id": "google/gemini-embedding-001",
+   "object": "model",
+   "created": 1626777600,
+   "owned_by": "Google",
+   "pricing": {
+    "prompt": "0.0000001500",
+    "completion": "0.0000000000",
+    "prompt_per_million": "0.150000",
+    "completion_per_million": "0.000000"
+   },
+   "supported_endpoint_types": [
+    "embeddings"
+   ]
+  },
+  {
+   "id": "typesafe/jev-1.13",
+   "object": "model",
+   "created": 1626777600,
+   "owned_by": "custom",
+   "pricing": {
+    "prompt": "0.0000000420",
+    "completion": "0.0000000000",
+    "prompt_per_million": "0.042000",
+    "completion_per_million": "0.000000"
+   },
+   "supported_endpoint_types": [
+    "systemone"
+   ]
+  },
+  {
+   "id": "orcarouter/free",
+   "object": "model",
+   "created": 0,
+   "owned_by": "orcarouter",
+   "supported_endpoint_types": [
+    "openai",
+    "openai-response",
+    "anthropic",
+    "gemini"
+   ]
+  }
+ ],
+ "success": true
+}
