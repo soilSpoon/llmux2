@@ -857,6 +857,7 @@ fn combo_has_only_dropped_unofficial_steps(
     nodes: &[Value],
     explicit_dead: &HashSet<String>,
     stack: &mut Vec<String>,
+    memo: &mut HashMap<String, bool>,
 ) -> bool {
     let steps = array(combo, "models");
     !steps.is_empty()
@@ -886,6 +887,9 @@ fn combo_has_only_dropped_unofficial_steps(
                 ""
             };
             if !target.is_empty() {
+                if let Some(&cached) = memo.get(target) {
+                    return cached;
+                }
                 if explicit_dead.contains(target) || stack.iter().any(|seen| seen == target) {
                     return false;
                 }
@@ -897,9 +901,11 @@ fn combo_has_only_dropped_unofficial_steps(
                         nodes,
                         explicit_dead,
                         stack,
+                        memo,
                     )
                 });
                 stack.pop();
+                memo.insert(target.to_owned(), result);
                 return result;
             }
             if raw.is_empty() {
@@ -2372,6 +2378,7 @@ pub fn import_with_options(
         .expand(&name, &mut Vec::new(), &mut deployments);
         if let Some(provider) = codex_provider.as_ref() {
             let mut stack = vec![name.clone()];
+            let mut memo = HashMap::new();
             if deployments.is_empty()
                 && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
                 && combo_has_only_dropped_unofficial_steps(
@@ -2380,6 +2387,7 @@ pub fn import_with_options(
                     nodes,
                     &explicit_dead,
                     &mut stack,
+                    &mut memo,
                 )
             {
                 let codex_combo =
