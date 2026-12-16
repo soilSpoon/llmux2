@@ -3353,8 +3353,7 @@ fn resolve_free_catalogs(
         let uri = upstream_uri(catalog_url).map_err(|_| {
             invalid("free catalog catalog_url must be HTTPS (HTTP only for loopback), without credentials, query or fragment")
         })?;
-        let host = uri.host().unwrap_or_default();
-        if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+        if is_openrouter_host(uri.host().unwrap_or_default()) {
             return Err(invalid(
                 "free catalog catalog_url must not be openrouter.ai: its free-marker shape is never trusted for runtime discovery",
             ));
@@ -3392,10 +3391,17 @@ fn resolve_free_catalogs(
             .base_url
             .as_deref()
             .map(|url| {
-                upstream_uri(url).map_err(|_| {
+                let uri = upstream_uri(url).map_err(|_| {
                     invalid("free catalog base_url must be HTTPS (HTTP only for loopback), without credentials, query or fragment")
-                })
-                .map(|uri| uri.to_string())
+                })?;
+                // The deployments a catalog generates point here, so the
+                // openrouter ban must cover it too, normalized the same way.
+                if is_openrouter_host(uri.host().unwrap_or_default()) {
+                    return Err(invalid(
+                        "free catalog base_url must not be openrouter.ai: its free-marker shape is never trusted for runtime discovery",
+                    ));
+                }
+                Ok(uri.to_string())
             })
             .transpose()?;
         if let Some(group) = &entry.shared_quota {
@@ -3444,6 +3450,13 @@ fn default_base_url(provider: &ProviderKind) -> Option<&'static str> {
         provider::AWS_QUICK => Some(provider::AWS_QUICK_BASE_URL),
         _ => None,
     }
+}
+
+/// `openrouter.ai` or any subdomain of it, case- and trailing-dot-normalized:
+/// the DNS names `WWW.OPENROUTER.AI` and `openrouter.ai.` are the same host.
+fn is_openrouter_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "openrouter.ai" || host.ends_with(".openrouter.ai")
 }
 
 fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {

@@ -340,3 +340,42 @@ fn a_cache_written_for_another_source_registers_nothing() {
         "another source's cache must never register"
     );
 }
+
+#[test]
+fn openrouter_is_rejected_through_case_trailing_dot_and_base_url() {
+    for url in [
+        "https://WWW.OPENROUTER.AI/api/v1/models",
+        "https://openrouter.ai./api/v1/models",
+        "https://OpenRouter.AI/api/v1/models",
+    ] {
+        let dir = write_dir();
+        let path = write_config(&dir, &catalog_block(url));
+        let err = RuntimeConfig::load(&path).err().unwrap_or_else(|| {
+            panic!("{url} must be rejected as openrouter");
+        });
+        assert!(
+            format!("{err:?}").contains("openrouter"),
+            "{url}: unexpected error {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_free_catalog_base_url_on_openrouter_is_rejected() {
+    let dir = write_dir();
+    let extra = r#"[[free_catalogs]]
+id = "zen"
+kind = "opencode_zen"
+catalog_url = "https://opencode.ai/inference/v1/models"
+base_url = "https://openrouter.ai/api/v1"
+shared_quota = "opencode-free"
+"#;
+    let path = write_config(&dir, extra);
+    let err = RuntimeConfig::load(&path).err().unwrap_or_else(|| {
+        panic!("an openrouter base_url must be rejected");
+    });
+    assert!(
+        format!("{err:?}").contains("openrouter"),
+        "unexpected error {err:?}"
+    );
+}
