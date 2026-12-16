@@ -248,6 +248,13 @@ pub enum FreeCatalogKind {
 }
 
 impl FreeCatalogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenCodeZen => "opencode_zen",
+            Self::Kilo => "kilo",
+        }
+    }
+
     pub fn default_catalog_url(self) -> &'static str {
         match self {
             Self::OpenCodeZen => "https://opencode.ai/inference/v1/models",
@@ -270,11 +277,12 @@ impl FreeCatalogKind {
     }
 
     /// The discovered deployments' upstream base URL when the spec does not
-    /// override it: the kind's public gateway, or none where the provider
-    /// adapter carries its own default.
+    /// override it. Explicit even where the provider adapter carries the same
+    /// default: a credentialed catalog's deployments take their provider from
+    /// the credential, which has no such default.
     pub fn default_base_url(self) -> Option<&'static str> {
         match self {
-            Self::OpenCodeZen => None,
+            Self::OpenCodeZen => Some(provider::OPENCODE_BASE_URL),
             Self::Kilo => Some("https://ai-gateway.kilo.ai/api/v1"),
         }
     }
@@ -313,6 +321,11 @@ pub struct FreeCatalogCache {
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct CachedCatalog {
     pub fetched_at: String,
+    /// `<kind>:<catalog_url>` of the source these models came from. A spec
+    /// whose source differs never inherits them: a catalog id the operator
+    /// repoints starts empty until its own first verified fetch.
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub models: Vec<CachedFreeModel>,
 }
@@ -1009,8 +1022,18 @@ impl RawConfig {
     /// already carries is skipped: the written config always wins, and a
     /// model is never registered twice.
     fn apply_free_catalog_overlay(&mut self, cache: &FreeCatalogCache, now: SystemTime) {
-        let mut model_names: HashSet<String> =
-            self.models.iter().map(|model| model.name.clone()).collect();
+        let mut model_names: HashSet<String> = self
+            .models
+            .iter()
+            .flat_map(|model| {
+                model
+                    .aliases
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(model.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let mut deployment_ids: HashSet<String> = self
             .models
             .iter()
@@ -1022,6 +1045,23 @@ impl RawConfig {
             else {
                 continue;
             };
+            // A cache written for a different source under the same id is
+            // not this catalog's last known good set.
+            let source = format!(
+                "{}:{}",
+                kind.as_str(),
+                catalog
+                    .catalog_url
+                    .as_deref()
+                    .unwrap_or_else(|| kind.default_catalog_url())
+            );
+            if cached
+                .source
+                .as_deref()
+                .is_some_and(|cached| cached != source)
+            {
+                continue;
+            }
             let prefix = catalog
                 .prefix
                 .clone()
@@ -1067,12 +1107,18 @@ impl RawConfig {
                         } else {
                             Some(DeploymentAuth::None)
                         },
-                        provider: Some(
-                            catalog
-                                .provider
-                                .clone()
-                                .unwrap_or_else(|| kind.default_provider().to_owned()),
-                        ),
+                        // A credentialed deployment takes its provider from
+                        // the credential; naming both is a config error.
+                        provider: if catalog.credential.is_some() {
+                            None
+                        } else {
+                            Some(
+                                catalog
+                                    .provider
+                                    .clone()
+                                    .unwrap_or_else(|| kind.default_provider().to_owned()),
+                            )
+                        },
                         base_url: catalog
                             .base_url
                             .clone()
@@ -1085,7 +1131,13 @@ impl RawConfig {
                         timeout_ms: catalog.timeout_ms,
                         max_context: entry.max_context,
                         nonstream_max_output_tokens: None,
-                        expires_at: None,
+                        // The offer's own end rides on the leg, so an
+                        // expired free offer goes ineligible at its instant
+                        // even before the next successful poll.
+                        expires_at: entry
+                            .expires_at
+                            .as_deref()
+                            .and_then(|stamp| stamp.parse().ok()),
                         priority_boost: None,
                         priority_boost_until: None,
                         free_until: None,

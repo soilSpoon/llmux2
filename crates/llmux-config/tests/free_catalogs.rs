@@ -225,3 +225,118 @@ fn a_malformed_cache_registers_nothing_and_never_breaks_the_load() {
     assert!(config.model_names.contains_key("static-free"));
     assert!(!config.model_names.contains_key("opencode-big-pickle"));
 }
+
+fn write_cache_raw(dir: &tempfile::TempDir, cache: serde_json::Value) {
+    std::fs::write(
+        dir.path().join("llmux-free-catalogs.json"),
+        serde_json::to_vec(&cache).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_future_expiry_rides_on_the_generated_deployment() {
+    let dir = write_dir();
+    let path = write_config(
+        &dir,
+        &catalog_block("https://opencode.ai/inference/v1/models"),
+    );
+    write_cache(
+        &dir,
+        cache_with(serde_json::json!([
+            {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": "2999-01-01T00:00:00Z"}
+        ])),
+    );
+    let config = RuntimeConfig::load(&path).unwrap();
+    let index = *config.model_names.get("opencode-big-pickle").unwrap();
+    let deployment = &config.deployments[config.models[index].deployments[0].0 as usize];
+    assert!(
+        deployment.expires_at.is_some(),
+        "the offer expiry must ride on the leg so it goes ineligible at its instant"
+    );
+}
+
+#[test]
+fn a_credential_backed_catalog_generates_a_valid_deployment() {
+    std::env::set_var("LLMUX_FREE_CATALOG_PROVIDER_KEY", "provider-secret");
+    let dir = write_dir();
+    let extra = r#"[[credentials]]
+id = "provider-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FREE_CATALOG_PROVIDER_KEY"
+[[free_catalogs]]
+id = "zen"
+kind = "opencode_zen"
+catalog_url = "https://opencode.ai/inference/v1/models"
+credential = "provider-key"
+shared_quota = "opencode-free"
+"#;
+    let path = write_config(&dir, extra);
+    write_cache(
+        &dir,
+        cache_with(serde_json::json!([
+            {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null}
+        ])),
+    );
+    let config = RuntimeConfig::load(&path)
+        .unwrap_or_else(|err| panic!("a credentialed catalog must load: {err}"));
+    assert!(config.model_names.contains_key("opencode-big-pickle"));
+}
+
+#[test]
+fn a_generated_name_colliding_with_a_static_alias_is_skipped() {
+    let dir = write_dir();
+    let extra = format!(
+        r#"[[models]]
+name = "static-aliased"
+aliases = ["opencode-big-pickle"]
+[[models.deployments]]
+id = "static-aliased"
+auth = "none"
+provider = "opencode"
+upstream_model = "static-aliased"
+billing = "free"
+shared_quota = "opencode-free"
+{}"#,
+        catalog_block("https://opencode.ai/inference/v1/models")
+    );
+    let path = write_config(&dir, &extra);
+    write_cache(
+        &dir,
+        cache_with(serde_json::json!([
+            {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null}
+        ])),
+    );
+    let config = RuntimeConfig::load(&path)
+        .unwrap_or_else(|err| panic!("an alias collision must be skipped, not fatal: {err}"));
+    assert!(config.model_names.contains_key("static-aliased"));
+}
+
+#[test]
+fn a_cache_written_for_another_source_registers_nothing() {
+    let dir = write_dir();
+    let path = write_config(
+        &dir,
+        &catalog_block("https://opencode.ai/inference/v1/models"),
+    );
+    write_cache_raw(
+        &dir,
+        serde_json::json!({
+            "catalogs": {
+                "zen": {
+                    "fetched_at": "2026-12-16T00:00:00Z",
+                    "source": "kilo:https://ai-gateway.kilo.ai/api/v1/models",
+                    "models": [
+                        {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null}
+                    ]
+                }
+            }
+        }),
+    );
+    let config = RuntimeConfig::load(&path).unwrap();
+    assert!(
+        !config.model_names.contains_key("opencode-big-pickle"),
+        "another source's cache must never register"
+    );
+}
