@@ -1035,10 +1035,12 @@ impl Executor {
                 // The provider says this id is gone, not that the request was
                 // malformed: the leg is incompatible with the model and the
                 // request fails over. A free or included-capacity leg is
-                // also parked `gone` right here and recorded in the runtime
-                // leg state file, because a dead leg must stop being a
-                // candidate without an operator noticing a failing route
-                // first. A catch-all leg is left alone: only the model the
+                // also parked gone and recorded in the runtime leg state
+                // file, because a dead leg must stop being a candidate
+                // without an operator noticing a failing route first. The
+                // park sits in the slot a catalog relist clears, so a relist
+                // that no longer lists the model revives the leg with no
+                // restart. A catch-all leg is left alone: only the model the
                 // adapter resolved is gone, and the row is keyed by the leg
                 // id alone.
                 if matches!(attempt.dep.billing, Billing::Free | Billing::Included)
@@ -1048,7 +1050,6 @@ impl Executor {
                         .upstream_model
                         .as_deref()
                         .unwrap_or_else(|| attempt.dep.upstream_model.as_ref());
-                    self.park_deployment(&attempt.dep.id, ParkReason::Gone, None);
                     self.record_gone(attempt.dep.id.as_ref(), model);
                 }
                 state.incompatible.push(attempt.idx);

@@ -289,8 +289,11 @@ configured `upstream_model` is not the catch-all `*`, the gateway SHALL
 also record it in the leg state file: a `parked` row with
 `reason = "gone"`, the attempt's `upstream_model` and no `parked_until`,
 so only a later catalog relist or an operator removing the row makes it a
-candidate again. A billed deployment SHALL NOT be parked this way, and a
-catch-all deployment SHALL NOT be parked by one model's end.
+candidate again. The runtime park SHALL be held in the slot a leg state
+file poll clears, not the budget guard's, so that relist revives the leg
+with no restart and no reload. A billed deployment SHALL NOT be parked
+this way, and a catch-all deployment SHALL NOT be parked by one model's
+end.
 
 #### Scenario: A dead model's free leg leaves the candidate set
 
@@ -300,6 +303,13 @@ THEN the request fails over to the next candidate, and the leg state file
 gains one `parked` row with `reason = "gone"`, that `upstream_model` and
 no `parked_until`; a billed deployment in the same position fails over and
 writes no row, and a catch-all deployment is not parked.
+
+#### Scenario: A relist revives a leg parked because its model is gone
+
+WHEN the catalog relist no longer lists the retired model, so its row
+leaves the leg state file
+THEN the next poll makes the leg active and a candidate again, with no
+restart and no reload.
 
 #### Scenario: A spent balance is recorded in the leg state file
 
