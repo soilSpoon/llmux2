@@ -10,9 +10,10 @@
 use bytes::Bytes;
 
 use super::{
-    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, effective_priority,
-    fits_context, fits_output, hold_permit, index, materialize_attempt_request, rate_limited,
-    skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse, FREE_5XX_PARK_AFTER,
+    cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
+    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
+    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
+    FREE_5XX_PARK_AFTER,
 };
 use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -110,15 +111,25 @@ impl Plan<'_> {
     }
 
     fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing == Billing::Billed && self.billed_allowed)
+        (billing.spends_money() && self.billed_allowed)
             || billing.eligible(self.req.free_only, self.req.owned_subscription)
     }
 
-    /// Cooldown a non-fallback leg's quota error left on its credential.
+    /// Cooldown a non-fallback leg's quota error left on its credential or leg.
     fn terminal_quota_cooldown(&self, binding: &Binding, now: Instant) -> Option<Instant> {
-        (!binding.adapter.fallback_on_quota_exhausted())
-            .then(|| binding.limits.quota_cooldown_until(now))
-            .flatten()
+        if binding.adapter.fallback_on_quota_exhausted() {
+            return None;
+        }
+        let credential = binding.limits.quota_cooldown_until(now);
+        if binding.adapter.supports(self.req.format) == Support::No {
+            return credential;
+        }
+        credential.max(
+            binding
+                .resetless_402
+                .as_ref()
+                .and_then(|quota| quota.cooldown_until(now)),
+        )
     }
 }
 
@@ -211,11 +222,12 @@ impl Executor {
 
     /// The context limit to report when the request is too long for every
     /// leg that could otherwise serve it; `None` when any leg fits.
-    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>) -> Option<u32> {
+    fn context_limit(&self, model_idx: usize, plan: &Plan<'_>, middle_out: bool) -> Option<u32> {
         if !plan.check_context {
             return None;
         }
         let mut limit = None;
+        let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
             let dep = &self.cfg.deployments[index(idx)];
             let binding = &self.bindings[index(idx)];
@@ -224,6 +236,7 @@ impl Executor {
             // free-only (truncating would not make either usable).
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
+                || (middle_out && binding.quota_402_parked(now))
                 || !plan.billing_eligible(dep.billing)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
@@ -246,16 +259,24 @@ impl Executor {
     /// Records, for the dashboard, why each leg of an over-long request
     /// could not take it.
     fn record_context_skips(&self, model_idx: usize, plan: &Plan<'_>) {
+        let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
             let binding = &self.bindings[index(idx)];
             let dep = &self.cfg.deployments[index(idx)];
             let support = binding.adapter.supports(plan.req.format);
-            if let Some(reason) = binding.skip_reason(
-                support,
-                plan.fits(dep),
-                plan.output_fits(dep),
-                self.leg_expiry(dep),
-            ) {
+            if let Some(reason) = binding
+                .skip_reason(
+                    support,
+                    plan.fits(dep),
+                    plan.output_fits(dep),
+                    self.leg_expiry(dep),
+                )
+                .or_else(|| {
+                    binding
+                        .quota_402_parked(now)
+                        .then_some(SkipReason::Quota402Parked)
+                })
+            {
                 binding.record_skip(reason);
             }
         }
@@ -280,17 +301,16 @@ impl Executor {
             .map(|deployments| &deployments[..])
             .unwrap_or(&[]);
         let has_upgrades = !upgrade_deployments.is_empty();
+        let now = SystemTime::now();
         let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
-            self.cfg.deployments[index(idx)]
-                .priority_boost_until
-                .is_some()
+            let dep = &self.cfg.deployments[index(idx)];
+            dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
         });
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
             || has_upgrades
             || (plan.req.free_only && order.has_unknown_free)
         {
-            let now = SystemTime::now();
             let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
             legs.extend(upgrade_deployments.iter().copied());
             let exact: &[DeploymentIdx] = self
@@ -301,6 +321,22 @@ impl Executor {
                 .unwrap_or(&model.deployments);
             let rank = |idx: DeploymentIdx| {
                 let dep = &self.cfg.deployments[index(idx)];
+                // A leg whose offer lapses within a day is drained first:
+                // an allowance that expires unused is wasted. It never
+                // reaches a class it could not serve (a closed or expired
+                // leg is filtered before this ordering). `false` sorts
+                // first, so a draining leg's key carries `!draining`.
+                // Inside the window, draining candidates of the same
+                // class go by nearest effective expiry before priority:
+                // the allowance that lapses soonest is used first.
+                let draining = draining_before_expiry(dep, now);
+                let draining_expiry = if draining {
+                    llmux_types::effective_expiry(dep)
+                } else {
+                    None
+                };
+                // A free leg without a stated allowance remains visible, but
+                // ranks behind supply whose free allowance is known.
                 let unknown_free = plan.req.free_only
                     && dep.billing == Billing::Free
                     && !self.free_allowance_known(idx, now);
@@ -309,6 +345,9 @@ impl Executor {
                 // An explicitly configured approved-shape exception instead
                 // keeps every exact candidate ahead of upgrade supply, with
                 // the same free/owned/billed order inside each exactness.
+                // Draining orders only candidates of the same exactness and
+                // eligibility: an upgrade leg that lapses within a day
+                // still waits behind a usable same-version leg.
                 // Without an upgrade pair the previous ordering is kept
                 // exactly: billed is the free-only `billed_allow`
                 // exception and the exact flag is constant.
@@ -316,6 +355,9 @@ impl Executor {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
                             !exact.contains(&idx),
+                            false,
+                            !draining,
+                            draining_expiry,
                             dep.billing != Billing::Free,
                             dep.billing == Billing::Billed,
                             unknown_free,
@@ -325,6 +367,9 @@ impl Executor {
                         (
                             dep.billing != Billing::Free,
                             !exact.contains(&idx),
+                            !draining,
+                            draining_expiry,
+                            false,
                             dep.billing == Billing::Billed,
                             unknown_free,
                             effective_priority(dep, now),
@@ -333,8 +378,11 @@ impl Executor {
                 } else {
                     let billed = plan.billed_allowed && dep.billing == Billing::Billed;
                     (
-                        billed,
                         false,
+                        false,
+                        !draining,
+                        draining_expiry,
+                        billed,
                         billed,
                         unknown_free,
                         effective_priority(dep, now),
@@ -390,7 +438,9 @@ impl Executor {
             check_context,
             deadline: Instant::now() + self.cfg.server.request_timeout,
         };
-        if let Some(limit) = self.context_limit(model_idx, &plan) {
+        let middle_out =
+            req.context_overflow.unwrap_or(model.context_overflow) == ContextOverflow::MiddleOut;
+        if let Some(limit) = self.context_limit(model_idx, &plan, middle_out) {
             if self.cfg.server.dashboard_key.is_some() {
                 self.record_context_skips(model_idx, &plan);
             }
@@ -398,8 +448,7 @@ impl Executor {
                 limit,
                 prompt_tokens: req.est_input_tokens,
                 max_output_tokens: req.max_output_tokens,
-                middle_out: req.context_overflow.unwrap_or(model.context_overflow)
-                    == ContextOverflow::MiddleOut,
+                middle_out,
             });
         }
         let (deployments, groups) = self.candidate_order(model_idx, &plan);
@@ -588,11 +637,13 @@ impl Executor {
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
-        if support != Support::Convert && binding.limits.cooldown_until(now).is_some() {
-            return (Event::Cooling, Skip::new(SkipReason::Cooldown));
-        }
-        if support != Support::Convert && self.devin_upstream_missing(dep) {
-            return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+        if support != Support::Convert {
+            if let Some(reason) = binding.cooldown_skip(now) {
+                return (Event::Cooling, Skip::new(reason));
+            }
+            if self.devin_upstream_missing(dep) {
+                return (Event::Cooling, Skip::new(SkipReason::UpstreamUnavailable));
+            }
         }
         if now >= plan.deadline {
             return (Event::DeadlinePassed, Skip::ADMISSION);
@@ -731,17 +782,12 @@ impl Executor {
             // sent traffic.
             attempt.permit = None;
             attempt.skip.set(SkipReason::BudgetParked);
-        } else if attempt
-            .binding
-            .limits
-            .cooldown_until(Instant::now())
-            .is_some()
-        {
+        } else if let Some(reason) = attempt.binding.cooldown_skip(Instant::now()) {
             // A cooldown that landed during the build recalls even a permit
             // granted before it, so a cooling deployment is never sent
             // traffic.
             attempt.permit = None;
-            attempt.skip.set(SkipReason::Cooldown);
+            attempt.skip.set(reason);
         } else if attempt.permit.is_none() {
             // Convert deployments admit here, after a successful
             // conversion build.
@@ -787,6 +833,10 @@ impl Executor {
         // A failed or timed-out build sent nothing upstream, so it leaves
         // no leg.
         let sent = matches!(built, Ok(Ok(_)));
+        trace.resetless_402_generation = attempt
+            .permit
+            .as_ref()
+            .and_then(Permit::resetless_402_generation);
         attempt.result = match built {
             Ok(Ok(built)) => timeout_at(
                 attempt.attempt_deadline,
@@ -812,6 +862,26 @@ impl Executor {
             state
                 .sent_secrets
                 .extend(attempt_secrets(attempt).into_iter().map(str::to_owned));
+            if let Some((quota, generation)) = attempt
+                .binding
+                .resetless_402
+                .as_ref()
+                .zip(trace.resetless_402_generation)
+            {
+                match &attempt.result {
+                    Err(GatewayError::Client(
+                        UpstreamError::QuotaExhausted { reset_at: None, .. }
+                        | UpstreamError::DeploymentQuotaExhausted { reset_at: None, .. },
+                    )) if trace.current_leg_status
+                        == Some(http::StatusCode::PAYMENT_REQUIRED.as_u16()) =>
+                    {
+                        quota.refused(generation, self.cfg.cooldown.default, self.cfg.cooldown.max);
+                    }
+                    // A committed stream's final result drives the reset.
+                    Ok(GatewayResponse::Stream(_)) => {}
+                    _ => quota.reset(generation),
+                }
+            }
         }
         // A leg that answered, even with an error, is the request's own
         // evidence; an earlier transient is no longer the last word.
@@ -908,7 +978,18 @@ impl Executor {
                     .leg_expiry(attempt.dep)
                     .is_none_or(|end| SystemTime::now() < end)
                 {
-                    attempt.binding.disabled.store(true, Ordering::Relaxed);
+                    // The credential is closed by a park recorded in the leg
+                    // state file, not by the in-memory flag alone: a redeploy
+                    // starts with it still parked, and a re-check ends the
+                    // park. A config-disabled credential gets no park.
+                    if attempt.dep.credential.is_empty() {
+                        // A nameless leg shares the empty credential id with
+                        // every other nameless leg, whatever its upstream:
+                        // the park is its own alone, and names no credential.
+                        self.park_auth_leg(attempt.dep);
+                    } else {
+                        self.park_credential_auth(&attempt.dep.credential);
+                    }
                 }
                 // A credential that cannot be built or refreshed makes the
                 // candidate unavailable, not the request invalid.
@@ -925,7 +1006,9 @@ impl Executor {
             }
             (
                 _,
-                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted { reset_at })),
+                Err(GatewayError::Client(UpstreamError::DeploymentQuotaExhausted {
+                    reset_at, ..
+                })),
             ) => cool_deployment(
                 &attempt.binding.limits,
                 reset_at,
@@ -933,7 +1016,7 @@ impl Executor {
                 self.cfg.cooldown.max,
                 self.cfg.cooldown.quota_max,
             ),
-            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at }))) => {
+            (_, Err(GatewayError::Client(UpstreamError::QuotaExhausted { reset_at, .. }))) => {
                 cool_credential(
                     &attempt.binding.limits,
                     &attempt.binding.observed,
@@ -947,9 +1030,35 @@ impl Executor {
                     .terminal_quota_until
                     .max(plan.terminal_quota_cooldown(attempt.binding, Instant::now()));
             }
-            (_, Err(GatewayError::Client(UpstreamError::BalanceSpent { subscription_only }))) => {
-                // A 402 parks every leg on the credential through the
-                // ledger: `balance_402` for a re-check, `subscription_only`
+            (
+                _,
+                Err(GatewayError::Client(UpstreamError::BalanceSpent {
+                    subscription_only,
+                    body,
+                })),
+            ) => {
+                // A 402 whose body carries the free-tier quota metric is a
+                // verdict about this model on the key (the free tier does
+                // not serve it, or its allowance is used up), not about
+                // the key's balance: only the leg that answered parks,
+                // for a re-check, and the request moves to the next
+                // candidate. The buyer is not refused.
+                if llmux_types::free_tier_metric(&body) && !subscription_only {
+                    self.park_free_tier_refused(
+                        attempt.dep,
+                        trace
+                            .upstream_model
+                            .as_deref()
+                            .expect("attempt model before send"),
+                    );
+                    state.last_transient = Some(UpstreamError::BalanceSpent {
+                        subscription_only,
+                        body,
+                    });
+                    return;
+                }
+                // Any other 402 parks every leg on the credential through
+                // the ledger: `balance_402` for a re-check, `subscription_only`
                 // for good.
                 self.park_balance_spent(&attempt.dep.credential, subscription_only);
                 // The leg that answered is also recorded in the runtime
@@ -979,6 +1088,26 @@ impl Executor {
                 state.last_transient = Some(err);
             }
             (Outcome::ModelNotFound, Err(GatewayError::Client(err))) => {
+                // The provider says this id is gone, not that the request was
+                // malformed: the leg is incompatible with the model and the
+                // request fails over. A free or included-capacity leg is
+                // also parked gone and recorded in the runtime leg state
+                // file, because a dead leg must stop being a candidate
+                // without an operator noticing a failing route first. The
+                // park sits in the slot a catalog relist clears, so a relist
+                // that no longer lists the model revives the leg with no
+                // restart. A catch-all leg is left alone: only the model the
+                // adapter resolved is gone, and the row is keyed by the leg
+                // id alone.
+                if matches!(attempt.dep.billing, Billing::Free | Billing::Included)
+                    && attempt.dep.upstream_model.as_ref() != "*"
+                {
+                    let model = trace
+                        .upstream_model
+                        .as_deref()
+                        .unwrap_or_else(|| attempt.dep.upstream_model.as_ref());
+                    self.record_gone(attempt.dep.id.as_ref(), model);
+                }
                 state.incompatible.push(attempt.idx);
                 state.last_transient = Some(err);
             }
@@ -1160,9 +1289,11 @@ fn record_sent_attempt(
                 _ => None,
             }),
             error_summary: attempt.result.as_ref().err().and_then(|error| match error {
-                GatewayError::Client(error) => {
-                    request_log::UpstreamErrorSummary::from_error(error, &attempt_secrets(attempt))
-                }
+                GatewayError::Client(error) => request_log::UpstreamErrorSummary::from_error(
+                    error,
+                    &attempt_secrets(attempt),
+                    trace.current_leg_status,
+                ),
                 _ => None,
             }),
             upstream_request_id: trace.upstream_request_id.as_deref().map(Into::into),

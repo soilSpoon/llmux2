@@ -370,7 +370,13 @@ fn error_text(body: &Value) -> String {
 }
 
 fn quota_error_class(status: StatusCode, code: &str) -> &'static str {
-    if status == StatusCode::TOO_MANY_REQUESTS
+    // Google AI Studio names the free tier's own metric in the message and
+    // states its limit: at `limit: 0` the free tier has no allowance for
+    // this model at all (measured 2026-12-05 on `gemini-3.1-pro-preview`,
+    // five keys). That is not a quota that resets, so it is named apart.
+    if code.contains("_free_tier_input_token_count") && code.contains("limit: 0") {
+        "free_tier_zero"
+    } else if status == StatusCode::TOO_MANY_REQUESTS
         || code.contains("rate_limit")
         || code.contains("rate-limit")
         || code.contains("ratelimit")
@@ -516,7 +522,7 @@ pub enum AdapterKind {
     BoolFlag,
     /// `free_tier == true` and `free_allowance.paused != true`.
     FreeTierAllowance,
-    /// `pricing.free == true`.
+    /// `pricing.free == true`, unless a positive scalar price vetoes it.
     PricingFree,
     /// Input and output cost are both present and zero.
     CostZero,
@@ -621,11 +627,14 @@ pub fn provider_table() -> std::collections::BTreeMap<&'static str, ProviderAdap
             "kenari",
             ProviderAdapter {
                 provider: "kenari",
-                url: "https://kenari.id/api/v1/models",
+                url: "https://kenari.id/v1/models",
                 kind: PricingFree,
                 free_suffix: "",
                 flag: "",
-                public: false,
+                // A public catalog: an anonymous GET of this URL was recorded
+                // in tests/fixtures/discovery/README.md (2026-12-12), so a
+                // scan reads it keyless and never attaches a key.
+                public: true,
             },
         ),
         (
@@ -1010,6 +1019,50 @@ fn zero(value: Option<&Value>) -> bool {
     price_reading(value) == PriceReading::Zero
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceEvidence {
+    None,
+    Positive,
+    Invalid,
+}
+
+fn price_value(value: &Value) -> PriceEvidence {
+    if matches!(value, Value::Null) {
+        return PriceEvidence::None;
+    }
+    match price_reading(Some(value)) {
+        PriceReading::Missing | PriceReading::Zero => PriceEvidence::None,
+        PriceReading::Positive => PriceEvidence::Positive,
+        PriceReading::Invalid => PriceEvidence::Invalid,
+    }
+}
+
+fn pricing_cost_evidence(pricing: Option<&Value>) -> PriceEvidence {
+    let mut invalid = false;
+    let Some(pricing) = pricing else {
+        return PriceEvidence::None;
+    };
+    for key in [
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "cache_read",
+        "cache_write",
+    ] {
+        match pricing.get(key).map(price_value) {
+            Some(PriceEvidence::Positive) => return PriceEvidence::Positive,
+            Some(PriceEvidence::Invalid) => invalid = true,
+            _ => {}
+        }
+    }
+    if invalid {
+        PriceEvidence::Invalid
+    } else {
+        PriceEvidence::None
+    }
+}
+
 fn price_pair_verdict(input: PriceReading, output: PriceReading) -> CatalogVerdict {
     match (input, output) {
         (PriceReading::Zero, PriceReading::Zero) => CatalogVerdict::Free,
@@ -1037,12 +1090,16 @@ fn model_rows(body: &Value) -> Option<Vec<&Value>> {
     }
 }
 
-/// Rows that carry a string `id`; a row without one is skipped.
+/// Rows that carry a usable string `id`; a row without one is skipped.
 fn catalog_rows(body: &Value) -> Option<Vec<&Value>> {
     let rows = model_rows(body)?;
     Some(
         rows.into_iter()
-            .filter(|row| row.get("id").is_some_and(Value::is_string))
+            .filter(|row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.chars().any(|c| !c.is_whitespace()))
+            })
             .collect(),
     )
 }
@@ -1128,11 +1185,17 @@ fn classify_row(row: &Value, adapter: &ProviderAdapter, decisions: &[String]) ->
                 }
             }
         },
-        AdapterKind::PricingFree => match truthy(row.get("pricing").and_then(|p| p.get("free"))) {
-            Some(true) => CatalogVerdict::Free,
-            Some(false) => CatalogVerdict::Billed,
-            _ => CatalogVerdict::Unknown,
-        },
+        AdapterKind::PricingFree => {
+            let pricing = row.get("pricing");
+            let free = truthy(pricing.and_then(|p| p.get("free")));
+            match (free, pricing_cost_evidence(pricing)) {
+                (_, PriceEvidence::Positive) => CatalogVerdict::Billed,
+                (Some(false), _) => CatalogVerdict::Billed,
+                (_, PriceEvidence::Invalid) => CatalogVerdict::Unknown,
+                (Some(true), _) => CatalogVerdict::Free,
+                _ => CatalogVerdict::Unknown,
+            }
+        }
         AdapterKind::CostZero => {
             let pricing = row.get("pricing");
             let input = pricing.and_then(|p| p.get("input_cost"));
@@ -1308,6 +1371,13 @@ pub fn partial_catalog_note(provider: &str, url: &str) -> String {
     )
 }
 
+fn empty_catalog_note(provider: &str, url: &str) -> String {
+    format!(
+        "discovery: provider {provider} host {} returned an empty catalog; verdict unknown",
+        url_host(url)
+    )
+}
+
 /// Where a free offer's end date came from in provider metadata: the
 /// instant plus the field it was read from, so a report can say both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1465,7 +1535,35 @@ pub struct ScanRow {
     pub quota_multiplier_milli: Option<u32>,
 }
 
-async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, String> {
+/// A metadata GET can fail before any provider request (for example a
+/// malformed key makes the bearer header impossible to build), or after the
+/// provider/read boundary. The caller must not relabel the first kind as a
+/// catalog outage.
+enum FetchTextError {
+    Usage(String),
+    Read(String),
+}
+
+impl FetchTextError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Usage(message) | Self::Read(message) => message,
+        }
+    }
+}
+
+fn scan_fetch_text_error(provider: &str, error: FetchTextError) -> ScanError {
+    match error {
+        FetchTextError::Usage(message) => {
+            ScanError::Usage(format!("scan-free {provider}: {message}"))
+        }
+        FetchTextError::Read(message) => {
+            ScanError::ProviderRead(format!("scan-free {provider}: {message}"))
+        }
+    }
+}
+
+async fn fetch_text(client: &HttpClient, url: &str) -> Result<String, FetchTextError> {
     fetch_text_with_key(client, url, None).await
 }
 
@@ -1473,30 +1571,36 @@ async fn fetch_text_with_key(
     client: &HttpClient,
     url: &str,
     key: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, FetchTextError> {
     let fetch = async {
         let request = with_headers(
             Request::get(url).header("user-agent", "llmux-free-scan"),
             &HeaderMap::new(),
             key,
             Full::new(Bytes::new()),
-        )?;
-        let response = client.request(request).await.map_err(|e| e.to_string())?;
+        )
+        .map_err(|error| FetchTextError::Usage(format!("GET {url}: {error}")))?;
+        let response = client
+            .request(request)
+            .await
+            .map_err(|error| FetchTextError::Read(error.to_string()))?;
         let status = response.status();
         let bytes = Limited::new(response.into_body(), MAX_PAGE_BODY)
             .collect()
             .await
             .map(|c| c.to_bytes())
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((status, bytes))
+            .map_err(|error| FetchTextError::Read(error.to_string()))?;
+        Ok::<_, FetchTextError>((status, bytes))
     };
     let (status, bytes) = tokio::time::timeout(PAGE_TIMEOUT, fetch)
         .await
-        .map_err(|_| format!("GET {url}: timed out after {PAGE_TIMEOUT:?}"))??;
+        .map_err(|_| {
+            FetchTextError::Read(format!("GET {url}: timed out after {PAGE_TIMEOUT:?}"))
+        })??;
     if !status.is_success() {
-        return Err(format!("GET {url}: {status}"));
+        return Err(FetchTextError::Read(format!("GET {url}: {status}")));
     }
-    String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+    String::from_utf8(bytes.to_vec()).map_err(|error| FetchTextError::Read(error.to_string()))
 }
 
 /// One provider's discovery plan: where candidates come from and where
@@ -1522,6 +1626,36 @@ pub enum ScanPlan {
         leg_state: Option<String>,
     },
 }
+
+/// Why one scan plan could not produce usable rows. `Usage` is a local
+/// input error before the provider read; `ProviderRead` means the provider
+/// evidence itself could not be fetched or decoded, so absence of rows is
+/// never evidence that models went away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanError {
+    Usage(String),
+    ProviderRead(String),
+}
+
+impl ScanError {
+    pub fn is_provider_read(&self) -> bool {
+        matches!(self, Self::ProviderRead(_))
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Usage(message) | Self::ProviderRead(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ScanError {}
 
 impl ScanPlan {
     /// Give the plan the text of the runtime leg state file. Its `parked`
@@ -1560,7 +1694,7 @@ impl ScanPlan {
         client: &HttpClient,
         key: Option<&str>,
         known: &[String],
-    ) -> Result<Vec<ScanRow>, String> {
+    ) -> Result<Vec<ScanRow>, ScanError> {
         self.run_reported(client, key, known)
             .await
             .map(|(rows, _)| rows)
@@ -1575,7 +1709,7 @@ impl ScanPlan {
         client: &HttpClient,
         key: Option<&str>,
         known: &[String],
-    ) -> Result<(Vec<ScanRow>, Option<String>), String> {
+    ) -> Result<(Vec<ScanRow>, Option<String>), ScanError> {
         match self {
             Self::Experlabs {
                 page,
@@ -1895,20 +2029,20 @@ pub async fn scan_catalog(
     // `Some(answers)` when the operator gave a leg state file (possibly
     // holding no balance park); `None` when no file was given.
     balance_402: Option<&[Balance402Answer]>,
-) -> Result<(Vec<ScanRow>, Option<String>), String> {
+) -> Result<(Vec<ScanRow>, Option<String>), ScanError> {
     if key.is_none() && !adapter.public {
-        return Err(format!(
+        return Err(ScanError::Usage(format!(
             "--scan-free {provider} needs --scan-key-file: its catalog is not public"
-        ));
+        )));
     }
     // The same https-or-loopback rule as the probe: the key rides the
     // Authorization header and must never leave on a plaintext channel.
     match url.parse::<Uri>() {
         Ok(uri) if is_https_or_loopback_http(&uri) => {}
         _ => {
-            return Err(format!(
+            return Err(ScanError::Usage(format!(
                 "GET {provider} catalog: url must be https or loopback http: {url}"
-            ));
+            )));
         }
     }
     let fetch = async {
@@ -1916,30 +2050,46 @@ pub async fn scan_catalog(
         // A public catalog is read anonymously even when a key was given:
         // the key is sent only where the catalog needs it.
         let key = key.filter(|_| !adapter.public);
-        let request = with_headers(builder, &HeaderMap::new(), key, Full::new(Bytes::new()))?;
-        let response = client.request(request).await.map_err(|e| e.to_string())?;
+        let request = with_headers(builder, &HeaderMap::new(), key, Full::new(Bytes::new()))
+            .map_err(|e| {
+                ScanError::Usage(format!(
+                    "scan-free {provider}: could not build GET {url}: {e}"
+                ))
+            })?;
+        let response = client.request(request).await.map_err(|e| {
+            ScanError::ProviderRead(format!("scan-free {provider}: GET {url}: {e}"))
+        })?;
         let status = response.status();
         let bytes = Limited::new(response.into_body(), MAX_PAGE_BODY)
             .collect()
             .await
             .map(|c| c.to_bytes())
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((status, bytes))
+            .map_err(|e| {
+                ScanError::ProviderRead(format!("scan-free {provider}: GET {url}: {e}"))
+            })?;
+        Ok::<_, ScanError>((status, bytes))
     };
     let (status, bytes) = tokio::time::timeout(PAGE_TIMEOUT, fetch)
         .await
-        .map_err(|_| format!("GET {url}: timed out after {PAGE_TIMEOUT:?}"))??;
+        .map_err(|_| {
+            ScanError::ProviderRead(format!(
+                "scan-free {provider}: GET {url}: timed out after {PAGE_TIMEOUT:?}"
+            ))
+        })??;
     if !status.is_success() {
         // Keep the form `is_rate_limited` reads: the status ends the line.
-        return Err(format!("GET {url}: {}", status.as_u16()));
+        return Err(ScanError::ProviderRead(format!(
+            "scan-free {provider}: GET {url}: {}",
+            status.as_u16()
+        )));
     }
     let bytes = preserve_json_decimal_signs(&bytes);
     let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-        format!(
+        ScanError::ProviderRead(format!(
             "discovery: provider {provider} host {} returned non-JSON ({}); verdict unknown",
             url_host(url),
             status.as_u16()
-        )
+        ))
     })?;
     if !is_catalog_shape(&body) {
         // Nothing recognisable: a failed read, not an empty catalog. The
@@ -1950,7 +2100,11 @@ pub async fn scan_catalog(
     if catalog_page_is_incomplete(&body) {
         return Ok((Vec::new(), Some(partial_catalog_note(provider, url))));
     }
-    let rows = with_adoption_state(classify_catalog(&body, adapter), known);
+    let catalog_rows = classify_catalog(&body, adapter);
+    if catalog_rows.is_empty() {
+        return Ok((Vec::new(), Some(empty_catalog_note(provider, url))));
+    }
+    let rows = with_adoption_state(catalog_rows, known);
     // The rows the 402 answers demote, by id: the balance marker and the
     // park reason are read from this set alone, so a row the catalog itself
     // bills never carries them.
@@ -2169,18 +2323,26 @@ pub async fn scan_experlabs_bare_flash_entitlement(
     probe_base: &str,
     key: Option<&str>,
     known: &[String],
-) -> Result<Vec<ScanRow>, String> {
+) -> Result<Vec<ScanRow>, ScanError> {
     let Some(key) = key else {
-        return Err(
+        return Err(ScanError::Usage(
             "--scan-free experlabs --scan-metadata-only needs --scan-key-file or a configured api_key credential"
                 .to_string(),
-        );
+        ));
     };
-    let root = experlabs_api_root(probe_base)?;
-    let credits = fetch_text_with_key(client, &format!("{root}/api/v1/credits"), Some(key)).await?;
-    let discounts = fetch_text(client, &format!("{root}/api/plan-discounts")).await?;
-    let account = parse_experlabs_account_entitlement(&credits)?;
-    let discounts = parse_experlabs_plan_discounts(&discounts)?;
+    let root = experlabs_api_root(probe_base).map_err(ScanError::Usage)?;
+    let credits = fetch_text_with_key(client, &format!("{root}/api/v1/credits"), Some(key))
+        .await
+        .map_err(|error| scan_fetch_text_error("experlabs", error))?;
+    let discounts = fetch_text(client, &format!("{root}/api/plan-discounts"))
+        .await
+        .map_err(|error| scan_fetch_text_error("experlabs", error))?;
+    let account = parse_experlabs_account_entitlement(&credits).map_err(|e| {
+        ScanError::ProviderRead(format!("scan-free experlabs: account metadata: {e}"))
+    })?;
+    let discounts = parse_experlabs_plan_discounts(&discounts).map_err(|e| {
+        ScanError::ProviderRead(format!("scan-free experlabs: plan discounts: {e}"))
+    })?;
     let free_core = account.free_core_models.contains(EXPERLABS_BARE_FLASH);
     let discount = discounts
         .get(EXPERLABS_BARE_FLASH)
@@ -2218,8 +2380,10 @@ pub async fn scan_experlabs(
     probe_base: &str,
     key: Option<&str>,
     known: &[String],
-) -> Result<Vec<ScanRow>, String> {
-    let html = fetch_text(client, page_url).await?;
+) -> Result<Vec<ScanRow>, ScanError> {
+    let html = fetch_text(client, page_url)
+        .await
+        .map_err(|error| scan_fetch_text_error("experlabs", error))?;
     let catalog = fetch_json(
         client,
         &format!("{}/models", probe_base.trim_end_matches('/')),
@@ -2264,43 +2428,75 @@ pub async fn scan_experlabs(
 }
 
 async fn fetch_json(client: &HttpClient, url: &str) -> Result<Value, String> {
-    let text = fetch_text(client, url).await?;
+    let text = fetch_text(client, url)
+        .await
+        .map_err(FetchTextError::into_message)?;
     serde_json::from_str(&text).map_err(|e| format!("{url}: not JSON: {e}"))
 }
 
-/// Whether `provider` was read less than `min_interval` seconds ago, per
-/// the read-time file [`record_scan_read`] writes. A missing or malformed
-/// file means "not read recently": the provider is read, never starved by
-/// a bad state file.
-pub fn scan_skipped_for_interval(
+/// Whether a provider scan may be skipped by the minimum interval, and if
+/// so whether a completed scan inside the same interval gives fresh coverage.
+/// `fresh_coverage = false` still means "do not contact the provider yet";
+/// the caller must report that as a throttled noncoverage result, never as
+/// coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanIntervalDecision {
+    ReadNow,
+    Skip { fresh_coverage: bool },
+}
+
+fn seconds(value: &toml::Value) -> Option<u64> {
+    value.as_integer().and_then(|secs| u64::try_from(secs).ok())
+}
+
+fn nested_seconds(times: &toml::Value, table: &str, provider: &str) -> Option<u64> {
+    times
+        .get(table)
+        .and_then(toml::Value::as_table)
+        .and_then(|entries| entries.get(provider))
+        .and_then(seconds)
+}
+
+fn epoch_secs(now: SystemTime) -> u64 {
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
+
+/// Decide whether `provider` was attempted less than `min_interval` seconds
+/// ago. Attempts throttle retries; only the separate successful-coverage
+/// time may back `fresh_coverage`. A legacy scalar entry is treated as an
+/// attempt, because the old file did not record whether the scan completed.
+/// A missing or malformed file means "not read recently": the provider is
+/// read, never starved by a bad state file.
+pub fn scan_interval_decision(
     path: &std::path::Path,
     provider: &str,
     min_interval: u64,
     now: SystemTime,
-) -> Result<bool, String> {
+) -> Result<ScanIntervalDecision, String> {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Ok(false);
+        return Ok(ScanIntervalDecision::ReadNow);
     };
     let Ok(times) = toml::from_str::<toml::Value>(&text) else {
-        return Ok(false);
+        return Ok(ScanIntervalDecision::ReadNow);
     };
-    let Some(last) = times
-        .get(provider)
-        .and_then(toml::Value::as_integer)
-        .and_then(|secs| u64::try_from(secs).ok())
-    else {
-        return Ok(false);
+    let Some(attempt) = nested_seconds(&times, "attempts", provider).or_else(|| {
+        // Format before the coverage split: one scalar per provider, with no
+        // successful-completion evidence.
+        times.get(provider).and_then(seconds)
+    }) else {
+        return Ok(ScanIntervalDecision::ReadNow);
     };
-    let now = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0);
-    Ok(now.saturating_sub(last) < min_interval)
+    let now = epoch_secs(now);
+    if now.saturating_sub(attempt) >= min_interval {
+        return Ok(ScanIntervalDecision::ReadNow);
+    }
+    let fresh_coverage = nested_seconds(&times, "coverage", provider)
+        .is_some_and(|covered| now.saturating_sub(covered) < min_interval);
+    Ok(ScanIntervalDecision::Skip { fresh_coverage })
 }
 
-/// Write `provider`'s read time under its key, keeping every other
-/// provider's time. Written whole, through a sibling temporary file, so a
-/// run that dies mid-write never leaves a truncated file.
 /// Whether a catalog read's error is the provider refusing the read with
 /// 429 Too Many Requests. Such a read happened: the caller records it so
 /// the scheduled scan keeps to its minimum interval.
@@ -2308,27 +2504,90 @@ pub fn is_rate_limited(error: &str) -> bool {
     error.contains(": 429")
 }
 
-pub fn record_scan_read(
+fn read_scan_time_tables(times: toml::Table) -> (toml::Table, toml::Table) {
+    let mut attempts = toml::Table::new();
+    let mut coverage = toml::Table::new();
+    for (key, value) in times {
+        match key.as_str() {
+            "attempts" => {
+                if let toml::Value::Table(entries) = value {
+                    for (provider, at) in entries {
+                        if seconds(&at).is_some() {
+                            attempts.insert(provider, at);
+                        }
+                    }
+                }
+            }
+            "coverage" => {
+                if let toml::Value::Table(entries) = value {
+                    for (provider, at) in entries {
+                        if seconds(&at).is_some() {
+                            coverage.insert(provider, at);
+                        }
+                    }
+                }
+            }
+            // A legacy scalar was only a read/attempt time. Migrate it as
+            // such; it must not become retroactive successful coverage.
+            _ => {
+                if seconds(&value).is_some() {
+                    attempts.insert(key, value);
+                }
+            }
+        }
+    }
+    (attempts, coverage)
+}
+
+fn write_scan_time(
+    path: &std::path::Path,
+    provider: &str,
+    now: SystemTime,
+    successful_coverage: bool,
+) -> Result<(), String> {
+    let times: toml::Table = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+    let (mut attempts, mut coverage) = read_scan_time_tables(times);
+    let secs = epoch_secs(now);
+    let at = toml::Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX));
+    // Coverage records completion, not a new read: keep the attempt that
+    // starts the minimum interval, and only create one when none exists.
+    if !successful_coverage || !attempts.contains_key(provider) {
+        attempts.insert(provider.to_owned(), at.clone());
+    }
+    if successful_coverage {
+        coverage.insert(provider.to_owned(), at);
+    }
+    let mut out = toml::Table::new();
+    out.insert("attempts".to_owned(), toml::Value::Table(attempts));
+    out.insert("coverage".to_owned(), toml::Value::Table(coverage));
+    let text = toml::to_string(&out).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Record that a provider read was attempted. This throttles retries but is
+/// not, by itself, evidence of usable discovery state.
+pub fn record_scan_attempt(
     path: &std::path::Path,
     provider: &str,
     now: SystemTime,
 ) -> Result<(), String> {
-    let mut times: toml::Table = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default();
-    let secs = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0);
-    times.insert(
-        provider.to_owned(),
-        toml::Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX)),
-    );
-    let text = toml::to_string(&times).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    write_scan_time(path, provider, now, false)
+}
+
+/// Record that a provider scan completed its usable state update without
+/// moving the attempt that starts the minimum interval. Only this record may
+/// back `skipped-interval` coverage.
+pub fn record_scan_coverage(
+    path: &std::path::Path,
+    provider: &str,
+    now: SystemTime,
+) -> Result<(), String> {
+    write_scan_time(path, provider, now, true)
 }
 
 #[cfg(test)]
@@ -2508,9 +2767,9 @@ mod tests {
         // read the same name, or the tiny positive price stays binary zero
         // and the row reads free while its plain spelling reads billed.
         let plain =
-            br#"{"data":[{"id":"m","pricing":{"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+            br#"{"data":[{"id":"m","pricing":{"free":true,"input":1e-999,"output":-1e-324,"prompt":"0","completion":"0"}}]}"#;
         let escaped =
-            br#"{"data":[{"id":"m","pricing":{"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
+            br#"{"data":[{"id":"m","pricing":{"free":true,"in\u0070ut":1e-999,"outp\u0075t":-1e-324,"prompt":"0","completion":"0"}}]}"#;
         let plain_out = preserve_json_decimal_signs(plain);
         let escaped_out = preserve_json_decimal_signs(escaped);
         let normalized = String::from_utf8(escaped_out)
@@ -2524,7 +2783,7 @@ mod tests {
         );
         // The same name and the same rewritten numbers mean the same verdict.
         let table = provider_table();
-        let adapter = &table["runcrate"];
+        let adapter = &table["kenari"];
         let plain_body: Value = serde_json::from_slice(&plain_out).unwrap();
         let escaped_body: Value =
             serde_json::from_slice(&preserve_json_decimal_signs(escaped)).unwrap();

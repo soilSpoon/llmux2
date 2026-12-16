@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
+    time::SystemTime,
 };
 
 /// Builtin provider identities whose legs never bill or hit a shared quota at
@@ -81,6 +82,26 @@ pub(super) fn billed(connection: &Connection, model: &str, policy: &Policy) -> b
             .as_ref()
             .is_some_and(|free| free.contains(model)),
         ProviderIdentity::Builtin(id) => {
+            // The Google free tier is judged per key and model by a probe,
+            // never by the model list: a key judged not free on a model
+            // stays billed whatever any list or evidence row says, and a
+            // key judged free is free for that model alone.
+            if let Some(tier) = policy
+                .google_tier
+                .as_ref()
+                .filter(|state| state.is_fresh(SystemTime::now()))
+            {
+                match tier.tier(&connection.source_id, model) {
+                    Some(crate::google_tier::GoogleTier::NotFree) => return true,
+                    Some(crate::google_tier::GoogleTier::Free) => return false,
+                    None => {}
+                }
+            }
+            // No verdict for this key and model: the documented "Not
+            // available" list decides, and only a probe's 200 overrides it.
+            if crate::google_tier::documented_unavailable(model) {
+                return true;
+            }
             !FREE_PROVIDERS.contains(&id.as_str())
                 && !evidence_free(
                     policy,
@@ -199,6 +220,10 @@ pub(super) struct Policy {
     /// DeepAI Code discovery state (`--deepai-code-state`): its `free` set
     /// marks catalog ids free on the deepai-code connection.
     pub deepai_code: Option<crate::deepai_code::State>,
+    /// Google AI Studio free-tier verdicts (`--google-tier-state`): a
+    /// Google leg is free only for the models its key's probe judged free,
+    /// and never for the ones judged not free, list or no list.
+    pub google_tier: Option<crate::google_tier::State>,
     /// `file:` reference to the DeepAI Code session token
     /// (`--deepai-code-token-file`), rotated per harness session.
     pub deepai_code_token: Option<String>,
@@ -394,6 +419,10 @@ impl Policy {
                 .deepai_code_state
                 .map(crate::deepai_code::State::load)
                 .transpose()?,
+            google_tier: options
+                .google_tier_state
+                .map(crate::google_tier::State::load)
+                .transpose()?,
             deepai_code_token: options.deepai_code_token_file.map(reference).transpose()?,
         })
     }
@@ -509,6 +538,7 @@ mod tests {
     use super::*;
     use crate::upstream::ProviderIdentity;
     use serde_json::json;
+    use std::time::Duration;
 
     fn connection(provider: ProviderIdentity, policy: ModelPolicy) -> crate::Connection {
         crate::Connection {
@@ -538,6 +568,7 @@ mod tests {
             devin_free,
             free_custom,
             deepai_code: None,
+            google_tier: None,
             deepai_code_token: None,
         }
     }
@@ -718,6 +749,106 @@ mod tests {
         let mut xplabs = connection(builtin("anthropic"), ModelPolicy::Any);
         xplabs.base_url = crate::xplabs::BASE_URL.into();
         assert!(!billed(&xplabs, "m", &policy));
+    }
+
+    /// Red before, green after: measured 2026-12-05, five Google keys on
+    /// the free tier. `gemini-3.1-pro-preview` is in every model list and
+    /// answers 429 at `limit: 0`; the two gemma models answer 200. Before
+    /// the probe verdicts a `--free-providers` row for the key (or a
+    /// provider-wide row) marked the pro model free and the gemma legs were
+    /// only as free as the evidence said.
+    #[test]
+    fn google_legs_are_free_where_the_probe_said_so_and_nowhere_else() {
+        let gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai";
+        let key = |source: &str| {
+            let mut c = connection(ProviderIdentity::Builtin("gemini".into()), ModelPolicy::Any);
+            c.source_id = source.into();
+            c.base_url = gemini_url.into();
+            c
+        };
+        // An evidence row that would mark the whole key free, as a model
+        // list read without probes once did.
+        let eager = options_policy(
+            None,
+            Some(HashMap::from([(
+                FreeEvidence::Connection("google-1".into()),
+                None,
+            )])),
+        );
+        let mut policy = Policy {
+            workers: None,
+            workers_rpm: 0,
+            workers_models: None,
+            kilo_key: None,
+            kilo_free: None,
+            openrouter_replacements: false,
+            morph_ultra: false,
+            devin_free: None,
+            free_custom: eager.free_custom.clone(),
+            deepai_code: None,
+            google_tier: Some(crate::google_tier::State {
+                free: HashMap::from([(
+                    "google-1".to_string(),
+                    vec![
+                        "gemma-4-26b-a4b-it".to_string(),
+                        "gemma-4-31b-it".to_string(),
+                    ],
+                )]),
+                not_free: HashMap::from([(
+                    "google-1".to_string(),
+                    vec!["gemini-3.1-pro-preview".to_string()],
+                )]),
+                judged_at: SystemTime::now(),
+            }),
+            deepai_code_token: None,
+        };
+        // Red: the listed pro model is not free on the free tier.
+        assert!(billed(&key("google-1"), "gemini-3.1-pro-preview", &policy));
+        // Green: the gemma legs are free, one per key that probed 200.
+        assert!(!billed(&key("google-1"), "gemma-4-26b-a4b-it", &policy));
+        assert!(!billed(&key("google-1"), "gemma-4-31b-it", &policy));
+        // A key with no verdict keeps the evidence rule it had: no
+        // evidence row for `google-2`, so its legs stay billed.
+        assert!(billed(&key("google-2"), "gemma-4-26b-a4b-it", &policy));
+        // The documented "Not available" models are never free on a key
+        // with no verdict for them, whatever the evidence row says.
+        for model in [
+            "gemini-3.1-pro-preview",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+        ] {
+            assert!(billed(&key("google-2"), model, &policy), "{model}");
+        }
+        // A probe's 200 on such a model still wins over the document.
+        policy
+            .google_tier
+            .as_mut()
+            .unwrap()
+            .free
+            .insert("google-2".to_string(), vec!["gemini-4-argon".to_string()]);
+        assert!(!billed(&key("google-2"), "gemini-4-argon", &policy));
+        // A stale state is not applied: a not-free verdict outside the
+        // documented list lapses and the evidence row rules again. The
+        // key's free list no longer names the model, so the verdict is the
+        // one word on it.
+        {
+            let state = policy.google_tier.as_mut().unwrap();
+            state
+                .free
+                .get_mut("google-1")
+                .unwrap()
+                .retain(|model| model != "gemma-4-31b-it");
+            state
+                .not_free
+                .insert("google-1".to_string(), vec!["gemma-4-31b-it".to_string()]);
+        }
+        assert!(billed(&key("google-1"), "gemma-4-31b-it", &policy));
+        policy.google_tier.as_mut().unwrap().judged_at =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        assert!(!billed(&key("google-1"), "gemma-4-31b-it", &policy));
+        // The documented seed needs no fresh state.
+        assert!(billed(&key("google-1"), "gemini-4-neon", &policy));
     }
 
     #[test]

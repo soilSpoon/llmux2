@@ -168,29 +168,21 @@ async fn set_disabled(
     no_store(Json(json!({"id": id, "disabled": body.disabled})).into_response())
 }
 
-async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(denied) = authorize(&state, &headers) {
-        return denied;
-    }
+/// The reload body `/admin/reload` and the free-catalog discovery loop
+/// share: re-read the config and leg state files, build, and swap the active
+/// generation. The success value is the reload response payload; the error
+/// is the rejection message.
+pub(crate) async fn perform_reload(state: &Arc<AppState>) -> Result<Value, (&'static str, String)> {
     let Some(path) = &state.config_path else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":{"message":"No config path recorded; cannot reload","type":"invalid_request_error","param":null,"code":"reload_unavailable"}})),
-        )
-            .into_response();
+        return Err((
+            "reload_unavailable",
+            "No config path recorded; cannot reload".to_owned(),
+        ));
     };
     // Serialize reloads: an older build must never overwrite a newer swap.
     let _guard = state.reload_lock.lock().await;
-    let config = match llmux_config::RuntimeConfig::load(path) {
-        Ok(config) => config,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":{"message":format!("Reload rejected: {err}"),"type":"invalid_request_error","param":null,"code":"invalid_config"}})),
-            )
-                .into_response()
-        }
-    };
+    let config = llmux_config::RuntimeConfig::load(path)
+        .map_err(|err| ("invalid_config", format!("Reload rejected: {err}")))?;
     let devin = llmux_providers::DevinAcpConfig::from_env();
     state.catalog.set_config(devin.clone());
     // The leg state file is re-read with the config, so a park, a recovery
@@ -209,14 +201,13 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             (loaded.0, warnings)
         }
         Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":{"message":format!("Reload rejected: leg state file: {err}"),"type":"invalid_request_error","param":null,"code":"invalid_leg_state"}})),
-            )
-                .into_response()
+            return Err((
+                "invalid_leg_state",
+                format!("Reload rejected: leg state file: {err}"),
+            ))
         }
     };
-    match build(
+    let (config, executor, guard_auth) = build(
         config,
         devin,
         state.catalog.live(),
@@ -226,66 +217,70 @@ async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Some(state_path),
     )
     .await
-    {
-        Ok((config, executor, guard_auth)) => {
-            state
-                .spool
-                .set_budget(config.server.request_body_spool_budget_bytes);
-            let models: Vec<String> = config
-                .models
-                .iter()
-                .map(|model| model.name.to_string())
-                .collect();
-            // Fields only `run` reads at startup cannot change at runtime.
-            let previous = state.active.load();
-            let restart_only = [
-                ("listen", previous.config.server.listen != config.server.listen),
-                (
-                    "shutdown_timeout",
-                    previous.config.server.shutdown_timeout != config.server.shutdown_timeout,
-                ),
-                (
-                    "drain_grace",
-                    previous.config.server.drain_grace != config.server.drain_grace,
-                ),
-                (
-                    "request_body_spool_dir",
-                    previous.config.server.request_body_spool_dir
-                        != config.server.request_body_spool_dir,
-                ),
-                (
-                    "client_version_state_dir",
-                    previous.config.server.client_version_state_dir
-                        != config.server.client_version_state_dir,
-                ),
-            ];
-            let mut warnings: Vec<String> = restart_only
-                .into_iter()
-                .filter(|(_, changed)| *changed)
-                .map(|(field, _)| {
-                    format!("server.{field} changes apply on restart only")
-                })
-                .collect();
-            warnings.extend(unknown_key_warnings.iter().cloned());
-            // Close the allowance guards before the new routing state is
-            // published, so no free leg serves before the first usage read.
-            crate::budget_guard::close_allowance_guards(&config, &executor);
-            state.active.store(Arc::new(Active {
-                config,
-                executor: Arc::new(executor),
-                guard_auth,
-                char_filter_metrics: Arc::clone(&previous.char_filter_metrics),
-            }));
-            state.budget_wake.notify_one();
-            state.leg_state_wake.notify_one();
-            no_store(
-                Json(json!({"reloaded": true, "models": models, "warnings": warnings}))
-                    .into_response(),
-            )
-        }
-        Err(err) => (
+    .map_err(|err| ("invalid_config", format!("Reload rejected: {err}")))?;
+    state
+        .spool
+        .set_budget(config.server.request_body_spool_budget_bytes);
+    let models: Vec<String> = config
+        .models
+        .iter()
+        .map(|model| model.name.to_string())
+        .collect();
+    // Fields only `run` reads at startup cannot change at runtime.
+    let previous = state.active.load();
+    let restart_only = [
+        (
+            "listen",
+            previous.config.server.listen != config.server.listen,
+        ),
+        (
+            "shutdown_timeout",
+            previous.config.server.shutdown_timeout != config.server.shutdown_timeout,
+        ),
+        (
+            "drain_grace",
+            previous.config.server.drain_grace != config.server.drain_grace,
+        ),
+        (
+            "request_body_spool_dir",
+            previous.config.server.request_body_spool_dir != config.server.request_body_spool_dir,
+        ),
+        (
+            "client_version_state_dir",
+            previous.config.server.client_version_state_dir
+                != config.server.client_version_state_dir,
+        ),
+    ];
+    let mut warnings: Vec<String> = restart_only
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(field, _)| format!("server.{field} changes apply on restart only"))
+        .collect();
+    warnings.extend(unknown_key_warnings.iter().cloned());
+    // Close the allowance guards before the new routing state is
+    // published, so no free leg serves before the first usage read.
+    crate::budget_guard::close_allowance_guards(&config, &executor);
+    state.active.store(Arc::new(Active {
+        config,
+        executor: Arc::new(executor),
+        guard_auth,
+        char_filter_metrics: Arc::clone(&previous.char_filter_metrics),
+    }));
+    state.budget_wake.notify_one();
+    state.leg_state_wake.notify_one();
+    state.free_catalog_wake.notify_one();
+    Ok(json!({"reloaded": true, "models": models, "warnings": warnings}))
+}
+
+async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(denied) = authorize(&state, &headers) {
+        return denied;
+    }
+    match perform_reload(&state).await {
+        Ok(payload) => no_store(Json(payload).into_response()),
+        Err((code, message)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error":{"message":format!("Reload rejected: {err}"),"type":"invalid_request_error","param":null,"code":"invalid_config"}})),
+            Json(json!({"error":{"message":message,"type":"invalid_request_error","param":null,"code":code}})),
         )
             .into_response(),
     }

@@ -97,9 +97,10 @@ pub(crate) enum SkipReason {
     OutputTokenLimit,
     /// A daily internal-spend guard parked the leg until the next UTC reset.
     BudgetParked,
+    Quota402Parked,
 }
 
-const SKIP_REASONS: [&str; 11] = [
+const SKIP_REASONS: [&str; 12] = [
     "disabled",
     "unsupported_format",
     "context_length",
@@ -111,6 +112,7 @@ const SKIP_REASONS: [&str; 11] = [
     "not_provisioned",
     "output_token_limit",
     "budget_parked",
+    "quota_402_parked",
 ];
 
 fn snapshot_counts<const N: usize>(

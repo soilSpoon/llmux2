@@ -21,7 +21,9 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
-use limits::{CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Window, WindowSource};
+use limits::{
+    CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Resetless402, Window, WindowSource,
+};
 use llmux_config::{BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
@@ -127,6 +129,7 @@ struct RouteTrace {
     /// conversion failure from a gateway bug.
     build_error: Option<&'static str>,
     current_leg_status: Option<u16>,
+    resetless_402_generation: Option<u64>,
     candidates_total: Option<usize>,
     candidates_considered: usize,
     candidate_skip_reasons: BTreeMap<&'static str, u64>,
@@ -187,6 +190,12 @@ struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
     disabled: Arc<AtomicBool>,
+    /// `disabled = true` on this leg's credential in config: a person's
+    /// standing decision. Kept apart from `disabled`, which the admin API
+    /// and auth failures write, so the two never stand in for each other.
+    config_disabled: bool,
+    /// Shared with the executor's admin override for the credential.
+    admin_enabled: Arc<AtomicBool>,
     /// End of a budget-guard park as nanoseconds since the Unix epoch; 0 is
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
@@ -194,11 +203,22 @@ struct Binding {
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
     consecutive_5xx: AtomicU32,
+    resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
-    /// the Unix epoch; 0 is none. Kept apart from `budget_parked_until`,
-    /// which the budget guard, a spent balance and the file all write: a
-    /// poll that no longer sees the file's park clears only its own.
+    /// the Unix epoch; 0 is none. The runtime also writes it for a cause
+    /// whose row a relist clears (gone): the row and this slot are then
+    /// one park until a poll no longer sees the row. Kept apart from
+    /// budget_parked_until, which the budget guard, a spent balance and
+    /// the file all write: a poll that no longer sees the file's park
+    /// clears only its own.
     file_parked_until: Arc<AtomicU64>,
+    /// The end of the auth park, as nanoseconds since the Unix epoch; 0 is
+    /// none. Kept apart from both slots above: an auth failure is about the
+    /// credential, so its park ends when an admin re-enables the credential
+    /// or its row leaves the leg state file, without touching a budget,
+    /// balance or check-in park on the same leg. Such a leg is closed, not
+    /// waiting: it names no instant for a client to retry at.
+    auth_parked_until: Arc<AtomicU64>,
     limits: Arc<DeploymentLimits>,
     /// The upstream route's provider-reported request budget.
     observed: ObservedSlot,
@@ -218,19 +238,22 @@ struct Binding {
 
 impl Binding {
     /// When this binding can take another send: the later of the provider
-    /// limits, the observed upstream budget, and a budget-guard park. All
-    /// three have to be carried into every wait, or the retry hint silently
-    /// loses one of them.
+    /// limits, the observed upstream budget and any local park.
     fn available_at(&self, now: Instant, tokens: u64) -> Instant {
         let ready = self.limits.available_at(now, tokens, self.free);
+        let ready = self
+            .resetless_402
+            .as_ref()
+            .map_or(ready, |quota| ready.max(quota.available_at(now)));
         let ready = self
             .observed
             .spent_until(now)
             .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
-        match self.budget_parked_until(wall) {
-            Some(until) => ready.max(now + until.duration_since(wall).unwrap_or_default()),
-            None => ready,
+        if let Some(until) = self.budget_parked_until(wall) {
+            ready.max(now + until.duration_since(wall).unwrap_or_default())
+        } else {
+            ready
         }
     }
 
@@ -239,10 +262,34 @@ impl Binding {
             self.observed
                 .admit(|| self.limits.admit_with_reason(tokens, self.free))
         };
-        match &self.credit {
+        let admit = || match &self.credit {
             Some(credit) => credit.admit(admit),
             None => admit(),
+        };
+        match &self.resetless_402 {
+            Some(quota) => quota.admit(admit),
+            None => admit(),
         }
+    }
+
+    fn cooldown_skip(&self, now: Instant) -> Option<SkipReason> {
+        if let Some(denial) = self
+            .resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+        {
+            return Some(deny_reason(denial));
+        }
+        self.limits
+            .cooldown_until(now)
+            .map(|_| SkipReason::Cooldown)
+    }
+
+    fn quota_402_parked(&self, now: Instant) -> bool {
+        self.resetless_402
+            .as_ref()
+            .and_then(|quota| quota.denial(now))
+            == Some(limits::AdmissionDenial::Quota402Parked)
     }
 
     /// A repaired resend is another upstream send on the route, so it passes
@@ -258,6 +305,7 @@ impl Binding {
             })
         };
         self.budget_parked_until(SystemTime::now()).is_none()
+            && self.cooldown_skip(Instant::now()).is_none()
             && match &self.credit {
                 Some(credit) => credit.admit(admit).is_ok(),
                 None => admit().is_ok(),
@@ -282,8 +330,42 @@ impl Binding {
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
-    /// Disabled by config or the admin API, or closed by an account trip.
+    /// Whether the leg is closed by an auth park: the credential's key was
+    /// refused. Reads its own slot, so it never borrows the deadline of a
+    /// budget or balance park; a slot whose time has passed is no park.
+    fn park_is_auth(&self) -> bool {
+        self.auth_parked_until() > 0
+    }
+
+    /// The live auth park's end, as nanoseconds since the Unix epoch; 0 when
+    /// the leg has none.
+    fn auth_parked_until(&self) -> u64 {
+        let until = self.auth_parked_until.load(Ordering::Relaxed);
+        if until > 0 && until <= epoch_nanos(SystemTime::now()) {
+            // The park lapsed by itself: clear it so a later park of
+            // another kind is not mistaken for it.
+            let _ = self.auth_parked_until.compare_exchange(
+                until,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return 0;
+        }
+        until
+    }
+
+    /// Disabled by config, by the admin API or by an auth park, or closed
+    /// by an account trip. Config stands apart: no runtime path sets or
+    /// clears it, and only the admin API's explicit re-enable overrides it
+    /// until the next reload.
     fn closed(&self) -> bool {
+        if self.config_disabled && !self.admin_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.park_is_auth() {
+            return true;
+        }
         self.disabled.load(Ordering::Relaxed)
             || self.trip.as_ref().is_some_and(|trip| trip.is_tripped())
     }
@@ -353,7 +435,7 @@ pub struct Executor {
     credentials: HashMap<Arc<str>, Arc<AtomicBool>>,
     /// Credentials an admin explicitly re-enabled since this executor was
     /// built. Kept apart from the routing flag, which auth failures also set.
-    admin_enabled: HashMap<Arc<str>, AtomicBool>,
+    admin_enabled: HashMap<Arc<str>, Arc<AtomicBool>>,
     /// Account trips of owned subscriptions, by credential id.
     trips: HashMap<Arc<str>, Arc<trip::AccountTrip>>,
     /// Shared with the server so a refresh is visible without rebuilding the executor.
@@ -403,16 +485,70 @@ pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
 
 /// One park row on its way to the leg state file: the deployment id, the
 /// upstream model sent, why the leg is parked, and when the park ends.
-type ParkRow = (String, String, ParkReason, Option<SystemTime>);
+/// A queued park row: the leg id, the upstream model id, the reason, the
+/// end, and the credential an auth park names (`None` for every other
+/// reason and for a nameless leg).
+type ParkRow = (
+    String,
+    String,
+    ParkReason,
+    Option<SystemTime>,
+    Option<String>,
+);
 
 /// Writes a park row spends on its lock before it gives up. A row that
 /// loses its first write is queued once more; the second loss is final.
 const PARK_WRITE_ATTEMPTS: u8 = 2;
 
+/// One persistence operation for the leg state file. Auth clears share
+/// this queue with the rows they clear, so an older queued write cannot
+/// commit after the clear and recreate the park.
+#[derive(Clone)]
+enum ParkOperation {
+    Row(ParkRow),
+    ClearAuth(String),
+}
+
+impl ParkOperation {
+    fn loss_id(&self) -> &str {
+        match self {
+            Self::Row(row) => &row.0,
+            Self::ClearAuth(credential) => credential,
+        }
+    }
+}
+
+/// The key a pending auth row is tracked under: its credential when it
+/// has one, else the leg itself (a nameless credential is leg-scoped).
+fn auth_pending_key(id: &str, credential: Option<&str>) -> String {
+    match credential {
+        Some(credential) if !credential.is_empty() => format!("credential:{credential}"),
+        _ => format!("leg:{id}"),
+    }
+}
+
+fn auth_pending_key_for_row(row: &ParkRow) -> Option<String> {
+    (row.2 == ParkReason::Auth).then(|| auth_pending_key(&row.0, row.4.as_deref()))
+}
+
+/// Whether an auth row for this leg state file is waiting to be written.
+fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
+    park_lanes().lane(path).auth_write_pending(key)
+}
+
+/// Whether an auth clear for this credential is waiting to be written.
+fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
+    let key = auth_pending_key("", Some(credential));
+    park_lanes().lane(path).auth_clear_pending(&key)
+}
+
 /// A queued park row with the number of writes it has lost. A row gets
 /// one retry: the second loss is reported.
 struct QueuedPark {
-    row: ParkRow,
+    operation: ParkOperation,
+    /// The lane sequence at submit time. A clear fences older auth rows,
+    /// so a retry requeued behind it cannot recreate a cleared park.
+    seq: u64,
     attempts: u8,
 }
 
@@ -449,6 +585,19 @@ struct ParkLane {
     /// Set under the same lock as the final empty check, so a row queued
     /// just before the task exits is never left for a task that never comes.
     draining: Mutex<bool>,
+    /// Auth rows queued or being written, by credential or leg key. A poll
+    /// uses this to tell "not committed yet" apart from "committed, then
+    /// removed".
+    auth_pending: Mutex<HashMap<String, usize>>,
+    /// Auth clears queued or being written, by credential key. A poll uses
+    /// this to keep an admin re-enable in force while the rows it clears are
+    /// still in the file.
+    auth_clear_pending: Mutex<HashMap<String, usize>>,
+    /// The next queue sequence number. Numbers are lane-wide, not per
+    /// credential, so a clear can fence every row submitted before it.
+    next_seq: AtomicU64,
+    /// The sequence of the latest successful auth clear, by credential key.
+    auth_cleared: Mutex<HashMap<String, u64>>,
     /// Every row this lane reported lost, for tests: stderr cannot be
     /// read back under the test harness.
     #[cfg(test)]
@@ -464,6 +613,10 @@ impl ParkLanes {
                 sender,
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
+                auth_pending: Mutex::new(HashMap::new()),
+                auth_clear_pending: Mutex::new(HashMap::new()),
+                next_seq: AtomicU64::new(1),
+                auth_cleared: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 lost: Mutex::new(Vec::new()),
             })
@@ -476,16 +629,50 @@ impl ParkLane {
     /// a full queue drops the row and says so on stderr, since the request
     /// already has its answer and the next 402 for that leg records the
     /// park again. Returns whether the row was queued.
-    fn submit(self: &Arc<Self>, path: &std::path::Path, row: ParkRow) -> bool {
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(queued)) =
-            self.sender.try_send(QueuedPark { row, attempts: 0 })
-        {
-            self.report_loss(
-                path,
-                &queued.row.0,
-                &format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
-                None,
-            );
+    fn submit(self: &Arc<Self>, path: &std::path::Path, operation: ParkOperation) -> bool {
+        let pending_key = match &operation {
+            ParkOperation::Row(row) => auth_pending_key_for_row(row),
+            ParkOperation::ClearAuth(_) => None,
+        };
+        let clear_key = match &operation {
+            ParkOperation::Row(_) => None,
+            ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
+        };
+        // Count each auth operation before it can be written. The drain task
+        // may receive, write and untrack it before a later increment runs;
+        // an untrack of a count that does not exist is a no-op, and the
+        // later increment would leave the key pending forever. The count is
+        // rolled back when the send fails and the operation never reaches the
+        // writer.
+        if let Some(key) = &pending_key {
+            Self::count_pending(&self.auth_pending, key);
+        }
+        if let Some(key) = &clear_key {
+            Self::count_pending(&self.auth_clear_pending, key);
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = self.sender.try_send(QueuedPark {
+            operation,
+            seq,
+            attempts: 0,
+        }) {
+            if let Some(key) = &pending_key {
+                Self::untrack_pending(&self.auth_pending, key);
+            }
+            if let Some(key) = &clear_key {
+                Self::untrack_pending(&self.auth_clear_pending, key);
+            }
+            let (id, reason) = match err {
+                tokio::sync::mpsc::error::TrySendError::Full(queued) => (
+                    queued.operation.loss_id().to_owned(),
+                    format!("dropped: {BALANCE_SPENT_QUEUE} park rows already waiting"),
+                ),
+                tokio::sync::mpsc::error::TrySendError::Closed(queued) => (
+                    queued.operation.loss_id().to_owned(),
+                    "lost: the park lane's writer is closed".to_owned(),
+                ),
+            };
+            self.report_loss(path, &id, &reason, None);
             return false;
         }
         let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
@@ -505,6 +692,72 @@ impl ParkLane {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || lane.drain(path, receiver));
         true
+    }
+
+    fn count_pending(pending: &Mutex<HashMap<String, usize>>, key: &str) {
+        *pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(key.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    fn untrack_pending(pending: &Mutex<HashMap<String, usize>>, key: &str) {
+        let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = pending.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(key);
+            }
+        }
+    }
+
+    fn untrack_auth_operation(&self, operation: &ParkOperation) {
+        match operation {
+            ParkOperation::Row(row) => {
+                if let Some(key) = auth_pending_key_for_row(row) {
+                    Self::untrack_pending(&self.auth_pending, &key);
+                }
+            }
+            ParkOperation::ClearAuth(credential) => {
+                let key = auth_pending_key("", Some(credential));
+                Self::untrack_pending(&self.auth_clear_pending, &key);
+            }
+        }
+    }
+
+    fn auth_cleared_at(&self, key: &str) -> Option<u64> {
+        self.auth_cleared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn mark_auth_cleared(&self, credential: &str, seq: u64) {
+        let key = auth_pending_key("", Some(credential));
+        let mut cleared = self
+            .auth_cleared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let previous = cleared.get(&key).copied().unwrap_or(0);
+        cleared.insert(key, seq.max(previous));
+    }
+
+    fn auth_write_pending(&self, key: &str) -> bool {
+        self.auth_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .is_some_and(|count| *count > 0)
+    }
+
+    fn auth_clear_pending(&self, key: &str) -> bool {
+        self.auth_clear_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .is_some_and(|count| *count > 0)
     }
 
     /// Name one park row that will not reach the leg state file: one
@@ -546,13 +799,16 @@ impl ParkLane {
         err: &std::io::Error,
     ) {
         for queued in batch {
-            let id = queued.row.0.clone();
+            let id = queued.operation.loss_id().to_owned();
             if queued.attempts + 1 < PARK_WRITE_ATTEMPTS {
+                let operation = queued.operation.clone();
                 let retry = QueuedPark {
+                    operation,
+                    seq: queued.seq,
                     attempts: queued.attempts + 1,
-                    ..queued
                 };
                 if self.sender.try_send(retry).is_err() {
+                    self.untrack_auth_operation(&queued.operation);
                     self.report_loss(
                         path,
                         &id,
@@ -561,6 +817,7 @@ impl ParkLane {
                     );
                 }
             } else {
+                self.untrack_auth_operation(&queued.operation);
                 self.report_loss(
                     path,
                     &id,
@@ -594,9 +851,13 @@ impl ParkLane {
             while let Ok(row) = receiver.try_recv() {
                 batch.push(row);
             }
-            let rows: Vec<ParkRow> = batch.iter().map(|queued| queued.row.clone()).collect();
-            if let Err(err) = writer.write_batch(&rows) {
-                self.requeue_or_report(&path, batch, &err);
+            match writer.write_batch(&batch) {
+                Ok(()) => {
+                    for queued in &batch {
+                        self.untrack_auth_operation(&queued.operation);
+                    }
+                }
+                Err(err) => self.requeue_or_report(&path, batch, &err),
             }
             let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
             if receiver.is_empty() {
@@ -668,6 +929,9 @@ impl BalanceSpentWriter {
     /// request does not cancel or stall the write. A write that fails is
     /// retried once; a row given up after that is reported on stderr by
     /// that task, one line per row.
+    ///
+    /// The reason is written with the row, except for a 5xx park (see
+    /// [`write_batch`](Self::write_batch)).
     fn record(
         &self,
         id: &str,
@@ -675,36 +939,112 @@ impl BalanceSpentWriter {
         reason: ParkReason,
         until: Option<SystemTime>,
     ) {
+        self.record_credential(id, upstream_model, reason, until, None);
+    }
+
+    /// [`record`](Self::record) with the credential an auth park names.
+    fn record_credential(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+        credential: Option<String>,
+    ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            (id.to_owned(), upstream_model.to_owned(), reason, until),
+            ParkOperation::Row((
+                id.to_owned(),
+                upstream_model.to_owned(),
+                reason,
+                until,
+                credential,
+            )),
         );
     }
 
+    /// Queue the removal of a credential's auth rows behind every park
+    /// row already queued for the same file.
+    fn clear_auth(&self, credential: &str) {
+        self.lanes
+            .lane(&self.path)
+            .submit(&self.path, ParkOperation::ClearAuth(credential.to_owned()));
+    }
+
     /// The file work of [`record`](Self::record), on a blocking thread:
-    /// every row of the batch under one lock, one read and one write.
-    /// On a failure nothing was written; the caller retries the batch
-    /// once and reports each row it gives up.
-    fn write_batch(&self, batch: &[ParkRow]) -> std::io::Result<()> {
-        let rows: Vec<_> = batch
-            .iter()
-            .map(|(id, upstream_model, reason, until)| {
-                let mut row = llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
-                // A 5xx park is written without a reason. The row's
-                // `state` and `parked_until` alone park the leg until the
-                // same instant in every build: an older binary, whose
-                // `ParkReason` has no `server_5xx`, would refuse the whole
-                // file on a value it cannot parse and fail to start after
-                // a rollback. An absent reason is a park that ends by
-                // itself; nothing else revives it.
-                if *reason == ParkReason::Server5xx {
-                    row.reason = None;
+    /// every operation of the batch in the lane's sequence order, which is
+    /// the order its rows were submitted in. Contiguous rows share one
+    /// write when possible; a clear is flushed after the rows before it and
+    /// before the rows after it. The order is restored here, not read off
+    /// the batch: a failed write puts its rows back on the queue behind
+    /// rows submitted after it, so a batch can arrive later than the lane's
+    /// sequence. Applying the batch in sequence order keeps the file's
+    /// operations in the order they were decided: a retried clear is
+    /// written before the newer auth row it was submitted ahead of, instead
+    /// of after it, where it would erase that row. On a failure the caller
+    /// retries the batch once; every operation is idempotent.
+    fn write_batch(&self, batch: &[QueuedPark]) -> std::io::Result<()> {
+        fn flush(
+            path: &std::path::Path,
+            leg_rows: &mut Vec<llmux_types::LegRow>,
+            auth_rows: &mut Vec<llmux_types::leg_state::AuthRow>,
+        ) -> std::io::Result<()> {
+            if !leg_rows.is_empty() {
+                llmux_types::LegStateFile::extend_park_all(path, std::mem::take(leg_rows))?;
+            }
+            if !auth_rows.is_empty() {
+                llmux_types::LegStateFile::extend_auth_park_all(path, std::mem::take(auth_rows))?;
+            }
+            Ok(())
+        }
+
+        let lane = self.lanes.lane(&self.path);
+        let mut ordered: Vec<&QueuedPark> = batch.iter().collect();
+        ordered.sort_by_key(|queued| queued.seq);
+        let mut leg_rows = Vec::new();
+        let mut auth_rows = Vec::new();
+        for queued in ordered {
+            match &queued.operation {
+                ParkOperation::Row((id, upstream_model, reason, until, credential)) => {
+                    if *reason == ParkReason::Auth {
+                        let key = auth_pending_key(id, credential.as_deref());
+                        if lane
+                            .auth_cleared_at(&key)
+                            .is_some_and(|cleared| queued.seq < cleared)
+                        {
+                            continue;
+                        }
+                        let mut row =
+                            llmux_types::leg_state::AuthRow::parked(id, *until, SystemTime::now());
+                        row.credential = credential.clone();
+                        row.upstream_model = Some(upstream_model.clone());
+                        auth_rows.push(row);
+                    } else {
+                        let mut row =
+                            llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
+                        row.credential = credential.clone();
+                        // A 5xx park is written without a reason. The row's
+                        // `state` and `parked_until` alone park the leg until the
+                        // same instant in every build: an older binary, whose
+                        // `ParkReason` has no `server_5xx`, would refuse the whole
+                        // file on a value it cannot parse and fail to start after
+                        // a rollback. An absent reason is a park that ends by
+                        // itself; nothing else revives it.
+                        if *reason == ParkReason::Server5xx {
+                            row.reason = None;
+                        }
+                        row.upstream_model = Some(upstream_model.clone());
+                        leg_rows.push(row);
+                    }
                 }
-                row.upstream_model = Some(upstream_model.clone());
-                row
-            })
-            .collect();
-        llmux_types::LegStateFile::extend_park_all(&self.path, rows)
+                ParkOperation::ClearAuth(credential) => {
+                    flush(&self.path, &mut leg_rows, &mut auth_rows)?;
+                    llmux_types::LegStateFile::drop_auth_rows_of(&self.path, credential)?;
+                    lane.mark_auth_cleared(credential, queued.seq);
+                }
+            }
+        }
+        flush(&self.path, &mut leg_rows, &mut auth_rows)
     }
 }
 
@@ -1043,6 +1383,7 @@ impl Executor {
         };
         Self::validate(&cfg, registry, &credentials.keys().cloned().collect())?;
         let mut disabled = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
+        let mut admin_flags = HashMap::<Arc<str>, Arc<AtomicBool>>::new();
         // Deployments that reach the same upstream route draw on one provider limit.
         let mut shared_limits = Vec::<(&Deployment, Arc<DeploymentLimits>)>::new();
         // Legs bound to one named shared quota draw on one set of windows.
@@ -1098,14 +1439,14 @@ impl Executor {
                 )
             })
             .collect();
-        // A credential starts disabled when the config says so or when its
-        // owned subscription's trip file survives from an earlier trip.
+        // A credential starts disabled when its owned subscription's trip
+        // file survives from an earlier trip. A config `disabled = true` is
+        // not seeded here: it is read from `config_disabled` on every check,
+        // so no later write to the flag can stand in for it.
         let starts_disabled = |id: &Arc<str>| {
-            cfg.credential_disabled.contains(id)
-                || cfg
-                    .subscription_guards
-                    .get(id)
-                    .is_some_and(|guard| guard.tripped())
+            cfg.subscription_guards
+                .get(id)
+                .is_some_and(|guard| guard.tripped())
         };
         let mut bindings = cfg
             .deployments
@@ -1137,9 +1478,23 @@ impl Executor {
                     adapter,
                     auth,
                     disabled,
+                    config_disabled: credential
+                        .is_some_and(|id| cfg.credential_disabled.contains(id)),
+                    admin_enabled: credential.map_or_else(
+                        || Arc::new(AtomicBool::new(false)),
+                        |id| {
+                            admin_flags
+                                .entry(id.clone())
+                                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                                .clone()
+                        },
+                    ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: AtomicU32::new(0),
+                    resetless_402: matches!(dep.billing, Billing::Free | Billing::Included)
+                        .then(Arc::default),
                     file_parked_until: Arc::new(AtomicU64::new(0)),
+                    auth_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
                         &mut shared_limits,
                         &mut shared_caps,
@@ -1306,10 +1661,7 @@ impl Executor {
             cfg,
             bindings,
             orders,
-            admin_enabled: disabled
-                .keys()
-                .map(|id| (id.clone(), AtomicBool::new(false)))
-                .collect(),
+            admin_enabled: admin_flags,
             credentials: disabled,
             trips,
             devin_catalog: Arc::new(LiveModels::default()),
@@ -1344,8 +1696,43 @@ impl Executor {
     /// read or written is reported, never fatal to the request, which
     /// already has its answer. The row's end only ever moves later.
     fn record_balance_spent(&self, id: &str, upstream_model: &str, until: Option<SystemTime>) {
+        self.record_park(id, upstream_model, ParkReason::Balance402, until);
+    }
+
+    /// Write one park row through the runtime writer, under the merge rule
+    /// that a shorter park never replaces a longer one already in the file.
+    fn record_park(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+    ) {
         if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, ParkReason::Balance402, until);
+            writer.record(id, upstream_model, reason, until);
+        }
+    }
+
+    /// Park one leg after a 402 whose body carries the free-tier quota
+    /// metric: the free tier does not serve this model on this key, or its
+    /// free allowance is spent. Only this leg parks, for a re-check; the
+    /// credential's other legs are untouched. The ledger's reason record
+    /// is kept so the doctor can show why, and it is the free-tier reason,
+    /// not a spent balance, so the two are told apart in the state file.
+    pub fn park_free_tier_refused(&self, dep: &llmux_types::Deployment, upstream_model: &str) {
+        let now = SystemTime::now();
+        let until = Some(now + self.ledger_recheck);
+        self.park_deployment(&dep.id, ParkReason::FreeTierRefused, until);
+        self.record_park(&dep.id, upstream_model, ParkReason::FreeTierRefused, until);
+        if let Some(idx) = self
+            .cfg
+            .deployments
+            .iter()
+            .position(|other| other.id == dep.id)
+        {
+            if let Some(meter) = self.ledger_index[idx] {
+                self.ledgers[meter].set_reason(dep.id.as_ref(), ParkReason::FreeTierRefused, now);
+            }
         }
     }
 
@@ -1356,6 +1743,27 @@ impl Executor {
     fn record_5xx_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
         if let Some(writer) = self.balance_spent_writer() {
             writer.record(id, upstream_model, ParkReason::Server5xx, Some(until));
+        }
+    }
+
+    /// Record a leg whose upstream says its model is gone (HTTP 410, or an
+    /// answer the provider states is model_not_found) in the runtime leg
+    /// state file: a parked row with reason gone and no end, because only
+    /// a catalog relist (or an operator dropping the row) revives it. The
+    /// in-memory park goes in the file's slot, the same one a poll clears
+    /// when the row leaves the file: the budget guard's slot would keep
+    /// the leg parked for the life of the process, which is the one thing
+    /// the row's recovery signal cannot end. Same writer and same merge
+    /// rule as the spent-balance row: an end already in the file is never
+    /// shortened.
+    fn record_gone(&self, id: &str, upstream_model: &str) {
+        if let Some(idx) = self.binding_index(id) {
+            self.bindings[idx]
+                .file_parked_until
+                .fetch_max(epoch_nanos(park_until(None)), Ordering::Relaxed);
+        }
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Gone, None);
         }
     }
 
@@ -1518,9 +1926,16 @@ impl Executor {
         let until = park_until(until);
         match self.binding_index(id) {
             Some(idx) => {
-                self.bindings[idx]
-                    .budget_parked_until
-                    .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                // An auth park is about the credential and has its own
+                // slot: it ends when an admin re-enables the credential or
+                // its row leaves the file, and never shortens or extends a
+                // budget, balance or check-in park on the same leg.
+                let slot = if reason == ParkReason::Auth {
+                    &self.bindings[idx].auth_parked_until
+                } else {
+                    &self.bindings[idx].budget_parked_until
+                };
+                slot.fetch_max(epoch_nanos(until), Ordering::Relaxed);
                 true
             }
             None => false,
@@ -1541,7 +1956,8 @@ impl Executor {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
-                (was > 0 || file > 0) && !binding.closed()
+                let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
+                (was > 0 || file > 0 || auth > 0) && !binding.closed()
             }
             None => false,
         }
@@ -1569,19 +1985,48 @@ impl Executor {
     /// cleared: a budget-guard or spent-balance park on the same leg stays.
     fn install_file_parks(bindings: &[Binding], deployments: &[Deployment], file: &LegStateFile) {
         for row in &file.leg {
-            let Some(binding) = deployments
-                .iter()
-                .position(|dep| dep.id.as_ref() == row.id)
-                .map(|idx| &bindings[idx])
-            else {
+            let Some(idx) = deployments.iter().position(|dep| dep.id.as_ref() == row.id) else {
                 continue;
             };
-            let until = if row.state == LegState::Parked {
-                epoch_nanos(park_until(row.parked_until))
-            } else {
-                0
-            };
+            let binding = &bindings[idx];
+            // A credentialless leg's id is the empty string; it has no
+            // credential an auth row could belong to.
+            let credential = deployments[idx].credential.as_ref();
+            if row.state != LegState::Parked {
+                Self::set_file_park(binding, 0);
+                continue;
+            }
+            let until = epoch_nanos(park_until(row.parked_until));
+            if row.park_reason() == Some(ParkReason::Auth) {
+                // An auth park row belongs to the credential it names: a
+                // redeploy that put another credential on the same leg id
+                // must not inherit it. A row with no credential (an older
+                // file) parks the leg as before. The runtime's own auth
+                // park goes to its slot, not the file's.
+                let other = row.credential.as_deref().is_some_and(|id| id != credential);
+                if !other {
+                    binding
+                        .auth_parked_until
+                        .fetch_max(until, Ordering::Relaxed);
+                }
+                // The row's park lives in the auth slot alone: a later
+                // park of another cause must not inherit its deadline.
+                Self::set_file_park(binding, 0);
+                continue;
+            }
             Self::set_file_park(binding, until);
+        }
+        for row in &file.auth {
+            let Some(idx) = deployments.iter().position(|dep| dep.id.as_ref() == row.id) else {
+                continue;
+            };
+            let credential = deployments[idx].credential.as_ref();
+            let other = row.credential.as_deref().is_some_and(|id| id != credential);
+            if !other {
+                bindings[idx]
+                    .auth_parked_until
+                    .fetch_max(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+            }
         }
     }
 
@@ -1600,15 +2045,114 @@ impl Executor {
     /// (a ledger is read at build; a candidate is not a park). Returns how
     /// many legs changed.
     pub fn sync_leg_state(&self, file: &LegStateFile) -> usize {
+        // A poll reads the file and then applies it, in two steps. A write
+        // that commits between them is a newer decision than this snapshot,
+        // so this input may be older than the file: applying it would
+        // reinstall an auth park an admin re-enable cleared, or erase an
+        // auth park a refusal just committed. The writer holds the file's
+        // lock through its commit, so read the file again under that lock
+        // and apply the state no commit can be newer than. When the lock
+        // cannot be confirmed within its bound, or the locked read fails,
+        // the older input is not a fallback: this apply changes nothing.
+        let (file, _read_lock) = match self.leg_state_path.as_deref() {
+            Some(path) => {
+                let lock = match llmux_types::leg_state::leg_state_read_lock(path) {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => {
+                        eprintln!(
+                            "llmux: leg state file {} writer lock timed out; nothing applied",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "llmux: leg state file {} writer lock failed; nothing applied: {err}",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                };
+                match LegStateFile::read_strict(path) {
+                    Ok((fresh, _)) => (fresh, Some(lock)),
+                    Err(err) => {
+                        eprintln!(
+                            "llmux: leg state file {} re-read failed; nothing applied: {err}",
+                            path.display()
+                        );
+                        return 0;
+                    }
+                }
+            }
+            None => (file.clone(), None),
+        };
         let mut changed = 0;
         for (idx, binding) in self.bindings.iter().enumerate() {
             let id = self.cfg.deployments[idx].id.as_ref();
             let row = file.leg.iter().find(|row| row.id == id);
             let parked = row.is_some_and(|row| row.state == LegState::Parked);
-            // A leg the file no longer names, or names without a park, is
+            let legacy_auth_row =
+                parked && row.is_some_and(|row| row.park_reason() == Some(ParkReason::Auth));
+            let dep = &self.cfg.deployments[idx];
+            let credential = dep.credential.as_ref();
+            let clear_pending = self
+                .leg_state_path
+                .as_ref()
+                .is_some_and(|path| auth_clear_pending(path, credential));
+            // An auth row belongs to the credential it names: one that
+            // names another credential parks nothing on this leg. Current
+            // files keep it in `[[auth]]`; rows in `[[leg]]` are the older
+            // spelling and are read for rollback compatibility. While the
+            // credential's clear is still queued, a row the poll can still
+            // read is stale input: the admin re-enable stays in force.
+            let own_legacy_auth_row = legacy_auth_row
+                && !clear_pending
+                && row
+                    .is_none_or(|row| row.credential.as_deref().is_none_or(|id| id == credential));
+            let legacy_auth_until = if own_legacy_auth_row {
+                epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
+            } else {
+                0
+            };
+            let auth_until = if clear_pending {
+                0
+            } else {
+                file.auth
+                    .iter()
+                    .find(|auth| auth.id == id)
+                    .filter(|auth| {
+                        auth.credential
+                            .as_deref()
+                            .is_none_or(|row| row == credential)
+                    })
+                    .map_or(legacy_auth_until, |auth| {
+                        legacy_auth_until.max(epoch_nanos(park_until(auth.parked_until)))
+                    })
+            };
+            // The file's auth park and the runtime's share the auth slot:
+            // an auth row that left the file, or that names another
+            // credential now, releases the leg. Dropping the row is the
+            // recovery. A runtime row still waiting in this process's
+            // writer is not a removal: the poll merely ran before the
+            // writer committed it.
+            let live = binding.auth_parked_until.load(Ordering::Relaxed);
+            let pending = self.leg_state_path.as_ref().is_some_and(|path| {
+                auth_write_pending(path, &auth_pending_key(&dep.id, Some(credential)))
+            });
+            let target = if pending && live > auth_until {
+                live
+            } else {
+                auth_until
+            };
+            if live != target {
+                binding.auth_parked_until.store(target, Ordering::Relaxed);
+                changed += 1;
+            }
+            // An auth row's park is in the auth slot, never the file's. A
+            // leg the file no longer names, or names without a park, is
             // released from the file's park: dropping the row is the
             // recovery.
-            let until = if parked {
+            let until = if parked && !legacy_auth_row {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
@@ -1641,7 +2185,9 @@ impl Executor {
                     .is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
                     || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || binding.auth_parked_until() > 0
                     || expired
+                    || binding.quota_402_parked(Instant::now())
                 {
                     LegState::Parked
                 } else {
@@ -1708,6 +2254,96 @@ impl Executor {
         )
     }
 
+    /// Park every leg on `credential` after its key was refused: a fatal
+    /// auth answer on one leg says the credential, not the leg, is closed.
+    /// The park lives in the leg state file with reason `auth` and ends at a
+    /// re-check (`ledger_recheck`, 6h by default), so a redeploy starts with
+    /// the credential still parked and one auth success ends the park. A
+    /// credential the config disables, which no admin re-enabled, gets no
+    /// row: it never runs, so there is nothing to record. Returns how many
+    /// legs the park covers.
+    pub fn park_credential_auth(&self, credential: &str) -> usize {
+        // Every nameless leg shares the empty credential id, whatever its
+        // upstream: a park by that id would close them all. The caller
+        // parks the leg that failed (`park_deployment`).
+        if credential.is_empty() {
+            return 0;
+        }
+        if self.cfg.credential_disabled.contains(credential)
+            && !self.credential_admin_enabled(credential)
+        {
+            return 0;
+        }
+        let until = SystemTime::now() + self.ledger_recheck;
+        let writer = self.balance_spent_writer();
+        let mut parked = 0;
+        for dep in self.cfg.deployments.iter() {
+            if dep.credential.as_ref() != credential {
+                continue;
+            }
+            self.park_deployment(&dep.id, ParkReason::Auth, Some(until));
+            if let Some(writer) = &writer {
+                // The configured model when it names one; a catch-all leg
+                // (`*`) records none rather than the literal `*`. The row
+                // names the credential the park is about, so a redeploy
+                // that puts another credential on the same leg id does not
+                // inherit it.
+                let model = match dep.upstream_model.as_ref() {
+                    "*" => "",
+                    model => model,
+                };
+                writer.record_credential(
+                    &dep.id,
+                    model,
+                    ParkReason::Auth,
+                    Some(until),
+                    Some(credential.to_owned()),
+                );
+            }
+            parked += 1;
+        }
+        parked
+    }
+
+    /// Park one leg after its key was refused: the leg of a nameless
+    /// credential, which has no credential to close. The park ends at a
+    /// re-check like a credential's, and its row names no credential.
+    fn park_auth_leg(&self, dep: &Deployment) {
+        let until = SystemTime::now() + self.ledger_recheck;
+        self.park_deployment(&dep.id, ParkReason::Auth, Some(until));
+        if let Some(writer) = self.balance_spent_writer() {
+            // The configured model when it names one; a catch-all leg
+            // (`*`) records none rather than the literal `*`.
+            let model = match dep.upstream_model.as_ref() {
+                "*" => "",
+                model => model,
+            };
+            writer.record(&dep.id, model, ParkReason::Auth, Some(until));
+        }
+    }
+
+    /// End the auth park on every leg of `credential`: an admin re-enabled
+    /// the credential, a person's decision that outranks the park the key's
+    /// refusal wrote. Only the auth slot is touched: a budget, balance or
+    /// check-in park on the same leg stays. The credential's auth rows
+    /// leave the leg state file too, so a redeploy does not park it again.
+    /// Returns how many legs were released.
+    fn clear_auth_park(&self, credential: &str) -> usize {
+        let mut released = 0;
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            if self.cfg.deployments[idx].credential.as_ref() != credential {
+                continue;
+            }
+            if binding.auth_parked_until.swap(0, Ordering::Relaxed) > 0 {
+                released += 1;
+            }
+        }
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.clear_auth(credential);
+        }
+        released
+    }
+
     /// Park every leg on `credential` after a 402. Without a subscription
     /// marker the legs park with `balance_402` for `ledger_recheck` (6h by
     /// default): the park lapses by itself then, which releases the legs for
@@ -1771,11 +2407,24 @@ impl Executor {
         Some(ledger.needs_checkin())
     }
 
-    /// Whether the credential is disabled in routing; `None` for unknown ids.
+    /// Whether the credential is closed in routing: by config, by the
+    /// admin API or by an account trip. `None` for unknown ids. An auth
+    /// failure closes the credential's legs through their auth park, not
+    /// through this flag. This is one answer about routing and does not say
+    /// which of those closed it; `credential_config_disabled` and
+    /// `credential_admin_enabled` do.
     pub fn credential_disabled(&self, id: &str) -> Option<bool> {
-        self.credentials
-            .get(id)
-            .map(|flag| flag.load(Ordering::Relaxed))
+        let flag = self.credentials.get(id)?;
+        Some(
+            self.cfg.credential_disabled.contains(id) && !self.credential_admin_enabled(id)
+                || flag.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Whether config says `disabled = true` for the credential: a person's
+    /// standing decision, which no runtime path revokes.
+    pub fn credential_config_disabled(&self, id: &str) -> bool {
+        self.cfg.credential_disabled.contains(id)
     }
 
     /// Whether the admin API re-enabled this credential since load and has
@@ -1828,6 +2477,9 @@ impl Executor {
                 if let Some(admin) = self.admin_enabled.get(id) {
                     admin.store(!disabled, Ordering::Relaxed);
                 }
+                if !disabled {
+                    self.clear_auth_park(id);
+                }
                 true
             }
             None => false,
@@ -1843,6 +2495,11 @@ impl Executor {
                 model.deployments.iter().filter_map(move |&idx| {
                     let dep = &self.cfg.deployments[index(idx)];
                     let binding = &self.bindings[index(idx)];
+                    let local_cooldown = binding
+                        .resetless_402
+                        .as_ref()
+                        .and_then(|quota| quota.cooldown_until(now));
+                    let upstream_cooldown = binding.limits.cooldown_until(now);
                     Some(
                         binding.stats.as_ref()?.snapshot(
                             &model.name,
@@ -1850,11 +2507,14 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
-                                cooldown_ms: binding
-                                    .limits
-                                    .cooldown_until(now)
+                                cooldown_ms: local_cooldown
+                                    .max(upstream_cooldown)
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
-                                cooldown_scope: binding.limits.cooldown_scope(now),
+                                cooldown_scope: if local_cooldown > upstream_cooldown {
+                                    Some("deployment")
+                                } else {
+                                    binding.limits.cooldown_scope(now)
+                                },
                                 in_flight: binding.limits.inflight(),
                                 quota_windows: binding.limits.window_snapshots(now),
                             },
@@ -2228,6 +2888,7 @@ impl Executor {
                                 error_summary: request_log::UpstreamErrorSummary::from_error(
                                     &error,
                                     &sent.secrets(),
+                                    Some(upstream_status),
                                 ),
                                 upstream_request_id: trace
                                     .upstream_request_id
@@ -2281,11 +2942,17 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let resetless_402 = binding
+                    .resetless_402
+                    .as_ref()
+                    .zip(trace.resetless_402_generation)
+                    .map(|(quota, generation)| (quota.clone(), generation));
                 let events = stream::unfold(
                     Some((
                         events,
                         binding.stats.clone(),
                         binding.limits.clone(),
+                        resetless_402,
                         binding.observed.clone(),
                         binding.key_peers.clone(),
                         Box::pin(tokio::time::sleep(idle_timeout)),
@@ -2318,6 +2985,7 @@ impl Executor {
                             mut events,
                             stats,
                             limits,
+                            resetless_402,
                             observed,
                             key_peers,
                             mut idle,
@@ -2338,6 +3006,7 @@ impl Executor {
                                             events,
                                             stats,
                                             limits,
+                                            resetless_402,
                                             observed,
                                             key_peers,
                                             idle,
@@ -2351,11 +3020,17 @@ impl Executor {
                                 Some(Err(err)) => err,
                                 None => {
                                     limits.succeeded();
+                                    if let Some((quota, generation)) = &resetless_402 {
+                                        quota.reset(*generation);
+                                    }
                                     return None;
                                 }
                             },
                             () = &mut idle => UpstreamError::Timeout,
                         };
+                        if let Some((quota, generation)) = &resetless_402 {
+                            quota.reset(*generation);
+                        }
                         if let Some(stats) = &stats {
                             stats.record_stream_error(error.kind());
                         }
@@ -2365,18 +3040,20 @@ impl Executor {
                                 // account still has to stop taking requests.
                                 rate_limited(billing, &limits, &key_peers, *retry_after, cooldown);
                             }
-                            UpstreamError::DeploymentQuotaExhausted { reset_at } => {
+                            UpstreamError::DeploymentQuotaExhausted { reset_at, .. } => {
                                 cool_deployment(
                                     &limits, *reset_at, cooldown.0, cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::QuotaExhausted { reset_at } => {
+                            UpstreamError::QuotaExhausted { reset_at, .. } => {
                                 cool_credential(
                                     &limits, &observed, &key_peers, *reset_at, cooldown.0,
                                     cooldown.1, cooldown.2,
                                 );
                             }
-                            UpstreamError::BalanceSpent { subscription_only } => {
+                            UpstreamError::BalanceSpent {
+                                subscription_only, ..
+                            } => {
                                 // The stream already opened: the leg cannot
                                 // move. The spent balance is still recorded
                                 // in the leg state file, as on the complete
@@ -2494,6 +3171,7 @@ fn skip_reason_log_key(reason: SkipReason) -> &'static str {
         SkipReason::NotProvisioned => "not_provisioned",
         SkipReason::OutputTokenLimit => "output_token_limit",
         SkipReason::BudgetParked => "budget_parked",
+        SkipReason::Quota402Parked => "quota_402_parked",
     }
 }
 
@@ -2508,10 +3186,10 @@ fn epoch_nanos(at: SystemTime) -> u64 {
 /// one that landed after the caller's own check — and a quota or concurrency
 /// limit otherwise.
 fn deny_reason(denial: limits::AdmissionDenial) -> SkipReason {
-    if denial == limits::AdmissionDenial::Cooldown {
-        SkipReason::Cooldown
-    } else {
-        SkipReason::AdmissionLimited
+    match denial {
+        limits::AdmissionDenial::Cooldown => SkipReason::Cooldown,
+        limits::AdmissionDenial::Quota402Parked => SkipReason::Quota402Parked,
+        _ => SkipReason::AdmissionLimited,
     }
 }
 
@@ -3169,12 +3847,42 @@ fn effective_priority(dep: &Deployment, now: SystemTime) -> i32 {
     }
 }
 
+/// How long before a free leg's offer lapses routing drains it first: an
+/// allowance that expires unused is wasted, so inside this window the leg
+/// outranks the others whatever its `priority`. A leg that spends money, or
+/// draws on a balance, is never drained: there is no allowance to use up
+/// before a deadline.
+pub const DRAIN_BEFORE_EXPIRY: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether the leg's free offer lapses within [`DRAIN_BEFORE_EXPIRY`].
+/// Reads `effective_expiry`, so a provider-announced `free_until` drains
+/// the leg exactly as a configured `expires_at` does.
+fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
+    // A leg that draws on a balance spends money however it is billed:
+    // the drain exists to use up an allowance before it lapses, and a
+    // balance is not an allowance. The leg keeps its ordinary order.
+    if dep.billing.spends_money() || dep.balance_consuming {
+        return false;
+    }
+    match llmux_types::effective_expiry(dep) {
+        Some(at) => {
+            now < at
+                && at
+                    .duration_since(now)
+                    .is_ok_and(|left| left <= DRAIN_BEFORE_EXPIRY)
+        }
+        None => false,
+    }
+}
+
 /// The spent-balance writer does its file work off the caller's thread
 /// and gives up on a lock another writer holds within a bound.
 #[cfg(test)]
 mod balance_spent_writer_tests {
     use super::park_lanes;
     use super::BalanceSpentWriter;
+    use super::ParkOperation;
+    use super::QueuedPark;
     use llmux_types::leg_state::PARK_LOCK_WAIT;
     use llmux_types::{LegStateFile, ParkReason};
     use std::os::unix::io::AsRawFd;
@@ -3214,12 +3922,17 @@ mod balance_spent_writer_tests {
         let (writer, path) = writer(&dir);
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         writer
-            .write_batch(&[(
-                "cantrust-tencent-hy3".into(),
-                "tencent/hy3".into(),
-                ParkReason::Balance402,
-                Some(until),
-            )])
+            .write_batch(&[QueuedPark {
+                operation: ParkOperation::Row((
+                    "cantrust-tencent-hy3".into(),
+                    "tencent/hy3".into(),
+                    ParkReason::Balance402,
+                    Some(until),
+                    None,
+                )),
+                seq: 1,
+                attempts: 0,
+            }])
             .unwrap();
         let file = LegStateFile::load(&path).unwrap();
         let row = file.leg("cantrust-tencent-hy3").unwrap();
@@ -3238,12 +3951,17 @@ mod balance_spent_writer_tests {
         let lock = hold_lock(&dir);
         let started = Instant::now();
         writer
-            .write_batch(&[(
-                "cantrust-tencent-hy3".into(),
-                "tencent/hy3".into(),
-                ParkReason::Balance402,
-                None,
-            )])
+            .write_batch(&[QueuedPark {
+                operation: ParkOperation::Row((
+                    "cantrust-tencent-hy3".into(),
+                    "tencent/hy3".into(),
+                    ParkReason::Balance402,
+                    None,
+                    None,
+                )),
+                seq: 1,
+                attempts: 0,
+            }])
             .expect_err("a write under a lock another writer holds fails");
         let waited = started.elapsed();
         drop(lock);
@@ -3294,7 +4012,13 @@ mod balance_spent_writer_tests {
             let id = format!("leg-{i}");
             if lane.submit(
                 &path,
-                (id, "model".into(), ParkReason::Balance402, Some(until)),
+                ParkOperation::Row((
+                    id,
+                    "model".into(),
+                    ParkReason::Balance402,
+                    Some(until),
+                    None,
+                )),
             ) {
                 queued += 1;
             } else {

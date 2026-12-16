@@ -423,12 +423,31 @@ dead routes stop being advertised without manual pruning. The service runs
   `file:` references;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
-- shreds `export.json` (plaintext credentials) on every exit, including a failed or aborted import;
+- reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
+  set `LLMUX_IMPORT_SNAPSHOT=/absolute/private/path` in `import.env` to override it);
+- cleans up the legacy transient `~/llmux2/export.json` when selected as
+  a fallback, including on an early failure before a snapshot is configured.
+  If the file has multiple hard links, prune removes only the transient
+  name without overwriting the shared data;
 - skips the run entirely when no sweep output exists yet.
 
-Refresh the OmniRoute export before each run via an `ExecStartPre` drop-in
-on `llmux2-prune.service` (the export contains credentials). Deploy follows
-the normal slot-swap rules; rollback is a redeploy of the known-good config.
+Before retiring OmniRoute, save a final export using the same site filters
+as before (such as removing self-references). Keep the snapshot outside
+version control in an owner-only location (file mode `0600`). It contains
+plaintext credentials. The name `~/llmux2/export.json` is reserved for
+transient exports; prune rejects a snapshot at that path or a link to
+the same file without deleting it. Remove the site-specific
+`llmux2-prune.service` drop-in that dumps from the container and any
+site-local `sync-ci2-models.sh` call
+in the installed prune wrapper when installing the updated wrapper. For a
+manual regeneration, pass the snapshot as `--input` or set
+`LLMUX_IMPORT_SNAPSHOT` when invoking `llmux-import`.
+
+If neither a snapshot override nor a default snapshot is present, prune
+can still use a legacy transient export supplied by an older drop-in.
+If its input is unavailable the import fails and prune does not deploy.
+Deploy follows the normal slot-swap rules; rollback is a redeploy of the
+known-good config.
 
 ## Runtime leg state and how each change reaches the running server
 
@@ -479,8 +498,10 @@ scan uses that config's effective state path (`server.leg_state_path`, defaultin
 reflected in minutes, but each connected provider's `/models` is read at most
 once per `--scan-min-interval` seconds (900 in the unit): the read time per
 provider is kept in `--scan-last-read scan-read.toml`, and a run inside the
-interval ends without contacting the provider. A missing or malformed
-read-time file reads rather than starves a provider. Install it with the
+interval ends without contacting the provider. Only a completed scan inside
+that interval backs coverage; a 429 or otherwise uncompleted attempt is a
+throttled noncoverage skip. A missing or malformed read-time file reads
+rather than starves a provider. Install it with the
 other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`). The trusted
 autodeploy bundle carries the unit files and their hashes; after a verified
 transition, and on an already-current repair pass, `llmux2-autodeploy`
@@ -544,7 +565,12 @@ merged state before releasing it; the catalog request stays outside the lock.
 It honours
 `--scan-min-interval 900` with `--scan-last-read
 $HOME/llmux2/scan-read.toml`, so a provider is read at most once per
-15 minutes however often the timer fires. The running server applies
+15 minutes however often the timer fires. That file keeps attempts apart
+from successful coverage: a 429, an unreadable catalogue, or a failed state
+write throttles the retry but does not count as coverage, while only a
+completed scan whose state write finished can make the next no-op
+`skipped-interval` coverage. A throttled no-op without that completion is
+`skipped-interval-unverified` and stays noncoverage. The running server applies
 the fresh state by polling the leg state file
 (`server.leg_state_poll_interval_secs`), so parks, billing corrections
 and new free variants apply without a redeploy and without a reload

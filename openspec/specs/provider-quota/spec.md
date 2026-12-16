@@ -544,6 +544,24 @@ the balance is spent SHALL be classified as `BalanceSpent` and count as
 quota exhaustion for routing and logging. Any other 402 (a plan's quota, a
 free-usage or daily allowance, a spend limit, a body that cannot be read)
 SHALL keep the quota cooldown with its reset hint.
+
+A free or included leg whose HTTP 402 is classified as quota exhaustion
+without a reset SHALL also cool that leg for an estimated wait, starting at
+`cooldown.default_ms` and doubling on consecutive refusals up to
+`cooldown.max_ms`. The fourth refusal SHALL park the leg for six hours
+instead, with skip reason `quota_402_parked`. This park SHALL exclude the
+leg from the context limit only when middle-out truncation is enabled;
+otherwise the park SHALL behave like an ordinary cooldown for context
+validation. The additional wait SHALL
+not extend any peer's ordinary credential cooldown and SHALL NOT be
+persisted across config reloads. Only one request at a time SHALL probe
+the leg after its wait, without background upstream calls. A further
+reset-less 402 from that probe SHALL restart the six-hour timer; a
+successful probe or other probe outcome SHALL clear the streak. An
+in-flight request admitted before the last counted refusal SHALL NOT
+change the streak or park. A response with a known reset SHALL keep the
+existing cooldown policy.
+
 WHEN the 402 body contains the word `subscription` (any field, ignoring
 case) THEN the kind is subscription-only.
 A balance 402 SHALL park every leg on the credential with reason

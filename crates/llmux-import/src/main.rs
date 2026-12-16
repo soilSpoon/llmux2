@@ -17,12 +17,14 @@ fn run() -> Result<(), String> {
     let mut morph_ultra = false;
     let mut fallback = None;
     let mut key = None;
+    let mut retire_omniroute_fallback = false;
     let mut excluded = None;
     let mut listen = None;
     let mut overlay = None;
     let mut trusted_config = None;
     let mut free_providers = None;
     let mut deepai_code_state = None;
+    let mut google_tier_state = None;
     let mut deepai_code_token = None;
     let mut canonical_map = None;
     let mut workers_rpm: Option<u32> = None;
@@ -37,6 +39,7 @@ fn run() -> Result<(), String> {
     let mut scan_metadata_only = false;
     let mut scan_min_interval: Option<u64> = None;
     let mut scan_last_read: Option<PathBuf> = None;
+    let mut scan_outcome_file = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -54,6 +57,13 @@ fn run() -> Result<(), String> {
                 return Err("duplicate argument".into());
             }
             morph_ultra = true;
+            continue;
+        }
+        if arg == "--retire-omniroute-fallback" {
+            if retire_omniroute_fallback {
+                return Err("duplicate argument".into());
+            }
+            retire_omniroute_fallback = true;
             continue;
         }
         if arg == "--scan-metadata-only" {
@@ -124,6 +134,7 @@ fn run() -> Result<(), String> {
             Some("--trusted-config") => &mut trusted_config,
             Some("--free-providers") => &mut free_providers,
             Some("--deepai-code-state") => &mut deepai_code_state,
+            Some("--google-tier-state") => &mut google_tier_state,
             Some("--deepai-code-token-file") => &mut deepai_code_token,
             Some("--canonical-map") => &mut canonical_map,
             Some("--scan-free") => &mut scan_free,
@@ -135,10 +146,11 @@ fn run() -> Result<(), String> {
             Some("--leg-state") => &mut scan_leg_state,
             Some("--scan-config") => &mut scan_config,
             Some("--scan-last-read") => &mut scan_last_read,
+            Some("--scan-outcome-file") => &mut scan_outcome_file,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import --input export.json --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import [--input export.json (otherwise set LLMUX_IMPORT_SNAPSHOT)] --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--retire-omniroute-fallback] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -165,6 +177,7 @@ fn run() -> Result<(), String> {
                         min_interval: secs,
                         last_read: path,
                     }),
+                outcome_file: scan_outcome_file,
             },
         );
     }
@@ -175,11 +188,24 @@ fn run() -> Result<(), String> {
             verify_free_probe_budget.unwrap_or(0),
         );
     }
-    let input = input.ok_or("--input is required")?;
+    let (input, read_error) = match input {
+        Some(path) => (path, "could not read input JSON"),
+        None => (
+            env::var_os("LLMUX_IMPORT_SNAPSHOT")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or("--input is required unless LLMUX_IMPORT_SNAPSHOT is set")?,
+            "could not read input JSON from LLMUX_IMPORT_SNAPSHOT",
+        ),
+    };
     let output = output.ok_or("--output is required")?;
-    let fallback = match (fallback.as_deref(), key.as_deref()) {
-        (None, None) => None,
-        (Some(url), Some(key)) => Some(llmux_import::OmniRouteFallback {
+    let fallback = match (
+        retire_omniroute_fallback,
+        fallback.as_deref(),
+        key.as_deref(),
+    ) {
+        (true, _, _) | (false, None, None) => None,
+        (false, Some(url), Some(key)) => Some(llmux_import::OmniRouteFallback {
             base_url: url.to_str().ok_or("--omniroute-fallback must be UTF-8")?,
             key: key.to_str().ok_or("--omniroute-key must be UTF-8")?,
         }),
@@ -187,7 +213,7 @@ fn run() -> Result<(), String> {
             return Err("--omniroute-fallback and --omniroute-key must be provided together".into())
         }
     };
-    let content = fs::read_to_string(input).map_err(|_| "could not read input JSON")?;
+    let content = fs::read_to_string(input).map_err(|_| read_error)?;
     let options = llmux_import::ImportOptions {
         cloudflare_account_id_file: account.as_deref(),
         cloudflare_token_file: token.as_deref(),
@@ -207,6 +233,7 @@ fn run() -> Result<(), String> {
         trusted_config: trusted_config.as_deref(),
         free_providers: free_providers.as_deref(),
         deepai_code_state: deepai_code_state.as_deref(),
+        google_tier_state: google_tier_state.as_deref(),
         deepai_code_token_file: deepai_code_token.as_deref(),
         canonical_map: canonical_map.as_deref(),
     };
@@ -242,6 +269,22 @@ struct ScanFreeOptions {
     config_file: Option<PathBuf>,
     metadata_only: bool,
     interval: Option<ScanInterval>,
+    outcome_file: Option<PathBuf>,
+}
+
+/// The one machine-readable result a scheduled scan leaves for its caller.
+/// A write failure is reported but does not rewrite the scan result: the
+/// caller treats the missing outcome as an operational failure.
+fn write_scan_outcome(path: Option<&std::path::Path>, outcome: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(error) = fs::write(path, outcome) {
+        eprintln!(
+            "llmux-import: --scan-outcome-file {}: {error}",
+            path.display()
+        );
+    }
 }
 
 fn scan_free_candidates(
@@ -265,6 +308,7 @@ fn scan_free_candidates(
         config_file,
         metadata_only,
         interval,
+        outcome_file,
     } = options;
     let credential = credential
         .as_deref()
@@ -277,19 +321,6 @@ fn scan_free_candidates(
     let provider = provider
         .to_str()
         .ok_or("--scan-free provider must be UTF-8")?;
-    // A timer that fires more often than the provider should be read: the
-    // last read time is kept per provider, and a run inside the minimum
-    // interval ends without contacting the provider.
-    if let Some(ScanInterval {
-        min_interval,
-        last_read: path,
-    }) = interval.as_ref()
-    {
-        if discovery::scan_skipped_for_interval(path, provider, *min_interval, SystemTime::now())? {
-            println!("scan-free {provider}: last read under {min_interval}s ago; not read");
-            return Ok(());
-        }
-    }
     let url_of = |value: Option<PathBuf>, default: &str| -> Result<String, String> {
         match value {
             Some(path) => path
@@ -362,6 +393,7 @@ fn scan_free_candidates(
             "scan-free {provider}: no configured deployments in {}; catalog not read",
             config_path.display()
         );
+        write_scan_outcome(outcome_file.as_deref(), "skipped-unconfigured");
         return Ok(());
     }
     // `--leg-state` remains an explicit override. With the gateway config,
@@ -417,7 +449,38 @@ fn scan_free_candidates(
             .is_some_and(|targets| targets.is_empty())
     {
         println!("scan experlabs: no bare-flash target deployment; nothing to reconcile");
+        // Every provider in the timer loop gets an outcome file, so a
+        // targetless entitlement scan must say "no coverage" rather than
+        // leave a missing file that the unit reads as an operational failure.
+        write_scan_outcome(outcome_file.as_deref(), "skipped-unconfigured");
         return Ok(());
+    }
+    // The interval file is evidence only for a provider still connected in
+    // the active config and still in scope for this scan. Check that
+    // inventory first; otherwise a provider removed from the slot could make
+    // the timer look covered from a stale timestamp.
+    if let Some(ScanInterval {
+        min_interval,
+        last_read: path,
+    }) = interval.as_ref()
+    {
+        match discovery::scan_interval_decision(path, provider, *min_interval, SystemTime::now())? {
+            discovery::ScanIntervalDecision::Skip { fresh_coverage } => {
+                if fresh_coverage {
+                    println!(
+                        "scan-free {provider}: last completed scan under {min_interval}s ago; not read"
+                    );
+                    write_scan_outcome(outcome_file.as_deref(), "skipped-interval");
+                } else {
+                    println!(
+                        "scan-free {provider}: last attempt under {min_interval}s ago has no fresh completed scan; not read"
+                    );
+                    write_scan_outcome(outcome_file.as_deref(), "skipped-interval-unverified");
+                }
+                return Ok(());
+            }
+            discovery::ScanIntervalDecision::ReadNow => {}
+        }
     }
     if scan.is_experlabs_metadata_only() && credential.is_none() {
         if let Some(targets) = experlabs_targets.as_ref() {
@@ -544,15 +607,28 @@ fn scan_free_candidates(
         match runtime.block_on(scan.run_reported(&client, key.as_deref(), &known)) {
             Ok(reported) => reported,
             Err(err) => {
+                // A provider-scoped catalog outcome is true only after the
+                // operational cleanup that must accompany the failure has
+                // finished. If read-time bookkeeping or the Experiential
+                // fail-closed write fails, leave the outcome absent so the
+                // timer classifies an operational failure even when another
+                // provider has coverage.
+                let mut operational_failures = Vec::new();
                 // A 429 is a read the provider refused, not a read that never
-                // happened: record it, so the five-minute timer keeps to the
-                // fifteen-minute minimum instead of retrying every tick.
+                // happened: record the attempt, so the five-minute timer
+                // keeps to the fifteen-minute minimum instead of retrying
+                // every tick. It is not successful coverage.
                 if let Some(ScanInterval {
                     last_read: path, ..
                 }) = interval.as_ref()
                 {
-                    if discovery::is_rate_limited(&err) {
-                        discovery::record_scan_read(path, provider, SystemTime::now())?;
+                    if discovery::is_rate_limited(err.message()) {
+                        if let Err(record_err) =
+                            discovery::record_scan_attempt(path, provider, SystemTime::now())
+                        {
+                            operational_failures
+                                .push(format!("scan read-time write failed: {record_err}"));
+                        }
                     }
                 }
                 if let Err(close_err) = maybe_experlabs_bare_flash_fail_closed(
@@ -561,13 +637,18 @@ fn scan_free_candidates(
                     scan_state_file.as_deref(),
                     &scan_hosts,
                     credential.as_deref(),
-                    &err,
+                    err.message(),
                 ) {
-                    return Err(format!(
-                        "{err}; fail-closed leg-state write failed: {close_err}"
-                    ));
+                    operational_failures
+                        .push(format!("fail-closed leg-state write failed: {close_err}"));
                 }
-                return Err(err);
+                if operational_failures.is_empty() {
+                    if err.is_provider_read() {
+                        write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
+                    }
+                    return Err(err.to_string());
+                }
+                return Err(format!("{err}; {}", operational_failures.join("; ")));
             }
         };
     // The catalog read completed when `run_reported` did, whether its rows
@@ -578,9 +659,10 @@ fn scan_free_candidates(
         last_read: path, ..
     }) = interval.as_ref()
     {
-        discovery::record_scan_read(path, provider, SystemTime::now())?;
+        discovery::record_scan_attempt(path, provider, SystemTime::now())?;
     }
     if let Some(note) = unreadable {
+        write_scan_outcome(outcome_file.as_deref(), "catalog-unreadable");
         if scan_state_file.is_some() && scan_config.is_some() {
             return Err(note);
         }
@@ -659,6 +741,17 @@ fn scan_free_candidates(
             eprintln!("leg state: {change:?}");
         }
     }
+    // Coverage is separate from the attempt timestamp and is true only
+    // after every requested state update succeeded. If this bookkeeping
+    // write fails, no completion outcome is published either: that is an
+    // operational failure, not a partially usable scan.
+    if let Some(ScanInterval {
+        last_read: path, ..
+    }) = interval.as_ref()
+    {
+        discovery::record_scan_coverage(path, provider, SystemTime::now())?;
+    }
+    write_scan_outcome(outcome_file.as_deref(), "completed");
     Ok(())
 }
 

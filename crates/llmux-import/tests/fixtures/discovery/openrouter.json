@@ -58,6 +58,106 @@
    ]
   },
   {
+   "id": "google/gemma-4-26b-a4b-it:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "nvidia/nemotron-3.5-lightning:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "baidu/ernie-5.5-flash-preview:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "liquid/lfm-3-1.7b:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "particle-ai/particle-1:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "recursive/flint-v1.1:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "~recursive/flint-latest:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
+   "id": "scaledown/toolcall:free",
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions"
+   ]
+  },
+  {
    "id": "openrouter/free",
    "name": "Free Models Router",
    "architecture": {
@@ -172,5 +272,5 @@
    ]
   }
  ],
- "total_count": 6
+ "total_count": 16
 }

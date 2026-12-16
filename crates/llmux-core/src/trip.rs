@@ -290,6 +290,7 @@ impl AccountTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use std::time::{Duration, SystemTime};
 
     fn account() -> AccountTrip {
@@ -342,7 +343,6 @@ mod tests {
 
     #[test]
     fn server_error_bodies_are_scanned_without_turning_every_server_error_into_a_trip() {
-        use bytes::Bytes;
         use http::StatusCode;
 
         let warning = UpstreamError::Server {
@@ -367,7 +367,10 @@ mod tests {
     #[test]
     fn deployment_quota_insufficiency_does_not_count_toward_account_trip() {
         let (trip, disabled) = (account(), AtomicBool::new(false));
-        let insufficient = UpstreamError::DeploymentQuotaExhausted { reset_at: None };
+        let insufficient = UpstreamError::DeploymentQuotaExhausted {
+            reset_at: None,
+            body: bytes::Bytes::new(),
+        };
         for attempt in 1..=3 {
             assert!(
                 !trip.observe(&disabled, Some(&insufficient), false, None),
@@ -379,7 +382,10 @@ mod tests {
 
         for account_wide in [
             UpstreamError::RateLimited { retry_after: None },
-            UpstreamError::QuotaExhausted { reset_at: None },
+            UpstreamError::QuotaExhausted {
+                reset_at: None,
+                body: Bytes::new(),
+            },
         ] {
             let (trip, disabled) = (account(), AtomicBool::new(false));
             assert!(!trip.observe(&disabled, Some(&account_wide), false, None));

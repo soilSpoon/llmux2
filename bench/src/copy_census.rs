@@ -375,6 +375,7 @@ fn deployment(upstream_model: &str) -> Deployment {
         priority_boost: None,
         priority_boost_until: None,
         billing: Billing::Billed,
+        balance_consuming: false,
     }
 }
 

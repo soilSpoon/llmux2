@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["signal", "io-util", "sync"] }
 uuid.workspace = true
 

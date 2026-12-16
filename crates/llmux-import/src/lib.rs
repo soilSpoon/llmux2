@@ -13,6 +13,7 @@ pub mod discovery;
 mod fallback;
 pub mod fallback_policy;
 mod free_conditions;
+pub mod google_tier;
 mod morph;
 mod nous;
 mod policy;
@@ -260,6 +261,11 @@ pub struct ImportOptions<'a> {
     /// legs join reviewed canonical models ahead of billed ones. Without it,
     /// `deepai-code` connections import exactly as before.
     pub deepai_code_state: Option<&'a Path>,
+    /// Google AI Studio free-tier verdicts (non-secret), one per key and
+    /// model, from the discovery tool's minimal probes: a listed model is
+    /// free on a key only when that key's probe of it answered 200. Without
+    /// it Google legs import exactly as before.
+    pub google_tier_state: Option<&'a Path>,
     /// File holding the DeepAI Code session bearer token; emitted as a
     /// `file:` credential on the discovered connection. Rotates per harness
     /// session. Requires `deepai_code_state`; without it the export's own
@@ -839,12 +845,85 @@ fn interrupted_direct_model(
     model: &str,
     nodes: &[Value],
 ) -> bool {
+    if matches!(provider.as_str(), "codex" | "cx") && model == "gpt-5.6-luna" {
+        return false;
+    }
     approved_drops::lookup(raw).is_some()
         || approved_drops::lookup(model).is_some()
         || approved_drops::lookup(&format!("{provider}/{model}")).is_some()
         || nodes.iter().any(|node| {
             string(node, "id") == provider.as_str()
                 && approved_drops::lookup(&format!("{}/{model}", string(node, "prefix"))).is_some()
+        })
+}
+
+fn combo_has_only_dropped_unofficial_steps(
+    combos: &HashMap<String, Value>,
+    combo: &Value,
+    nodes: &[Value],
+    explicit_dead: &HashSet<String>,
+    stack: &mut Vec<String>,
+    memo: &mut HashMap<String, bool>,
+) -> bool {
+    let steps = array(combo, "models");
+    !steps.is_empty()
+        && steps.iter().all(|step| {
+            if step["usable"] == false
+                || !string(step, "connectionId").is_empty()
+                || !array(step, "allowedConnectionIds").is_empty()
+            {
+                return false;
+            }
+            let raw = step
+                .as_str()
+                .unwrap_or_else(|| string(step, "model"))
+                .trim();
+            let provider_id = match string(step, "providerId") {
+                "" => string(step, "provider"),
+                id => id,
+            };
+            let target = if string(step, "kind") == "combo-ref" {
+                string(step, "comboName")
+            } else if string(step, "kind") != "model"
+                && provider_id.is_empty()
+                && combos.contains_key(raw)
+            {
+                raw
+            } else {
+                ""
+            };
+            if !target.is_empty() {
+                if let Some(&cached) = memo.get(target) {
+                    return cached;
+                }
+                if explicit_dead.contains(target) || stack.iter().any(|seen| seen == target) {
+                    return false;
+                }
+                stack.push(target.to_owned());
+                let result = combos.get(target).is_some_and(|nested| {
+                    combo_has_only_dropped_unofficial_steps(
+                        combos,
+                        nested,
+                        nodes,
+                        explicit_dead,
+                        stack,
+                        memo,
+                    )
+                });
+                stack.pop();
+                memo.insert(target.to_owned(), result);
+                return result;
+            }
+            if raw.is_empty() {
+                return false;
+            }
+            if approved_drops::lookup(raw).is_some() {
+                return true;
+            }
+            let Some((provider, model)) = upstream::model_target(step, nodes) else {
+                return false;
+            };
+            interrupted_direct_model(raw, &provider, model, nodes)
         })
 }
 
@@ -1550,6 +1629,23 @@ fn no_importable_models_error(warnings: &[String]) -> String {
     }
 }
 
+/// Seven GPT models migrated off OmniRoute combos onto native Codex OAuth legs
+/// (`openai_responses` -> `https://chatgpt.com/backend-api/codex`).
+///
+/// Per OpenAI Terms of Use and Codex CLI OAuth documentation, personal ChatGPT
+/// / Codex OAuth is restricted to the owner's individual account; every emitted
+/// model is gated via `allowed_keys` to unrestricted owner gateway keys only
+/// and is never exposed to restricted buyer keys or fallback pools.
+const NATIVE_CODEX_GPT_MODELS: &[&str] = &[
+    "gpt-5.6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+];
+
 pub fn import_with_options(
     input: &str,
     output: &Path,
@@ -1561,6 +1657,7 @@ pub fn import_with_options(
         .iter()
         .map(|drop| drop.spelling.to_owned())
         .collect();
+    let mut explicit_dead: HashSet<String> = HashSet::new();
     if let Some(path) = options.exclude_models {
         let listed = serde_json::from_str::<Vec<String>>(
             &fs::read_to_string(path)
@@ -1577,6 +1674,7 @@ pub fn import_with_options(
                 path.display()
             )
         })?;
+        explicit_dead.extend(listed.iter().cloned());
         dead.extend(listed);
     }
     let nous = match (options.nous_state, options.nous_models) {
@@ -2198,6 +2296,38 @@ pub fn import_with_options(
             entry.insert(model);
         }
     }
+    let codex_provider = connections
+        .iter()
+        .find(|c| {
+            matches!(c.provider.as_str(), "codex" | "cx")
+                && c.kind == KIND_OPENAI_RESPONSES
+                && c.credential.is_some()
+        })
+        .map(|c| c.provider.clone());
+    if let Some(provider) = codex_provider.as_ref() {
+        if !explicit_dead.contains("gpt-5.6-luna") {
+            dead.remove("gpt-5.6-luna");
+        }
+        for &codex_model in NATIVE_CODEX_GPT_MODELS {
+            if direct::reserved(&root, codex_model) {
+                continue;
+            }
+            fallback_blocked.insert(codex_model.to_owned());
+            if !dead.contains(codex_model)
+                && !combos.contains_key(codex_model)
+                && !synthetic.contains_key(codex_model)
+            {
+                synthetic.insert(
+                    codex_model.to_owned(),
+                    json!({
+                        "name": codex_model,
+                        "models": [provider.step(codex_model)]
+                    }),
+                );
+                order.push(codex_model.to_owned());
+            }
+        }
+    }
     let mut models = Vec::new();
     // `[[shared_quotas]]` families collected while expanding: rows whose cap
     // is one account-wide allowance bind the family instead of per-leg quota.
@@ -2252,6 +2382,38 @@ pub fn import_with_options(
             fallback_blocked: &mut fallback_blocked,
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
+        if let Some(provider) = codex_provider.as_ref() {
+            let mut stack = vec![name.clone()];
+            let mut memo = HashMap::new();
+            if deployments.is_empty()
+                && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
+                && combo_has_only_dropped_unofficial_steps(
+                    lookup,
+                    combo,
+                    nodes,
+                    &explicit_dead,
+                    &mut stack,
+                    &mut memo,
+                )
+            {
+                let codex_combo =
+                    HashMap::from([(name.clone(), json!({"models":[provider.step(&name)]}))]);
+                Expander {
+                    context: &mut context,
+                    combos: &codex_combo,
+                    connections: &connections,
+                    nodes: array(&root, "providerNodes"),
+                    warnings: &mut warnings,
+                    shared_quotas: &mut shared_quotas,
+                    remaining_steps: 16,
+                    exhausted: false,
+                    policy: &policy,
+                    dead: &dead,
+                    fallback_blocked: &mut fallback_blocked,
+                }
+                .expand(&name, &mut Vec::new(), &mut deployments);
+            }
+        }
         // Discovered DeepAI Code legs are catalog-free and expand before the
         // free-first sort, so they join the free group ahead of billed legs.
         if let Some(state) = &policy.deepai_code {
@@ -2433,6 +2595,14 @@ pub fn import_with_options(
         &mut aliases,
         &mut warnings,
     );
+    aliases::apply_reviewed_gemini_aliases(
+        &root,
+        overlay.as_ref(),
+        &dead,
+        &mut models,
+        &mut aliases,
+        &mut warnings,
+    );
     aliases::attach(&mut models, aliases, &mut warnings);
     context.report(&mut warnings);
     if let (Some(options), Some(exclusions)) = (fallback, fallback_exclusions) {
@@ -2522,6 +2692,7 @@ pub fn import_with_options(
         return Err(no_importable_models_error(&warnings));
     }
     let mut client_keys = Vec::new();
+    let mut owner_client_keys = Vec::new();
     let mut key_policies = Vec::new();
     for (i, key) in array(&root, "apiKeys").iter().enumerate() {
         if key["isActive"] == false || !valid_secret(key["key"].as_str().unwrap_or("")) {
@@ -2577,12 +2748,15 @@ pub fn import_with_options(
                 ));
             }
             warnings.push(warning);
+        } else {
+            owner_client_keys.push(key_ref.clone());
         }
         client_keys.push(key_ref);
     }
     let client_count = client_keys.len();
     if client_keys.is_empty() {
         client_keys.push("env:LLMUX_CLIENT_KEY".into());
+        owner_client_keys.push("env:LLMUX_CLIENT_KEY".into());
         warnings.push(
             "no active client keys; set LLMUX_CLIENT_KEY before starting llmux-server".into(),
         );
@@ -2596,12 +2770,35 @@ pub fn import_with_options(
         .map(|credential| string(credential, "id").to_owned())
         .collect();
     if !owner_oauth.is_empty() {
-        for model in &mut models {
-            if array(model, "deployments")
-                .iter()
-                .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
-            {
-                model["allowed_keys"] = json!(client_keys);
+        if owner_client_keys.is_empty() {
+            let mut stripped_codex = false;
+            for model in &mut models {
+                if let Some(deployments) =
+                    model.get_mut("deployments").and_then(Value::as_array_mut)
+                {
+                    let before = deployments.len();
+                    deployments.retain(|deployment| {
+                        !owner_oauth.contains(string(deployment, "credential"))
+                    });
+                    if deployments.len() != before {
+                        stripped_codex = true;
+                    }
+                }
+            }
+            models.retain(|model| !array(model, "deployments").is_empty());
+            if stripped_codex {
+                warnings.push(
+                    "dropped Codex OAuth deployments because no unrestricted owner gateway key was imported; Codex is personal-account only and cannot be exposed to restricted buyer keys".into(),
+                );
+            }
+        } else {
+            for model in &mut models {
+                if array(model, "deployments")
+                    .iter()
+                    .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
+                {
+                    model["allowed_keys"] = json!(owner_client_keys);
+                }
             }
         }
     }
@@ -2654,7 +2851,10 @@ pub fn import_with_options(
                 {
                     deployments.retain(|deployment| {
                         let upstream = string(deployment, "upstream_model");
-                        let keep = approved_drops::lookup(upstream).is_none();
+                        let native_codex_luna = codex_provider.is_some()
+                            && upstream == "gpt-5.6-luna"
+                            && owner_oauth.contains(string(deployment, "credential"));
+                        let keep = native_codex_luna || approved_drops::lookup(upstream).is_none();
                         if !keep {
                             dropped.push(upstream.to_owned());
                         }

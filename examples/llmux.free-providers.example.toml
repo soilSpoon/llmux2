@@ -65,6 +65,10 @@ tpm = 250000
 tpd = 900000
 
 [[shared_quotas]]
+name = "experiential-free-launch"
+rpm = 10
+
+[[shared_quotas]]
 name = "packet-token-factory"
 rpm = 20
 
@@ -105,6 +109,29 @@ usage_format = "morph_ultra_allowance"
 internal_budget_usd = 10.0
 poll_interval_secs = 300
 
+# Runtime free-catalog discovery: the server polls each provider's own
+# machine-readable catalog and registers every model whose free signal is
+# explicit (Zen: chat type with zero prices; Kilo: an explicit isFree with no
+# expired expiration_date). Additions and removals apply within one poll
+# interval with no config edit; a failed fetch keeps the last known good set
+# (cached in llmux-free-catalogs.json beside this file). A static entry of
+# the same generated name wins, so the written zen and kilo legs below are
+# what runs until they are dropped in favor of discovery; they are kept here
+# during the migration because discovery-generated names for org-namespaced
+# kilo ids (kilo-z-ai-glm-5.3-free) differ from the hand-written ones
+# (kilo-glm-5.3-free).
+[[free_catalogs]]
+id = "zen"
+kind = "opencode_zen"
+shared_quota = "opencode-free"
+poll_interval_secs = 3600
+
+[[free_catalogs]]
+id = "kilo"
+kind = "kilo"
+shared_quota = "kilo-anonymous"
+poll_interval_secs = 3600
+
 [[models]]
 name = "explabs-gpt-6-luna"
 capabilities = { stream = true, max_context = 1050000 }
@@ -133,6 +160,26 @@ shared_quota = "experiential-free-core"
 priority = 0
 timeout_ms = 60000
 
+[[models]]
+name = "explabs-deepseek-v4.1-flash-1214-uncensored"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "explabs-deepseek-v4.1-flash-1214-uncensored"
+credential = "explabs-key"
+base_url = "https://api.experientiallabs.ai/v1"
+upstream_model = "deepseek-v4.1-flash-1214-uncensored:free"
+billing = "free"
+shared_quota = "experiential-free-launch"
+priority = 0
+timeout_ms = 60000
+# No provider end date is published for the free launch: use a short
+# conservative expiry and let the daily scan extend it while it remains listed.
+expires_at = 2026-12-19T00:00:00Z
+
+# packet.ai's conservative one-month launch window ended at 2026-12-16
+# 00:00 UTC. The three packet legs stay as expired audit inventory rather than
+# risking billed traffic after the free window.
 [[models]]
 name = "deepseek-v4.1-flash"
 capabilities = { stream = true, max_context = 200000 }
@@ -205,20 +252,6 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
-name = "opencode-seaglass-alpha-free"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-seaglass-alpha-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "seaglass-alpha-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
 name = "opencode-iceman-free"
 capabilities = { stream = true, max_context = 262144 }
 
@@ -227,20 +260,6 @@ id = "opencode-iceman-free"
 auth = "none"
 provider = "opencode"
 upstream_model = "iceman-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-flint-40b-free"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "opencode-flint-40b-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "flint-40b-free"
 billing = "free"
 shared_quota = "opencode-free"
 priority = 0
@@ -303,6 +322,48 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "opencode-flint-v1.1-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "opencode-flint-v1.1-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "flint-v1.1-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-subq-savant-1.4-free"
+capabilities = { stream = true, max_context = 4194304 }
+
+[[models.deployments]]
+id = "opencode-subq-savant-1.4-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "subq-savant-1.4-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-muse-ember-1.1-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-muse-ember-1.1-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "muse-ember-1.1-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "nvidia-kimi-k3.1-pro"
 capabilities = { stream = true, max_context = 1048576 }
 
@@ -315,10 +376,6 @@ billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
 timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-09: parked, not
-# removed, so the evidence row stays readable.
-expires_at = 2026-12-09T00:00:00Z
-
 [[models]]
 name = "nvidia-mistral-large-4"
 capabilities = { stream = true, max_context = 262144 }
@@ -388,6 +445,20 @@ id = "nvidia-step-5-preview"
 credential = "nvidia-key"
 base_url = "https://integrate.api.nvidia.com/v1"
 upstream_model = "stepfun-ai/step-5-preview"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "nvidia-qwen4-35b-a3b"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-qwen4-35b-a3b"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "qwen/qwen4-35b-a3b"
 billing = "free"
 shared_quota = "nvidia-free"
 priority = 0
@@ -481,6 +552,20 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "nvidia-inkling-2-mini"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "nvidia-inkling-2-mini"
+credential = "nvidia-key"
+base_url = "https://integrate.api.nvidia.com/v1"
+upstream_model = "thinkingmachines/inkling-2-mini"
+billing = "free"
+shared_quota = "nvidia-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "freemodel-gpt-6.2-astra"
 capabilities = { stream = true }
 
@@ -489,6 +574,20 @@ id = "freemodel-gpt-6.2-astra"
 credential = "freemodel-key"
 base_url = "https://freemodel.in/v1"
 upstream_model = "gpt-6.2-astra"
+billing = "free"
+shared_quota = "freemodel-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freemodel-gpt-6-luna"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "freemodel-gpt-6-luna"
+credential = "freemodel-key"
+base_url = "https://freemodel.in/v1"
+upstream_model = "gpt-6-luna"
 billing = "free"
 shared_quota = "freemodel-free"
 priority = 0
@@ -591,3 +690,368 @@ billing = "free"
 shared_quota = "morph-ultra-free"
 priority = 0
 timeout_ms = 60000
+
+# --- Standing free tiers with documented caps (2026-12-16 audit) ---
+#
+# Unlike the promotions above these are recurring free allowances with
+# official published limits, verified against live generation on 2026-12-16.
+
+# Cloudflare Workers AI: 10,000 neurons/day free allocation, resetting at
+# 00:00 UTC [CF1]. These lanes REQUIRE a Workers Free account: on Workers
+# Free the allocation is a hard provider-side cap and requests fail once it
+# is spent, so no billing is possible. On Workers Paid this configuration is
+# NOT safe: llmux2 reserves estimated input plus the request's
+# max_output_tokens (zero when the caller omits it) and settles actual usage
+# only after the reply, so one in-flight request without an output cap can
+# cross the allowance before the window blocks further admissions. Do not
+# point a paid account at these lanes; the fixed window below shapes usage
+# on Workers Free, it is not a paid-account backstop. Neurons are not
+# tokens, so the shared fixed window uses the most expensive configured
+# lane's output rate (~0.291 neurons/token for qwen3.8-27b): 30,000
+# admitted tokens/day cannot exceed the neuron allowance under any
+# input/output mix. Every lane below answered a live chat generation with
+# the operator's token on 2026-12-16 and has a per-model neuron rate in the
+# official pricing table; mistral-7b-instruct-v0.2-lora serves live but has
+# no published rate, so it is not configured, and neither are
+# llama-3.2-11b-vision-instruct (click-through agreement) or apertus-v1.5-8b
+# (account-restricted).
+[[credentials]]
+id = "cloudflare-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:CLOUDFLARE_API_TOKEN"
+
+[[shared_quotas]]
+name = "cloudflare-free"
+rpm = 20
+fixed = [ { unit = "tokens", max = 30000, span_secs = 86400, anchor = "2026-01-01T00:00:00Z" } ]
+
+# Kilo anonymous free lanes: the gateway documents unauthenticated access
+# for free models at 200 requests/hour/IP [K2]. QuotaSpec has no hourly
+# window; rpm = 3 admits at most 180/hour, the closest bound that never
+# exceeds the cap. Keyed free limits are unverified, so these lanes are
+# deliberately anonymous (`auth = "none"`). Every lane answered a live
+# anonymous generation on 2026-12-16 except glm-5.3:free, which the upstream
+# rate-limited at probe time (it stays `isFree` in the official catalog).
+# muse-ember-1.1:free expired on 2026-12-16 per the catalog's
+# expiration_date; the scaledown toolcall lanes refuse chat without a
+# non-empty tools array, so neither is configured.
+[[shared_quotas]]
+name = "kilo-anonymous"
+rpm = 3
+
+[[models]]
+name = "cf-gpt-oss-120b"
+capabilities = { stream = true, max_context = 128000 }
+
+[[models.deployments]]
+id = "cf-gpt-oss-120b"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/openai/gpt-oss-120b"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 128000
+
+[[models]]
+name = "cf-gpt-oss-20b"
+capabilities = { stream = true, max_context = 128000 }
+
+[[models.deployments]]
+id = "cf-gpt-oss-20b"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/openai/gpt-oss-20b"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 128000
+
+[[models]]
+name = "cf-llama-3.3-70b-instruct-fp8-fast"
+capabilities = { stream = true, max_context = 24000 }
+
+[[models.deployments]]
+id = "cf-llama-3.3-70b-instruct-fp8-fast"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 24000
+
+[[models]]
+name = "cf-llama-4-scout-17b"
+capabilities = { stream = true, max_context = 131000 }
+
+[[models.deployments]]
+id = "cf-llama-4-scout-17b"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/meta/llama-4-scout-17b-16e-instruct"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 131000
+
+[[models]]
+name = "cf-gemma-4-26b-a4b-it"
+capabilities = { stream = true, max_context = 256000 }
+
+[[models.deployments]]
+id = "cf-gemma-4-26b-a4b-it"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/google/gemma-4-26b-a4b-it"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 256000
+
+[[models]]
+name = "cf-qwen3.8-27b"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "cf-qwen3.8-27b"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/qwen/qwen3.8-27b"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 262144
+
+[[models]]
+name = "cf-qwen2.5-coder-32b-instruct"
+capabilities = { stream = true, max_context = 32768 }
+
+[[models.deployments]]
+id = "cf-qwen2.5-coder-32b-instruct"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/qwen/qwen2.5-coder-32b-instruct"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 32768
+
+[[models]]
+name = "cf-glm-4.7-flash"
+capabilities = { stream = true, max_context = 131072 }
+
+[[models.deployments]]
+id = "cf-glm-4.7-flash"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/zai-org/glm-4.7-flash"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 131072
+
+[[models]]
+name = "cf-mistral-small-3.1-24b-instruct"
+capabilities = { stream = true, max_context = 128000 }
+
+[[models.deployments]]
+id = "cf-mistral-small-3.1-24b-instruct"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/mistralai/mistral-small-3.1-24b-instruct"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 128000
+
+[[models]]
+name = "cf-gemma-sea-lion-v4-27b-it"
+capabilities = { stream = true, max_context = 128000 }
+
+[[models.deployments]]
+id = "cf-gemma-sea-lion-v4-27b-it"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/aisingapore/gemma-sea-lion-v4-27b-it"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 128000
+
+[[models]]
+name = "cf-granite-4.0-h-micro"
+capabilities = { stream = true, max_context = 131000 }
+
+[[models.deployments]]
+id = "cf-granite-4.0-h-micro"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/ibm-granite/granite-4.0-h-micro"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 131000
+
+[[models]]
+name = "cf-phonellm-mini-alpha-2"
+capabilities = { stream = true, max_context = 262140 }
+
+[[models.deployments]]
+id = "cf-phonellm-mini-alpha-2"
+credential = "cloudflare-key"
+# Replace ACCOUNT_ID with the Cloudflare account ID; llmux2 resolves env:
+# for secrets only, not URLs.
+base_url = "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1"
+upstream_model = "@cf/daily-co/phonellm-mini-alpha-2"
+billing = "free"
+shared_quota = "cloudflare-free"
+priority = 0
+timeout_ms = 60000
+max_context = 262140
+
+[[models]]
+name = "kilo-auto-free"
+capabilities = { stream = true, max_context = 256000 }
+
+[[models.deployments]]
+id = "kilo-auto-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "kilo-auto/free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 256000
+
+[[models]]
+name = "kilo-glm-5.3-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "kilo-glm-5.3-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "z-ai/glm-5.3:free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 1048576
+
+[[models]]
+name = "kilo-flint-v1.1-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "kilo-flint-v1.1-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "recursive/flint-v1.1:free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 262144
+
+[[models]]
+name = "kilo-nemotron-3.5-lightning-free"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "kilo-nemotron-3.5-lightning-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "nvidia/nemotron-3.5-lightning:free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 1000000
+
+[[models]]
+name = "kilo-nemotron-3.5-super-vl-free"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "kilo-nemotron-3.5-super-vl-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "nvidia/nemotron-3.5-super-vl:free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 1000000
+
+[[models]]
+name = "kilo-nemotron-3-ultra-free"
+capabilities = { stream = true, max_context = 1000000 }
+
+[[models.deployments]]
+id = "kilo-nemotron-3-ultra-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 1000000
+
+[[models]]
+name = "kilo-nemotron-3-nano-omni-free"
+capabilities = { stream = true, max_context = 256000 }
+
+[[models.deployments]]
+id = "kilo-nemotron-3-nano-omni-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+upstream_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+billing = "free"
+shared_quota = "kilo-anonymous"
+priority = 0
+timeout_ms = 60000
+max_context = 256000
