@@ -263,6 +263,9 @@ DuckDuckGo and Cloudflare Playground have no native adapter. Their skip
 warning names `--omniroute-fallback` and `--omniroute-key`. With both flags,
 each of their export model ids, alias prefixes, and combos that use them gets
 an OmniRoute fallback deployment last, with the same upstream model id.
+For retirement, `--retire-omniroute-fallback` disables this generation even
+when legacy fallback flags are still supplied. It does not edit routes
+explicitly authored in the site overlay.
 Other loopback URLs stay skipped.
 xAI OAuth (`xai-oauth`/`xao`), Codex OAuth (`codex`/`cx`), and Antigravity
 OAuth import when the export has a refresh token and a client id. A missing
