@@ -2345,6 +2345,32 @@ mod tests {
         ));
     }
 
+    /// A provider that retired a model answers HTTP 410 with an RFC 7807
+    /// problem body ("has reached its end of life"); NVIDIA answered exactly
+    /// this for `mistralai/mistral-large-4-1t-a52b` on 2026-12-16. The
+    /// credential and the buyer's request are fine, so it is a fact about
+    /// the model like a missing id: the leg is incompatible and the request
+    /// fails over. Classified as a plain 4xx (`BadRequest`) it ends the
+    /// buyer's request on a dead leg instead.
+    #[test]
+    fn a_model_retired_at_the_provider_is_a_model_not_found() {
+        assert!(matches!(
+            classify(410, r#"{"type":"about:blank","title":"Gone","status":410,"detail":"The model 'mistralai/mistral-large-4-1t-a52b' has reached its end of life on 2026-12-15T09:00:00Z and is no longer available."}"#),
+            UpstreamError::ModelNotFound {
+                status: StatusCode::GONE,
+                ..
+            }
+        ));
+        // A 410 with no body to read names the same fact.
+        assert!(matches!(
+            classify(410, ""),
+            UpstreamError::ModelNotFound {
+                status: StatusCode::GONE,
+                ..
+            }
+        ));
+    }
+
     /// G: on a host with a documented error table, a 400 whose code the table
     /// does not list is the deployment refusing the request; a documented
     /// request-level code stays the buyer's and ends the request. A host
