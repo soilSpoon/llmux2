@@ -86,12 +86,26 @@ fn kilo_entry_free(entry: &Value, now: OffsetDateTime) -> bool {
     if entry.get("isFree").and_then(Value::as_bool) != Some(true) {
         return false;
     }
-    match entry.get("expiration_date").and_then(Value::as_str) {
-        None => true,
-        Some(stamp) => match parse_expiry(stamp) {
-            Some(end) => end > now,
-            None => false,
-        },
+    match kilo_expiry(entry) {
+        None => false,
+        Some(None) => true,
+        Some(Some(end)) => end > now,
+    }
+}
+
+/// The offer's end, fail closed: an absent field is no expiry, a string or
+/// numeric expiry that parses is its instant, and anything else — a date
+/// shape we do not know, a type we do not expect — is ambiguous metadata
+/// that excludes the entry rather than a free pass.
+fn kilo_expiry(entry: &Value) -> Option<Option<OffsetDateTime>> {
+    match entry.get("expiration_date") {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(stamp)) => parse_expiry(stamp).map(Some),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .and_then(|epoch| OffsetDateTime::from_unix_timestamp(epoch).ok())
+            .map(Some),
+        Some(_) => None,
     }
 }
 
@@ -107,10 +121,9 @@ fn kilo_models(body: &Value, now: OffsetDateTime) -> Vec<CachedFreeModel> {
                 .get("context_length")
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok());
-            let expires_at = entry
-                .get("expiration_date")
-                .and_then(Value::as_str)
-                .and_then(|stamp| parse_expiry(stamp).and_then(|end| end.format(&Rfc3339).ok()));
+            let expires_at = kilo_expiry(entry)
+                .flatten()
+                .and_then(|end| end.format(&Rfc3339).ok());
             Some(CachedFreeModel {
                 upstream_id: id.to_owned(),
                 max_context,
@@ -154,15 +167,26 @@ pub(crate) fn parse_catalog(
     if !body.get("data").is_some_and(Value::is_array) {
         return Err("catalog answer has no data array".to_owned());
     }
-    Ok(match kind {
+    // Canonical order, so a catalog that reorders its entries answers the
+    // same vector and never diffs as a change.
+    let mut models = match kind {
         FreeCatalogKind::OpenCodeZen => zen_models(&body),
         FreeCatalogKind::Kilo => kilo_models(&body, now),
-    })
+    };
+    models.sort_by(|a, b| a.upstream_id.cmp(&b.upstream_id));
+    Ok(models)
 }
 
 /// GET one catalog. No credential: the free catalogs are the providers'
 /// public metadata, and a key here could only leak one.
 async fn fetch(spec: &FreeCatalogSpec) -> Result<Vec<CachedFreeModel>, String> {
+    fetch_with_timeout(spec, FETCH_TIMEOUT).await
+}
+
+async fn fetch_with_timeout(
+    spec: &FreeCatalogSpec,
+    timeout: Duration,
+) -> Result<Vec<CachedFreeModel>, String> {
     let uri: http::Uri = spec
         .catalog_url
         .parse()
@@ -172,7 +196,7 @@ async fn fetch(spec: &FreeCatalogSpec) -> Result<Vec<CachedFreeModel>, String> {
         .map_err(|err| err.to_string())?;
     // The timeout spans the body too: headers that arrive fast and a body
     // that stalls must not block every later catalog and poll forever.
-    let answer = tokio::time::timeout(FETCH_TIMEOUT, async move {
+    let answer = tokio::time::timeout(timeout, async move {
         let response = http_client()
             .request(request)
             .await
@@ -314,4 +338,118 @@ pub(crate) fn spawn(state: Weak<AppState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(url: &str) -> FreeCatalogSpec {
+        FreeCatalogSpec {
+            id: "zen".into(),
+            kind: FreeCatalogKind::OpenCodeZen,
+            catalog_url: url.into(),
+            prefix: "opencode-".into(),
+            provider: llmux_types::ProviderKind("opencode".into()),
+            base_url: None,
+            credential: None,
+            shared_quota: None,
+            priority: 0,
+            timeout_ms: None,
+            poll_interval: Duration::from_secs(3600),
+        }
+    }
+
+    #[test]
+    fn a_reordered_catalog_parses_to_the_same_vector() {
+        let now = OffsetDateTime::now_utc();
+        let entry = |id: &str| {
+            serde_json::json!({"id": id, "type": "chat", "cost": {"text": {
+                "input": {"price": 0.0}, "output": {"price": 0.0}}}})
+        };
+        let forward =
+            serde_json::json!({"data": [entry("a-model"), entry("b-model"), entry("c-model")]});
+        let reversed =
+            serde_json::json!({"data": [entry("c-model"), entry("b-model"), entry("a-model")]});
+        let forward = parse_catalog(
+            FreeCatalogKind::OpenCodeZen,
+            serde_json::to_string(&forward).unwrap().as_bytes(),
+            now,
+        )
+        .unwrap();
+        let reversed = parse_catalog(
+            FreeCatalogKind::OpenCodeZen,
+            serde_json::to_string(&reversed).unwrap().as_bytes(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            forward, reversed,
+            "entry order in the catalog must never diff as a change"
+        );
+    }
+
+    #[test]
+    fn kilo_numeric_and_malformed_expiry_fail_closed() {
+        let now = OffsetDateTime::now_utc();
+        let entry = |expiry: Value| serde_json::json!({"id": "some-model", "isFree": true, "expiration_date": expiry});
+        // A past unix epoch is expired, not absent.
+        assert!(!kilo_entry_free(&entry(serde_json::json!(1_000_000)), now));
+        // A future unix epoch honors the offer.
+        assert!(kilo_entry_free(
+            &entry(serde_json::json!(4_000_000_000i64)),
+            now
+        ));
+        // A malformed string is ambiguous metadata, never a free pass.
+        assert!(!kilo_entry_free(
+            &entry(serde_json::json!("not-a-date")),
+            now
+        ));
+        // As is a type the catalog contract does not carry.
+        assert!(!kilo_entry_free(&entry(serde_json::json!([1])), now));
+        // Absent and null mean no expiry.
+        assert!(kilo_entry_free(&entry(Value::Null), now));
+        let absent = serde_json::json!({"id": "some-model", "isFree": true});
+        assert!(kilo_entry_free(&absent, now));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_times_out_the_fetch() {
+        // Answers headers at once, then holds the body open forever.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n")
+                        .await;
+                    // Never another byte: the body stalls.
+                    let _pending: Vec<u8> = Vec::new();
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                });
+            }
+        });
+        let start = std::time::Instant::now();
+        let result = fetch_with_timeout(
+            &spec(&format!("http://127.0.0.1:{port}/models")),
+            Duration::from_millis(200),
+        )
+        .await;
+        let err = result
+            .err()
+            .unwrap_or_else(|| panic!("a stalled body must fail"));
+        assert!(
+            err.contains("timed out"),
+            "the timeout must span the body: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the stall must not outlive the timeout"
+        );
+    }
 }
