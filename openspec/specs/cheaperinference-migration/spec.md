@@ -415,6 +415,15 @@ remain a reference in generated TOML. The URL SHALL obey gateway base URL
 validation: HTTPS, or HTTP only for loopback, without credentials, query, or
 fragment. Generated configuration SHALL pass the existing runtime config parser.
 Without these flags, existing import output SHALL remain byte-identical.
+The CLI SHALL also accept `--retire-omniroute-fallback` to ignore legacy
+fallback flags and disable generated fallback routes. Routes explicitly
+authored in the site overlay are unaffected.
+
+#### Scenario: Retirement takes precedence over legacy fallback flags
+
+WHEN the retirement switch and legacy fallback flags are supplied together
+THEN the importer emits no generated OmniRoute fallback legs, fallback
+credential, or catch-all.
 
 #### Scenario: Fallback leg is last
 
