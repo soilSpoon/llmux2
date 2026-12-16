@@ -9380,7 +9380,12 @@ async fn a_free_leg_whose_model_is_gone_fails_over_and_is_parked() {
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
     let before = adapter.calls.lock().unwrap().len();
     assert_eq!(
-        executor.execute(request()).await.unwrap().deployment.as_ref(),
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
         "dep1"
     );
     assert_eq!(

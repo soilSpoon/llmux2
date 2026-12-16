@@ -2363,7 +2363,10 @@ mod tests {
     #[test]
     fn a_model_retired_at_the_provider_is_a_model_not_found() {
         assert!(matches!(
-            classify(410, r#"{"type":"about:blank","title":"Gone","status":410,"detail":"The model 'mistralai/mistral-large-4-1t-a52b' has reached its end of life on 2026-12-15T09:00:00Z and is no longer available."}"#),
+            classify(
+                410,
+                r#"{"type":"about:blank","title":"Gone","status":410,"detail":"The model 'mistralai/mistral-large-4-1t-a52b' has reached its end of life on 2026-12-15T09:00:00Z and is no longer available."}"#
+            ),
             UpstreamError::ModelNotFound {
                 status: StatusCode::GONE,
                 ..
