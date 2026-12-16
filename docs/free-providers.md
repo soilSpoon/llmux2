@@ -50,7 +50,10 @@ limits and stats machinery covers them.
 ### Offers tracked on 2026-12-16
 
 The scan checked six sources and configured **36 temporary/free deployments**
-across five: 31 live, plus five ended or parked legs (three packet.ai launch
+across five (31 live, plus five ended or parked legs), and the 2026-12-16
+audit added **19 standing free-tier lanes** across two more: 12 Cloudflare
+Workers AI chat models live-verified with the operator's token, and 7 Kilo
+anonymous free lanes from the official catalog (three packet.ai launch
 promotions whose window has passed, and two NVIDIA legs without current free
 endpoint evidence). OpenRouter was checked but is
 deliberately unconfigured under the no-OpenRouter routing rule. They
@@ -72,6 +75,8 @@ guard rather than a verified entitlement.
 | OpenCode free pool | `opencode-big-pickle`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free`, `opencode-flint-v1.1-free`, `opencode-subq-savant-1.4-free`, `opencode-muse-ember-1.1-free` | Live free-priced chat IDs in the 2026-12-16 catalog, “for a limited time” with no provider end date [Z1]. No `expires_at` is configured: the scan's next recheck is only a horizon, while `expires_at` would hard-stop the route. They use the native keyless `opencode` adapter and share `rpm = 5`. Tidepool is documented but absent from the live catalog, so it is not configured. `jev-1.13-free` still appears at zero price in the catalog but is typed `decision`, not chat, so it is not configured either. `flint-40b-free` disappeared earlier and `seaglass-alpha-free` disappeared in the 2026-12-13 scan, so their legacy deployments were removed; the new `flint-v1.1-free` plus `subq-savant-1.4-free` and `muse-ember-1.1-free` are now configured: the operator settled on 2026-12-15 that OpenCode Zen free models stay enabled whenever they actually work for free. All ten zero-priced chat lanes in the catalog are configured. |
 | NVIDIA NIM free endpoints | Live: `nvidia-kimi-k3.1-pro`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-qwen4-35b-a3b`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni`, `nvidia-inkling-2-small`, `nvidia-inkling-2-mini`. Ended/parked: `nvidia-mistral-large-4` (shutdown passed and the upstream ID is absent from the integrate catalog) and `nvidia-glm-5.3-flash` (its build.nvidia.com page still does not resolve to a model page with a Free Endpoint marker, so it carries `expires_at = 2026-12-09T00:00:00Z` instead of serving possibly billed traffic). | Each live checked model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. Mistral Large 4's announced shutdown at 2026-12-15 09:00 UTC has passed and the deployment remains expired from one hour earlier. No numerical official limit is published for the live endpoints; shared conservative guard `rpm = 20`. Special-purpose or non-chat free endpoints seen in the same pass (embed, translate, safety, starcoder2, cosmos, gliner, ising, nvclip) are not configured. Gemma 3 chat IDs are in the integrate catalog but their pages carry no free-endpoint marker, so they are not configured. |
 | freemodel.in Free plan | `freemodel-gpt-6.2-astra`, `freemodel-gpt-6-luna`, `freemodel-grok-4.7`, `freemodel-claude-haiku-5.5`, `freemodel-glm-5.3-flash`, `freemodel-deepseek-v4.1-flash-1017` | Free plan: 1M tokens per 30-day cycle, 30 RPM, 400K TPM, 3 parallel requests [F2]. Shared guard `rpm = 30`, `tpm = 400000`, fixed 1M-token 30-day window, and `concurrent = 3` shared on the credential. `gpt-6.2-astra` counts at 1.5× per the plan page, so its effective window is ~667K model tokens. The fixed-window anchor is account-specific; edit it to the cycle start shown in the freemodel dashboard. |
+| Cloudflare Workers AI free allocation | `cf-gpt-oss-120b`, `cf-gpt-oss-20b`, `cf-llama-3.3-70b-instruct-fp8-fast`, `cf-llama-4-scout-17b`, `cf-gemma-4-26b-a4b-it`, `cf-qwen3.8-27b`, `cf-qwen2.5-coder-32b-instruct`, `cf-glm-4.7-flash`, `cf-mistral-small-3.1-24b-instruct`, `cf-gemma-sea-lion-v4-27b-it`, `cf-granite-4.0-h-micro`, `cf-phonellm-mini-alpha-2` | Recurring free allocation: 10,000 neurons/day resetting 00:00 UTC [CF1]. Every lane answered a live chat generation with the operator's token on 2026-12-16 and has a per-model neuron rate in the official pricing table. The shared guard is a fixed 30,000 tokens/day window anchored at midnight UTC plus `rpm = 20`: at the most expensive configured lane's output rate (~0.291 neurons/token for qwen3.8-27b), admitted usage within that budget cannot exceed the neuron allowance under any input/output mix. The lanes require a Workers Free account — see the caveat below. |
+| Kilo anonymous free lanes | `kilo-auto-free`, `kilo-glm-5.3-free`, `kilo-flint-v1.1-free`, `kilo-nemotron-3.5-lightning-free`, `kilo-nemotron-3.5-super-vl-free`, `kilo-nemotron-3-ultra-free`, `kilo-nemotron-3-nano-omni-free` | Documented unauthenticated access for free models at 200 requests/hour/IP [K2]; shared guard `rpm = 3` admits at most 180/hour, the closest sliding bound. Six lanes answered a live anonymous generation on 2026-12-16; `z-ai/glm-5.3:free` was upstream-429 at probe time but stays `isFree` in the official catalog. `meta/muse-ember-1.1:free` expired 2026-12-16 per the catalog's `expiration_date`, the scaledown toolcall lanes refuse chat without tools, and `~z-ai/glm-latest:free` is priced despite its suffix, so none are configured. |
 | OpenRouter free variants | — | Scanned but deliberately unconfigured: llmux2 routes nothing through `openrouter.ai`. Zero-priced `:free` variants remain in the catalog [O1–O3], but they are audit evidence only. |
 
 Caveats that decide whether you can send real prompts to each one:
@@ -133,6 +138,28 @@ Caveats that decide whether you can send real prompts to each one:
   three-parallel-request cap is account-wide, so it is set on the credential
   (`quota = { concurrent = 3 }`): every freemodel leg shares one in-flight
   counter and overflow falls back to the next leg.
+- **Cloudflare Workers AI**'s free allocation is account-wide across every
+  Workers AI model, not per model [CF1]. The lanes REQUIRE a Workers Free
+  account: there the allocation is a hard provider-side cap, requests fail
+  once it is spent, and no billing is possible. On Workers Paid the example
+  is NOT safe against overage: llmux2 reserves estimated input plus the
+  request's `max_output_tokens` (zero when the caller omits it) and settles
+  actual usage only after the reply, so one in-flight uncapped request can
+  cross the allowance before the window blocks further admissions. The
+  fixed window shapes usage on Workers Free; it is not a paid-account
+  backstop. `mistral-7b-instruct-v0.2-lora` serves live but is absent from
+  the official pricing table — without a published neuron rate the window
+  arithmetic does not cover it, so it is not configured. Other free-catalog
+  lanes not configured: `llama-3.2-11b-vision-instruct` needs a click-through
+  model agreement in the dashboard (403 Model Agreement at probe time),
+  `apertus-v1.5-8b` is account-restricted, `eurollm-9b-it` answers 400
+  "model does not have config" upstream, and the `clef`/`clairic` System One
+  extraction models plus `llama-guard-3-8b` are not general chat. `glm-5.2`
+  is explicitly paid-method-gated. Training/resale terms are **unverified**.
+- **Kilo** free routes can log/train, and NVIDIA free routes are trial-only
+  with no confidential data [K3]. The lanes are anonymous by design: keyed
+  free limits are unverified, and the documented anonymous allowance is
+  per-IP, so the example must not be replicated across hosts to multiply it.
 - **OpenRouter** publishes free variants and training controls [O1–3], but
   llmux2 policy is to route nothing through `openrouter.ai`; those offers are
   audit evidence only and no deployment is configured.
@@ -189,8 +216,8 @@ or live catalog, not a guarantee that they remain free or available.
 
 | Rank / provider | Base URL; auth | Verified free allowance; notable models | Eligibility, data/ToS caveats; as-is? |
 | --- | --- | --- | --- |
-| 1 Cloudflare Workers AI | `https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1`; account API token | 10,000 neurons/day [CF1]; `@cf/meta/llama-3.1-8b-instruct` [CF2] | Keep Workers Free to avoid paid overage; several frontier models require paid billing. Training, resale and multi-account clauses **unverified**. Yes, Chat. |
-| 2 Kilo Gateway | `https://ai-gateway.kilo.ai/api/v1`; Kilo API key, or official anonymous | Anonymous 200 requests/hour/IP [K2]; `kilo-auto/free`, examples `minimax/minimax-m2.1:free`, `z-ai/glm-5:free` [K2–3]. Keyed numeric limit **unverified** | Free routes can log/train; NVIDIA routes trial-only, no confidential data [K3]. Both keyed and anonymous supported. Do not assume anonymous quota also applies to keyed requests. |
+| 1 Cloudflare Workers AI (**configured** in the example) | `https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1`; account API token | 10,000 neurons/day [CF1]; `@cf/meta/llama-3.1-8b-instruct` [CF2] | Keep Workers Free to avoid paid overage; several frontier models require paid billing. Training, resale and multi-account clauses **unverified**. Yes, Chat. |
+| 2 Kilo Gateway (**configured** anonymous lanes in the example) | `https://ai-gateway.kilo.ai/api/v1`; Kilo API key, or official anonymous | Anonymous 200 requests/hour/IP [K2]; `kilo-auto/free`, examples `minimax/minimax-m2.1:free`, `z-ai/glm-5:free` [K2–3]. Keyed numeric limit **unverified** | Free routes can log/train; NVIDIA routes trial-only, no confidential data [K3]. Both keyed and anonymous supported. Do not assume anonymous quota also applies to keyed requests. |
 | 3 Google AI Studio (already being mapped) | `https://generativelanguage.googleapis.com/v1beta/openai`; Gemini API key | Free tokens on eligible models [G1]; exact current RPM/TPM/RPD account-dependent, not verified. Compatibility example `gemini-4-hydrogen` is **not evidence of free eligibility** [G3] | Unpaid prompts/responses used for product/model improvement, regional exceptions in terms [G4]. Quotas per project [G2]; do not rotate keys to bypass them. Yes, Chat. |
 | 4 AI Horde | `https://oai.aihorde.net/v1`; Horde key or public anonymous key | Free queue-based access [H1]; live example `koboldcpp/Artemis-31B-v1.2` [H3]; numerical quota **unverified** | Anonymous lowest priority, may be restricted at high load. Volunteer workers see requests; do not send secrets. Kudos cannot be bought/sold [H1]. Yes via official chat front, not native v2 API. |
 | 5 SambaNova (evaluation only) | Console-issued base URL; historical `https://api.sambanova.ai/v1` **not reverified**; API key | Free Tier without payment method; free table `gpt-oss-120b` and `gemma-4-31B-it`: 20 RPM / 20 RPD / 200,000 TPD [S1] | All SambaCloud models preview, explicitly not for production [S1]. Training/resale/multi-account rules **unverified**; website terms are not API-service terms. Chat SDK yes [S2]; get current URL from console before use. |

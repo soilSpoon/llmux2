@@ -3469,6 +3469,7 @@ billing = "billed"
             ("OPENCODE_ZEN_API_KEY", "unused-legacy-example-key"),
             ("FREEMODEL_API_KEY", "example-freemodel-key"),
             ("MORPH_API_KEY", "example-morph-key"),
+            ("CLOUDFLARE_API_TOKEN", "example-cloudflare-token"),
         ] {
             std::env::set_var(name, value);
         }
@@ -3523,13 +3524,36 @@ billing = "billed"
             "morph-kimik31",
             "morph-dsv41flash",
             "morph-dsv41flash-1017",
+            "cf-gpt-oss-120b",
+            "cf-gpt-oss-20b",
+            "cf-llama-3.3-70b-instruct-fp8-fast",
+            "cf-llama-4-scout-17b",
+            "cf-gemma-4-26b-a4b-it",
+            "cf-qwen3.8-27b",
+            "cf-qwen2.5-coder-32b-instruct",
+            "cf-glm-4.7-flash",
+            "cf-mistral-small-3.1-24b-instruct",
+            "cf-gemma-sea-lion-v4-27b-it",
+            "cf-granite-4.0-h-micro",
+            "cf-phonellm-mini-alpha-2",
+            "kilo-auto-free",
+            "kilo-glm-5.3-free",
+            "kilo-flint-v1.1-free",
+            "kilo-nemotron-3.5-lightning-free",
+            "kilo-nemotron-3.5-super-vl-free",
+            "kilo-nemotron-3-ultra-free",
+            "kilo-nemotron-3-nano-omni-free",
         ];
         assert_eq!(parsed.deployments.len(), expected.len());
         assert_eq!(
             parsed
                 .deployments
                 .iter()
-                .filter(|dep| !dep.id.starts_with("morph-"))
+                .filter(|dep| {
+                    !dep.id.starts_with("morph-")
+                        && !dep.id.starts_with("cf-")
+                        && !dep.id.starts_with("kilo-")
+                })
                 .count(),
             36,
             "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
@@ -3593,6 +3617,17 @@ billing = "billed"
                 // The account's 3-parallel cap lives on the credential, shared
                 // by every freemodel leg, not on each deployment.
                 id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, None),
+                // Kilo lanes are documented anonymous access: no credential,
+                // per-IP allowance shared through one rpm family [K2].
+                id if id.starts_with("kilo-") => {
+                    assert!(dep.credential.is_empty(), "{}", dep.id);
+                    assert_eq!(dep.shared_quota.as_deref(), Some("kilo-anonymous"));
+                    assert_eq!(dep.base_url.host(), Some("ai-gateway.kilo.ai"));
+                }
+                id if id.starts_with("cf-") => {
+                    assert_eq!(dep.credential.as_ref(), "cloudflare-key");
+                    assert_eq!(dep.shared_quota.as_deref(), Some("cloudflare-free"));
+                }
                 _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
             }
         }
@@ -3618,6 +3653,29 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
+        // 12 live-verified Workers AI chat lanes plus 7 documented Kilo
+        // anonymous free lanes join the scan inventory.
+        for (prefix, count) in [("cf-", 12), ("kilo-", 7)] {
+            assert_eq!(
+                parsed
+                    .deployments
+                    .iter()
+                    .filter(|dep| dep.id.starts_with(prefix))
+                    .count(),
+                count,
+                "{prefix}"
+            );
+        }
+        // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
+        // 180/hour — the closest bound that never exceeds the real cap.
+        assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
+        // Cloudflare free allocation: 10,000 neurons/day resetting 00:00 UTC
+        // [CF1]. The most expensive configured lane charges ~0.291 neurons
+        // per output token (qwen3.8-27b), so 30,000 tokens/day can never
+        // exceed the neuron allowance under any input/output mix.
+        let cf = &parsed.shared_quotas["cloudflare-free"];
+        assert_eq!(cf.fixed[0].max, 30_000);
+        assert_eq!(cf.fixed[0].span_secs, 86_400);
         for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
             assert!(
                 parsed.model_names.contains_key(name),
