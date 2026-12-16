@@ -822,3 +822,57 @@ fn codex_combo_with_inactive_pinned_connection_or_usable_false_is_not_overridden
         "combo with usable: false step must not be turned back on"
     );
 }
+
+#[test]
+fn nested_unofficial_bridge_combo_is_replaced_with_native_codex_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("llmux.toml");
+    let secrets = dir.path().join("secrets");
+
+    let root = json!({
+        "providerConnections": [
+            {
+                "id": "codex-personal",
+                "provider": "codex",
+                "authType": "oauth",
+                "refreshToken": "synthetic-codex-refresh",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            }
+        ],
+        "combos": [
+            {
+                "id": "c-bridge",
+                "name": "ddgw-luna-bridge",
+                "models": ["ddgw/gpt-5.6-luna"]
+            },
+            {
+                "id": "c-luna",
+                "name": "gpt-5.6-luna",
+                "models": [{"kind": "combo-ref", "comboName": "ddgw-luna-bridge"}]
+            }
+        ],
+        "apiKeys": [{"id": "owner", "key": "synthetic-owner-key"}]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&secrets),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::parse(&fs::read_to_string(&out).unwrap()).unwrap();
+    let idx = *cfg
+        .model_names
+        .get("gpt-5.6-luna")
+        .expect("nested unofficial bridge combo for gpt-5.6-luna must fall over to native Codex");
+    assert_eq!(cfg.models[idx].deployments.len(), 1);
+    let dep = &cfg.deployments[cfg.models[idx].deployments[0].0 as usize];
+    assert!(dep
+        .base_url
+        .to_string()
+        .contains("chatgpt.com/backend-api/codex"));
+}
