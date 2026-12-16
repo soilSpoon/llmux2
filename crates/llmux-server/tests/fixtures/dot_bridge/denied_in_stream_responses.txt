@@ -1,0 +1,12 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_FIXTURE_ID","object":"response","created_at":1796801310,"status":"in_progress","error":null,"incomplete_details":null,"instructions":null,"model":"gpt-5.6-luna","output":[],"output_text":"","parallel_tool_calls":true,"reasoning":{"effort":"ultra","summary":null},"service_tier":"default","usage":null,"metadata":{"upstream":"codex-cloud-backend","thread_source":"aeon_child"}}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":0,"response":{"id":"resp_FIXTURE_ID","object":"response","created_at":1796801310,"status":"in_progress","error":null,"incomplete_details":null,"instructions":null,"model":"gpt-5.6-luna","output":[],"output_text":"","parallel_tool_calls":true,"reasoning":{"effort":"ultra","summary":null},"service_tier":"default","usage":null,"metadata":{"upstream":"codex-cloud-backend","thread_source":"aeon_child"}}}
+
+event: response.failed
+data: {"type":"response.failed","sequence_number":0,"response":{"id":"resp_FIXTURE_ID","object":"response","created_at":1796801310,"status":"failed","error":{"code":"server_error","message":"fixture permission denied"},"incomplete_details":null,"instructions":null,"model":"gpt-5.6-luna","output":[],"output_text":"","parallel_tool_calls":true,"reasoning":{"effort":"ultra","summary":null},"service_tier":"default","usage":null,"metadata":{"upstream":"codex-cloud-backend","thread_source":"aeon_child"}}}
+
+event: error
+data: {"type":"error","message":"fixture permission denied","code":"server_error"}
+

@@ -37,6 +37,10 @@ pub(crate) enum Outcome {
     Refreshable {
         can_refresh: bool,
     },
+    /// The upstream refused the client version (HTTP 426): the leg's tracker
+    /// is re-read once, then the request is sent again with the new value.
+    /// No tracker, a failed re-read or a second refusal parks the leg.
+    StaleClientVersion,
     AuthFatal,
     Limited {
         fallback: bool,
@@ -65,17 +69,28 @@ pub(crate) enum Event {
     Refreshed(bool),
 }
 
+/// What the driver must do next. One variant per driver step: the driver
+/// never has to ask which phase it is in to run an effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
+    /// Take or check the permit before the request is built.
     Admit,
     Build,
+    /// Re-check the permit after the build: a park or cooldown that landed
+    /// meanwhile recalls the earlier one.
+    Gate,
     Send,
     Refresh,
-    Skip { unavailable: bool },
+    Skip {
+        unavailable: bool,
+    },
     Incompatible,
     StopGroups,
     FailTimeout,
-    Apply { outcome: Outcome, stop_groups: bool },
+    Apply {
+        outcome: Outcome,
+        stop_groups: bool,
+    },
     Respond,
     Abort,
 }
@@ -85,11 +100,21 @@ pub(crate) struct State {
     pub phase: Phase,
     pub attempts: u32,
     pub max_attempts: u32,
-    pub refreshed: bool,
+    /// One credential refresh per candidate: a dead key is re-read once.
+    pub credential_refreshed: bool,
+    /// One version-tracker refresh per candidate: a refused lane value is
+    /// re-read once. The two are budgeted separately so a credential refresh
+    /// already spent on the build cannot silence a later version refusal, nor
+    /// the reverse.
+    pub version_refreshed: bool,
     /// The refresh came from a build-time auth failure: a successful refresh
     /// rebuilds before re-admission so a credential that stays dead is never
     /// charged a second admission.
     pub refresh_for_build: bool,
+    /// The refresh came from a client-version refusal: it re-reads the
+    /// version tracker instead of the credential, and a failed re-read parks
+    /// the leg rather than disabling the credential.
+    pub refresh_for_version: bool,
 }
 
 impl State {
@@ -98,114 +123,187 @@ impl State {
             phase: Phase::Select,
             attempts: 0,
             max_attempts,
-            refreshed: false,
+            credential_refreshed: false,
+            version_refreshed: false,
             refresh_for_build: false,
+            refresh_for_version: false,
         }
     }
 
     /// Starts a new deployment candidate.
     pub fn select(&mut self) {
         self.phase = Phase::Select;
-        self.refreshed = false;
+        self.credential_refreshed = false;
+        self.version_refreshed = false;
         self.refresh_for_build = false;
+        self.refresh_for_version = false;
     }
 
     fn exhausted(&self) -> bool {
         self.attempts >= self.max_attempts
     }
 
+    /// The transition table: one block per phase, one row per event the
+    /// phase accepts. Every other event of that phase is listed in its last
+    /// row as invalid, so adding an `Event` variant without deciding where
+    /// it belongs fails to compile instead of panicking at runtime.
     pub fn step(&mut self, event: Event) -> Effect {
         use Event as E;
         use Phase as P;
-        match (self.phase, event) {
-            (P::Select, _) if self.exhausted() => Effect::StopGroups,
-            (P::Select, E::Ineligible) => Effect::Skip { unavailable: false },
-            (P::Select, E::Cooling) => Effect::Skip { unavailable: true },
-            (P::Select, E::DeadlinePassed) => Effect::FailTimeout,
-            (P::Select, E::Eligible) => {
-                self.phase = P::Admit;
-                Effect::Admit
-            }
-            (P::Admit, _) if self.exhausted() => Effect::StopGroups,
-            (P::Admit, E::Admit { permit: false, .. }) => Effect::Skip { unavailable: true },
-            (P::Admit, E::Admit { .. }) => {
-                self.phase = P::Build;
-                Effect::Build
-            }
-            (P::Build, E::Built(Built::Unsupported)) => Effect::Incompatible,
-            (P::Build, E::Built(Built::Auth)) => {
-                if self.refreshed {
-                    Effect::Apply {
-                        outcome: Outcome::AuthFatal,
-                        stop_groups: false,
-                    }
-                } else {
-                    self.refreshed = true;
+        match self.phase {
+            P::Select => match event {
+                _ if self.exhausted() => Effect::StopGroups,
+                E::Ineligible => Effect::Skip { unavailable: false },
+                E::Cooling => Effect::Skip { unavailable: true },
+                E::DeadlinePassed => Effect::FailTimeout,
+                E::Eligible => self.go(P::Admit, Effect::Admit),
+                E::Admit { .. } | E::Built(_) | E::Gate { .. } | E::Result(_) | E::Refreshed(_) => {
+                    invalid(P::Select, event)
+                }
+            },
+            P::Admit => match event {
+                _ if self.exhausted() => Effect::StopGroups,
+                E::Admit { permit: false } => Effect::Skip { unavailable: true },
+                E::Admit { permit: true } => self.go(P::Build, Effect::Build),
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Built(_)
+                | E::Gate { .. }
+                | E::Result(_)
+                | E::Refreshed(_) => invalid(P::Admit, event),
+            },
+            P::Build => match event {
+                E::Built(Built::Unsupported) => Effect::Incompatible,
+                // No usable credential material: one refresh may recover it
+                // before the candidate is given up.
+                E::Built(Built::Auth) if !self.credential_refreshed => {
+                    self.credential_refreshed = true;
                     self.refresh_for_build = true;
-                    self.phase = P::Refresh;
-                    Effect::Refresh
+                    self.refresh_for_version = false;
+                    self.go(P::Refresh, Effect::Refresh)
                 }
-            }
-            (P::Build, E::Built(Built::Other)) => {
-                self.phase = P::Gate;
-                Effect::Admit
-            }
-            (P::Gate, E::Gate { permit: false }) => Effect::Skip { unavailable: true },
-            (P::Gate, E::Gate { permit: true }) => {
-                self.attempts += 1;
-                self.phase = P::Send;
-                Effect::Send
-            }
-            (P::Send, E::Result(Outcome::Success)) => {
-                self.phase = P::Done;
-                Effect::Respond
-            }
-            (P::Send, E::Result(Outcome::Refreshable { can_refresh })) => {
-                if can_refresh && !self.refreshed {
-                    self.refreshed = true;
-                    self.refresh_for_build = false;
-                    self.phase = P::Refresh;
-                    return Effect::Refresh;
-                }
-                Effect::Apply {
+                E::Built(Built::Auth) => Effect::Apply {
                     outcome: Outcome::AuthFatal,
                     stop_groups: false,
+                },
+                E::Built(Built::Other) => self.go(P::Gate, Effect::Gate),
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Gate { .. }
+                | E::Result(_)
+                | E::Refreshed(_) => invalid(P::Build, event),
+            },
+            P::Gate => match event {
+                E::Gate { permit: false } => Effect::Skip { unavailable: true },
+                E::Gate { permit: true } => {
+                    self.attempts += 1;
+                    self.go(P::Send, Effect::Send)
                 }
-            }
-            (P::Send, E::Result(Outcome::Fatal)) => Effect::Abort,
-            (
-                P::Send,
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Built(_)
+                | E::Result(_)
+                | E::Refreshed(_) => invalid(P::Gate, event),
+            },
+            P::Send => match event {
+                E::Result(Outcome::Success) => self.go(P::Done, Effect::Respond),
+                E::Result(Outcome::StaleClientVersion) if !self.version_refreshed => {
+                    self.version_refreshed = true;
+                    self.refresh_for_build = false;
+                    self.refresh_for_version = true;
+                    self.go(P::Refresh, Effect::Refresh)
+                }
+                E::Result(Outcome::StaleClientVersion) => Effect::Apply {
+                    outcome: Outcome::NotProvisioned,
+                    stop_groups: false,
+                },
+                E::Result(Outcome::Refreshable { can_refresh: true })
+                    if !self.credential_refreshed =>
+                {
+                    self.credential_refreshed = true;
+                    self.refresh_for_build = false;
+                    self.refresh_for_version = false;
+                    self.go(P::Refresh, Effect::Refresh)
+                }
+                E::Result(Outcome::Refreshable { .. }) => Effect::Apply {
+                    outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
+                E::Result(Outcome::Fatal) => Effect::Abort,
                 E::Result(
                     outcome @ (Outcome::Limited { fallback: false }
                     | Outcome::QuotaExhausted { fallback: false }),
-                ),
-            ) => Effect::Apply {
-                outcome,
-                stop_groups: true,
+                ) => Effect::Apply {
+                    outcome,
+                    stop_groups: true,
+                },
+                E::Result(outcome) => Effect::Apply {
+                    outcome,
+                    stop_groups: false,
+                },
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Built(_)
+                | E::Gate { .. }
+                | E::Refreshed(_) => invalid(P::Send, event),
             },
-            (P::Send, E::Result(outcome)) => Effect::Apply {
-                outcome,
-                stop_groups: false,
-            },
-            (P::Refresh, E::Refreshed(true)) => {
+            P::Refresh => match event {
+                // The attempts cap binds here as it does at `Select` and
+                // `Admit`: a refresh that used the last attempt to get
+                // here must not start another build, admission or send.
+                E::Refreshed(true) if self.exhausted() => Effect::StopGroups,
                 // A build-time refresh rebuilds first: the gate re-admits the
                 // deployment against the current quota report only once the
-                // refreshed credential can actually build a request.
-                if self.refresh_for_build {
-                    self.phase = P::Build;
-                    Effect::Build
-                } else {
-                    self.phase = P::Admit;
-                    Effect::Admit
+                // refreshed credential can actually build a request. A
+                // version refresh rebuilds for the same reason and one more:
+                // the tracked value is stamped into the request at build, so
+                // a retry without a rebuild sends the refused header again.
+                E::Refreshed(true) if self.refresh_for_build || self.refresh_for_version => {
+                    self.go(P::Build, Effect::Build)
                 }
-            }
-            (P::Refresh, E::Refreshed(false)) => Effect::Apply {
-                outcome: Outcome::AuthFatal,
-                stop_groups: false,
+                E::Refreshed(true) => self.go(P::Admit, Effect::Admit),
+                E::Refreshed(false) => Effect::Apply {
+                    // A version tracker that cannot be re-read says nothing about
+                    // the credential: the leg parks, the key stays enabled.
+                    outcome: if self.refresh_for_version {
+                        Outcome::NotProvisioned
+                    } else {
+                        Outcome::AuthFatal
+                    },
+                    stop_groups: false,
+                },
+                E::Ineligible
+                | E::Cooling
+                | E::DeadlinePassed
+                | E::Eligible
+                | E::Admit { .. }
+                | E::Built(_)
+                | E::Gate { .. }
+                | E::Result(_) => invalid(P::Refresh, event),
             },
-            (phase, event) => unreachable!("invalid transition {phase:?} on {event:?}"),
+            P::Done => invalid(P::Done, event),
         }
     }
+
+    fn go(&mut self, phase: Phase, effect: Effect) -> Effect {
+        self.phase = phase;
+        effect
+    }
+}
+
+fn invalid(phase: Phase, event: Event) -> ! {
+    unreachable!("invalid transition {phase:?} on {event:?}")
 }
 
 #[cfg(test)]
@@ -220,8 +318,10 @@ mod tests {
             phase,
             attempts,
             max_attempts: 3,
-            refreshed,
+            credential_refreshed: refreshed,
+            version_refreshed: refreshed,
             refresh_for_build: false,
+            refresh_for_version: false,
         }
     }
 
@@ -306,7 +406,7 @@ mod tests {
             (
                 at(P::Build, 0, false),
                 E::Built(Built::Other),
-                F::Admit,
+                F::Gate,
                 P::Gate,
                 0,
             ),
@@ -442,11 +542,106 @@ mod tests {
                 P::Build,
                 1,
             ),
+            // The attempts cap also binds a refresh: with the budget spent, a
+            // successful refresh must not start another build, admission or
+            // send.
+            (
+                State {
+                    max_attempts: 1,
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::StopGroups,
+                P::Refresh,
+                1,
+            ),
+            (
+                State {
+                    max_attempts: 1,
+                    refresh_for_build: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::StopGroups,
+                P::Refresh,
+                1,
+            ),
+            (
+                State {
+                    max_attempts: 1,
+                    ..at(P::Refresh, 1, true)
+                },
+                E::Refreshed(true),
+                F::StopGroups,
+                P::Refresh,
+                1,
+            ),
+            // A refresh that still has an attempt left goes on as before.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
+                1,
+            ),
             (
                 at(P::Refresh, 1, true),
                 E::Refreshed(false),
                 F::Apply {
                     outcome: Outcome::AuthFatal,
+                    stop_groups: false,
+                },
+                P::Refresh,
+                1,
+            ),
+            // The two refresh budgets are separate: a credential refresh
+            // already spent does not silence a later version refusal ...
+            (
+                State {
+                    credential_refreshed: true,
+                    ..at(P::Send, 1, false)
+                },
+                E::Result(Outcome::StaleClientVersion),
+                F::Refresh,
+                P::Refresh,
+                1,
+            ),
+            // ... and a version refresh already spent does not silence a
+            // later refreshable credential error.
+            (
+                State {
+                    version_refreshed: true,
+                    ..at(P::Send, 1, false)
+                },
+                E::Result(Outcome::Refreshable { can_refresh: true }),
+                F::Refresh,
+                P::Refresh,
+                1,
+            ),
+            // A refreshed version value reaches upstream only through a
+            // rebuilt request.
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(true),
+                F::Build,
+                P::Build,
+                1,
+            ),
+            (
+                State {
+                    refresh_for_version: true,
+                    ..at(P::Refresh, 1, false)
+                },
+                E::Refreshed(false),
+                F::Apply {
+                    outcome: Outcome::NotProvisioned,
                     stop_groups: false,
                 },
                 P::Refresh,
@@ -478,6 +673,29 @@ mod tests {
             state.step(E::Result(Outcome::Transient));
         }
         assert_eq!(state.attempts, 2);
+    }
+
+    /// With one attempt allowed, a client-version refusal on the only send
+    /// spends the budget. The refresh that follows may succeed, but it must
+    /// not start a second send: the machine stops the group loop as it does
+    /// at `Select` and `Admit` when the budget is already spent.
+    #[test]
+    fn a_spent_attempt_budget_stops_a_version_refresh_instead_of_resending() {
+        let mut state = State::new(1);
+        assert_eq!(state.step(E::Eligible), F::Admit);
+        state.step(E::Admit { permit: true });
+        state.step(E::Built(Built::Other));
+        assert_eq!(state.step(E::Gate { permit: true }), F::Send);
+        assert_eq!(
+            state.step(E::Result(Outcome::StaleClientVersion)),
+            F::Refresh
+        );
+        assert_eq!(
+            state.step(E::Refreshed(true)),
+            F::StopGroups,
+            "a successful refresh must not lead to a second upstream send"
+        );
+        assert_eq!((state.phase, state.attempts), (P::Refresh, 1));
     }
 
     #[test]

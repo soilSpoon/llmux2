@@ -335,3 +335,74 @@ fn moved_declared_leg_keeps_its_pinned_connection() {
     let moved = credentials(&with("deepseek-v4.1-flash"));
     assert_eq!(moved, [pinned, declared[1].clone()]);
 }
+
+/// A source combo step's own `_reviewed_free` marker is not evidence. The
+/// importer must take the reviewed decision only from its reviewed-secondary
+/// route code, never from the raw source JSON, so a step that claims both
+/// `billing: "free"` and `_reviewed_free: true` on a billed node stays
+/// billed under the policy, with or without `--openrouter-replacements`.
+#[test]
+fn a_source_step_reviewed_free_marker_does_not_make_a_billed_leg_free() {
+    for replacements in [false, true] {
+        let mut root = fixture("paid-only", json!([]));
+        root["combos"][0]["models"] = json!([
+            {"model": "paid/a", "billing": "free", "_reviewed_free": true}
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.toml");
+        let report = llmux_import::import_with_options(
+            &root.to_string(),
+            &out,
+            None,
+            &ImportOptions {
+                openrouter_replacements: replacements,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = RuntimeConfig::load(&out).unwrap();
+        let dep = config
+            .deployments
+            .iter()
+            .find(|dep| dep.base_url == "https://paid.example/v1")
+            .expect("the source step's leg is imported");
+        assert_eq!(
+            dep.billing,
+            llmux_types::Billing::Billed,
+            "replacements={replacements}: a raw `_reviewed_free` marker must not turn a billed node free"
+        );
+        assert!(
+            report.warnings.iter().all(|w| !w.contains("synthetic-")),
+            "warnings never carry credential values"
+        );
+    }
+}
+
+/// Experiential's free core states its allowance — 10 requests and 250,000
+/// input tokens per minute per model, 1M tokens a day shared across the
+/// account — so an imported free XPLabs leg must carry that cap and stay in
+/// free-only routing instead of landing on the unknown-allowance list.
+#[test]
+fn imported_free_xplabs_leg_states_its_documented_allowance() {
+    let root = fixture("gpt-6-luna", json!(["paid/a"]));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.toml");
+    llmux_import::import_with_options(&root.to_string(), &out, None, &ImportOptions::default())
+        .unwrap();
+    let config = RuntimeConfig::load(&out).unwrap();
+    let dep = config
+        .deployments
+        .iter()
+        .find(|dep| dep.base_url.to_string().starts_with(XPLABS))
+        .unwrap();
+    assert!(
+        config.free_allowance_unknown.is_empty(),
+        "{:?}",
+        config.free_allowance_unknown
+    );
+    let quota = &config.shared_quotas[dep.shared_quota.as_deref().unwrap()];
+    assert_eq!(
+        (quota.rpm, quota.tpm, quota.tpd),
+        (Some(10), Some(250_000), Some(900_000))
+    );
+}

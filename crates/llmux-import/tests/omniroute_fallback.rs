@@ -46,6 +46,156 @@ fn run(root: &Value, args: &[&str]) -> (tempfile::TempDir, std::process::Output)
 }
 
 #[test]
+fn retire_omniroute_fallback_overrides_legacy_flags() {
+    let (dir, result) = run(
+        &fixture(),
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+            "--retire-omniroute-fallback",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+    assert!(config
+        .models
+        .iter()
+        .any(|model| model.name.as_ref() == "public"));
+    assert!(config.models.iter().all(|model| model.name.as_ref() != "*"));
+    assert!(config.deployments.iter().all(|leg| !leg.fallback));
+    assert!(!fs::read_to_string(dir.path().join("out.toml"))
+        .unwrap()
+        .contains("omniroute-fallback"));
+}
+
+#[test]
+fn openrouter_routes_are_excluded_from_fallback_without_replacements() {
+    let mut root = fixture();
+    root["providerNodes"] = json!([{"id":"relay","prefix":"proxy","type":"openai-compatible","baseUrl":"https://openrouter.ai/api/v1"}]);
+    root["combos"].as_array_mut().unwrap().push(json!({
+        "name":"with-router","models":["openrouter/vendor/model","proxy/vendor/model","openai/first"]
+    }));
+    root["modelAliases"]["router-alias"] = json!("with-router");
+    let (dir, result) = run(
+        &root,
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = fs::read_to_string(dir.path().join("out.toml")).unwrap();
+    let config: toml::Value = toml::from_str(&output).unwrap();
+    let models = config["models"].as_array().unwrap();
+    assert!(
+        !models.iter().any(|m| m["name"].as_str() == Some("*")),
+        "omniroute-catch-all must not be emitted"
+    );
+    let mixed = models
+        .iter()
+        .find(|m| m["name"].as_str() == Some("with-router"))
+        .unwrap();
+    assert_eq!(mixed["deployments"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn custom_chat_path_does_not_hide_openrouter_override_from_fallback() {
+    let mut root = fixture();
+    root["providerNodes"].as_array_mut().unwrap().push(json!({
+        "id":"relay","prefix":"proxy","type":"openai-compatible",
+        "baseUrl":"https://example.com/v1","chatPath":"/custom/chat"
+    }));
+    root["providerConnections"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"router","provider":"relay","authType":"apikey","apiKey":"synthetic-router",
+            "providerSpecificData":{"baseUrl":"https://openrouter.ai/api/v1"}
+        }));
+    root["combos"].as_array_mut().unwrap().push(json!({
+        "id":"proxy-chat","name":"proxy/chat-model","models":["openai/first"]
+    }));
+    let (dir, result) = run(
+        &root,
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+    assert!(config.catch_all.is_none());
+    let model = &config.models[config.model_names["proxy/chat-model"]];
+    assert!(
+        model
+            .deployments
+            .iter()
+            .all(|idx| !config.deployments[idx.0 as usize].fallback),
+        "OpenRouter override escaped fallback exclusion"
+    );
+}
+
+#[test]
+fn inactive_openrouter_override_does_not_exclude_active_provider_from_fallback() {
+    let mut root = fixture();
+    root["providerNodes"].as_array_mut().unwrap().push(json!({
+        "id":"relay","prefix":"proxy","type":"openai-compatible","baseUrl":"https://example.com/v1"
+    }));
+    root["providerConnections"].as_array_mut().unwrap().extend([
+        json!({"id":"direct","provider":"relay","authType":"apikey","apiKey":"synthetic-active","isActive":true}),
+        json!({
+            "id":"router","provider":"relay","authType":"apikey","apiKey":"synthetic-inactive","isActive":false,
+            "providerSpecificData":{"baseUrl":"https://openrouter.ai/api/v1"}
+        }),
+    ]);
+    root["combos"].as_array_mut().unwrap().push(json!({
+        "id":"proxy-chat","name":"proxy/chat-model","models":["relay/chat-model"]
+    }));
+    let (dir, result) = run(
+        &root,
+        &[
+            "--omniroute-fallback",
+            "http://127.0.0.1:20128/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let config = RuntimeConfig::load(dir.path().join("out.toml")).unwrap();
+    assert!(config.catch_all.is_none());
+    let model = &config.models[config.model_names["proxy/chat-model"]];
+    assert!(
+        model
+            .deployments
+            .iter()
+            .any(|idx| config.deployments[idx.0 as usize].fallback),
+        "inactive OpenRouter override blocked the active provider prefix"
+    );
+}
+
+#[test]
 fn fallback_is_last_and_codex_routes_are_excluded() {
     let (dir, result) = run(
         &fixture(),
@@ -101,40 +251,7 @@ fn fallback_is_last_and_codex_routes_are_excluded() {
             .all(|idx| cfg.deployments[idx.0 as usize].credential != fallback.credential));
     }
     assert!(!cfg.model_names.contains_key("*"));
-    let catch_all = &cfg.models[cfg.catch_all.unwrap()];
-    assert_eq!(catch_all.deployments.len(), 1);
-    assert!(cfg.deployments[catch_all.deployments[0].0 as usize].fallback);
-    assert_eq!(
-        cfg.deployments[catch_all.deployments[0].0 as usize]
-            .upstream_model
-            .as_ref(),
-        "*"
-    );
-    assert_eq!(
-        cfg.catch_all_exclude,
-        [
-            "cfp/moonshotai/kimi-k2.6",
-            "cfpd/moonshotai/kimi-k2.6",
-            "chain",
-            "cloudflare-direct/moonshotai/kimi-k2.6",
-            "cloudflare-playground/moonshotai/kimi-k2.6",
-            "codex-only",
-            "codex/*",
-            "cx/*",
-            "ddgw/gpt-5.4-mini",
-            "direct-owner",
-            "duckduckgo-web/ddgw/gpt-5.4-mini",
-            "duckduckgo-web/ddgw/gpt-5.6-luna",
-            "gpt-5.6-luna",
-            "kimi-k2.6",
-            "mapped-owner",
-            "moonshotai/kimi-k2.6",
-            "nested-owner",
-            "owner",
-            "owner-alias",
-            "private-*"
-        ]
-    );
+    assert!(cfg.catch_all.is_none());
 }
 
 #[test]
@@ -185,35 +302,16 @@ fn exclude_models_drops_dead_routes_and_their_aliases() {
     ] {
         assert!(!cfg.model_names.contains_key(gone), "{gone}");
     }
-    // A dropped route is never served again: it lands in the catch-all
-    // exclusion list, and aliases resolving to it (public-alias) or into a
-    // dropped mapping are pruned too. A nested combo whose only leg is the
-    // excluded "owner" collapses to no deployments and dies with it — and the
-    // "chain" alias into it never attaches.
-    for collapsed in ["nested-owner", "chain"] {
+    // A dropped route is never served again, and aliases resolving to it
+    // (public-alias) or into a dropped mapping are pruned too. A nested combo
+    // whose only leg is the excluded "owner" collapses to no deployments and
+    // dies with it — and the "chain" alias into it never attaches.
+    for collapsed in ["nested-owner", "chain", "ghost"] {
         assert!(!cfg.model_names.contains_key(collapsed), "{collapsed}");
     }
-    for excluded in [
-        "public",
-        "public-alias",
-        "mapped-owner",
-        "owner-alias",
-        "owner",
-        "nested-owner",
-    ] {
-        assert!(
-            cfg.catch_all_exclude.contains(&excluded.to_string()),
-            "{excluded}"
-        );
-    }
-    // The catch-all still serves, with the dead names excluded. The disabled
-    // reference on "survives" does not count as a dead leg.
-    assert!(cfg.catch_all.is_some());
-    assert!(!cfg.catch_all_exclude.contains(&"*".to_string()));
+    assert!(cfg.catch_all.is_none());
+    // The disabled reference on "survives" does not count as a dead leg.
     assert!(cfg.model_names.contains_key("survives"));
-    // An alias into a combo that collapsed during emit is unreachable too.
-    assert!(!cfg.model_names.contains_key("ghost"));
-    assert!(cfg.catch_all_exclude.contains(&"ghost".to_string()));
 }
 
 #[test]
@@ -352,6 +450,12 @@ fn validates_fallback_flags_without_exposing_key_values() {
         ],
         vec![
             "--omniroute-fallback",
+            "https://openrouter.ai/api/v1",
+            "--omniroute-key",
+            "KEY_REF",
+        ],
+        vec![
+            "--omniroute-fallback",
             "https://example.com/v1",
             "--omniroute-key",
             "env:",
@@ -386,7 +490,7 @@ fn no_flags_preserve_existing_output() {
 #[test]
 fn fallback_only_import_preserves_env_reference() {
     let (dir, result) = run(
-        &json!({}),
+        &fixture(),
         &[
             "--omniroute-fallback",
             "https://example.com/v1",
@@ -402,27 +506,14 @@ fn fallback_only_import_preserves_env_reference() {
     let text = fs::read_to_string(dir.path().join("out.toml")).unwrap();
     assert!(!text.contains("synthetic-omniroute"));
     let config: toml::Value = toml::from_str(&text).unwrap();
-    assert_eq!(
-        config["credentials"][0]["key"].as_str(),
-        Some("env:LLMUX_IMPORT_TEST_OMNI_KEY")
-    );
-    assert_eq!(config["models"].as_array().unwrap().len(), 1);
-    assert_eq!(config["models"][0]["name"].as_str(), Some("*"));
-    assert_eq!(
-        config["models"][0]["exclude"].as_array().unwrap(),
-        &[
-            toml::Value::String("cfp/moonshotai/kimi-k2.6".into()),
-            toml::Value::String("cfpd/moonshotai/kimi-k2.6".into()),
-            toml::Value::String("cloudflare-direct/moonshotai/kimi-k2.6".into()),
-            toml::Value::String("cloudflare-playground/moonshotai/kimi-k2.6".into()),
-            toml::Value::String("codex/*".into()),
-            toml::Value::String("cx/*".into()),
-            toml::Value::String("ddgw/gpt-5.4-mini".into()),
-            toml::Value::String("duckduckgo-web/ddgw/gpt-5.4-mini".into()),
-            toml::Value::String("duckduckgo-web/ddgw/gpt-5.6-luna".into()),
-            toml::Value::String("gpt-5.6-luna".into()),
-            toml::Value::String("kimi-k2.6".into()),
-            toml::Value::String("moonshotai/kimi-k2.6".into()),
-        ]
-    );
+    assert!(config["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|cred| cred["key"].as_str() == Some("env:LLMUX_IMPORT_TEST_OMNI_KEY")));
+    assert!(!config["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model["name"].as_str() == Some("*")));
 }

@@ -21,7 +21,7 @@ const ROUTES: &[ReviewedSecondary] = &[
     // kimi-k3.1-pro's cfpd leg resolves to a pod-internal Cloudflare sidecar
     // the llmux2 host cannot reach (Workers policy also gates the model).
     // OCI verified Morph's morph-kimik31 serves this traffic; appended last so
-    // free-first routing keeps the declared numes leg primary.
+    // the declared numes leg stays primary.
     ReviewedSecondary {
         combo: "kimi-k3.1-pro",
         prefix: "morph",
@@ -102,6 +102,12 @@ pub(super) fn steps(
         .map(|model| {
             let mut step = connection.provider.step(model);
             step["connectionId"] = json!(connection.source_id);
+            // No `billing` here: the secondary takes the billing the
+            // Expander's policy gives every other leg on the same
+            // credential, so one credential never reads its supply two
+            // ways (the loader's `consistent_free_billing` check). An
+            // operator marks the leg free in the config when the account's
+            // plan says so.
             step
         })
         .collect();

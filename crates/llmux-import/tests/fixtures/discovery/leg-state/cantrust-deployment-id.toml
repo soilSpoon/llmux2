@@ -1,0 +1,9 @@
+# A balance_402 park row keyed by a deployment id (cantrust-hy3), not by the
+# catalog model id (tencent/hy3). The scan does not read the operator's
+# config, so this row changes no verdict and --leg-state names it on stderr.
+# Invented rows; no production file was read or copied.
+[[leg]]
+id = "cantrust-hy3"
+state = "parked"
+reason = "balance_402"
+observed_at = 2026-12-05T00:00:00Z

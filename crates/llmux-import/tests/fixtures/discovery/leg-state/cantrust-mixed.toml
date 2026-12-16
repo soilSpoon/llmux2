@@ -1,0 +1,30 @@
+# A balance_402 park, a subscription_only park, an active row, a manual park
+# and a candidate row: only the first is balance evidence for a free row.
+[[leg]]
+id = "tencent/hy3"
+state = "parked"
+reason = "balance_402"
+observed_at = 2026-12-05T00:00:00Z
+
+[[leg]]
+id = "deepseek/deepseek-v4.1-flash"
+state = "parked"
+reason = "subscription_only"
+observed_at = 2026-12-05T00:00:00Z
+
+[[leg]]
+id = "bytedance-seed/seedream-5-0-flash"
+state = "active"
+observed_at = 2026-12-05T00:00:00Z
+
+[[leg]]
+id = "anthropic/claude-haiku-4.5"
+state = "parked"
+reason = "manual"
+observed_at = 2026-12-05T00:00:00Z
+
+[[leg]]
+id = "some/other-free-model"
+state = "candidate"
+reason = "balance_402"
+observed_at = 2026-12-05T00:00:00Z

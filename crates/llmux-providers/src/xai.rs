@@ -101,14 +101,20 @@ fn proxy_forbidden(headers: &HeaderMap, body: Bytes) -> UpstreamError {
         .iter()
         .any(|marker| text.contains(marker))
     {
-        UpstreamError::QuotaExhausted { reset_at: None }
+        UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        }
     } else if PROXY_TOKEN_REJECTED
         .iter()
         .any(|marker| text.contains(marker))
     {
         UpstreamError::Auth { refreshable: true }
     } else {
-        UpstreamError::QuotaExhausted { reset_at: None }
+        UpstreamError::QuotaExhausted {
+            reset_at: None,
+            body: Bytes::new(),
+        }
     }
 }
 
@@ -200,7 +206,10 @@ impl ProviderAdapter for Xai {
             expires_at: dep.expires_at,
             priority_boost: dep.priority_boost,
             priority_boost_until: dep.priority_boost_until,
+            free_until: None,
+            free_until_source: None,
             billing: dep.billing,
+            balance_consuming: dep.balance_consuming,
         };
         if responses(&model) {
             let mut request = OpenAiResponses::new()
@@ -277,7 +286,10 @@ mod tests {
             expires_at: None,
             priority_boost: None,
             priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
             billing: Billing::Billed,
+            balance_consuming: false,
         }
     }
 
@@ -480,7 +492,7 @@ mod tests {
             ] {
                 let err = parsed_error(model, PROXY, 403, body).await;
                 assert!(
-                    matches!(err, UpstreamError::QuotaExhausted { reset_at: None }),
+                    matches!(err, UpstreamError::QuotaExhausted { reset_at: None, .. }),
                     "{model} {body:?} -> {err:?}"
                 );
             }

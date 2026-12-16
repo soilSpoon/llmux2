@@ -9,13 +9,16 @@ struct SourceRoutes<'a> {
     aliases: BTreeMap<String, String>,
     restricted: &'static str,
     label: &'static str,
+    openrouter_providers: HashSet<&'a str>,
 }
 
 impl SourceRoutes<'_> {
     fn provider(&self, provider: &str) -> bool {
         let nodes = array(self.root, "providerNodes");
         let canonical = upstream::canonical_provider(provider, nodes);
-        canonical.as_str() == self.restricted || nodes.iter().any(|node| {
+        canonical.as_str() == self.restricted
+            || self.openrouter_providers.contains(canonical.as_str())
+            || nodes.iter().any(|node| {
             matches!(&canonical, upstream::ProviderIdentity::Custom(id) if id == string(node, "id"))
                 && string(node, "prefix") == self.restricted
         })
@@ -140,6 +143,23 @@ pub(super) fn exclusions(
         aliases: aliases::alias_map(root, &mut Vec::new()),
         restricted,
         label,
+        openrouter_providers: if restricted == "openrouter" {
+            let nodes = array(root, "providerNodes");
+            nodes
+                .iter()
+                .filter(|node| upstream::openrouter_url(string(node, "baseUrl")))
+                .map(|node| string(node, "id"))
+                .chain(
+                    array(root, "providerConnections")
+                        .iter()
+                        .filter(|connection| connection["isActive"] != false)
+                        .filter(|connection| upstream::openrouter_connection(connection, nodes))
+                        .map(|connection| string(connection, "provider")),
+                )
+                .collect()
+        } else {
+            HashSet::new()
+        },
     };
     let mut excluded = BTreeSet::from([format!("{restricted}/*")]);
     for (alias, provider) in upstream::PROVIDER_ALIASES {
@@ -320,7 +340,7 @@ fn session_deployment(
 }
 
 pub(super) fn append(
-    models: &mut Vec<Value>,
+    models: &mut [Value],
     options: &OmniRouteFallback<'_>,
     credential: &str,
     ids: &mut HashSet<String>,
@@ -346,8 +366,6 @@ pub(super) fn append(
         let id = unique(&format!("omniroute-fallback-{name}"), ids);
         model["deployments"].as_array_mut().ok_or("imported model has no deployments")?.push(json!({"id":id,"credential":credential,"base_url":options.base_url,"upstream_model":name,"priority":priority,"fallback":true,"billing":"billed"}));
     }
-    let id = unique("omniroute-catch-all", ids);
-    models.push(json!({"name":"*","exclude":excluded,"deployments":[{"id":id,"credential":credential,"base_url":options.base_url,"upstream_model":"*","priority":0,"fallback":true,"billing":"billed"}]}));
     Ok(())
 }
 
@@ -372,8 +390,8 @@ mod tests {
             BTreeSet::new(),
         )
         .unwrap();
+        assert_eq!(models.len(), 1);
         assert_eq!(models[0], original);
-        assert_eq!(models[1]["exclude"], json!(["owner", "owner-alias"]));
     }
 
     #[test]
@@ -388,16 +406,16 @@ mod tests {
             BTreeSet::from(["openai/*".to_owned()]),
         )
         .unwrap();
+        assert_eq!(models.len(), 1);
         assert_eq!(models[0], original);
     }
 
     #[test]
-    fn empty_import_gets_only_a_catch_all_and_ids_are_unique() {
+    fn empty_import_emits_no_catch_all() {
         let mut models = Vec::new();
-        let mut ids = HashSet::from(["omniroute-catch-all".to_owned()]);
+        let mut ids = HashSet::new();
         append(&mut models, &OPTIONS, "fallback", &mut ids, BTreeSet::new()).unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0]["deployments"][0]["id"], "omniroute-catch-all-2");
+        assert!(models.is_empty());
     }
 
     #[test]

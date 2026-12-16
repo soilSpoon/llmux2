@@ -20,6 +20,14 @@ BINARIES = [
     "llmux2-probe",
     "llmux2-alert",
     "llmux2-autodeploy",
+    "llmux2-reload",
+]
+
+SYSTEMD_UNITS = [
+    "llmux2-autodeploy.service",
+    "llmux2-autodeploy.timer",
+    "llmux2-discovery.service",
+    "llmux2-discovery.timer",
 ]
 
 
@@ -80,8 +88,18 @@ def main():
 
     systemd = package / "systemd"
     systemd.mkdir()
-    for unit in ("llmux2-autodeploy.service", "llmux2-autodeploy.timer"):
-        shutil.copy2(Path("deploy/systemd") / unit, systemd / unit)
+    systemd_files = []
+    for unit in SYSTEMD_UNITS:
+        dest = systemd / unit
+        shutil.copy2(Path("deploy/systemd") / unit, dest)
+        dest.chmod(0o600)
+        systemd_files.append(
+            {
+                "name": unit,
+                "size": dest.stat().st_size,
+                "sha256": sha256(dest),
+            }
+        )
 
     version = run([str(package / "llmux-server"), "--version"]).stdout.strip()
     if sha not in version:
@@ -98,6 +116,7 @@ def main():
         "workflow_run_attempt": int(run_attempt),
         "server_version": version,
         "files": files,
+        "systemd_files": systemd_files,
     }
     (package / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 

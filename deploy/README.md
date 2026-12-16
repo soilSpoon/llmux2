@@ -14,7 +14,8 @@ Build `cargo build --locked --release -p llmux-server -p llmux2-ops`. From the r
 mkdir -p "$HOME/llmux2/bin" "$HOME/.config/systemd/user"
 chmod 700 "$HOME/llmux2" "$HOME/llmux2/bin"
 install -m 700 target/release/llmux2-deploy target/release/llmux2-guard \
-  target/release/llmux2-alert target/release/llmux2-autodeploy "$HOME/llmux2/bin/"
+  target/release/llmux2-alert target/release/llmux2-autodeploy \
+  target/release/llmux2-reload "$HOME/llmux2/bin/"
 install -m 600 deploy/systemd/* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 ```
@@ -69,21 +70,48 @@ short, non-streaming chat. If that file is absent, it uses the first readable
 references use the candidate process environment, not the deploy shell. By default,
 both requests are free-only. Chat tries up to three canonical free models in
 catalog order, skipping Claude, models with upgrade substitutions, and
-models whose configured `allowed_keys` exclude the probe key. A model with
-any free leg at the official Workers AI API is ineligible, even if it also
-has a safe free leg or was explicitly selected with `--probe-free-model`. The
+models whose configured `allowed_keys` exclude the probe key. The
 selected models must have nonoverlapping sets of configured free upstream
 hostnames (ports and paths do not distinguish upstreams). A failed chat
 tries the next selected model; the first HTTP 200 with nonempty assistant
 content passes. Each attempt has its own 30-second deadline and logs its
-model, possible hosts and outcome, not credentials or response bodies.
+model, possible hosts and outcome. For a refused chat reply it also logs
+status, recognized usage keys and token counts, finish reason, and the
+content type, byte length and presence of content, reasoning and refusal
+fields for up to three choices, including the refusal byte length when
+available. Unknown finish reasons and usage keys are summarized
+without printing their text. Credentials and response text are not logged.
+If no ordinary chat passes, one of the three attempts may use an official
+Workers AI model with exactly one free-only leg and a shared credential token
+cap that resets at 00:00 UTC. It sends `Hi` with `max_tokens: 1` and does not
+try another Workers AI leg on failure. This probe also accepts an HTTP 200
+chat choice with a message whose content is absent, null, empty or
+whitespace-only if either `usage.completion_tokens` or `usage.output_tokens`
+reports at least one token and there is no error. A nonempty message
+refusal or a `content_filter`, `error`, or `failed` finish reason does not
+pass, even with visible content.
+Mixed models that could route to
+Workers AI are not eligible. The helper adds today's reported input token
+usage for sibling routes in both slot configurations, including removed
+routes, from their configured server request logs (relative paths are under
+the deploy root). It streams each entire log one row at a time because late
+stream records may be written out of timestamp order. It skips Workers AI
+if the estimate leaves less than 10% of the cap or cannot be established
+(including a log over 256 MiB, a truncated or unreadable row, a row over
+16 MiB, or a sibling send with missing or ambiguous usage). Plan log rotation
+before the file reaches 256 MiB, retaining a complete UTC day in the active
+log; readiness does not rotate logs or read rotated files. This is an estimate against
+the llmux2 token cap, not Cloudflare's account-wide neuron balance or an exact
+reconstruction of llmux2's admission counter. The log may miss in-flight,
+dropped, rotated, or external traffic. A skipped probe does not pass readiness.
 If the slot signals drain, the handoff aborts immediately. First install and
 recovery use health only.
 
 Repeat `--probe-free-model MODEL` up to three times to restrict the probe to
-those canonical free models in the specified order and avoid reserved
-capacity. Choose models whose free legs all avoid the reserved routes;
-the restriction does not change the live routing configuration.
+those canonical free models and set their preference order within the
+ordinary and Workers AI selections. A pin cannot bypass the Workers AI
+headroom or single-leg checks; the restriction does not change the live
+routing configuration.
 
 For a billed-only configuration, pass `--probe-billed-model MODEL` to
 authorize one potentially billed chat request to that exact canonical model
@@ -91,6 +119,23 @@ per probe window. The probe key must have access. The tool refuses a selected
 model with an upgrade substitution before starting the candidate. With a
 canary there are two probe windows. No eligible model, or failure of all
 selected chats, aborts the handoff.
+When a slot is already serving and the probe is free-only, the tool first
+reads the active slot's `/v1/models` with the same probe key and free-only
+header and counts its canonical free models (an entry whose `root` is absent
+or equals its id; a boolean `root` is read as `true` canonical, `false`
+alias, so a build that spells the field either way is counted alike). If the
+new slot lists fewer than half that count, the handoff is refused with `new
+slot exposes far fewer free models than the active slot: N -> M`; the old
+slot keeps serving. Half rather than a tenth: the 2026-12-08 regression cut
+the free catalog from 167 models to 2, which either threshold refuses, but a
+tenth would still pass a build keeping only 15 of 167, while a deliberate
+config change removes a handful. The comparison is skipped on a first
+install, for a billed probe, when the probe key is only an `env:` reference
+(the candidate's environment it reads does not exist before the candidate
+starts), and when the active slot cannot be read (an HTTP or transport
+error, or a body without a model list), since those say nothing about the
+new slot. To ship an intentionally smaller catalog, pass
+`--allow-free-model-drop` once, by hand; the autodeploy timer never passes it.
 The deploy user must be able to inspect the candidate's sockets in procfs.
 
 Before staging either file, the tool compares the candidate with the running
@@ -99,7 +144,7 @@ blocks deployment and lists the transitions. After reviewing them, rerun with
 one `--ack-billing-change LEG:FROM:TO` per change (for example,
 `--ack-billing-change workers-20b:free:billed`). The acknowledgments must
 match the transitions in that run. Missing `billing` means `billed`;
-`owned_subscription` is a distinct class. New and removed IDs do not count as
+`included` and `owned_subscription` are distinct classes. New and removed IDs do not count as
 changes. An unreadable or invalid billing baseline blocks deployment even with
 acknowledgments. With no running slot, first install and recovery have no live
 baseline to compare.
@@ -114,8 +159,15 @@ slots share the listener, including before the first probe. After the canary,
 the tool repeats both probes. It rechecks the same active PID with zero restarts
 immediately before stopping the old slot. `0` disables the window (the default).
 
-Use the same listen address across deployments. A failed start, stability or health check
-stops the new slot without stopping the old one. Both slots active is an
+Use the same listen address across deployments. A failed start, stability,
+health or readiness check stops the new slot without stopping the old one.
+If staging or the canary fails before handoff, the tool restores the inactive
+slot's previous binary and config after stopping the candidate, or immediately
+if it never attempted to start it. Any file absent before staging is removed.
+If stopping the candidate fails, the tool leaves its launch files in place
+and reports the stop error and any retained backup paths. It also reports any
+failed restore with the original error and the retained backup path, when one
+exists. Both slots active is an
 ambiguous interrupted handoff: inspect logs and stop the unwanted slot before
 retrying. Failures at/after old-slot stop leave the new slot running and require
 checking boot enablement and `active.json`. Deployment and guard share a lock.
@@ -183,7 +235,11 @@ agent:
   exactly equal to the candidate commit before installing the release tools
   or recording success; incomplete release-tool installation is recorded as
   `installation_incomplete` and retried with backoff without repeating the slot
-  transition, and success is not recorded before every release tool is installed;
+  transition, and success is not recorded before every release tool is installed.
+  If a later poll already serves current `main` but a tool is missing because
+  the prior agent's compiled-in list predated it, the replacement agent verifies
+  and stages that same candidate, completes installation, and still does not
+  repeat the slot transition;
 - writes `autodeploy-state.json` with the last success, last failure, rollback
   result, and a sha-scoped retry backoff;
 - emits an `ALERT` line and exits nonzero on deployment failure so the unit's
@@ -259,13 +315,29 @@ max_cooldowns = 2                  # more than this many cooling deployments
 max_disabled = 0                   # any unexpected disabled deployment alerts
 ```
 
+The dashboard key is sent over plain HTTP only to loopback or to an IP address
+currently assigned to the same host. The second form keeps authenticated alerts
+working when the gateway binds an explicit LAN address such as
+`192.168.1.20:8090`: because the alert timer is co-located, the operating
+system keeps that connection on the host. An IPv4-mapped IPv6 spelling such as
+`[::ffff:192.168.1.20]:8090` is treated as the same IPv4 address for this
+locality check. When an IPv6 target carries an interface scope, that scope must
+be the interface that owns the target address; an unknown or mismatched scope is
+not accepted as proof of locality. A target not assigned to the host is refused
+before connecting. Monitor that deployment from its own host, or run the check
+behind a loopback forward such as
+`ssh -N -L 127.0.0.1:18090:192.168.1.20:8090 opc@host` with
+`listen = "127.0.0.1:18090"`; do not expose the key to plaintext network
+traffic.
+
 `max_disabled` counts unexpected disabled deployments and every
 `not_provisioned` deployment. A deployment disabled only as an intentional
 config park is excluded when `/admin/deployments` explicitly reports its
 nonempty credential, `credential_disabled_in_config: true`, and
 `credential_admin_enabled: false`; missing or unclear lifecycle fields keep
-the existing conservative count. `failure_ratio` compares new
-`failed_attempts + stream_errors` against new
+the existing conservative count.
+
+`failure_ratio` compares new `failed_attempts + stream_errors` against new
 attempts (`routed + failed_attempts` — `routed` already counts requests that
 later error mid-stream) since the previous run's counters, persisted atomically
 in `$HOME/llmux2/alert-state.json`. Values outside `0..=1` (including `nan`)
@@ -358,18 +430,178 @@ dead routes stop being advertised without manual pruning. The service runs
   `file:` references;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
-- shreds `export.json` (plaintext credentials) on every exit, including a failed or aborted import;
+- reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
+  set `LLMUX_IMPORT_SNAPSHOT=/absolute/private/path` in `import.env` to override it);
+- cleans up the legacy transient `~/llmux2/export.json` when selected as
+  a fallback, including on an early failure before a snapshot is configured.
+  If the file has multiple hard links, prune removes only the transient
+  name without overwriting the shared data;
 - skips the run entirely when no sweep output exists yet.
 
-Refresh the OmniRoute export before each run via an `ExecStartPre` drop-in
-on `llmux2-prune.service` (the export contains credentials). Deploy follows
-the normal slot-swap rules; rollback is a redeploy of the known-good config.
+Before retiring OmniRoute, save a final export using the same site filters
+as before (such as removing self-references). Keep the snapshot outside
+version control in an owner-only location (file mode `0600`). It contains
+plaintext credentials. The name `~/llmux2/export.json` is reserved for
+transient exports; prune rejects a snapshot at that path or a link to
+the same file without deleting it. Remove the site-specific
+`llmux2-prune.service` drop-in that dumps from the container and any
+site-local `sync-ci2-models.sh` call
+in the installed prune wrapper when installing the updated wrapper. For a
+manual regeneration, pass the snapshot as `--input` or set
+`LLMUX_IMPORT_SNAPSHOT` when invoking `llmux-import`.
+
+If neither a snapshot override nor a default snapshot is present, prune
+can still use a legacy transient export supplied by an older drop-in.
+If its input is unavailable the import fails and prune does not deploy.
+Deploy follows the normal slot-swap rules; rollback is a redeploy of the
+known-good config.
+
+## Runtime leg state and how each change reaches the running server
+
+The running server holds two things apart from its binary: the TOML config
+it was built from, and the **runtime leg state file** (`server.leg_state_path`,
+default `llmux-leg-state.toml` next to the config). The state file is the
+server's own state, is not part of any TOML, and survives a redeploy: a
+`[[leg]]` row parks or releases a leg, and a `[[ledger]]` row meters a free
+quota. When a leg is both in the config and in the state file, the state file
+wins for park and recovery; the config wins for `disabled = true`, a closed
+credential and `expires_at`, which the file can never reopen.
+
+| Change | Where it is written | How it reaches the running server |
+|---|---|---|
+| Park a leg (quota spent, gone, 402) | `[[leg]] state = "parked"` in the state file | **State-file poll**: `server.leg_state_poll_interval_secs` (default 60 seconds; set it to 0 to disable). No reload, no redeploy. |
+| Recover a leg (reset, row dropped or `state = "active"`) | the state file | the same poll |
+| Billing correction (`CorrectionToFree`), free_until, adoption candidate | a `[[leg]]` row in the state file | the same poll (a candidate is not a park; it only records the observation) |
+| Free-quota ledger: cap, reset, 90% park | `[[ledger]]` in the state file | read at start and on `/admin/reload`; the poll does not rebuild ledgers, so a ledger row added later needs a reload |
+| New credential, new model, `[server]`/`[routing]` setting, `site.toml` overlay | the slot TOML (`llmux-next.toml` + `--overlay`) | `llmux2-deploy` slot swap, or `POST /admin/reload` when the file on disk changed |
+| `disabled = true` for one credential | the config, or `POST /admin/credentials/{id}` | `/admin/reload`, or the admin call |
+
+`server.leg_state_poll_interval_secs` defaults to 60 seconds, matching the
+shipped discovery deployment. Set it to 0 to turn the poll off; then the file
+is read at start and on `/admin/reload` only. A malformed file changes nothing
+on a poll (the previous parks stay and the error is logged), and the poll
+clears only the park the file installed, so a budget-guard or spent-balance
+park on the same leg stays.
+
+`/admin/reload` needs `dashboard_key`; how operations calls it is left to
+the operations wiring (this change does not call it).
+
+### `llmux2-discovery.timer`
+
+`deploy/systemd/llmux2-discovery.{service,timer}` is the discovery loop that
+writes the state file: every 5 minutes it resolves the recorded active slot's
+TOML from `active.json` and runs `llmux-import --scan-free PROVIDER
+--scan-config <active-slot-toml>` once per provider. The Experiential run
+adds `--scan-metadata-only`: it reads account and plan metadata for the exact
+`deepseek-v4.1-flash` entitlement and never probes chat completions. The
+verdict applies structurally to every deployment on that account and host
+that still sends exact upstream `deepseek-v4.1-flash`, whatever
+customer-facing model name it has; exact `deepseek-v4.1-flash-1017` and
+other services stay outside. If the scan cannot establish the entitlement,
+it writes the same in-scope legs `paid_now` before failing visibly, so an
+outage does not leave paid upstream dispatch open. The
+scan uses that config's effective state path (`server.leg_state_path`, defaulting to
+`llmux-leg-state.toml` beside the config). The timer is short so a park is
+reflected in minutes, but each connected provider's `/models` is read at most
+once per `--scan-min-interval` seconds (900 in the unit): the read time per
+provider is kept in `--scan-last-read scan-read.toml`, and a run inside the
+interval ends without contacting the provider. Only a completed scan inside
+that interval backs coverage; a 429 or otherwise uncompleted attempt is a
+throttled noncoverage skip. A missing or malformed read-time file reads
+rather than starves a provider. Install it with the
+other `llmux2-*` user units (`UMask=0077`, `%h/llmux2`). The trusted
+autodeploy bundle carries the unit files and their hashes; after a verified
+transition, and on an already-current repair pass, `llmux2-autodeploy`
+installs the exact discovery service/timer bytes under
+`$HOME/.config/systemd/user`. It enables the timer when those bytes change or
+when a previous activation did not complete, then records a local activation
+receipt. A later poll with unchanged, already activated units does not repeat
+the enable or the slot transition. The shipped unit is user-level and names
+`%h/llmux2`, so autodeploy installs and activates these units only for the
+default `$HOME/llmux2` root. A nondefault `--root` skips their installation
+and logs that limitation instead of scanning the wrong deployment.
+
+### `site.toml` changes that have not reached the running config
+
+`site.toml` is merged only when `llmux2-prune.sh` regenerates the config with
+`--overlay`, so a `site.toml` edit after the last prune is not in the running
+config until the next prune or a manual regenerate. Two ways to make such a
+change apply without a redeploy, and the one chosen:
+
+- **(i) Move it into the runtime leg state file** — chosen for everything
+  the state file can carry: a park, a recovery, a billing correction,
+  `free_until`, an adoption candidate. Write the `[[leg]]` row and the poll
+  applies it in minutes; nothing else has to change.
+- **(ii) Have the server re-read `site.toml` on a timer** — not chosen. A
+  `site.toml` edit that adds a credential or a model is a config change: it
+  needs validation, OAuth and key sources started, bindings built. The
+  server already has exactly one path that does that safely, `/admin/reload`
+  (re-read, validate, then swap; a bad file is rejected and the running
+  config stays). A timer that re-read the overlay would re-run that path
+  unattended on every tick, so a half-saved `site.toml` or a bad credential
+  would be applied the moment it was saved. The config stays read on start
+  and on an explicit reload; `site.toml` is read by the prune or a manual
+  regenerate, and what it carries that is runtime state moves to (i).
+
+Which applies to a given `site.toml` edit is for the operator who made it:
+a park or a free-end date becomes a `[[leg]]` row; a new credential or model
+waits for the next prune or a manual regenerate plus `/admin/reload`.
 
 ```sh
 install -m 700 deploy/prune.sh "$HOME/llmux2/bin/llmux2-prune.sh"
 install -m 700 target/release/llmux-import "$HOME/llmux2/bin/"
 systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 ```
+
+## Free-model discovery
+
+`llmux2-discovery.timer` (fires 120s after boot, then every 5 minutes)
+runs `llmux2-discovery.service`, which loops every catalogue provider
+in the importer's provider table (OpenRouter, Kilo, Kenari,
+100milionseek and the rest) plus the special Experiential entitlement scan,
+and runs `llmux-import --scan-free
+<provider>` once per provider, passing the active slot config as
+`--scan-config`. Providers with no deployment in that config are skipped
+before any network read. Catalogue scans and the metadata-only Experiential
+scan are metadata GETs only:
+**zero model calls**, so a run cannot spend quota or bill an account.
+Each run merges only its own provider's legs into the config's effective
+runtime leg state file. The scan takes the same writer lock as gateway park
+updates, reads the latest file inside that lock, and atomically writes the
+merged state before releasing it; the catalog request stays outside the lock.
+It honours
+`--scan-min-interval 900` with `--scan-last-read
+$HOME/llmux2/scan-read.toml`, so a provider is read at most once per
+15 minutes however often the timer fires. That file keeps attempts apart
+from successful coverage: a 429, an unreadable catalogue, or a failed state
+write throttles the retry but does not count as coverage, while only a
+completed scan whose state write finished can make the next no-op
+`skipped-interval` coverage. A throttled no-op without that completion is
+`skipped-interval-unverified` and stays noncoverage. The running server applies
+the fresh state by polling the leg state file
+(`server.leg_state_poll_interval_secs`), so parks, billing corrections
+and new free variants apply without a redeploy and without a reload
+step. That polling defaults to 60 seconds. Set
+`leg_state_poll_interval_secs` under `[server]` in the site TOML only to
+choose a different cadence, or set it to 0 to read the leg state file only
+at startup and on `POST /admin/reload`; in that disabled case a discovery
+write applies no earlier than the next restart. `server.leg_state_path` may be omitted: its default is
+`llmux-leg-state.toml` beside the config file, which is where the unit
+writes. A provider whose enabled scan fails fails the unit after the
+remaining providers ran, so the failure is visible in the journal instead of
+silently serving stale state. A connected non-public catalogue uses the
+`api_key` credential already configured for one of that service's
+deployments. An optional `$HOME/llmux2/scan-keys/<provider>` file overrides
+that key for only the provider named by its filename.
+
+```sh
+systemctl --user enable --now llmux2-discovery.timer
+```
+
+Free, mutable and promotional aliases change daily or more often
+(MODEL-IDENTITY-RULES §7); the 5-minute cadence with a 15-minute
+per-provider floor keeps provider reads modest while parks and
+corrections land promptly.
 
 The probe reads the gateway client key from `--key-file`
 (`$HOME/llmux2/client.key`), prints a JSON report naming each check's status,

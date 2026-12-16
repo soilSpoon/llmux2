@@ -48,7 +48,8 @@ jq -n \
     workflow_path: ".github/workflows/deploy-release.yml",
     required_checks: ["check", "coverage", "advisories", "tlc"],
     tarball: {name: $tar_name, sha256: $tar_sha, size: $tar_size},
-    files: $inner[0].files
+    files: $inner[0].files,
+    systemd_files: $inner[0].systemd_files
   }' > "$latest"
 
 # Publish the mutable pointer only after the rolling tarball for this commit

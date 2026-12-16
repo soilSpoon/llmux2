@@ -144,16 +144,28 @@ enum InputKind {
 
 #[derive(Default)]
 struct MessageUsage {
-    input_tokens: u64,
+    /// Each counter is present only when the upstream stated it. A missing
+    /// count is not a zero: spend settlement reads a reported zero as a real
+    /// measurement and refunds that side's reservation, so an absent output
+    /// count must stay absent and keep the reservation in place.
+    input_tokens: Option<u64>,
     input_kind: Option<InputKind>,
-    output_tokens: u64,
+    output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<Value>,
+    /// Whether any usage object was seen. An upstream that omits usage must
+    /// not be reported as a zero-cost request: spend settlement would then
+    /// refund the admission estimate that the output really consumed.
+    reported: bool,
 }
 
 impl MessageUsage {
     fn merge(&mut self, value: &Value) {
+        if !value.is_object() {
+            return;
+        }
+        self.reported = true;
         let native_read = value["cache_read_input_tokens"].as_u64();
         let native_write = value["cache_creation_input_tokens"].as_u64();
         let detail_read = value["prompt_tokens_details"]["cached_tokens"]
@@ -175,11 +187,13 @@ impl MessageUsage {
         }
 
         if let Some(total) = value["prompt_tokens"].as_u64() {
-            self.input_tokens = total;
+            self.input_tokens = Some(total);
             self.input_kind = Some(InputKind::Total);
         } else {
             let input = value["input_tokens"].as_u64();
-            self.input_tokens = input.unwrap_or(self.input_tokens);
+            if input.is_some() {
+                self.input_tokens = input;
+            }
             if input.is_some() || self.input_kind.is_none() {
                 if native_read.is_some() || native_write.is_some() || breakdown.is_some() {
                     self.input_kind = Some(InputKind::Uncached);
@@ -191,18 +205,26 @@ impl MessageUsage {
         self.output_tokens = value["completion_tokens"]
             .as_u64()
             .or_else(|| value["output_tokens"].as_u64())
-            .unwrap_or(self.output_tokens);
+            .or(self.output_tokens);
     }
 
     fn to_delta_json(&self) -> Value {
-        let input_tokens = match self.input_kind {
-            Some(InputKind::Total) => self
-                .input_tokens
-                .saturating_sub(self.cache_read_input_tokens.unwrap_or_default())
-                .saturating_sub(self.cache_creation_input_tokens.unwrap_or_default()),
-            _ => self.input_tokens,
-        };
-        let mut usage = json!({"input_tokens":input_tokens,"output_tokens":self.output_tokens});
+        if !self.reported {
+            return Value::Null;
+        }
+        let mut usage = json!({});
+        if let Some(input) = self.input_tokens {
+            let input_tokens = match self.input_kind {
+                Some(InputKind::Total) => input
+                    .saturating_sub(self.cache_read_input_tokens.unwrap_or_default())
+                    .saturating_sub(self.cache_creation_input_tokens.unwrap_or_default()),
+                _ => input,
+            };
+            usage["input_tokens"] = json!(input_tokens);
+        }
+        if let Some(output) = self.output_tokens {
+            usage["output_tokens"] = json!(output);
+        }
         if let Some(read) = self.cache_read_input_tokens {
             usage["cache_read_input_tokens"] = json!(read);
         }
@@ -431,6 +453,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upstream_that_omits_usage_is_not_reported_as_a_zero_cost_request() {
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}]});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            Value::Null,
+            "JSON usage"
+        );
+        let input = [
+        json!({"id":"chat","model":"model","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}).to_string(),
+        "[DONE]".to_owned(),
+    ];
+        let events: Vec<_> = super::stream(Box::pin(stream::iter(
+            input
+                .into_iter()
+                .map(|data| Ok(SseEvent { event: None, data })),
+        )))
+        .map(|event| serde_json::from_str::<Value>(&event.unwrap().data).unwrap())
+        .collect()
+        .await;
+        assert_eq!(
+            events[0]["message"]["usage"],
+            Value::Null,
+            "message_start usage"
+        );
+        assert_eq!(
+            events[events.len() - 2]["usage"],
+            Value::Null,
+            "final usage"
+        );
+    }
+
+    /// A usage object that states only the input count leaves the output
+    /// count absent, not zero: a reported `0` is a real measurement that
+    /// lets spend settlement refund the output reservation, and repeated
+    /// partially reported responses would then overspend the allowance.
+    #[test]
+    fn a_usage_object_without_an_output_count_reports_no_output_count() {
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":100}});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            json!({"input_tokens":100}),
+            "JSON usage keeps the absent counter absent"
+        );
+        // The converse holds too: a stated zero is kept as a zero, and an
+        // output-only report states no input count.
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"completion_tokens":0,"prompt_tokens":100}});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            json!({"input_tokens":100,"output_tokens":0}),
+            "a reported zero stays a zero"
+        );
+        let chat = json!({"id":"chat","model":"model","choices":[
+        {"message":{"content":"OK"},"finish_reason":"stop"}],
+        "usage":{"completion_tokens":7}});
+        assert_eq!(
+            complete_chat(&chat).unwrap()["usage"],
+            json!({"output_tokens":7}),
+            "an output-only report states no input count"
+        );
+    }
+
+    #[tokio::test]
     async fn messages_conversion_reads_responses_cache_write_tokens() {
         let upstream = json!({"input_tokens":10000,"output_tokens":500,
             "input_tokens_details":{"cached_tokens":6000,"cache_write_tokens":2500}});
@@ -525,17 +614,22 @@ mod tests {
             }
         };
         let breakdown = json!({"ephemeral_5m_input_tokens": 10});
+        // A counter no usage object stated stays absent; it is never
+        // reported as zero (see `MessageUsage`).
         let expected = |counts: [Option<u64>; 4], total: bool| {
             let [input, output, read, created] = counts;
-            let input = if total {
-                input
-                    .unwrap_or_default()
-                    .saturating_sub(read.unwrap_or_default() + created.unwrap_or_default())
-            } else {
-                input.unwrap_or_default()
-            };
-            let mut usage =
-                json!({"input_tokens":input, "output_tokens":output.unwrap_or_default()});
+            let mut usage = json!({});
+            if let Some(input) = input {
+                let input = if total {
+                    input.saturating_sub(read.unwrap_or_default() + created.unwrap_or_default())
+                } else {
+                    input
+                };
+                usage["input_tokens"] = json!(input);
+            }
+            if let Some(output) = output {
+                usage["output_tokens"] = json!(output);
+            }
             if let Some(read) = read {
                 usage["cache_read_input_tokens"] = json!(read);
             }

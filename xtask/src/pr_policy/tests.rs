@@ -1,6 +1,7 @@
 use super::*;
+use crate::merge_gate::authors;
 
-const FILLED: &str = "## Summary\n\nAdds X.\n\n## Verification\n\nRed: `cargo test -p llmux-core x` failed with 500; green: passes.\n\n## Reliability and compatibility\n\nNo config change.\n\n## Workflow and learning\n\nRepo-native fallback.\n";
+const FILLED: &str = "Author-Session: author-session-01\n\n## Summary\n\nAdds X.\n\n## Verification\n\nRed: `cargo test -p llmux-core x` failed with 500; green: passes.\n\n## Reliability and compatibility\n\nNo config change.\n\n## Workflow and learning\n\nRepo-native fallback.\n";
 const SRC: &[&str] = &["crates/llmux-core/src/router.rs"];
 const DIFF: &str = "diff --git a/crates/llmux-core/src/router.rs b/crates/llmux-core/src/router.rs\n@@ -1,2 +1,2 @@\n-    let x = 1;\n+    let x = 2;\n";
 
@@ -36,7 +37,52 @@ fn section_with_only_template_comment_is_empty() {
 }
 #[test]
 fn empty_body_reports_every_section() {
-    assert_eq!(check("", &[], "").len(), 4);
+    let errors = check("", &[], "");
+    assert_eq!(errors.len(), 5);
+    assert!(errors.iter().filter(|e| e.contains("section")).count() == 4);
+    assert!(errors.iter().any(|e| e.contains("Author-Session")));
+}
+
+#[test]
+fn exactly_one_well_formed_author_session_line_is_required() {
+    // CRLF bodies and trailing tabs/spaces are accepted, as in merge-gate.
+    for body in [
+        "Author-Session: id._:-42\t ",
+        "Author-Session: author\r\nMore text\r\n",
+        "Other\r\nAuthor-Session: id\r\n",
+    ] {
+        assert_eq!(authors(body).len(), 1, "{body:?}");
+        assert!(
+            check(
+                &FILLED.replace("Author-Session: author-session-01", body),
+                &[],
+                ""
+            )
+            .is_empty(),
+            "{body:?}"
+        );
+    }
+    for body in [
+        "",
+        "no line at all",
+        "Author-Session: a\nAuthor-Session: b",
+        " Author-Session: id",
+        "Author-Session:  id",
+        "Author-Session: ",
+        "Author-Session: id extra",
+        "Author-Session: caf\u{e9}",
+    ] {
+        let body = FILLED.replace("Author-Session: author-session-01", body);
+        let errors = check(&body, &[], "");
+        assert_eq!(errors.len(), 1, "{body:?}: {errors:?}");
+        assert!(errors[0].contains("Author-Session"), "{body:?}: {errors:?}");
+    }
+    // A line inside an HTML comment does not count.
+    let body = FILLED.replace(
+        "Author-Session: author-session-01",
+        "<!-- Author-Session: author-session-01 -->",
+    );
+    assert_eq!(check(&body, &[], "").len(), 1);
 }
 #[test]
 fn section_with_only_hashes_whitespace_or_headings_is_empty() {

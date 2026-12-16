@@ -28,7 +28,8 @@ fails before any deployment is attempted does not receive routing headers.
 ### Requirement: Standalone slot deployment tools
 
 The non-default `llmux2-ops` workspace package SHALL build standalone
-`llmux2-deploy`, `llmux2-guard` and `llmux2-autodeploy` binaries installed under `$HOME/llmux2/bin`.
+`llmux2-deploy`, `llmux2-guard`, `llmux2-autodeploy` and `llmux2-reload`
+binaries installed under `$HOME/llmux2/bin`.
 Production hosts SHALL NOT require Python or Cargo for deployment or recovery.
 The tools SHALL serialize through the same deployment lock, use private atomic
 file replacement, preserve the source and installed configuration checks,
@@ -45,20 +46,69 @@ environment key references from the candidate process, not the deploy shell.
 The default probe
 SHALL only send free-only requests and SHALL try up to three canonical free
 models in catalog order, excluding Claude, models with upgrade substitutions,
-models whose configured `allowed_keys` exclude the probe key, and models with
-any free leg at the official Workers AI API.
+and models whose configured `allowed_keys` exclude the probe key.
 Selected models SHALL have disjoint sets of configured free
 upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
-restrict eligibility and set preference order, without bypassing the
-free-only, Workers AI exclusion, or upstream checks. The tool SHALL log each attempted model,
+restrict eligibility and set preference within ordinary and Workers AI selections, without bypassing the
+free-only, Workers AI, or upstream checks. The tool SHALL log each attempted model,
 its possible free upstream hosts and outcome, without credentials or
-response bodies. An unsuccessful attempt SHALL advance to the next
-selected model unless the candidate indicates it is draining. An explicit
+response bodies. A refused chat reply SHALL also log the HTTP status,
+recognized usage keys and counts, a safe finish-reason label, and content
+type, byte length, and content, reasoning and refusal field presence for up
+to three choices, including refusal byte length when available, without
+logging arbitrary keys or text. An unsuccessful attempt
+SHALL advance to the next selected model unless the candidate indicates it
+is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
 request per window to the named canonical billed model. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
-substitution. In either mode, the tool SHALL require HTTP 200 with nonempty
-chat message content.
+substitution. The tool SHALL require HTTP 200 with nonempty chat message
+content except for the Workers AI probe described below.
+When an active slot is being replaced and the probe is free-only, the tool
+SHALL read the active slot's `/v1/models` with the same probe key and
+free-only header before the candidate's readiness chat and count the
+canonical `billing = "free"` entries on both slots. An entry is canonical
+when its `root` is absent or equals its id, and an alias when `root` names
+another model; a boolean `root` SHALL be read as that same distinction
+(`true` canonical, `false` alias) so the two slots are counted alike
+whichever way they spell the field. The tool SHALL refuse the handoff when
+the candidate's count is below half the active slot's: `new slot exposes far
+fewer free models than the active slot: N -> M`. The old slot SHALL keep
+serving and the failed candidate SHALL be stopped like any other failed
+readiness check. The comparison SHALL be skipped on a first install (no
+active slot), for a billed probe, when the probe key is only an `env:`
+reference (the candidate environment it reads does not exist yet), and when
+the active slot cannot be read (HTTP error, transport error or a body
+without a `data` list), since none of those is evidence about the candidate. The threshold is half rather than a
+tenth: the regression it guards against (a readiness fix that let a build
+through after it cut the free-only catalog from 167 models to 2) fails
+either threshold, but a tenth would still pass a build that keeps only 15 of
+167 models, while a deliberate configuration change removes a handful. The
+operator-only `--allow-free-model-drop` flag SHALL skip this comparison; the
+autodeploy timer SHALL NOT pass it.
+If no ordinary chat passes, the tool MAY use one of its three free-only
+attempts on a model with exactly one free-only leg at the official Workers
+AI API and a credential-level token cap that resets at 00:00 UTC. The tool
+SHALL use `Hi`, `max_tokens: 1`, and no second Workers AI leg in that probe
+window. This probe MAY also pass on HTTP 200 with no chat error and a
+choice with a message whose content is absent, null, empty, or
+whitespace-only, provided `usage.completion_tokens` or
+`usage.output_tokens` reports at least one token and the finish reason is
+absent, null, or a string other than `content_filter`, `error`, or `failed`.
+A Workers choice with any of those explicit failure reasons or a nonempty
+message refusal SHALL NOT pass.
+It SHALL sum today's reported input usage from the configured
+request logs across outgoing and candidate sibling routes, including removed
+routes, and skip the Workers AI attempt if that estimate leaves less than 10%
+of the shared cap or cannot be established. The tool SHALL stream each
+entire log in bounded memory because streams may be logged out of order.
+It SHALL fail closed for logs over 256 MiB, rows over 16 MiB, truncated or
+unreadable rows, and missing or ambiguous sibling usage. Operators SHALL
+plan rotation before logs reach 256 MiB, retaining a complete UTC day in
+the active log. Readiness SHALL NOT rotate or read rotated logs.
+The estimate is against llmux2's token cap, not an exact reconstruction of
+admitted tokens or Cloudflare's account-wide neuron balance. A skipped chat
+SHALL NOT count as a readiness pass. The free-only allowance rule is unchanged.
 For an optional `--canary SECONDS` window, both slots SHALL keep running
 on the SO_REUSEPORT listener while the tool checks the new unit's PID and
 restarts. Both probes SHALL pass before and after the window.
@@ -84,8 +134,14 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 
 WHEN the new slot fails to start, remain stable, return healthy, or serve
 the authenticated chat probe
-THEN deployment SHALL stop the new slot and leave the old slot unchanged,
-reporting cleanup failures separately.
+THEN deployment SHALL attempt to stop the new slot and leave the old slot
+unchanged. If staging or any pre-handoff check fails, deployment SHALL restore
+each replaced inactive-slot file to its previous contents and permissions, or
+remove it if it did not exist before staging, only if no start was attempted or
+the candidate stops successfully. If stopping fails, deployment SHALL leave the
+candidate's launch files in place, retain any backups, and report their paths.
+Deployment SHALL report stop and restoration failures alongside the original
+error.
 
 #### Scenario: A free upstream fails the readiness chat
 
@@ -93,6 +149,33 @@ WHEN a readiness chat fails and another selected model has disjoint configured
 free upstreams
 THEN the tool SHALL log the failure and try that model before refusing to
 promote the slot, without exceeding three attempts per probe window.
+
+#### Scenario: Candidate exposes far fewer free models than the active slot
+
+WHEN the active slot lists 167 canonical free models for the probe key and the
+candidate lists 2
+THEN the tool SHALL refuse the handoff with `new slot exposes far fewer free
+models than the active slot: 167 -> 2`, stop the candidate, and leave the old
+slot serving.
+
+#### Scenario: Candidate keeps most of the active slot's free models
+
+WHEN the candidate lists 160 of the active slot's 167 canonical free models,
+or the active slot lists none, or no slot is active
+THEN the tool SHALL continue to the readiness chat without refusing.
+
+#### Scenario: The two slots spell the base-model field differently
+
+WHEN one slot's `/v1/models` names the base model in each entry's `root` and
+the other's writes `root` as a boolean
+THEN the tool SHALL count the canonical free models of both with the same
+result, so a spelling difference alone cannot refuse or pass a handoff.
+
+#### Scenario: Operator allows a smaller free catalog
+
+WHEN the operator passes `--allow-free-model-drop`
+THEN the tool SHALL skip the free-model comparison and keep every other
+readiness check.
 
 #### Scenario: Roll back to an older build
 
@@ -112,8 +195,9 @@ HTTP/1 keep-alive connections after each response.
 
 WHEN deployment runs with `--canary SECONDS` and the new slot restarts, stops,
 or changes PID during that window
-THEN the old slot SHALL remain active and recorded, and the new slot SHALL be
-stopped.
+THEN the old slot SHALL remain active and recorded, and deployment SHALL stop
+the new slot and restore its previous binary and config subject to the
+failed-handoff cleanup rules above.
 
 #### Scenario: Recovery and late handoff errors
 
@@ -147,7 +231,22 @@ GitHub metadata outward from the host without a GitHub credential, inbound
 network path, SSH key, Python, or Cargo. It SHALL independently verify current
 `main`, the required check-runs, workflow-run event/branch/path/success and
 exact head SHA, manifest schema, tarball size and SHA-256, extracted file
-hashes, and the embedded server commit before deployment. It SHALL compare
+hashes, and the embedded server commit before deployment. The trusted
+tarball and manifest SHALL carry the autodeploy and discovery user-systemd
+units as hashed operational inputs. For the default production root, tool
+installation SHALL install the discovery service/timer from those verified
+bytes into the user-systemd directory, atomically and privately. It SHALL
+enable the timer when the installed bytes change or when a previous
+activation did not complete. A local activation receipt separate from the
+unit bytes SHALL make that retry converge without repeating the systemd
+enablement of an unchanged, already activated installation. An
+already-current gateway with missing, stale or unactivated discovery units
+SHALL repair them through the same verified download path without repeating
+the slot transition. Because the shipped user-level unit names
+`$HOME/llmux2`, automatic installation and activation SHALL apply only when
+the selected autodeploy root is that default root. A nondefault root SHALL
+skip discovery installation and activation visibly rather than scan the
+wrong deployment. It SHALL compare
 the candidate with the serving or recorded baseline and refuse a behind or
 diverged commit.
 
@@ -214,6 +313,13 @@ THEN the agent records the failure, restores the preserved binary/config pair
 when the previous build is not healthy, reports the rollback result, and exits
 nonzero for the journal/notification path.
 
+#### Scenario: An already-current first upgrade completes a new tool
+
+WHEN the serving build already equals current `main` but a release tool is
+missing because the prior agent's compiled-in tool list predated it
+THEN the replacement agent verifies and stages that current candidate, installs
+the complete tool set, records success, and does not repeat the slot transition.
+
 ### Requirement: Alert thresholds over gateway stats
 
 `llmux2-ops` SHALL build a standalone `llmux2-alert` binary that probes the
@@ -244,6 +350,19 @@ attempts per deployment, and SHALL apply only when new attempts reach
 re-base the snapshot. A 200 response without a `deployments` array SHALL alert
 and leave the snapshot untouched. `llmux2-alert` SHALL NOT take the deployment lock.
 
+The authenticated admin request SHALL use plain HTTP only when its target is
+loopback or an IP address currently assigned to the same host. In either case
+the operating system keeps the connection host-local, so a gateway bound to an
+explicit LAN address can still be monitored by its co-located alert timer. For
+this locality decision, an IPv4-mapped IPv6 address SHALL be compared as its
+embedded IPv4 address while the original socket address remains the connection
+target. A scoped IPv6 target SHALL be host-local only when its scope resolves
+to the interface that owns the target address; an unknown or mismatched scope
+SHALL NOT be accepted as proof of locality. A target outside the host SHALL be
+refused before connecting, the refusal SHALL NOT repeat the key, and remote
+monitoring SHALL use a loopback forward rather than sending the key over
+plaintext network traffic.
+
 #### Scenario: Breach reports and exits
 
 WHEN a configured threshold is exceeded or a probe fails
@@ -258,6 +377,27 @@ THEN the run records a fresh baseline and reports no failure-ratio breach.
 
 WHEN new attempts are below `min_attempts`
 THEN no failure-ratio breach fires regardless of the ratio.
+
+#### Scenario: Co-located explicit LAN listener stays monitored
+
+WHEN the gateway listens on a non-loopback address assigned to the same host
+and `llmux2-alert` has a dashboard key file
+THEN the authenticated deployment check reaches the gateway and thresholds are evaluated.
+
+#### Scenario: Remote plaintext alert key refused
+
+WHEN `llmux2-alert` is given a dashboard key and a target address not assigned to the host
+THEN it refuses before connecting, and the reported alert does not repeat the key.
+
+#### Scenario: Mapped IPv4 listener stays monitored
+
+WHEN the gateway listens on an IPv4-mapped IPv6 spelling of an address assigned to the same host
+THEN `llmux2-alert` evaluates the locality rule as the embedded IPv4 address and reaches the co-located gateway.
+
+#### Scenario: Scoped address must match its owning interface
+
+WHEN a scoped IPv6 alert target names a different interface than the interface that owns the target address
+THEN `llmux2-alert` refuses to send the dashboard key before connecting.
 
 ### Requirement: Bounded fallback traffic visibility
 The gateway SHALL expose reporting-only deployment `fallback` flags, defaulting
@@ -503,11 +643,104 @@ The admin API SHALL offer `POST /admin/reload` that re-reads the config file,
 validates and rebuilds the executor, and swaps it in atomically. A failed
 reload SHALL leave the running config untouched and report the error. The
 request path SHALL stay overhead-free: one atomic read per request, no locks.
+The `llmux2-reload` command uses plain loopback HTTP only: when its target
+address is not loopback, it SHALL refuse before connecting rather than send
+the dashboard key across a network, and the refusal SHALL NOT include the key
+value. For this locality decision, an IPv4-mapped IPv6 address SHALL compare
+as its embedded IPv4 address while the original socket address remains the
+connection target. A remote reload SHALL go through a loopback forward
+instead.
 
 #### Scenario: Bad config rejected safely
 
 WHEN the new config fails validation
 THEN the reload reports the error and the old config keeps serving.
+
+#### Scenario: Remote plaintext key refused
+
+WHEN `llmux2-reload` is given a non-loopback target and a key file
+THEN it refuses before connecting, and its error does not repeat the key.
+
+#### Scenario: IPv4-mapped loopback remains loopback
+
+WHEN `llmux2-reload` is given an IPv4-mapped IPv6 loopback target and a key file
+THEN the locality decision treats it as loopback and the command connects to the original socket address.
+
+#### Scenario: IPv4-mapped remote plaintext key refused
+
+WHEN `llmux2-reload` is given an IPv4-mapped IPv6 non-loopback target and a key file
+THEN it refuses before connecting, and its error does not repeat the key.
+
+### Requirement: The runtime leg state file is re-read while running
+
+The server SHALL re-read the runtime leg state file (`server.leg_state_path`)
+on a timer and SHALL NOT rebuild the executor on that re-read.
+`server.leg_state_poll_interval_secs` SHALL default to 60 seconds so the
+shipped discovery loop does not depend on a hand-edited config key; setting it
+to 0 SHALL disable polling, while a positive value SHALL choose that cadence.
+A `[[leg]]` row that is `parked`, a row
+dropped or turned `active`, SHALL change routing within one poll. The poll
+SHALL apply only what the file may set without a rebuild: a park, its
+recovery, and a free leg's row `free_until` as an input to the expiry gate.
+A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
+only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
+be reported on stderr; a missing file SHALL be an empty state. With polling
+disabled the server SHALL read the file at start and on reload only.
+The poll SHALL apply the state the file holds, not a snapshot the file has
+since replaced. A write commits under the file's writer lock, so an apply
+SHALL re-read the file under that lock and apply only the state confirmed
+there. The wait for that lock SHALL be bounded; a poll SHALL NOT wait for a
+writer without bound. When the lock cannot be acquired within the bound,
+lock acquisition fails, or the locked re-read is malformed or unreadable,
+the apply SHALL change nothing, SHALL NOT apply the earlier snapshot, and
+SHALL report the lock or re-read failure on stderr. Writes in flight in
+this process count as pending so an uncommitted removal of an auth row does
+not read as a recovery. A poll that read before a commit therefore SHALL
+NOT reinstall a park the commit cleared, and SHALL NOT erase a park the
+commit wrote. A `[[auth]]` row SHALL set that leg's auth park and its
+removal SHALL release it; a credentialless row keeps the leg closed
+whatever credential it now runs; an admin re-enable SHALL clear that
+credential's auth park in memory before its file write runs.
+
+#### Scenario: A park applies without a reload
+
+WHEN the state file gains a `parked` row for a leg and one poll interval passes
+THEN requests no longer route to that leg, and no `/admin/reload` was called.
+
+#### Scenario: A dropped row is a recovery
+
+WHEN a leg is parked by the state file and the row is removed from the file
+THEN the next poll releases that leg from the file's park, and a park the
+budget guard or a spent balance installed on the same leg stays.
+
+#### Scenario: A reloaded free end changes expiry
+
+WHEN a free leg's state row keeps the same park state but its `free_until`
+is extended or moved into the past
+THEN the next poll uses the new instant in the expiry gate without a rebuild.
+
+#### Scenario: A half-written file changes nothing
+
+WHEN a poll reads a state file that is not valid TOML or not a valid leg state file
+THEN routing is unchanged and the error is written to stderr.
+
+#### Scenario: A poll that read before a commit does not undo it
+
+WHEN a poll reads an empty state file and a refusal commits an `[[auth]]` row
+before the poll applies its read
+THEN the poll does not release that leg, and the leg stays closed until the
+row is removed.
+
+#### Scenario: A poll that read before a clear does not reinstall the park
+
+WHEN a poll reads an `[[auth]]` row and the operator re-enables the
+credential, whose clear commits, before the poll applies its read
+THEN the leg stays open, and the poll does not put the park back.
+
+#### Scenario: A poll that cannot confirm the file applies nothing
+
+WHEN an outside writer holds the state file lock beyond the apply's bounded wait
+THEN the poll does not apply the snapshot it read before the wait, and routing is unchanged.
 
 ### Requirement: Fast feedback loops
 
@@ -530,9 +763,25 @@ cache. xtask tests SHALL run in the coverage job rather than again in check.
 ### Requirement: Rust benchmark tools
 
 The non-default `llmux-bench` workspace member SHALL provide `mock-upstream`,
-`compare-gateways`, and `live-reliability` subcommands. `cargo xtask bench` SHALL
-delegate to the release benchmark binary without depending on benchmark or
-gateway crates. Benchmark tests SHALL use local fake upstreams, not providers.
+`copy-census`, `compare-gateways`, and `live-reliability` subcommands.
+`cargo xtask bench` SHALL delegate to the release benchmark binary without
+depending on benchmark or gateway crates. Benchmark tests SHALL use local fake
+upstreams, not providers.
+
+#### Scenario: Copy allocation census
+
+WHEN running `copy-census`
+THEN the harness SHALL use in-process loopback servers and a process-wide
+benchmark allocator, reject any option, and report gross allocator requests and
+bytes for paired direct and via-gateway batches plus isolated admission-parse
+and provider-build cases. Allocator bytes SHALL NOT be reported as memcpy
+counts.
+
+#### Scenario: Optional PSS measurement
+
+WHEN `mock-upstream` runs where `/proc/self/smaps_rollup` is unavailable
+THEN it SHALL still run the latency measurements and report the incremental
+PSS row as `n/a` instead of failing; on Linux it SHALL measure PSS.
 
 #### Scenario: Comparable fixed-rate measurements
 
@@ -667,8 +916,14 @@ A dedicated low-rate sweep SHALL cover the whole catalog: `--sweep` SHALL
 probe every listed model once in a single run without moving the rotation
 cursor, and SHALL be rejected in combination with `--models`. The sweep
 SHALL never call a deployment that can bill or consume a shared quota: the
-importer SHALL mark each emitted deployment `billing = "free"` or
-`"billed"` (verified-free legs are free; custom provider legs bill unless
+importer SHALL mark each emitted deployment `billing = "free"`,
+`"included"`, or `"billed"` — free is no-cost for everyone, included is
+flat-rate capacity already paid for (a plan, a subscription, or a benefit
+allowance: one more request adds no cost, and the plan's own limits and
+expiry still apply), billed is metered spend; a free-only request may use
+free and included legs and never a billed one, and `/v1/models` SHALL list a
+model to a free-only key only when it has at least one open free or included
+leg (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
 entry may also name one upstream `model` id, marking only that leg free on a
 mixed node; a builtin commercial provider's legs are free only when a
@@ -682,11 +937,11 @@ an unknown kind aborts the import — and commercial,
 quota-capped, and OmniRoute fallback legs are otherwise billed —
 OmniRoute forwards to billed upstreams), `llmux-config` SHALL accept the
 marker defaulting to billed, and `/v1/models` SHALL report each model as
-`free` only when every non-fallback leg is free. Each `/v1/models` entry
+`free` only when every non-fallback leg is free or included. Each `/v1/models` entry
 SHALL also carry `root`, the canonical model name its id (canonical or alias)
 routes to. Within each emitted model
-the importer SHALL order `billing = "free"` legs ahead of billed legs,
-preserving each group's relative order; reviewed placement passes (Morph
+the importer SHALL order `billing = "free"` and `"included"` legs ahead of
+billed legs, preserving each group's relative order; reviewed placement passes (Morph
 logprobs order, XPLabs free-route placement, Devin paid-last, and reviewed
 secondaries) still decide the positions of the legs they manage. Sweep requests carry
 `x-llmux-free-only`; under it the gateway SHALL never route to a billed
@@ -708,8 +963,22 @@ settings and site-added credentials/models; a `[[credentials]]` overlay row
 whose `id` matches an emitted credential SHALL merge its fields into that
 row — this is how a site marks an emitted credential `disabled`), and SHALL
 never delete secrets
-the deployed config still references. The prune SHALL shred the credential
-export on every exit — success, failure, or abort — and deploy the installed release binary.
+the deployed config still references. Prune SHALL accept a retained export
+snapshot without refreshing it from OmniRoute. The import CLI SHALL use
+`LLMUX_IMPORT_SNAPSHOT` as its input path when `--input` is omitted. Prune
+SHALL reserve `export.json` for the legacy transient export and reject a
+snapshot resolving to that file without deleting it. Prune SHALL clean up
+the transient export on every exit — success, failure, or abort — when
+selected as a fallback. Cleanup SHALL unlink a multiply linked transient
+file without overwriting its contents. Prune SHALL deploy the installed
+release binary only after a successful import.
+
+#### Scenario: OmniRoute is stopped
+
+WHEN the sweep output and a saved export snapshot are available but OmniRoute
+is stopped
+THEN prune regenerates and deploys without contacting the container or syncing
+its API key models, and leaves the snapshot intact for the next run.
 
 #### Scenario: A full sweep finds the long tail
 
@@ -797,20 +1066,280 @@ THEN regeneration proceeds without making that model available again.
 
 `llmux-import --scan-free PROVIDER` SHALL list candidate free-model ids
 discovered for a connected provider. The scan SHALL use a per-provider
-adapter (promotion markers on the provider's models page); an unsupported
-provider name SHALL fail with a nonzero exit. Each output row SHALL report
-the candidate id, whether the id is already in the provider's reviewed free
-map (`listed`), and a verdict, so an operator can tell a genuinely new free
+adapter chosen from a provider table (data, not code paths): an unsupported
+provider name SHALL fail with a nonzero exit whose error names every
+provider that has an adapter. Each output row SHALL report the candidate
+id, whether the id is already in the provider's reviewed free map
+(`listed`), and a verdict, so an operator can tell a genuinely new free
 model from one already deployed.
 
-Without `--scan-key-file` the scan SHALL make no authenticated upstream
-call and every verdict SHALL be `unverified`. With a key it SHALL probe
-each candidate with a minimal chat completion and classify by the
-response's `usage.cost`: zero or less is `free`, positive is `billed`,
-a model-not-found answer is `unavailable`. A quota or rate-limit class
-answer — status 429 or a quota/rate-limit code in any error field —
-SHALL be `unknown` (a parked leg), never `billed` or `unavailable`, so
-temporary caps never remove a model.
+For a provider whose adapter reads a model catalog (`/models`, pricing or
+plan metadata) the scan SHALL make exactly one metadata GET and no chat
+completion. It SHALL decide free, billed or unknown from two sources: the
+provider's own signal, and the balance evidence the operator gives with
+`--leg-state` (below). The provider's signal is read first: the free id suffix (`:free`, `-free`), a boolean free flag
+(`isFree`, `is_free`, `free_tier` with its allowance not paused,
+`pricing.free`), input and output cost both zero, a `tier` of `free`, or
+`allowFree` with both token rates zero and the row not a decision model.
+For the Runcrate free-tier allowance adapter, a present marker remains
+decisive. When the marker is absent, the scan SHALL read both price
+spellings on the row: per-million `pricing.input` and `pricing.output` as
+JSON numbers, and per-token `pricing.prompt` and `pricing.completion` as
+JSON strings. All four prices present with that JSON type, finite,
+nonnegative, and zero SHALL be `free`; all four present with that JSON
+type, finite, and nonnegative with at least one positive price SHALL be
+`billed`; any missing, wrong-typed, unparseable, negative, or non-finite
+price SHALL be `unknown`.
+
+For the `pricing.free` signal, the free flag is the free signal: a
+positive scalar price field (`input`, `output`, `prompt`, `completion`,
+`cache_read`, `cache_write`) SHALL make the row `billed` even when the free
+flag is true. Missing or zero prices SHALL NOT create a `free` verdict
+without that flag, and a negative or malformed price SHALL make the row
+`unknown` unless the provider explicitly marks it billed. A syntactically
+valid nonzero decimal price SHALL keep its mathematical sign even when
+conversion to binary floating point underflows: positive tiny nonzero decimal
+evidence is positive/billed evidence, negative tiny nonzero decimal evidence
+is negative/unknown evidence, and a decimal mantissa of zero remains zero at
+every exponent. Numeric catalog spellings SHALL have that sign preserved at
+the scan boundary before binary floating-point conversion; quoted decimal
+price spellings SHALL use the same decimal-sign rule. The shared permissive
+zero reader used by other adapters SHALL use the same mantissa rule only to
+decide whether an accepted decimal spelling is zero, without changing that
+adapter's treatment of nonzero or invalid evidence.
+That sign-preserving rewrite SHALL apply only to price evidence. The fields
+are the leaf keys the adapters read: per-million `pricing.input` and
+`pricing.output`, per-token `pricing.prompt` and `pricing.completion`,
+`pricing.cache_read` and `pricing.cache_write`, the shared cost-zero
+`pricing.input_cost` and `pricing.output_cost`, and the allow-free-zero-cost
+`dollarsPer1M` and `outputDollarsPer1M`. A decimal spelling under any other
+key SHALL keep its existing typed reading: a zero mantissa stays binary zero
+(never integer `0` that a date reader would see as 1970), and a nonzero
+overflow is not rewritten into a quoted string. A numeric token that does not
+end at a JSON value delimiter (`,`, `}`, `]`, or whitespace) is malformed
+JSON and SHALL NOT be rewritten into a valid spelling; a catalog whose
+numbers are invalid is not evidence, and the scan SHALL fail rather than
+revive or park a leg on a malformed price.
+A JSON object key names the field it spells: an escape in the key spelling
+(`\uXXXX`, `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) SHALL be decoded
+before the key is compared to the price-evidence field list, so an escaped
+price key is the same price evidence as its plain spelling. A key whose escape
+is truncated or invalid is not price evidence: its number SHALL keep its
+spelling, the body SHALL stay for the JSON reader to reject, and the scan
+SHALL fail without changing any leg state.
+For Kenari, `pricing.free` and those six scalar summary fields are the
+classification contract. Top-level `pricing_lines[]` entries and nested
+`pricing.tiers` SHALL NOT be independent evidence for a `free` or `billed`
+verdict in this scan. In the observed public catalog they duplicate the
+scalar summary or describe metered tier detail. When scalar summary evidence
+is absent or
+inconsistent, the conservative scalar rules above decide the row.
+A row whose signal is absent or not of the expected type SHALL be
+`unknown`, never `free` or `billed`; a provider with no per-model free
+signal (an account-level free quota, such as a quota multiplier) SHALL
+report every row `unknown` and SHALL NOT be advertised as free from
+metadata. A provider-stated free expiry (`expiration_date`, `retires_on`)
+SHALL be reported with the row when present.
+
+With `--leg-state PATH` the scan SHALL also read the runtime leg state file
+(`llmux-leg-state.toml`) and apply its balance evidence. A leg row that is
+`state = "parked"` and `reason = "balance_402"`, and whose park is still on
+at the time of the scan, SHALL turn the `free` verdict of the catalog model
+with that id into `billed`, reported as `park=balance_402` with the evidence
+`leg state: parked balance_402`. A `parked_until` in the past ends the park,
+the same rule as `park_until`: a row with a `parked_until` is evidence until
+that instant, a row without one is evidence until its recovery signal. A
+`parked` row with any other reason (`subscription_only`, `manual`, ...) and
+an `active` or `candidate` row SHALL NOT be evidence. A row turned `billed`
+this way SHALL NOT be an adoption candidate.
+
+Park rows are keyed by deployment id. Even when `--scan-config` is present,
+the scan SHALL NOT use that config to map a deployment id to a model id; a
+`balance_402` park row whose id matches no catalog model id SHALL change no
+verdict and SHALL be named in one stderr line telling the operator that park
+rows are keyed by deployment id. A leg state file with no such row SHALL
+change no catalog row.
+
+The scan's leg-state path is explicit `--leg-state PATH` when present;
+otherwise, with `--scan-config CONFIG`, it is the config's effective runtime
+path (`server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
+CONFIG). When that path names a file that is missing, unreadable or not a
+valid leg state file, the scan SHALL write one warning line to stderr naming
+the path and SHALL continue with the provider's signal alone. Without
+`--leg-state` and without `--scan-config` the scan SHALL make no 402 evidence
+change and SHALL end the evidence of every `free` row with
+`no-402-evidence`. The same marker SHALL end the evidence of a `free` row
+when the scan's leg-state file holds no `balance_402` park row at all, or
+none for that row's id: the marker means this free verdict has no 402
+evidence behind it. A row turned `billed` by balance evidence SHALL NOT
+carry it.
+
+With `--leg-state` alone the scan SHALL only read the file as evidence;
+it SHALL NOT rewrite the file. With `--scan-config CONFIG` the scan SHALL
+first identify the scanned service's configured deployments (matched by
+base-url host, because config `provider` is the wire protocol rather than the
+service). When none is configured, the scan SHALL succeed without reading the
+catalog. Otherwise it SHALL reconcile one successful catalog read with those
+deployments and atomically replace the scan's leg-state path with the next
+runtime leg state. The replacement SHALL use the same writer lock as gateway
+park updates: the scan reads the latest file after acquiring that lock and
+writes before releasing it, while the catalog request stays outside the lock.
+The scan SHALL never delete a leg row. A successful complete-catalog read
+contains at least one usable model row whose id is a string with at least
+one non-whitespace character. Whitespace-only ids are unusable. Identity
+matching is exact and does not normalize whitespace. The scan preserves the
+catalog string unchanged, and only an exactly equal upstream id matches it.
+A known catalog envelope whose rows are empty, or whose rows yield no usable
+id, is unreadable rather than evidence that the provider lists nothing. A
+configured free upstream id absent from that successful complete-catalog
+read SHALL be
+written `parked` with `reason = "gone"`; a later catalog row for the same
+exact upstream id SHALL recover it. A row differing only by the free
+marker (`:free` or `-free`) is a different catalog row: it SHALL NOT keep
+the configured exact id active, resurrect it, replace its upstream id, or
+be treated as the paid/free twin of that leg. A partial scan, such as the
+Experiential promotion page that lists only promoted ids, SHALL NOT park a
+missing configured leg `gone`: absence from the selection is unknown, not
+removal from the provider. A catalog envelope that says another page
+exists (a continuation link or cursor, `has_more`, or a total beyond the
+rows read) is likewise incomplete evidence: because the scan makes exactly
+one metadata GET, it SHALL treat that response as unreadable rather than
+parking ids missing from page one. A catalog the scan cannot read SHALL fail
+a writing run rather than park every leg as `gone`; with `--leg-state` but
+without `--scan-config` the same unreadable catalog SHALL be a warning and a
+read-only result, not a write error. A scan row that states no free end
+states no provider expiry fact: it SHALL NOT park a leg `expired` by
+itself. Expiry precedence is the runtime's precedence: the operator's
+configured `free_until` wins over the provider-stated scan end, so a
+future configured end SHALL recover an `expired` park even when the
+current scan states no end, and a lapsed configured end SHALL expire the
+leg. Without a configured end, only a free end stated by the current scan
+can park or recover `expired`. A free end SHALL NOT expire a leg the
+operator routes as billed, and SHALL NOT replace a park only the operator
+lifts.
+
+A configured leg the operator routes as billed whose scan row is `free`
+SHALL become `state = "candidate"` with `reason = "correction_to_free"`,
+whether or not it already has a state row, unless an operator-only park is
+already on the leg. It SHALL NOT become an automatic free leg.
+
+A scan write SHALL not reassign a model identity. A free catalog id inside
+the reviewed substitution range of a configured leg SHALL be reported as
+an adoption diff for that leg and SHALL NOT be written as a state-row
+candidate; an id outside the range SHALL be written as
+`state = "candidate"` with `reason = "out_of_substitution_range"`. A
+version difference is outside the range even inside one model family: a
+retired `flint-v1.0` leg is parked `gone` while a listed `flint-v1.1` free
+id remains a candidate, never an automatic replacement.
+
+A row the provider reports `free` whose id is not in the operator's
+configured ids (`--scan-configured`, one upstream id per line) SHALL be
+reported as an `adoption candidate`: its output line SHALL contain those
+words and the scan SHALL NOT report any model as adopted. Adding a model or
+an upgrade pair stays an operator config change.
+
+A 402 answer to a probe SHALL park the leg and SHALL be reported with one of
+two reasons: `subscription_only` when the body mentions a subscription (any
+letter case), otherwise `balance_402`. A `subscription_only` model SHALL NOT
+be advertised or adopted. This classification SHALL NOT change routing.
+
+A catalog of a shape the adapter does not know SHALL yield no candidates and
+one log line naming the provider, the URL host and the top-level JSON keys;
+it SHALL NOT log the response body or any part of the URL query. A public
+catalog SHALL be read without the key; a key-only catalog SHALL refuse to
+run without a key rather than send an anonymous request. With `--scan-config`,
+an `api_key` credential already configured for a deployment of that service
+MAY supply the catalog key, an explicit `--scan-key-file` SHALL win, and the
+key value SHALL NOT appear in output.
+
+With `--scan-min-interval SECS` and `--scan-last-read PATH` the scan SHALL
+record read attempts separately from successful coverage. A catalog read
+SHALL record its attempt once the provider read completes, including for an
+unrecognized catalog shape or a later overlay/state-write failure, so the
+timer SHALL NOT retry that provider on every tick. A read the provider
+refuses with 429 SHALL likewise record an attempt. Neither record is
+coverage by itself. A scan SHALL record coverage only after its usable rows
+and every requested leg-state write complete, and coverage SHALL NOT move
+that read's attempt timestamp, so the minimum interval starts when the read
+finished rather than when the later state write finished. When a run is
+inside the minimum interval, it SHALL write `skipped-interval` only if
+fresh coverage was recorded inside that interval; otherwise it SHALL write
+`skipped-interval-unverified`. A legacy scalar timestamp is an attempt only
+and SHALL NOT become retroactive coverage.
+
+With `--scan-outcome-file PATH` the scan SHALL write one machine-readable
+outcome token before exiting in these cases: `completed` after a successful
+scan, including any requested leg-state write; `skipped-interval` when the
+minimum read interval makes the run a no-op backed by fresh completed
+coverage; `skipped-interval-unverified` when the run is throttled without
+such coverage; `skipped-unconfigured` when the active config has no
+deployment for the service; and `catalog-unreadable` when the provider
+evidence cannot be fetched, decoded as a known catalog, or treated as
+complete. A usage error or an operational failure (for example a state-write
+failure, a scan-time bookkeeping failure, or a required fail-closed write
+failure) SHALL NOT be relabeled as a catalog outcome: the caller SHALL treat
+a missing, unreadable, or process-inconsistent outcome as an operational
+failure. The outcome file is control metadata only and SHALL NOT carry a
+credential, response body, or model-row payload.
+
+In its default promotion-scan mode the Experiential adapter keeps the
+promotion-marker page and the probe below; no other provider SHALL be
+probed. Without `--scan-key-file` that mode SHALL make no authenticated
+upstream call and every verdict SHALL be `unverified`. With a key the
+Experiential adapter SHALL probe each candidate with a minimal chat
+completion and classify by the response's `usage.cost`: zero or less is
+`free`, positive is `billed`, a model-not-found answer is `unavailable`.
+A quota or rate-limit class answer — status 429 or a quota/rate-limit
+code in any error field — SHALL be `unknown` (a parked leg), never
+`billed` or `unavailable`, so temporary caps never remove a model.
+
+`--scan-metadata-only` is valid only with `--scan-free experlabs`. In
+that mode the scan SHALL NOT read the promotion-marker page and SHALL
+NOT make a probe or chat-completion call. It SHALL read the authenticated
+`/api/v1/credits` account metadata and the public `/api/plan-discounts`
+metadata. The account reader SHALL interpret the plan tier at
+`data.plan.tier` and the free-core model slugs at
+`data.plan.free_core.models[].slug`. A missing key, an unreadable
+response, or an unrecognized shape SHALL fail the scan. When the scan has
+the gateway config and the
+effective leg-state path, it SHALL first close the in-scope bare-flash
+targets as `paid_now`; an unestablished entitlement SHALL NOT leave those
+legs dispatchable merely because their previous row was active or absent.
+Without that config and path there is nowhere trustworthy to write, so
+the original scan failure is unchanged. The scan SHALL emit exactly one
+row, for the exact upstream id `deepseek-v4.1-flash`;
+`deepseek-v4.1-flash-1017`, a `:free` spelling, and every other
+near-match are different ids and SHALL NOT inherit the row. The row is
+`free` only when that exact slug is one of the account's
+`data.plan.free_core.models[].slug` values or when its exact
+plan-discount row gives the account's `data.plan.tier` a 100% discount;
+otherwise it is `billed`. A discount for another plan or another slug is
+not evidence. The retired flat `plan_tier`/`free_core_models` fixture
+shape is not a compatibility contract.
+
+With `--scan-config`, the metadata-only row SHALL reconcile every
+configured deployment that sends exact upstream id
+`deepseek-v4.1-flash` on the scanned Experiential host, regardless of
+the customer-facing model name. The target set is structural, so a
+canonical name, an operational alias, or a later alias added to the
+config is treated alike. The exact `deepseek-v4.1-flash-1017` leg,
+every other upstream id, same-spelling deployments on another service,
+and every other provider's rows SHALL remain outside the scan write.
+When no such target deployment is configured, the scan SHALL succeed
+without reading account metadata or writing an adoption candidate, and
+with `--scan-outcome-file` it SHALL write `skipped-unconfigured` so the
+timer reads a deliberate no-coverage run, not a missing outcome.
+Entitlement belongs to one account: when the operator names a
+`--scan-credential`, only target deployments using that credential
+SHALL receive its verdict. When target deployments use more than one
+credential and the operator did not name one, no account has positive
+evidence from that run; the scan SHALL fail and close every structural
+target rather than apply one account's verdict to another or leave the
+legs dispatchable. A `billed` or fail-closed verdict parks those target
+deployments `paid_now`; a later successful `free` verdict recovers the
+same account's deployments through the ordinary overlay recovery rule.
+The scan SHALL NOT rewrite an upstream id or substitute a `:free`
+spelling.
 
 The probe carries the key in the Authorization header; the probe base
 SHALL be https or loopback http (any other scheme/host SHALL fail the
@@ -836,6 +1365,169 @@ free model is parked rather than treated as billed or removed.
 WHEN `--scan-free` runs without `--scan-key-file`
 THEN candidates are reported with `verdict=unverified` and no upstream
 request is made.
+
+#### Scenario: Catalog provider is read without a chat call
+
+WHEN `--scan-free` names a provider whose adapter reads a model catalog
+THEN the scan sends one metadata GET, sends no chat completion, and
+reports each model `free` or `billed` from the provider's own signal.
+
+#### Scenario: Provider with no per-model signal is never free
+
+WHEN the catalog of a provider whose free offer is an account-level quota
+carries a `quota_multiplier` greater than zero
+THEN every row is `unknown`; it is neither `free` nor `billed`.
+
+#### Scenario: Free but not configured is an adoption candidate
+
+WHEN a provider's catalog reports an id `free` and the id is not among the
+operator's configured ids
+THEN the output line contains `adoption candidate` and no line says the
+model was adopted.
+
+#### Scenario: A configured free end revives an expired leg
+
+WHEN a leg is parked `expired` on a provider-stated end, the operator's
+configured `free_until` is later, and a scan row states no end
+THEN the scan recovers the leg while keeping the provider-stated end as
+row evidence.
+
+#### Scenario: A partial promotion scan is not absence
+
+WHEN a writing scan reconciles an Experiential promotion page that lists
+only promoted ids and a configured leg's id is absent from that page
+THEN the leg is not written `gone` on that evidence alone.
+
+#### Scenario: Bare-flash entitlement loss and return
+
+WHEN a metadata-only Experiential scan first reads no exact
+`deepseek-v4.1-flash` entitlement and a later scan reads the exact
+entitlement restored
+THEN every deployment that sends exact upstream `deepseek-v4.1-flash`
+on that host, including same-upstream aliases under other customer-facing
+names, is parked `paid_now` while it is absent and recovers when it
+returns; the scan sends no chat completion, and exact
+`deepseek-v4.1-flash-1017` stays unchanged.
+
+#### Scenario: Bare-flash entitlement cannot be established
+
+WHEN the account-metadata read or scan key is unavailable during a
+metadata-only Experiential scan that has the gateway config and leg-state
+path
+THEN the scan fails for operator visibility, the structural bare-flash
+targets in the scanned credential scope are written `paid_now` before the
+failure returns, and a later successful free scan recovers them.
+
+#### Scenario: Bare-flash entitlement does not cross an account boundary
+
+WHEN two credentials serve exact upstream `deepseek-v4.1-flash` on the
+scanned Experiential host and the operator names one credential
+THEN the verdict changes only that credential's target deployments; when
+the operator names none, the scan fails and closes every structural target
+because none of the accounts has positive free evidence from the run.
+
+#### Scenario: A retired model version is not reassigned
+
+WHEN a writing scan reconciles a configured free leg for
+`recursive/flint-v1.0` and the successful catalog lists only
+`recursive/flint-v1.1:free` from that family
+THEN the v1.0 leg is written `parked` with `reason = "gone"`, the v1.1 id
+is written as a candidate with `reason = "out_of_substitution_range"`,
+and no automatic adoption or replacement is written.
+
+#### Scenario: A paid markerless twin is not the exact free id
+
+WHEN a configured leg routes `vendor/model:free` and a successful complete
+catalog lists only the paid row `vendor/model`
+THEN the exact free leg is written `parked` with `reason = "gone"`, the
+leg's upstream id is not rewritten, and the paid row is neither free
+evidence nor an automatic replacement.
+
+#### Scenario: A catalog page with a continuation is not removal evidence
+
+WHEN a successful catalog response has a known model-list envelope but its
+own pagination metadata says another page exists
+THEN a writing scan fails as an unreadable or partial catalog and leaves
+every prior leg row unchanged, even when the configured exact id is absent
+from the first page.
+
+#### Scenario: An empty catalog is not removal evidence
+
+WHEN a successful catalog response has a known model-list envelope but no
+usable model rows
+THEN a writing scan fails as an unreadable catalog and leaves every prior
+leg row unchanged, even when configured exact ids are absent.
+
+#### Scenario: A row without a free end states no expiry fact
+
+WHEN a leg has a recorded free end in the past but the current scan row
+states no free end
+THEN the scan does not write or lift an `expired` park on that evidence
+alone; a billed leg stays routable as billed and an operator park keeps
+its operator reason and end.
+
+#### Scenario: Subscription-only 402
+
+WHEN a probe answers 402 with a body that mentions a subscription
+THEN the reason is `subscription_only` and the leg is parked, not
+advertised and not adopted.
+
+#### Scenario: Balance 402
+
+WHEN a probe answers 402 with a body that does not mention a subscription
+THEN the reason is `balance_402` and the leg is parked.
+
+#### Scenario: Balance evidence from the leg state file
+
+WHEN `--leg-state` names a leg state file with a row `state = "parked"`,
+`reason = "balance_402"` and a `parked_until` in the future (or none), and
+the catalog lists a model with that id as `free`
+THEN that row is `verdict=billed park=balance_402` with the evidence
+`leg state: parked balance_402`, and it is not an adoption candidate.
+
+#### Scenario: An expired balance park is not evidence
+
+WHEN the leg state file holds a `balance_402` park row whose `parked_until`
+is already past
+THEN the row is not evidence and the `free` catalog row stays `free`.
+
+#### Scenario: Other park reasons are not balance evidence
+
+WHEN the leg state file holds a `parked` row with another reason, or an
+`active` or `candidate` row carrying `balance_402`
+THEN no catalog row changes.
+
+#### Scenario: A park row keyed by a deployment id
+
+WHEN a `balance_402` park row's id matches no catalog model id
+THEN no verdict changes and stderr names the row in one line saying park
+rows are keyed by deployment id.
+
+#### Scenario: A missing or broken leg state file
+
+WHEN `--leg-state` names a file that is missing, unreadable or not a valid
+leg state file
+THEN stderr carries one warning line naming the path and the scan continues
+with the provider's signal alone.
+
+#### Scenario: No leg state file given
+
+WHEN `--scan-free` runs without `--leg-state`
+THEN every `free` row's evidence ends with `no-402-evidence` and no verdict
+changes.
+
+#### Scenario: A leg state file with no balance park row
+
+WHEN `--leg-state` names a valid leg state file with no `balance_402` park
+row, or none for a given free row's id
+THEN that `free` row's evidence ends with `no-402-evidence` and no verdict
+changes.
+
+#### Scenario: Unknown response shape
+
+WHEN a provider's catalog is JSON without a `data` or `models` list
+THEN the scan reports no candidates and logs the provider, the host and
+the top-level keys, and the body is not logged.
 
 ### Requirement: Free-leg lifecycle verification
 
@@ -1028,6 +1720,98 @@ WHEN a configured free leg with an `expires_at` in the past is still served
 free by buyer traffic or a budgeted probe
 THEN its row reports `classification = "promo_extended"` rather than
 `still_free`, so stale expiry metadata or a real extension can be reviewed.
+
+
+#### Scenario: Lapsed free offer still active
+
+WHEN a configured free leg has a `free_until` that the gateway treats as
+passed (`now >= free_until`, the same boundary as its expiry gate) and the
+leg is not already closed by its configured `expires_at`
+THEN its row reports `free_status = "free_expired_still_active"` and the
+verifier exits with `FREE_EXPIRED_STILL_ACTIVE` instead of `0`, because the
+gateway is still routing to a leg whose announced free period has ended.
+
+WHEN the leg's configured `expires_at` has itself passed
+THEN the gateway already skips that leg, so its row SHALL NOT report
+`free_expired_still_active` whatever its `free_until`.
+
+### Requirement: Scheduled free-model discovery
+
+The shipped `llmux2-discovery.timer` SHALL run the free-model discovery
+scan on its 5-minute cadence (`OnUnitActiveSec=300`). The service SHALL
+resolve the recorded active slot from `active.json` and pass that slot's
+TOML as `--scan-config` to one `--scan-free PROVIDER` run per catalogue
+provider in `llmux-import`'s provider table, plus one `--scan-free
+experlabs` run. The Experiential run SHALL pass `--scan-metadata-only`. A
+provider with no deployment in the active
+config SHALL be skipped before any catalog read. The service SHALL pass a
+per-provider `--scan-outcome-file` and use its token to classify the run:
+`completed` or `skipped-interval` is coverage, `skipped-unconfigured` is
+neutral, `skipped-interval-unverified` is provider-scoped noncoverage,
+`catalog-unreadable` is a provider-scoped catalog failure, and a missing,
+unreadable, or process-inconsistent outcome is an operational failure. An
+optional
+`$HOME/llmux2/scan-keys/<provider>` file SHALL be passed as that one
+provider's `--scan-key-file`, taking precedence over a catalog key resolved
+from the active config. The service SHALL make zero
+model calls: catalogue scans and the metadata-only entitlement scan are
+metadata GETs only, so a scan cannot spend quota or bill an account. Each
+run SHALL write only its own provider's legs into the active config's
+effective runtime leg state file, leaving the other providers' rows as they
+are, and SHALL honour `--scan-min-interval` with `--scan-last-read` so a
+provider is read at
+most once per interval. The running server applies the fresh state by
+polling the leg state file (`leg_state_poll_interval_secs`, default 60
+seconds; setting it to 0 disables polling so the file is read
+only at startup and on `POST /admin/reload`), so a scan applies
+without a redeploy and without a reload step. The leg state path is
+`server.leg_state_path`, defaulting to `llmux-leg-state.toml` beside
+the config file. Every provider scan SHALL still run before the aggregate
+result is decided. A catalog-unreadable provider SHALL fail the unit when no
+connected provider scan completed or was fresh in its interval; when such
+coverage exists, the unit SHALL succeed but SHALL log a partial catalog scan
+failure, and the provider's own error SHALL remain in the journal with its
+provider, URL, and HTTP status when the read returned one. If every
+connected provider catalog is unreadable, or any scan outcome is missing or
+operationally inconsistent, the unit SHALL fail, so stale state is never
+served silently.
+
+#### Scenario: A missed discovery run catches up
+
+WHEN the host was down and the timer resumes
+THEN the scan runs on the next tick and each provider whose minimum
+interval has lapsed is read again.
+
+#### Scenario: One catalog fails while another provider succeeds
+
+WHEN one connected provider's catalog read fails and another connected
+provider scan completes or is fresh in the same service run
+THEN every provider is still attempted, the failed provider's prior leg rows
+are not rewritten from the unreadable catalog, the successful provider's own
+leg-state changes are written, the journal keeps the failed provider, URL,
+and HTTP status, and the unit reports a partial catalog scan failure without
+exiting nonzero.
+
+#### Scenario: Every connected catalog fails
+
+WHEN no connected provider scan completes or is fresh in its interval
+THEN the unit exits nonzero after the remaining provider scans ran, with
+each provider's catalog failure still visible.
+
+#### Scenario: A throttled failed attempt is not fresh coverage
+
+WHEN a provider's previous attempt inside the minimum interval was a 429 or
+another attempt with no completed usable scan, and no connected provider has
+completed or freshly covered state
+THEN the next throttled run SHALL write `skipped-interval-unverified`, every
+provider SHALL still be classified, and the unit SHALL exit nonzero.
+
+#### Scenario: Discovery applies without a redeploy
+
+WHEN a discovery scan changes the leg state
+THEN the running gateway serves the new state after its next leg-state
+poll and no slot swap, reload or binary deploy happens.
+
 
 ### Requirement: Reviewed free-tier conditions
 

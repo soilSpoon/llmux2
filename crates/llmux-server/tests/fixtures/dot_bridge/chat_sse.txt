@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-4e1c0029624c9ad57b98dafb","object":"chat.completion.chunk","created":1796801310,"model":"gpt-5.6-luna","service_tier":"default","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-4e1c0029624c9ad57b98dafb","object":"chat.completion.chunk","created":1796801310,"model":"gpt-5.6-luna","choices":[{"index":0,"delta":{"content":"PONG"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-4e1c0029624c9ad57b98dafb","object":"chat.completion.chunk","created":1796801310,"model":"gpt-5.6-luna","service_tier":"default","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-4e1c0029624c9ad57b98dafb","object":"chat.completion.chunk","created":1796801310,"model":"gpt-5.6-luna","choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":20},"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":0},"total_tokens":108}}
+
+data: [DONE]
+

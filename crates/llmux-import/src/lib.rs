@@ -13,6 +13,7 @@ pub mod discovery;
 mod fallback;
 pub mod fallback_policy;
 mod free_conditions;
+pub mod google_tier;
 mod morph;
 mod nous;
 mod policy;
@@ -30,7 +31,160 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
-use llmux_config::snapshot_retarget;
+use llmux_config::{model_identity_conflict, snapshot_retarget};
+
+/// Removes every leg whose upstream is not the model it is filed under, and
+/// every `[[model_upgrades]]` pair the result cannot serve. Configuration
+/// validation rejects both; dropping them here lets the rest of the import
+/// through and tells the site which routes it lost.
+///
+/// Returns the models left without a leg. The caller removes them, prunes the
+/// references that named a dropped leg, and then runs
+/// `drop_unserving_upgrades` again so a pair naming a removed model leaves
+/// with it.
+fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
+    let (dropped_ids, emptied) = drop_unserving_legs(config, warnings);
+    drop_unserving_upgrades(config, warnings);
+    prune_dropped_leg_references(config, &dropped_ids, warnings);
+    if !emptied.is_empty() {
+        warnings.push(format!(
+            "models left without a leg, not advertised: {}",
+            emptied.join(", ")
+        ));
+    }
+    emptied
+}
+
+/// Removes identity-conflicting legs. Returns their ids and the models that
+/// had a leg before and none after.
+fn drop_unserving_legs(
+    config: &mut Value,
+    warnings: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let Some(models) = config["models"].as_array_mut() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut dropped = Vec::new();
+    let mut dropped_ids = Vec::new();
+    let mut emptied = Vec::new();
+    for model in models.iter_mut() {
+        let name = string(model, "name").to_owned();
+        let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let had_legs = !deployments.is_empty();
+        deployments.retain(|deployment| {
+            let upstream = string(deployment, "upstream_model");
+            let Some(conflict) = model_identity_conflict(&name, upstream) else {
+                return true;
+            };
+            dropped_ids.push(string(deployment, "id").to_owned());
+            dropped.push(format!(
+                "model {name}: dropped leg {} (upstream {}, {})",
+                string(deployment, "id"),
+                upstream,
+                conflict.reason()
+            ));
+            false
+        });
+        if had_legs && deployments.is_empty() {
+            emptied.push(name);
+        }
+    }
+    warnings.extend(dropped);
+    (dropped_ids, emptied)
+}
+
+/// A budget guard that parked a dropped leg keeps its other entries and is
+/// told about the removed reference.
+fn prune_dropped_leg_references(
+    config: &mut Value,
+    dropped_ids: &[String],
+    warnings: &mut Vec<String>,
+) {
+    let Some(guards) = config
+        .get_mut("budget_guards")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for guard in guards.iter_mut() {
+        let id = string(guard, "id").to_owned();
+        let Some(deployments) = guard.get_mut("deployments").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut removed = Vec::new();
+        deployments.retain(|deployment| {
+            let id = deployment.as_str().unwrap_or("");
+            if dropped_ids.iter().any(|dropped| dropped == id) {
+                removed.push(id.to_owned());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            warnings.push(format!(
+                "budget guard {id}: dropped removed deployment reference(s) {}",
+                removed.join(", ")
+            ));
+        }
+    }
+}
+
+/// Leaves out an overlay `[[model_upgrades]]` pair whose request or supply
+/// model, or whose named supply leg, is not in the result, and says so. A
+/// pair whose models both exist stays, so configuration validation keeps
+/// rejecting a reverse or cross-family substitution.
+fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
+    let names: HashSet<String> = array(config, "models")
+        .iter()
+        .map(|model| string(model, "name").to_owned())
+        .collect();
+    let leg_ids: HashSet<String> = array(config, "models")
+        .iter()
+        .flat_map(|model| array(model, "deployments").iter())
+        .map(|deployment| string(deployment, "id").to_owned())
+        .collect();
+    let Some(upgrades) = config
+        .get_mut("model_upgrades")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut dropped = Vec::new();
+    upgrades.retain(|pair| {
+        let request = string(pair, "request");
+        let supply = string(pair, "supply");
+        let missing: Vec<String> = [request, supply]
+            .into_iter()
+            .filter(|name| !names.contains(*name))
+            .map(|name| format!("model {name}"))
+            .collect();
+        let missing_legs: Vec<String> = array(pair, "supply_deployments")
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !leg_ids.contains(*id))
+            .map(|id| format!("leg {id}"))
+            .collect();
+        if !missing.is_empty() || !missing_legs.is_empty() {
+            dropped.push(format!(
+                "model upgrade {request} -> {supply}: skipped, the result has no {}",
+                missing
+                    .into_iter()
+                    .chain(missing_legs)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            false
+        } else {
+            true
+        }
+    });
+    if !dropped.is_empty() {
+        warnings.extend(dropped);
+    }
+}
 use llmux_types::provider::{
     ANTHROPIC as KIND_ANTHROPIC, DEEPAI as KIND_DEEPAI, DEVIN_ACP as KIND_DEVIN_ACP,
     OPENAI as KIND_OPENAI, OPENAI_COMPAT as KIND_OPENAI_COMPAT,
@@ -107,6 +261,11 @@ pub struct ImportOptions<'a> {
     /// legs join reviewed canonical models ahead of billed ones. Without it,
     /// `deepai-code` connections import exactly as before.
     pub deepai_code_state: Option<&'a Path>,
+    /// Google AI Studio free-tier verdicts (non-secret), one per key and
+    /// model, from the discovery tool's minimal probes: a listed model is
+    /// free on a key only when that key's probe of it answered 200. Without
+    /// it Google legs import exactly as before.
+    pub google_tier_state: Option<&'a Path>,
     /// File holding the DeepAI Code session bearer token; emitted as a
     /// `file:` credential on the discovered connection. Rotates per harness
     /// session. Requires `deepai_code_state`; without it the export's own
@@ -157,11 +316,6 @@ impl Connection {
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("openai", KIND_OPENAI, "https://api.openai.com/v1"),
     ("anthropic", KIND_ANTHROPIC, "https://api.anthropic.com/v1"),
-    (
-        "openrouter",
-        KIND_OPENAI_COMPAT,
-        "https://openrouter.ai/api/v1",
-    ),
     ("groq", KIND_OPENAI_COMPAT, "https://api.groq.com/openai/v1"),
     ("deepseek", KIND_OPENAI_COMPAT, "https://api.deepseek.com"),
     ("mistral", KIND_OPENAI_COMPAT, "https://api.mistral.ai/v1"),
@@ -200,6 +354,12 @@ pub const PROVIDERS: &[(&str, &str, &str)] = &[
 
 fn string<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("").trim()
+}
+
+/// Whether a `billing` value adds no cost to a free-only request: free
+/// offers and flat-rate capacity already paid for both qualify.
+fn no_cost(billing: &str) -> bool {
+    matches!(billing, "free" | "included")
 }
 
 fn array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
@@ -411,11 +571,11 @@ fn merge_relocated(
                 ));
                 continue;
             }
-            let free = string(&leg, "billing") == "free";
-            let position = if free {
+            let leg_is_no_cost = no_cost(string(&leg, "billing"));
+            let position = if leg_is_no_cost {
                 deployments
                     .iter()
-                    .position(|existing| string(existing, "billing") != "free")
+                    .position(|existing| !no_cost(string(existing, "billing")))
                     .unwrap_or(deployments.len())
             } else {
                 deployments.len()
@@ -464,6 +624,7 @@ fn connection_headers(
     nodes: &[Value],
     anonymous: bool,
     kind: &str,
+    base_url: &str,
 ) -> Result<HashMap<String, String>, &'static str> {
     let metadata = upstream::metadata(connection)?;
     let node = nodes
@@ -489,6 +650,12 @@ fn connection_headers(
         let value = value.as_str().ok_or("invalid custom headers")?;
         llmux_config::validate_deployment_header(name, value, anonymous, kind)
             .map_err(|_| "unsupported or forbidden custom headers")?;
+        // The loader refuses these in their target context; refusing here too
+        // keeps one bad connection from aborting the whole export.
+        if let Some(message) = llmux_config::deployment_header_refusal(kind, base_url, name, value)
+        {
+            return Err(message);
+        }
         if headers
             .insert(name.to_ascii_lowercase(), value.to_owned())
             .is_some()
@@ -685,12 +852,85 @@ fn interrupted_direct_model(
     model: &str,
     nodes: &[Value],
 ) -> bool {
+    if matches!(provider.as_str(), "codex" | "cx") && model == "gpt-5.6-luna" {
+        return false;
+    }
     approved_drops::lookup(raw).is_some()
         || approved_drops::lookup(model).is_some()
         || approved_drops::lookup(&format!("{provider}/{model}")).is_some()
         || nodes.iter().any(|node| {
             string(node, "id") == provider.as_str()
                 && approved_drops::lookup(&format!("{}/{model}", string(node, "prefix"))).is_some()
+        })
+}
+
+fn combo_has_only_dropped_unofficial_steps(
+    combos: &HashMap<String, Value>,
+    combo: &Value,
+    nodes: &[Value],
+    explicit_dead: &HashSet<String>,
+    stack: &mut Vec<String>,
+    memo: &mut HashMap<String, bool>,
+) -> bool {
+    let steps = array(combo, "models");
+    !steps.is_empty()
+        && steps.iter().all(|step| {
+            if step["usable"] == false
+                || !string(step, "connectionId").is_empty()
+                || !array(step, "allowedConnectionIds").is_empty()
+            {
+                return false;
+            }
+            let raw = step
+                .as_str()
+                .unwrap_or_else(|| string(step, "model"))
+                .trim();
+            let provider_id = match string(step, "providerId") {
+                "" => string(step, "provider"),
+                id => id,
+            };
+            let target = if string(step, "kind") == "combo-ref" {
+                string(step, "comboName")
+            } else if string(step, "kind") != "model"
+                && provider_id.is_empty()
+                && combos.contains_key(raw)
+            {
+                raw
+            } else {
+                ""
+            };
+            if !target.is_empty() {
+                if let Some(&cached) = memo.get(target) {
+                    return cached;
+                }
+                if explicit_dead.contains(target) || stack.iter().any(|seen| seen == target) {
+                    return false;
+                }
+                stack.push(target.to_owned());
+                let result = combos.get(target).is_some_and(|nested| {
+                    combo_has_only_dropped_unofficial_steps(
+                        combos,
+                        nested,
+                        nodes,
+                        explicit_dead,
+                        stack,
+                        memo,
+                    )
+                });
+                stack.pop();
+                memo.insert(target.to_owned(), result);
+                return result;
+            }
+            if raw.is_empty() {
+                return false;
+            }
+            if approved_drops::lookup(raw).is_some() {
+                return true;
+            }
+            let Some((provider, model)) = upstream::model_target(step, nodes) else {
+                return false;
+            };
+            interrupted_direct_model(raw, &provider, model, nodes)
         })
 }
 
@@ -958,7 +1198,14 @@ impl Expander<'_> {
                     continue;
                 }
                 let mut deployment = json!({"base_url":c.base_url,"upstream_model":model});
-                deployment["billing"] = if policy::billed(c, &model, self.policy) {
+                // A step's own `billing` or `_reviewed_free` is source data
+                // and is never read: raw JSON cannot declare a leg free. A
+                // reviewed secondary takes the same verdict as every other
+                // leg on its credential, so one credential is not read two
+                // ways (the loader's `consistent_free_billing` check).
+                deployment["billing"] = if morph::is_included(c, &model) {
+                    "included".into()
+                } else if policy::billed(c, &model, self.policy) {
                     "billed".into()
                 } else {
                     "free".into()
@@ -1041,15 +1288,21 @@ fn overlay_value(value: toml::Value) -> Result<Value, String> {
 /// RFC 3339 strings for the JSON merge; `config_to_toml` restores them to
 /// bare datetimes before emission — a quoted `expires_at` fails
 /// llmux-config's parse. Extend when the schema adds datetime fields.
-const TOML_DATETIME_KEYS: &[&str] = &["expires_at", "priority_boost_until"];
+const TOML_DATETIME_KEYS: &[&str] = &["expires_at", "priority_boost_until", "free_until"];
 
 fn restore_toml_datetimes(value: &mut toml::Value) {
-    // Restore only at the declared schema path — models[*].deployments[*].
-    // Same-named keys inside free-form maps (headers, credential env) are
-    // user strings: converting one breaks `HashMap<String, String>` on load.
+    // Restore only at the declared schema paths — models[*].deployments[*]
+    // and credit_pools[*]. Same-named keys inside free-form maps (headers,
+    // credential env) are user strings: converting one breaks
+    // `HashMap<String, String>` on load.
     let toml::Value::Table(root) = value else {
         return;
     };
+    if let Some(toml::Value::Array(pools)) = root.get_mut("credit_pools") {
+        for pool in pools {
+            restore_row_datetimes(pool, &["reset_at", "valid_until"]);
+        }
+    }
     let Some(toml::Value::Array(models)) = root.get_mut("models") else {
         return;
     };
@@ -1061,15 +1314,19 @@ fn restore_toml_datetimes(value: &mut toml::Value) {
             continue;
         };
         for deployment in deployments {
-            let toml::Value::Table(deployment) = deployment else {
-                continue;
-            };
-            for key in TOML_DATETIME_KEYS {
-                if let Some(toml::Value::String(stamp)) = deployment.get(*key).cloned() {
-                    if let Ok(at) = stamp.parse() {
-                        deployment.insert((*key).to_owned(), toml::Value::Datetime(at));
-                    }
-                }
+            restore_row_datetimes(deployment, TOML_DATETIME_KEYS);
+        }
+    }
+}
+
+fn restore_row_datetimes(row: &mut toml::Value, keys: &[&str]) {
+    let toml::Value::Table(row) = row else {
+        return;
+    };
+    for key in keys {
+        if let Some(toml::Value::String(stamp)) = row.get(*key).cloned() {
+            if let Ok(at) = stamp.parse() {
+                row.insert((*key).to_owned(), toml::Value::Datetime(at));
             }
         }
     }
@@ -1379,6 +1636,23 @@ fn no_importable_models_error(warnings: &[String]) -> String {
     }
 }
 
+/// Seven GPT models migrated off OmniRoute combos onto native Codex OAuth legs
+/// (`openai_responses` -> `https://chatgpt.com/backend-api/codex`).
+///
+/// Per OpenAI Terms of Use and Codex CLI OAuth documentation, personal ChatGPT
+/// / Codex OAuth is restricted to the owner's individual account; every emitted
+/// model is gated via `allowed_keys` to unrestricted owner gateway keys only
+/// and is never exposed to restricted buyer keys or fallback pools.
+const NATIVE_CODEX_GPT_MODELS: &[&str] = &[
+    "gpt-5.6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+];
+
 pub fn import_with_options(
     input: &str,
     output: &Path,
@@ -1390,6 +1664,7 @@ pub fn import_with_options(
         .iter()
         .map(|drop| drop.spelling.to_owned())
         .collect();
+    let mut explicit_dead: HashSet<String> = HashSet::new();
     if let Some(path) = options.exclude_models {
         let listed = serde_json::from_str::<Vec<String>>(
             &fs::read_to_string(path)
@@ -1406,6 +1681,7 @@ pub fn import_with_options(
                 path.display()
             )
         })?;
+        explicit_dead.extend(listed.iter().cloned());
         dead.extend(listed);
     }
     let nous = match (options.nous_state, options.nous_models) {
@@ -1415,6 +1691,9 @@ pub fn import_with_options(
     };
     let fallback = options.omniroute_fallback;
     if let Some(options) = &fallback {
+        if upstream::openrouter_url(options.base_url) {
+            return Err("--omniroute-fallback cannot target OpenRouter".into());
+        }
         if !["env:", "file:"].iter().any(|prefix| {
             options
                 .key
@@ -1515,6 +1794,15 @@ pub fn import_with_options(
             )
         })
         .transpose()?;
+    if overlay.as_ref().is_some_and(|overlay| {
+        array(overlay, "models").iter().any(|model| {
+            array(model, "deployments")
+                .iter()
+                .any(|dep| upstream::openrouter_url(string(dep, "base_url")))
+        })
+    }) {
+        return Err("site overlay cannot target OpenRouter".into());
+    }
     let trusted = options
         .trusted_config
         .map(|path| regen_guard::load(path, &dir, &mut warnings))
@@ -1534,17 +1822,16 @@ pub fn import_with_options(
             .and_then(|listen| listen.parse::<std::net::SocketAddr>().ok())
             .map_or(8080, |addr| addr.port()),
     };
+    let nodes = array(&root, "providerNodes");
     for (index, c) in array(&root, "providerConnections").iter().enumerate() {
         let label = format!("connection {index} ({})", string(c, "id"));
-        let identity = connection::identity(c, array(&root, "providerNodes"));
+        let identity = connection::identity(c, nodes);
         if let Some(reason) = devin::excluded(identity) {
             warnings.push(format!("{label}: skipped {reason}"));
             continue;
         }
-        if policy.openrouter_replacements && identity == "openrouter" {
-            warnings.push(format!(
-                "{label}: skipped OpenRouter; only verified connected replacements enabled"
-            ));
+        if upstream::openrouter_connection(c, nodes) {
+            warnings.push(format!("{label}: skipped OpenRouter"));
             continue;
         }
         let auth = match connection::select_auth(
@@ -1594,6 +1881,7 @@ pub fn import_with_options(
             array(&root, "providerNodes"),
             matches!(auth, connection::SelectedAuth::None),
             &kind,
+            &base_url,
         ) {
             Ok(headers) => headers,
             Err(reason) => {
@@ -1851,14 +2139,12 @@ pub fn import_with_options(
     let fallback_exclusions = fallback
         .map(|_| {
             let mut excluded = fallback::exclusions(&root, &combos, &combo_ids, "codex")?;
-            if policy.openrouter_replacements {
-                excluded.extend(fallback::exclusions(
-                    &root,
-                    &combos,
-                    &combo_ids,
-                    "openrouter",
-                )?);
-            }
+            excluded.extend(fallback::exclusions(
+                &root,
+                &combos,
+                &combo_ids,
+                "openrouter",
+            )?);
             Ok::<_, String>(excluded)
         })
         .transpose()?;
@@ -1877,7 +2163,6 @@ pub fn import_with_options(
             }
         }
     }
-    let nodes = array(&root, "providerNodes");
     let mut context = context::Overrides::load(&root, &mut warnings);
     let mut direct = direct::collect(&combos, nodes, &connections);
     replacements::seed_antigravity(&mut direct, &connections);
@@ -2019,6 +2304,38 @@ pub fn import_with_options(
             entry.insert(model);
         }
     }
+    let codex_provider = connections
+        .iter()
+        .find(|c| {
+            matches!(c.provider.as_str(), "codex" | "cx")
+                && c.kind == KIND_OPENAI_RESPONSES
+                && c.credential.is_some()
+        })
+        .map(|c| c.provider.clone());
+    if let Some(provider) = codex_provider.as_ref() {
+        if !explicit_dead.contains("gpt-5.6-luna") {
+            dead.remove("gpt-5.6-luna");
+        }
+        for &codex_model in NATIVE_CODEX_GPT_MODELS {
+            if direct::reserved(&root, codex_model) {
+                continue;
+            }
+            fallback_blocked.insert(codex_model.to_owned());
+            if !dead.contains(codex_model)
+                && !combos.contains_key(codex_model)
+                && !synthetic.contains_key(codex_model)
+            {
+                synthetic.insert(
+                    codex_model.to_owned(),
+                    json!({
+                        "name": codex_model,
+                        "models": [provider.step(codex_model)]
+                    }),
+                );
+                order.push(codex_model.to_owned());
+            }
+        }
+    }
     let mut models = Vec::new();
     // `[[shared_quotas]]` families collected while expanding: rows whose cap
     // is one account-wide allowance bind the family instead of per-leg quota.
@@ -2073,6 +2390,38 @@ pub fn import_with_options(
             fallback_blocked: &mut fallback_blocked,
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
+        if let Some(provider) = codex_provider.as_ref() {
+            let mut stack = vec![name.clone()];
+            let mut memo = HashMap::new();
+            if deployments.is_empty()
+                && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
+                && combo_has_only_dropped_unofficial_steps(
+                    lookup,
+                    combo,
+                    nodes,
+                    &explicit_dead,
+                    &mut stack,
+                    &mut memo,
+                )
+            {
+                let codex_combo =
+                    HashMap::from([(name.clone(), json!({"models":[provider.step(&name)]}))]);
+                Expander {
+                    context: &mut context,
+                    combos: &codex_combo,
+                    connections: &connections,
+                    nodes: array(&root, "providerNodes"),
+                    warnings: &mut warnings,
+                    shared_quotas: &mut shared_quotas,
+                    remaining_steps: 16,
+                    exhausted: false,
+                    policy: &policy,
+                    dead: &dead,
+                    fallback_blocked: &mut fallback_blocked,
+                }
+                .expand(&name, &mut Vec::new(), &mut deployments);
+            }
+        }
         // Discovered DeepAI Code legs are catalog-free and expand before the
         // free-first sort, so they join the free group ahead of billed legs.
         if let Some(state) = &policy.deepai_code {
@@ -2111,11 +2460,11 @@ pub fn import_with_options(
                 }
             }
         }
-        // Verified-free legs go ahead of billed ones; stable sort keeps each
+        // Free and included legs go ahead of billed ones; stable sort keeps each
         // group's existing relative order. Deliberate placement passes below
         // (Morph logprobs order, XPLabs placement, secondary expansion) still
         // decide the positions of the legs they manage.
-        deployments.sort_by_key(|dep| usize::from(string(dep, "billing") != "free"));
+        deployments.sort_by_key(|dep| usize::from(!no_cost(string(dep, "billing"))));
         morph::order(&name, &mut deployments, &connections, nodes, &mut warnings);
         if let Some(step) = combos
             .contains_key(&name)
@@ -2254,6 +2603,14 @@ pub fn import_with_options(
         &mut aliases,
         &mut warnings,
     );
+    aliases::apply_reviewed_gemini_aliases(
+        &root,
+        overlay.as_ref(),
+        &dead,
+        &mut models,
+        &mut aliases,
+        &mut warnings,
+    );
     aliases::attach(&mut models, aliases, &mut warnings);
     context.report(&mut warnings);
     if let (Some(options), Some(exclusions)) = (fallback, fallback_exclusions) {
@@ -2343,6 +2700,7 @@ pub fn import_with_options(
         return Err(no_importable_models_error(&warnings));
     }
     let mut client_keys = Vec::new();
+    let mut owner_client_keys = Vec::new();
     let mut key_policies = Vec::new();
     for (i, key) in array(&root, "apiKeys").iter().enumerate() {
         if key["isActive"] == false || !valid_secret(key["key"].as_str().unwrap_or("")) {
@@ -2398,12 +2756,15 @@ pub fn import_with_options(
                 ));
             }
             warnings.push(warning);
+        } else {
+            owner_client_keys.push(key_ref.clone());
         }
         client_keys.push(key_ref);
     }
     let client_count = client_keys.len();
     if client_keys.is_empty() {
         client_keys.push("env:LLMUX_CLIENT_KEY".into());
+        owner_client_keys.push("env:LLMUX_CLIENT_KEY".into());
         warnings.push(
             "no active client keys; set LLMUX_CLIENT_KEY before starting llmux-server".into(),
         );
@@ -2417,12 +2778,35 @@ pub fn import_with_options(
         .map(|credential| string(credential, "id").to_owned())
         .collect();
     if !owner_oauth.is_empty() {
-        for model in &mut models {
-            if array(model, "deployments")
-                .iter()
-                .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
-            {
-                model["allowed_keys"] = json!(client_keys);
+        if owner_client_keys.is_empty() {
+            let mut stripped_codex = false;
+            for model in &mut models {
+                if let Some(deployments) =
+                    model.get_mut("deployments").and_then(Value::as_array_mut)
+                {
+                    let before = deployments.len();
+                    deployments.retain(|deployment| {
+                        !owner_oauth.contains(string(deployment, "credential"))
+                    });
+                    if deployments.len() != before {
+                        stripped_codex = true;
+                    }
+                }
+            }
+            models.retain(|model| !array(model, "deployments").is_empty());
+            if stripped_codex {
+                warnings.push(
+                    "dropped Codex OAuth deployments because no unrestricted owner gateway key was imported; Codex is personal-account only and cannot be exposed to restricted buyer keys".into(),
+                );
+            }
+        } else {
+            for model in &mut models {
+                if array(model, "deployments")
+                    .iter()
+                    .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
+                {
+                    model["allowed_keys"] = json!(owner_client_keys);
+                }
             }
         }
     }
@@ -2475,7 +2859,10 @@ pub fn import_with_options(
                 {
                     deployments.retain(|deployment| {
                         let upstream = string(deployment, "upstream_model");
-                        let keep = approved_drops::lookup(upstream).is_none();
+                        let native_codex_luna = codex_provider.is_some()
+                            && upstream == "gpt-5.6-luna"
+                            && owner_oauth.contains(string(deployment, "credential"));
+                        let keep = native_codex_luna || approved_drops::lookup(upstream).is_none();
                         if !keep {
                             dropped.push(upstream.to_owned());
                         }
@@ -2522,6 +2909,52 @@ pub fn import_with_options(
     }
     if let Some(trusted) = &trusted {
         regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
+    }
+    let emptied = drop_unserving_parts(&mut config, &mut warnings);
+    if !emptied.is_empty() {
+        // A model without a leg fails validation; the same cleanup that
+        // handles user-approved drops removes it everywhere. Its aliases
+        // leave with it, so the catch-all cannot serve them either.
+        if let Some(models) = config["models"].as_array_mut() {
+            models.retain(|model| {
+                if emptied.contains(&string(model, "name").to_owned()) {
+                    for alias in array(model, "aliases") {
+                        if let Some(alias) = alias.as_str() {
+                            dead.insert(alias.to_owned());
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for spelling in &emptied {
+            dead.insert(spelling.clone());
+        }
+        if let Some(models) = config["models"].as_array_mut() {
+            for model in models.iter_mut() {
+                if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
+                    aliases.retain(|alias| !dead.contains(alias.as_str().unwrap_or("")));
+                }
+                if model["name"].as_str() == Some("*") {
+                    if model.get("exclude").is_none() {
+                        if let Some(object) = model.as_object_mut() {
+                            object.insert("exclude".to_owned(), json!([]));
+                        }
+                    }
+                    if let Some(exclude) = model.get_mut("exclude").and_then(Value::as_array_mut) {
+                        for name in &dead {
+                            if !exclude.iter().any(|e| e.as_str() == Some(name)) {
+                                exclude.push(json!(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A pair naming a model that just left goes with it.
+        drop_unserving_upgrades(&mut config, &mut warnings);
     }
     if config["models"]
         .as_array()

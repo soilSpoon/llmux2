@@ -18,11 +18,16 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["signal", "io-util", "sync"] }
 uuid.workspace = true
 
 [dev-dependencies]
+md5.workspace = true
 hyper-util.workspace = true
 llmux-testkit.workspace = true
+# Test-only: lets the server integration fixtures exercise the DashScope
+# request-log wiring on a loopback upstream. Off in production builds.
+llmux-providers = { workspace = true, features = ["test-dashscope-loopback"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["sync", "test-util"] }

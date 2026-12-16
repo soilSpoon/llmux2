@@ -63,14 +63,51 @@ pub(super) fn load(
     Ok(Some(TrustedConfig { raw, inventory }))
 }
 
+/// The provider a trusted deployment actually runs under, whether declared on
+/// the leg or inherited from its credential.
+fn deployment_provider<'a>(
+    deployment: &'a toml::value::Table,
+    credential_providers: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(provider) = deployment.get("provider").and_then(toml::Value::as_str) {
+        return Some(provider);
+    }
+    let id = deployment.get("credential").and_then(toml::Value::as_str)?;
+    credential_providers.get(id).map(String::as_str)
+}
+
+/// A target the current host rules refuse can never serve a request, so a
+/// legacy leg naming one must go rather than abort the whole regeneration.
+fn unusable_target(
+    deployment: &toml::value::Table,
+    credential_providers: &HashMap<String, String>,
+) -> Option<&'static str> {
+    let provider = deployment_provider(deployment, credential_providers)?;
+    let base_url = deployment.get("base_url").and_then(toml::Value::as_str)?;
+    llmux_config::deployment_target_refusal(provider, base_url)
+}
+
 /// A trusted config is the previous output: regeneration must not fail because
-/// that history still carries a leg the identity guard rejects, and it must not
-/// restore the leg either. Drop such deployments (and a model left with none)
-/// before any validation or restore path sees them.
+/// that history still carries a leg the identity guard or the current host
+/// rules reject, and it must not restore the leg either. Drop such
+/// deployments (and a model left with none) before any validation or restore
+/// path sees them.
 fn strip_identity_conflicts(
     document: &mut toml::Value,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
+    let credential_providers: HashMap<String, String> = document
+        .get("credentials")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|credential| {
+            let fields = credential.as_table()?;
+            let id = fields.get("id")?.as_str()?.to_owned();
+            let provider = fields.get("provider")?.as_str()?.to_owned();
+            Some((id, provider))
+        })
+        .collect();
     let Some(toml::Value::Array(models)) = document.get_mut("models") else {
         return Err("trusted config needs a [[models]] entry".to_owned());
     };
@@ -107,7 +144,19 @@ fn strip_identity_conflicts(
                     conflict.reason()
                 ));
             }
-            conflict.is_none()
+            if conflict.is_some() {
+                return false;
+            }
+            let Some(refusal) = unusable_target(deployment, &credential_providers) else {
+                return true;
+            };
+            if let Some(id) = deployment.get("id").and_then(toml::Value::as_str) {
+                removed.insert(id.to_owned());
+            }
+            warnings.push(format!(
+                "trusted model {name}: dropped upstream {upstream} ({refusal})"
+            ));
+            false
         });
         if deployments.is_empty() && had_deployments {
             // Dropping a restricted model would silently widen who may call
@@ -209,7 +258,9 @@ fn direct_anthropic_host(base_url: &str) -> bool {
 }
 
 fn forbidden_resurrection(provider: &str, base_url: &str) -> bool {
-    matches!(provider, "anthropic" | "antigravity") || direct_anthropic_host(base_url)
+    matches!(provider, "anthropic" | "antigravity")
+        || direct_anthropic_host(base_url)
+        || crate::upstream::openrouter_url(base_url)
 }
 
 fn unexpired(stamp: Option<&str>, now: SystemTime) -> bool {
@@ -305,45 +356,68 @@ fn copy_missing_shared_quotas(
     if needed.is_empty() {
         return Ok(());
     }
-    let trusted_rows = trusted.raw["shared_quotas"].as_array();
-    let missing: Vec<Value> = {
-        let generated: HashSet<&str> = config["shared_quotas"]
+    // A free route binds either a request-limit quota or, through the same
+    // `shared_quota` field, a credit pool. Each definition must be copied
+    // into its own array, or the restored config names a binding nothing
+    // defines.
+    let generated_in = |array: &str| -> HashSet<&str> {
+        config[array]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|row| row["name"].as_str())
-            .collect();
-        needed
-            .iter()
-            .filter(|name| !generated.contains(**name))
-            .map(|name| {
-                trusted_rows
-                    .iter()
-                    .flat_map(|rows| rows.iter())
-                    .find(|row| row["name"].as_str() == Some(*name))
-                    .cloned()
-                    .ok_or_else(|| {
-                        "trusted free route references a shared quota missing from trusted config"
-                            .to_owned()
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect()
     };
-    if missing.is_empty() {
-        return Ok(());
+    let mut generated_quotas = generated_in("shared_quotas");
+    let mut generated_pools = generated_in("credit_pools");
+    let mut missing_quotas: Vec<Value> = Vec::new();
+    let mut missing_pools: Vec<Value> = Vec::new();
+    for name in &needed {
+        if generated_quotas.contains(name) || generated_pools.contains(name) {
+            continue;
+        }
+        let (found, from_pools) = [("shared_quotas", false), ("credit_pools", true)]
+            .into_iter()
+            .find_map(|(array, pools)| {
+                trusted.raw[array]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["name"].as_str() == Some(*name))
+                    .map(|row| (row.clone(), pools))
+            })
+            .ok_or_else(|| {
+                "trusted free route references a shared quota missing from trusted config"
+                    .to_owned()
+            })?;
+        if from_pools {
+            missing_pools.push(found);
+            generated_pools.insert(name);
+        } else {
+            missing_quotas.push(found);
+            generated_quotas.insert(name);
+        }
     }
-    if !config.get("shared_quotas").is_some_and(Value::is_array) {
-        config["shared_quotas"] = Value::Array(Vec::new());
-    }
-    let rows = config["shared_quotas"].as_array_mut().unwrap();
-    let mut existing: HashSet<String> = rows
-        .iter()
-        .filter_map(|row| row["name"].as_str().map(str::to_owned))
-        .collect();
-    for row in missing {
-        let name = row["name"].as_str().unwrap_or_default().to_owned();
-        if existing.insert(name) {
-            rows.push(row);
+    for (array, missing) in [
+        ("shared_quotas", missing_quotas),
+        ("credit_pools", missing_pools),
+    ] {
+        if missing.is_empty() {
+            continue;
+        }
+        if !config.get(array).is_some_and(Value::is_array) {
+            config[array] = Value::Array(Vec::new());
+        }
+        let rows = config[array].as_array_mut().unwrap();
+        let mut existing: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row["name"].as_str().map(str::to_owned))
+            .collect();
+        for row in missing {
+            let name = row["name"].as_str().unwrap_or_default().to_owned();
+            if existing.insert(name) {
+                rows.push(row);
+            }
         }
     }
     Ok(())
@@ -565,7 +639,7 @@ fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Resul
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if current == trusted {
+    if !current.is_empty() && current.is_subset(&trusted) {
         Ok(())
     } else {
         Err(format!(

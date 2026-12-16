@@ -59,7 +59,7 @@ impl Drop for Repo {
 #[test]
 fn pr_policy_exit_codes_and_git_errors() {
     let repo = Repo::new();
-    let body="## Summary\nWorks\n## Verification\nTests\n## Reliability and compatibility\nUnchanged\n## Workflow and learning\nNative\n";
+    let body="## Summary\nWorks\n## Verification\nTests\n## Reliability and compatibility\nUnchanged\n## Workflow and learning\nNative\nAuthor-Session: cli-author-01\n";
     let valid = repo.run(&["pr-policy"], body, "HEAD");
     assert!(valid.status.success());
     assert_eq!(
@@ -73,8 +73,17 @@ fn pr_policy_exit_codes_and_git_errors() {
             .unwrap()
             .matches("::error::")
             .count(),
-        4
+        5
     );
+    let two_authors = repo.run(
+        &["pr-policy"],
+        &format!("{body}Author-Session: b\n"),
+        "HEAD",
+    );
+    assert_eq!(two_authors.status.code(), Some(1));
+    assert!(String::from_utf8(two_authors.stdout)
+        .unwrap()
+        .contains("exactly one 'Author-Session: <id>' line"));
     let invalid = repo.run(&["pr-policy"], body, "missing-ref");
     assert_eq!(invalid.status.code(), Some(1));
     assert!(!invalid.stderr.is_empty());

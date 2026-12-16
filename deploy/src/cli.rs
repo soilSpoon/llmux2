@@ -1,6 +1,6 @@
 use crate::{
     alert::{self, Thresholds},
-    Deployment, Host, ProbeModels, Result,
+    reload, Deployment, Host, ProbeModels, Result,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,12 +20,17 @@ pub enum Tool {
     Deploy,
     Guard,
     Alert,
+    Reload,
 }
 #[derive(Debug, PartialEq)]
 enum Action {
     Guard,
     Alert {
         config: Option<PathBuf>,
+    },
+    Reload {
+        listen: String,
+        key_file: PathBuf,
     },
     Status,
     Deploy {
@@ -35,11 +40,12 @@ enum Action {
         billing_acks: Vec<String>,
         probe_free_models: Vec<String>,
         probe_billed_model: Option<String>,
+        allow_free_model_drop: bool,
         expected_active: Option<ExpectedActive>,
     },
     Help(String),
 }
-const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]]";
+const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]] [--allow-free-model-drop]";
 
 #[derive(Debug, Clone, PartialEq)]
 struct ExpectedActive {
@@ -54,6 +60,7 @@ fn usage(tool: Tool) -> &'static str {
         Tool::Guard => "usage: llmux2-guard [-h]",
         Tool::Deploy => "usage: llmux2-deploy [-h] {deploy,status} ...",
         Tool::Alert => "usage: llmux2-alert [-h] [--config CONFIG]",
+        Tool::Reload => "usage: llmux2-reload [-h] --listen HOST:PORT --key-file PATH",
     }
 }
 fn tool_name(tool: Tool) -> &'static str {
@@ -61,6 +68,7 @@ fn tool_name(tool: Tool) -> &'static str {
         Tool::Guard => "llmux2-guard",
         Tool::Deploy => "llmux2-deploy",
         Tool::Alert => "llmux2-alert",
+        Tool::Reload => "llmux2-reload",
     }
 }
 fn display_args(args: &[OsString]) -> String {
@@ -73,6 +81,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         let about = match tool {
             Tool::Alert => "Threshold alerting for the running llmux2 gateway.\n",
+            Tool::Reload => "Reload the running llmux2 gateway config and leg state.\n",
             _ => "Slot deployment and recovery for llmux2.\n",
         };
         return Ok(Action::Help(format!("{}\n\n{about}", usage(tool))));
@@ -115,6 +124,50 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         }
         return Ok(Action::Alert { config });
     }
+    if tool == Tool::Reload {
+        let mut listen = None;
+        let mut key_file = None;
+        let mut index = 0;
+        while index < args.len() {
+            if args[index] == "-h" || args[index] == "--help" {
+                return Ok(Action::Help(usage(tool).to_string() + "\n"));
+            }
+            let bytes = args[index].as_bytes();
+            let (flag, inline) = flag_value(bytes, &args[index]);
+            let target = match flag.to_str() {
+                Some("--listen") => &mut listen,
+                Some("--key-file") => &mut key_file,
+                _ => {
+                    return Err(format!(
+                        "unrecognized arguments: {}",
+                        display_args(&args[index..])
+                    ))
+                }
+            };
+            if target.is_some() {
+                return Err("duplicate argument".into());
+            }
+            let value = if let Some(value) = inline {
+                value
+            } else {
+                index += 1;
+                args.get(index)
+                    .filter(|s| !s.as_bytes().starts_with(b"-"))
+                    .map(OsString::as_os_str)
+                    .ok_or_else(|| {
+                        format!("argument {}: expected one argument", flag.to_string_lossy())
+                    })?
+            };
+            *target = Some(PathBuf::from(value));
+            index += 1;
+        }
+        return Ok(Action::Reload {
+            listen: listen
+                .and_then(|v| v.into_os_string().into_string().ok())
+                .ok_or("required: --listen and --key-file")?,
+            key_file: key_file.ok_or("required: --listen and --key-file")?,
+        });
+    }
     let Some(command) = args.first() else {
         return Err("the following arguments are required: command".into());
     };
@@ -151,6 +204,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let mut billing_acks = Vec::new();
     let mut probe_free_models = Vec::new();
     let mut probe_billed_model = None;
+    let mut allow_free_model_drop = false;
     let mut expected_slot = None;
     let mut expected_binary_sha256 = None;
     let mut expected_config_sha256 = None;
@@ -165,6 +219,11 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
             )));
         }
         let bytes = args[index].as_bytes();
+        if bytes == b"--allow-free-model-drop" {
+            allow_free_model_drop = true;
+            index += 1;
+            continue;
+        }
         let (flag, inline) = flag_value(bytes, &args[index]);
         let target = match flag.to_str() {
             Some("--binary") => Some(&mut binary),
@@ -352,6 +411,7 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         billing_acks,
         probe_free_models,
         probe_billed_model,
+        allow_free_model_drop,
         expected_active,
     })
 }
@@ -386,6 +446,10 @@ fn execute(action: Action) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(&root)?;
+    // A reload touches no deploy state, so it must not wait on a deploy lock.
+    if let Action::Reload { listen, key_file } = action {
+        return reload::run(&listen, &key_file);
+    }
     // Alerting is read-only stats work and must not wait on a deploy lock.
     if let Action::Alert { config } = action {
         return alert(&root, config);
@@ -407,6 +471,7 @@ fn execute(action: Action) -> Result<()> {
             billing_acks,
             probe_free_models,
             probe_billed_model,
+            allow_free_model_drop,
             expected_active,
         } => {
             if let Some(expected) = &expected_active {
@@ -420,10 +485,11 @@ fn execute(action: Action) -> Result<()> {
                 probe_billed_model
                     .as_deref()
                     .map_or(ProbeModels::Free(&probe_free_models), ProbeModels::Billed),
+                allow_free_model_drop,
             )?;
             println!("active slot: {slot}");
         }
-        Action::Alert { .. } | Action::Help(_) => unreachable!(),
+        Action::Alert { .. } | Action::Reload { .. } | Action::Help(_) => unreachable!(),
     }
     drop(lock);
     Ok(())
@@ -623,6 +689,7 @@ mod tests {
             billing_acks: Vec::new(),
             probe_free_models: Vec::new(),
             probe_billed_model: None,
+            allow_free_model_drop: false,
             expected_active: Some(ExpectedActive {
                 slot: "a".into(),
                 binary_sha256: "a".repeat(64),
