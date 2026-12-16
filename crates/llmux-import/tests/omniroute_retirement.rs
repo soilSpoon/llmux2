@@ -661,3 +661,164 @@ fn node_backed_codex_oauth_connection_still_emits_native_seven_gpt_models() {
         );
     }
 }
+
+#[test]
+fn explicit_model_alias_and_combo_mapping_win_over_codex_seeding() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("llmux.toml");
+    let secrets = dir.path().join("secrets");
+
+    let root = json!({
+        "providerConnections": [
+            {
+                "id": "codex-personal",
+                "provider": "codex",
+                "authType": "oauth",
+                "refreshToken": "synthetic-codex-refresh",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            },
+            {
+                "id": "openai-billed",
+                "provider": "openai",
+                "authType": "apikey",
+                "apiKey": "synthetic-openai-key"
+            }
+        ],
+        "combos": [
+            {
+                "id": "c-api",
+                "name": "public-api-gpt",
+                "models": ["openai/gpt-6-sol"]
+            }
+        ],
+        "modelAliases": {
+            "gpt-6-sol": "public-api-gpt"
+        },
+        "modelComboMappings": [
+            {
+                "pattern": "gpt-6.1-sol",
+                "comboId": "c-api",
+                "enabled": true
+            }
+        ],
+        "apiKeys": [
+            {"id": "owner", "key": "synthetic-owner-key"},
+            {
+                "id": "buyer",
+                "key": "synthetic-buyer-key",
+                "modelAccessMode": "restricted",
+                "allowedModels": ["gpt-6-sol", "gpt-6.1-sol", "public-api-gpt"]
+            }
+        ]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&secrets),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+
+    let text = fs::read_to_string(&out).unwrap();
+    let cfg = RuntimeConfig::parse(&text).unwrap();
+    let api_idx = cfg.model_names["public-api-gpt"];
+    assert_eq!(
+        cfg.model_names.get("gpt-6-sol").copied(),
+        Some(api_idx),
+        "modelAliases gpt-6-sol -> public-api-gpt must not be hijacked by Codex seeding"
+    );
+    assert_eq!(
+        cfg.model_names.get("gpt-6.1-sol").copied(),
+        Some(api_idx),
+        "modelComboMappings gpt-6.1-sol -> public-api-gpt must not be hijacked by Codex seeding"
+    );
+    let parsed: toml::Value = toml::from_str(&text).unwrap();
+    let api_model = parsed["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"].as_str() == Some("public-api-gpt"))
+        .unwrap();
+    assert!(
+        api_model.get("allowed_keys").is_none(),
+        "public-api-gpt must remain accessible to buyer keys"
+    );
+}
+
+#[test]
+fn codex_combo_with_inactive_pinned_connection_or_usable_false_is_not_overridden() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("llmux.toml");
+    let secrets = dir.path().join("secrets");
+
+    let root = json!({
+        "providerConnections": [
+            {
+                "id": "codex-active",
+                "provider": "codex",
+                "authType": "oauth",
+                "isActive": true,
+                "refreshToken": "synthetic-codex-refresh-active",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            },
+            {
+                "id": "codex-inactive",
+                "provider": "codex",
+                "authType": "oauth",
+                "isActive": false,
+                "refreshToken": "synthetic-codex-refresh-inactive",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            }
+        ],
+        "combos": [
+            {
+                "id": "c-pinned",
+                "name": "gpt-6-sol",
+                "models": [
+                    {
+                        "kind": "model",
+                        "model": "codex/gpt-6-sol",
+                        "connectionId": "codex-inactive"
+                    }
+                ]
+            },
+            {
+                "id": "c-disabled",
+                "name": "gpt-6.1-sol",
+                "models": [
+                    {
+                        "kind": "model",
+                        "model": "codex/gpt-6.1-sol",
+                        "usable": false
+                    }
+                ]
+            }
+        ],
+        "apiKeys": [{"id": "owner", "key": "synthetic-owner-key"}]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&secrets),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::parse(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert!(
+        !cfg.model_names.contains_key("gpt-6-sol"),
+        "combo pinned to inactive connectionId must not be served by another Codex account"
+    );
+    assert!(
+        !cfg.model_names.contains_key("gpt-6.1-sol"),
+        "combo with usable: false step must not be turned back on"
+    );
+}

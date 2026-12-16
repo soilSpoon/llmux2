@@ -851,6 +851,33 @@ fn interrupted_direct_model(
         })
 }
 
+fn combo_has_only_dropped_unofficial_steps(combo: &Value, nodes: &[Value]) -> bool {
+    let steps = array(combo, "models");
+    !steps.is_empty()
+        && steps.iter().all(|step| {
+            if step["usable"] == false
+                || !string(step, "connectionId").is_empty()
+                || !array(step, "allowedConnectionIds").is_empty()
+            {
+                return false;
+            }
+            let raw = step
+                .as_str()
+                .unwrap_or_else(|| string(step, "model"))
+                .trim();
+            if raw.is_empty() {
+                return false;
+            }
+            if approved_drops::lookup(raw).is_some() {
+                return true;
+            }
+            let Some((provider, model)) = upstream::model_target(step, nodes) else {
+                return false;
+            };
+            interrupted_direct_model(raw, &provider, model, nodes)
+        })
+}
+
 fn references_dead(
     combos: &HashMap<String, Value>,
     nodes: &[Value],
@@ -2233,6 +2260,9 @@ pub fn import_with_options(
             dead.remove("gpt-5.6-luna");
         }
         for &codex_model in NATIVE_CODEX_GPT_MODELS {
+            if direct::reserved(&root, codex_model) {
+                continue;
+            }
             fallback_blocked.insert(codex_model.to_owned());
             if !dead.contains(codex_model)
                 && !combos.contains_key(codex_model)
@@ -2304,7 +2334,10 @@ pub fn import_with_options(
         }
         .expand(&name, &mut Vec::new(), &mut deployments);
         if let Some(provider) = codex_provider.as_ref() {
-            if deployments.is_empty() && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str()) {
+            if deployments.is_empty()
+                && NATIVE_CODEX_GPT_MODELS.contains(&name.as_str())
+                && combo_has_only_dropped_unofficial_steps(combo, nodes)
+            {
                 let codex_combo =
                     HashMap::from([(name.clone(), json!({"models":[provider.step(&name)]}))]);
                 Expander {
