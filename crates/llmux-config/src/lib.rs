@@ -3600,6 +3600,15 @@ billing = "billed"
             assert!(seen.contains(id), "example config is missing {id}");
         }
         assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| dep.id.starts_with("opencode-"))
+                .count(),
+            10,
+            "every zero-priced chat lane in the OpenCode catalog is configured"
+        );
+        assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
         );
