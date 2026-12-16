@@ -2510,7 +2510,14 @@ pub fn import_with_options(
         &mut aliases,
         &mut warnings,
     );
-    aliases::apply_reviewed_gemini_aliases(&root, &dead, &mut models, &mut aliases, &mut warnings);
+    aliases::apply_reviewed_gemini_aliases(
+        &root,
+        overlay.as_ref(),
+        &dead,
+        &mut models,
+        &mut aliases,
+        &mut warnings,
+    );
     aliases::attach(&mut models, aliases, &mut warnings);
     context.report(&mut warnings);
     if let (Some(options), Some(exclusions)) = (fallback, fallback_exclusions) {

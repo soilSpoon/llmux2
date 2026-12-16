@@ -481,3 +481,68 @@ fn narrowing_codex_allowed_keys_passes_trusted_config_regeneration() {
     )
     .expect("narrowing allowed_keys from trusted config must succeed");
 }
+
+#[test]
+fn site_overlay_same_version_gemini_route_wins_over_reviewed_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("llmux.toml");
+    let secrets = dir.path().join("secrets");
+    let overlay_path = dir.path().join("site.toml");
+    fs::write(
+        &overlay_path,
+        r#"[[models]]
+name = "gemini-2.5-flash"
+
+[[models.deployments]]
+id = "site-gemini-25-flash"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "gemini-2.5-flash"
+billing = "free"
+"#,
+    )
+    .unwrap();
+
+    let root = json!({
+        "providerConnections": [
+            {
+                "id": "gem-1",
+                "provider": "gemini",
+                "authType": "apikey",
+                "apiKey": "synthetic-gemini-1"
+            }
+        ],
+        "combos": [
+            {
+                "id": "c-flash",
+                "name": "gemini-2.5-flash",
+                "models": ["gemini/gemini-3.8-flash"]
+            }
+        ],
+        "apiKeys": [{"key": "synthetic-owner-key"}]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&secrets),
+        &ImportOptions {
+            overlay: Some(&overlay_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("overlay same-version gemini-2.5-flash must not collide with reviewed alias");
+
+    let cfg = RuntimeConfig::parse(&fs::read_to_string(&out).unwrap()).unwrap();
+    let flash_idx = cfg.model_names["gemini-2.5-flash"];
+    let native_idx = cfg.model_names["gemini/gemini-3.8-flash"];
+    assert_ne!(flash_idx, native_idx);
+    assert_eq!(cfg.models[flash_idx].deployments.len(), 1);
+    assert_eq!(
+        cfg.deployments[cfg.models[flash_idx].deployments[0].0 as usize]
+            .upstream_model
+            .as_ref(),
+        "gemini-2.5-flash"
+    );
+}

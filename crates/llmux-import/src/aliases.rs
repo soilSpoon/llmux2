@@ -349,14 +349,25 @@ pub(super) fn apply_reviewed_exact_aliases(
 
 pub(super) fn apply_reviewed_gemini_aliases(
     root: &Value,
+    overlay: Option<&Value>,
     dead: &HashSet<String>,
     models: &mut Vec<Value>,
     aliases: &mut BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) {
+    let overlay_names: HashSet<&str> = overlay
+        .into_iter()
+        .flat_map(|doc| array(doc, "models"))
+        .flat_map(|model| {
+            std::iter::once(string(model, "name"))
+                .chain(array(model, "aliases").iter().filter_map(Value::as_str))
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
     for (name, target) in REVIEWED_GEMINI_ALIASES {
         if dead.contains(*name)
             || dead.contains(*target)
+            || overlay_names.contains(*name)
             || source_reservation(root, name)
             || !models.iter().any(|model| {
                 string(model, "name") == *target && !array(model, "deployments").is_empty()
