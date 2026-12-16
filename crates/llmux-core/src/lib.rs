@@ -1708,6 +1708,18 @@ impl Executor {
         }
     }
 
+    /// Record a leg whose upstream says its model is gone (HTTP 410, or an
+    /// answer the provider states is `model_not_found`) in the runtime leg
+    /// state file: a `parked` row with reason `gone` and no end, because
+    /// only a catalog relist (or an operator dropping the row) revives it.
+    /// Same writer and same merge rule as the spent-balance row: an end
+    /// already in the file is never shortened.
+    fn record_gone(&self, id: &str, upstream_model: &str) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::Gone, None);
+        }
+    }
+
     /// The writer for a spent balance, owned by a stream that outlives the
     /// executor borrow; `None` when the build names no file.
     fn balance_spent_writer(&self) -> Option<BalanceSpentWriter> {

@@ -281,6 +281,25 @@ up SHALL be named in one stderr line with the reason and the error. A
 retried write SHALL keep its place in the writer's order: a clear
 submitted before a later auth row is written before that row, so a retry
 cannot erase a refusal the clear never saw.
+When an upstream answer says the model itself is gone (an HTTP 410, or a
+body the provider marks `model_not_found`), the gateway SHALL treat the
+leg as incompatible with the model and SHALL fail the request over
+instead of ending it. For a deployment billed `free` or `included` whose
+configured `upstream_model` is not the catch-all `*`, the gateway SHALL
+also record it in the leg state file: a `parked` row with
+`reason = "gone"`, the attempt's `upstream_model` and no `parked_until`,
+so only a later catalog relist or an operator removing the row makes it a
+candidate again. A billed deployment SHALL NOT be parked this way, and a
+catch-all deployment SHALL NOT be parked by one model's end.
+
+#### Scenario: A dead model's free leg leaves the candidate set
+
+WHEN a free deployment answers HTTP 410 for a model that has reached its
+end of life
+THEN the request fails over to the next candidate, and the leg state file
+gains one `parked` row with `reason = "gone"`, that `upstream_model` and
+no `parked_until`; a billed deployment in the same position fails over and
+writes no row, and a catch-all deployment is not parked.
 
 #### Scenario: A spent balance is recorded in the leg state file
 

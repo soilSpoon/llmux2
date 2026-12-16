@@ -9357,6 +9357,9 @@ async fn a_free_leg_whose_model_is_gone_fails_over_and_is_parked() {
         adapter.errors.lock().unwrap().is_empty(),
         "dep0 answered the gone model"
     );
+    // The park takes effect in memory at once: no reload or poll is needed
+    // before the next request stops considering this leg.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
     super::park_writes_idle(&path).await;
     let file = llmux_types::LegStateFile::load(&path).unwrap();
     let row = file
