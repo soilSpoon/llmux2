@@ -538,7 +538,14 @@ fn cross_version_antigravity_and_direct_anthropic_routes_are_not_resurrected() {
     let direct_anthropic = trusted_single(false, None)
         .replace("provider = \"openai_compat\"", "provider = \"anthropic\"");
     let antigravity = trusted_single(false, None)
-        .replace("provider = \"openai_compat\"", "provider = \"antigravity\"");
+        .replace("provider = \"openai_compat\"", "provider = \"antigravity\"")
+        // A native antigravity route is only valid on the official Cloud Code
+        // host, so the parked route is expressed on that host. The assertion
+        // below is unchanged: the parked route must still not be resurrected.
+        .replace(
+            "https://deepai.example/v1",
+            "https://daily-cloudcode-pa.googleapis.com",
+        );
     for (name, trusted) in [
         ("cross-version", cross_version),
         ("direct-anthropic", direct_anthropic),
@@ -1603,4 +1610,24 @@ fn a_restricted_model_dropped_by_the_identity_guard_fails_closed() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("allowed_keys"));
     assert!(!output_path.exists());
+}
+
+#[test]
+fn a_legacy_antigravity_route_on_a_custom_host_does_not_abort_regeneration() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = trusted_single(false, None)
+        .replace("provider = \"openai_compat\"", "provider = \"antigravity\"")
+        .replace(
+            "https://deepai.example/v1",
+            "https://legacy-antigravity.example/v1",
+        );
+    let trusted = write(dir.path(), "trusted.toml", &trusted);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(
+        model(&inventory, "claude-haiku-5.5").is_none(),
+        "a target the current host rule rejects must not be restored"
+    );
 }

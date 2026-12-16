@@ -63,14 +63,51 @@ pub(super) fn load(
     Ok(Some(TrustedConfig { raw, inventory }))
 }
 
+/// The provider a trusted deployment actually runs under, whether declared on
+/// the leg or inherited from its credential.
+fn deployment_provider<'a>(
+    deployment: &'a toml::value::Table,
+    credential_providers: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(provider) = deployment.get("provider").and_then(toml::Value::as_str) {
+        return Some(provider);
+    }
+    let id = deployment.get("credential").and_then(toml::Value::as_str)?;
+    credential_providers.get(id).map(String::as_str)
+}
+
+/// A target the current host rules refuse can never serve a request, so a
+/// legacy leg naming one must go rather than abort the whole regeneration.
+fn unusable_target(
+    deployment: &toml::value::Table,
+    credential_providers: &HashMap<String, String>,
+) -> Option<&'static str> {
+    let provider = deployment_provider(deployment, credential_providers)?;
+    let base_url = deployment.get("base_url").and_then(toml::Value::as_str)?;
+    llmux_config::deployment_target_refusal(provider, base_url)
+}
+
 /// A trusted config is the previous output: regeneration must not fail because
-/// that history still carries a leg the identity guard rejects, and it must not
-/// restore the leg either. Drop such deployments (and a model left with none)
-/// before any validation or restore path sees them.
+/// that history still carries a leg the identity guard or the current host
+/// rules reject, and it must not restore the leg either. Drop such
+/// deployments (and a model left with none) before any validation or restore
+/// path sees them.
 fn strip_identity_conflicts(
     document: &mut toml::Value,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
+    let credential_providers: HashMap<String, String> = document
+        .get("credentials")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|credential| {
+            let fields = credential.as_table()?;
+            let id = fields.get("id")?.as_str()?.to_owned();
+            let provider = fields.get("provider")?.as_str()?.to_owned();
+            Some((id, provider))
+        })
+        .collect();
     let Some(toml::Value::Array(models)) = document.get_mut("models") else {
         return Err("trusted config needs a [[models]] entry".to_owned());
     };
@@ -107,7 +144,19 @@ fn strip_identity_conflicts(
                     conflict.reason()
                 ));
             }
-            conflict.is_none()
+            if conflict.is_some() {
+                return false;
+            }
+            let Some(refusal) = unusable_target(deployment, &credential_providers) else {
+                return true;
+            };
+            if let Some(id) = deployment.get("id").and_then(toml::Value::as_str) {
+                removed.insert(id.to_owned());
+            }
+            warnings.push(format!(
+                "trusted model {name}: dropped upstream {upstream} ({refusal})"
+            ));
+            false
         });
         if deployments.is_empty() && had_deployments {
             // Dropping a restricted model would silently widen who may call

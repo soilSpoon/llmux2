@@ -197,13 +197,14 @@ async fn complete_login(
 
 fn assert_startup_validation(snippet: &str, credential: &str, client_key: &std::path::Path) {
     let config = format!(
-        "[server]\nclient_keys = [\"file:{}\"]\n{}\n[[models]]\nname = \"model\"\n[[models.deployments]]\nid = \"{}-deployment\"\ncredential = \"{}\"\nbase_url = \"https://example.com/v1\"\nupstream_model = \"upstream\"\n",
+        "[server]\nclient_keys = [\"file:{}\"]\n{}\n[[models]]\nname = \"model\"\n[[models.deployments]]\nid = \"{}-deployment\"\ncredential = \"{}\"\nbase_url = \"https://daily-cloudcode-pa.googleapis.com\"\nupstream_model = \"upstream\"\n",
         client_key.display(),
         snippet,
         credential,
         credential,
     );
     let parsed = llmux_config::RuntimeConfig::parse(&config).unwrap();
+    assert!(!parsed.credential_quotas.contains_key(credential));
     let mut registry = ProviderRegistry::default();
     llmux_providers::register_static_adapters(&mut registry);
     Executor::validate(&parsed, &registry, &parsed.oauth.keys().cloned().collect()).unwrap();
@@ -285,12 +286,14 @@ async fn gemini_cli_login_saves_private_files_and_config_parse_roundtrips() {
     );
     assert!(result.snippet.contains("client_secret = \"file:"));
     assert!(!result.snippet.contains(GEMINI_SECRET));
+    assert!(credential.get("quota").is_none());
 
     let config = format!(
-        "[server]\nclient_keys = [\"env:LLMUX_GOOGLE_TEST_KEY\"]\n{}\n[[models]]\nname = \"model\"\n[[models.deployments]]\nid = \"deployment\"\ncredential = \"gemini-cli\"\nbase_url = \"https://example.com/v1\"\nupstream_model = \"upstream\"\n",
+        "[server]\nclient_keys = [\"env:LLMUX_GOOGLE_TEST_KEY\"]\n{}\n[[models]]\nname = \"model\"\n[[models.deployments]]\nid = \"deployment\"\ncredential = \"gemini-cli\"\nbase_url = \"https://daily-cloudcode-pa.googleapis.com\"\nupstream_model = \"upstream\"\n",
         result.snippet
     );
     let parsed = llmux_config::RuntimeConfig::parse(&config).unwrap();
+    assert!(!parsed.credential_quotas.contains_key("gemini-cli"));
     let oauth = &parsed.oauth["gemini-cli"];
     assert_eq!(oauth.client_id, GEMINI_CLIENT);
     assert_eq!(oauth.client_secret.as_deref(), Some(GEMINI_SECRET));
