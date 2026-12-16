@@ -9444,6 +9444,58 @@ async fn a_catch_all_free_leg_whose_one_model_is_gone_is_not_parked() {
     );
 }
 
+/// A catalog relist is the gone park's recovery signal: when the provider
+/// stops listing the retired model, its row leaves the leg state file and
+/// the next poll makes the leg a candidate again, with no restart and no
+/// reload. That only works if the runtime park lives in the slot a poll
+/// clears, so with every other candidate parked by hand the revived leg is
+/// the one that serves.
+#[tokio::test]
+async fn a_catalog_relist_revives_a_leg_parked_because_its_model_is_gone() {
+    let (mut executor, adapter, _server) = free_leg_gone_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.errors.lock().unwrap().push_back(model_gone());
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the dead leg leaves the candidate set at once"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        llmux_types::LegStateFile::load(&path)
+            .unwrap()
+            .leg("dep0")
+            .is_some_and(|row| row.reason == Some(ParkReason::Gone)),
+        "the 410 wrote the gone row"
+    );
+    // The relist no longer lists the retired model, so its row leaves the
+    // file; this is the recovery signal the row names.
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let relisted = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&relisted);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a relist revives a gone park with no restart"
+    );
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the revived leg is a candidate again"
+    );
+    // The other candidate is parked by hand, so the request can only be
+    // served by the revived leg: a park no relist clears ends it here.
+    assert!(executor.park_deployment("dep1", ParkReason::Manual, None));
+    let next = executor.execute(request()).await.unwrap();
+    assert_eq!(next.deployment.as_ref(), "dep0");
+}
+
 /// A streaming request the upstream answers with HTTP 200 but not as an
 /// event stream is the gateway's own refusal (`NonSseStream`), not an
 /// upstream 5xx: however many in a row, a free leg is never parked for it,
