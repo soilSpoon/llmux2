@@ -195,13 +195,16 @@ pub(crate) async fn poll_once(
     for spec in specs {
         match fetch(spec).await {
             Ok(models) => {
+                let source = format!("{}:{}", spec.kind.as_str(), spec.catalog_url);
                 let entry = cache
                     .catalogs
                     .entry(spec.id.to_string())
                     .or_insert_with(|| llmux_config::CachedCatalog {
                         fetched_at: String::new(),
+                        source: None,
                         models: Vec::new(),
                     });
+                entry.source = Some(source);
                 if entry.models != models {
                     entry.models = models;
                     changed = true;
@@ -247,7 +250,7 @@ pub(crate) fn spawn(state: Weak<AppState>) {
             if specs.is_empty() {
                 // Nothing configured: idle until a reload possibly adds a
                 // catalog, which the reload wake-up reports.
-                let wake = Arc::clone(&app.leg_state_wake);
+                let wake = Arc::clone(&app.free_catalog_wake);
                 drop(app);
                 wake.notified().await;
                 continue;
@@ -274,7 +277,7 @@ pub(crate) fn spawn(state: Weak<AppState>) {
                 .map(|spec| spec.poll_interval)
                 .min()
                 .unwrap_or(Duration::from_secs(3600));
-            let wake = Arc::clone(&app.leg_state_wake);
+            let wake = Arc::clone(&app.free_catalog_wake);
             drop(app);
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}

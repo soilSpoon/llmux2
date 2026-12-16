@@ -268,6 +268,7 @@ pub(crate) async fn perform_reload(state: &Arc<AppState>) -> Result<Value, (&'st
     }));
     state.budget_wake.notify_one();
     state.leg_state_wake.notify_one();
+    state.free_catalog_wake.notify_one();
     Ok(json!({"reloaded": true, "models": models, "warnings": warnings}))
 }
 
