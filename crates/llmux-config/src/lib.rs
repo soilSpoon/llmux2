@@ -3623,6 +3623,27 @@ pub fn validate_deployment_header(
     Ok((name, value))
 }
 
+/// The Gemini-context header refusal the runtime loader applies, exposed so an
+/// importer can skip that connection instead of emitting a config the loader
+/// refuses wholesale.
+pub fn deployment_header_refusal(
+    provider: &str,
+    base_url: &str,
+    name: &str,
+    value: &str,
+) -> Option<&'static str> {
+    let base_url: Uri = base_url.parse().ok()?;
+    let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+    gemini_supply::browser_session_header_error(provider, &base_url, &name, value)
+}
+
+/// The upstream target the current host rules refuse, exposed so regeneration
+/// can drop a history leg instead of failing the whole run.
+pub fn deployment_target_refusal(provider: &str, base_url: &str) -> Option<&'static str> {
+    let base_url: Uri = base_url.parse().ok()?;
+    gemini_supply::target_error(provider, &base_url)
+}
+
 fn resolve_secret(reference: &str) -> Result<Arc<str>, ConfigError> {
     let value = resolve_reference(reference)?;
     let val = value.as_str();
