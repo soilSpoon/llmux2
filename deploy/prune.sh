@@ -15,15 +15,29 @@
 set -euo pipefail
 
 dir="$HOME/llmux2"
+
+use_legacy_export() {
+    [[ -z "${LLMUX_IMPORT_SNAPSHOT:-}" && ! -e "$dir/export.snapshot.json" && -f "$dir/export.json" ]]
+}
+
+shred_legacy_export() {
+    if use_legacy_export; then
+        if command -v shred >/dev/null; then
+            shred -u "$dir/export.json" 2>/dev/null || rm -f "$dir/export.json"
+        else
+            rm -f "$dir/export.json"
+        fi
+    fi
+}
+
+trap shred_legacy_export EXIT
 IMPORT_FLAGS=()
 # shellcheck source=/dev/null
 [[ -f "$dir/import.env" ]] && source "$dir/import.env"
 
 import_args=()
-if [[ -z "${LLMUX_IMPORT_SNAPSHOT:-}" && ! -e "$dir/export.snapshot.json" && -f "$dir/export.json" ]]; then
+if use_legacy_export; then
     import_args+=(--input "$dir/export.json")
-    # The transient export carries plaintext credentials: shred it even on an early exit.
-    trap 'if command -v shred >/dev/null; then shred -u "$dir/export.json" 2>/dev/null || rm -f "$dir/export.json"; else rm -f "$dir/export.json"; fi' EXIT
 else
     export LLMUX_IMPORT_SNAPSHOT="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
 fi

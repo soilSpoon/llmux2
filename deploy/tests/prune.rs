@@ -50,6 +50,7 @@ impl Fixture {
         Command::new("bash")
             .arg(script)
             .env("HOME", &self.home)
+            .env_remove("LLMUX_IMPORT_SNAPSHOT")
             .output()
             .unwrap()
     }
@@ -128,6 +129,45 @@ fn prune_preserves_a_snapshot_that_uses_the_legacy_export_file() {
             Some(b"{\"credentials\":[]}".as_slice()),
             "prune removed or damaged the retained snapshot {snapshot_name}"
         );
+    }
+}
+
+#[test]
+fn the_export_is_shredded_when_import_env_fails() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.home.join("llmux2/import.env"),
+        b"IMPORT_FLAGS=()\nfalse\n",
+    )
+    .unwrap();
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !fixture.export_exists(),
+        "export.json survived a failed import.env"
+    );
+}
+
+#[test]
+fn a_retained_snapshot_is_preserved_when_import_env_fails() {
+    for snapshot_name in ["export.snapshot.json", "archive.json", "export.json"] {
+        let fixture = Fixture::new();
+        let dir = fixture.home.join("llmux2");
+        let snapshot = dir.join(snapshot_name);
+        if snapshot_name != "export.json" {
+            fs::hard_link(dir.join("export.json"), &snapshot).unwrap();
+        }
+        let import_env = if snapshot_name == "export.snapshot.json" {
+            "IMPORT_FLAGS=()\nfalse\n".to_string()
+        } else {
+            format!(
+                "IMPORT_FLAGS=()\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/{snapshot_name}\"\nfalse\n"
+            )
+        };
+        fs::write(dir.join("import.env"), import_env).unwrap();
+        let output = fixture.run();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(fs::read(snapshot).unwrap(), b"{\"credentials\":[]}");
     }
 }
 
