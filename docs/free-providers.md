@@ -931,7 +931,7 @@ PASS free-cohere-eval: 1 model, 1 deployment(s), openai_compat
 Validated 7 documentation snippets with RuntimeConfig::load (placeholder env secrets; no upstream calls).
 ```
 
-The current temporary-offer example (33 scan deployments plus three Morph Ultra allowance legs) is additionally covered by the
+The current temporary-offer example (36 scan deployments plus three Morph Ultra allowance legs) is additionally covered by the
 `shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test: it
 loads the shipped TOML with placeholder env secrets and asserts the exact
 inventory, `billing = "free"`, shared quota bindings, OpenCode keyless adapter
